@@ -734,16 +734,36 @@ struct CacheHasher {
         h ^= h >> 32;
         return h;
     }
-    uint64_t h1 = 0x9E3779B185EBCA87ull;
+    // Four independent lanes (perf-energy7-archive,
+    // xxhash64 accumulator shape): the two-lane form
+    // serialised on the multiply latency chain -- each
+    // 32-byte block waited on two dependent rounds per
+    // lane -- while a hot build hashes ~19 MB of cache
+    // payloads for integrity plus every key. Four
+    // lanes keep four round chains in flight. Each
+    // round is still a permutation of its lane for a
+    // fixed input word (see above), the lane seeds are
+    // the xxhash64 primes combination, and finishHex
+    // merges all four lanes into both output halves
+    // before the tail/length mixing, so no lane's
+    // input can be erased by later identical lanes.
+    // Tag/key values change; every cache key already
+    // embeds the compiler binary hash, so old entries
+    // orphan exactly as with any compiler change.
+    uint64_t h1 = 0x9E3779B185EBCA87ull +
+                  0xC2B2AE3D27D4EB4Full;
     uint64_t h2 = 0xC2B2AE3D27D4EB4Full;
+    uint64_t h3 = 0;
+    uint64_t h4 = 0x9E3779B185EBCA87ull -
+                  0xC2B2AE3D27D4EB4Full;
     uint64_t total = 0;
     uint8_t tail[32];
     size_t tailLen = 0;
     void block(const uint8_t* p) {
         h1 = round1(h1, cacheHashLoad64(p));
-        h2 = round2(h2, cacheHashLoad64(p + 8));
-        h1 = round1(h1, cacheHashLoad64(p + 16));
-        h2 = round2(h2, cacheHashLoad64(p + 24));
+        h2 = round1(h2, cacheHashLoad64(p + 8));
+        h3 = round1(h3, cacheHashLoad64(p + 16));
+        h4 = round1(h4, cacheHashLoad64(p + 24));
     }
     void update(const uint8_t* p, size_t n) {
         total += n;
@@ -772,8 +792,15 @@ struct CacheHasher {
     // 32 hex chars; the length is mixed into both halves, so
     // truncation and extension both change the tag.
     std::string finishHex() const {
-        uint64_t a = h1;
-        uint64_t b = h2;
+        // Merge all four lanes into both halves
+        // (xxhash64 merge rotations for a, a rotated
+        // variant for b so the halves are independent).
+        uint64_t a = rotl(h1, 1) + rotl(h2, 7) +
+                     rotl(h3, 12) + rotl(h4, 18);
+        uint64_t b = rotl(h1, 7) + rotl(h2, 12) +
+                     rotl(h3, 18) + rotl(h4, 1);
+        a = round1(a, h3 ^ h4);
+        b = round2(b, h1 ^ h2);
         size_t i = 0;
         bool laneA = true;
         for (; i + 8 <= tailLen; i += 8) {
@@ -1048,6 +1075,17 @@ struct CacheWriter {
     // omits the constant pool and method code (the lazy body
     // section carries them separately); see readArchiveCached.
     bool shellClassBodies = false;
+    // Archive shell origin prefixes (perf-energy7-
+    // archive): derived class origins serialise as an
+    // index into the header's prefix table instead of
+    // the full "<archive>!<entry>" text per class;
+    // shellArchivePath is the header path every
+    // archive class shares, so it is not repeated per
+    // class either (a mismatch writes the full path).
+    const FlatHashMap<std::string_view, uint32_t>*
+        shellOriginPrefixes = nullptr;
+    std::string_view shellArchivePath;
+    bool shellArchivePathSet = false;
     // Reference-name sink (2026-12-16 cold bootstrap-merge):
     // when set, cacheSer(Expr/Stmt/Function/Global) records
     // the item-reference names it serialises -- exactly the
@@ -1213,6 +1251,14 @@ struct CacheReader {
     // conversion consumes (see cacheSer ClassFile);
     // those fields ride the lazy archive-body entry.
     bool shellClassBodies = false;
+    // Mirror of the writer's shell origin prefix table
+    // + shared archive path (perf-energy7-archive):
+    // chunk readers point each class at the shared
+    // allocations instead of copying long strings.
+    const std::vector<
+        std::shared_ptr<const std::string>>*
+        shellOriginPrefixes = nullptr;
+    std::shared_ptr<const std::string> shellArchivePath;
     std::vector<std::string_view> interned;
     // Preloaded intern table (bootstrap segmented snapshot):
     // the whole table is known up front as views into the
@@ -1298,6 +1344,13 @@ struct CacheReader {
                 static_cast<size_t>(len)));
         at += static_cast<size_t>(len);
         return s;
+    }
+    // Fixed-size raw field (class sha256 digest).
+    bool rawInto(uint8_t* dst, size_t count) {
+        if (!ok || at + count > n) { ok = false; return false; }
+        std::memcpy(dst, p + at, count);
+        at += count;
+        return true;
     }
     std::vector<uint8_t> bytes() {
         uint32_t len = u32();
@@ -1594,11 +1647,15 @@ static std::string cacheSerChunkedItems(
     return payload;
 }
 template <typename T, typename Deser>
-static bool cacheDeserChunkedItems(const std::string& payload,
-                                   size_t& at, bool intern,
-                                   std::vector<T>& items,
-                                   Deser deser,
-                                   bool shellClassBodies = false) {
+static bool cacheDeserChunkedItems(
+        const std::string& payload, size_t& at, bool intern,
+        std::vector<T>& items, Deser deser,
+        bool shellClassBodies = false,
+        const std::vector<
+            std::shared_ptr<const std::string>>*
+            shellOriginPrefixes = nullptr,
+        const std::shared_ptr<const std::string>&
+            shellArchivePath = nullptr) {
     CacheReader header(payload);
     header.at = at;
     uint32_t chunks = header.u32();
@@ -1645,6 +1702,8 @@ static bool cacheDeserChunkedItems(const std::string& payload,
         reader.n = spans[c].second;
         if (intern) reader.enableIntern();
         reader.shellClassBodies = shellClassBodies;
+        reader.shellOriginPrefixes = shellOriginPrefixes;
+        reader.shellArchivePath = shellArchivePath;
         uint32_t count = reader.count();
         if (!reader.ok ||
             count != begins[c + 1] - begins[c])
@@ -2180,6 +2239,37 @@ struct BootstrapSnapshot {
     FlatHashMap<std::string_view, uint32_t> byName;
     std::vector<uint32_t> byNameNext;
 };
+// Bootstrap function-name membership (perf-energy7-
+// archive): on a snapshot hit this used to build a
+// fresh flat set of every bootstrap function name
+// (~35k inserts + a 128k-slot reserve) although the
+// snapshot's byName table already answers it -- a
+// name is a bootstrap function iff its byName chain
+// holds an id below fnCount (items are functions
+// then globals). The owned set is only built on the
+// cold parse path, where no snapshot exists. The
+// snapshot must outlive the set: the one-shot disk
+// snapshot is held in a function-scope holder by the
+// caller, the resident one in the daemon store.
+struct BootstrapFnNameSet {
+    const FlatHashMap<std::string_view, char>* owned =
+        nullptr;
+    const BootstrapSnapshot* snap = nullptr;
+    bool empty() const {
+        return !snap && (!owned || owned->empty());
+    }
+    bool count(std::string_view name) const {
+        if (snap) {
+            const uint32_t* head = snap->byName.find(name);
+            if (!head) return false;
+            for (uint32_t id = *head; id != ~0u;
+                 id = snap->byNameNext[id])
+                if (id < snap->fnCount) return true;
+            return false;
+        }
+        return owned && owned->count(name) > 0;
+    }
+};
 // Reference names an AST node mentions: every Expr/Stmt name
 // (callee, variable, string-global, assignment target; field
 // and local names over-root harmlessly), function statics
@@ -2598,7 +2688,8 @@ static std::vector<std::string> bootstrapSnapshotPayload(
     return parts;
 }
 static bool bootstrapSnapshotParse(std::string payload,
-                                   BootstrapSnapshot& snap) {
+                                   BootstrapSnapshot& snap,
+                                   bool wantShapeFp = true) {
     const uint8_t* p =
         reinterpret_cast<const uint8_t*>(payload.data());
     size_t n = payload.size();
@@ -2792,8 +2883,12 @@ static bool bootstrapSnapshotParse(std::string payload,
         }
         out.byName = std::move(byName);
     }
-    {
+    if (wantShapeFp) {
         // Shape fingerprint (see BootstrapSnapshot::shapeFp):
+        // skipped on the one-shot disk parse (perf-
+        // energy7-archive), where no resident plan can
+        // be reused and the value is never read; the
+        // resident ingest parse computes it as before.
         // FNV-1a style mix over everything a materialise
         // plan's weights/indices depend on. Parse-time only;
         // a resident snapshot is parsed once in the daemon
@@ -3223,8 +3318,7 @@ struct FnCodegenCache {
     // fingerprint excludes them by name and mixes the key
     // in instead: cold and hot fingerprints then agree and
     // codegen entries hit across the two forms.
-    const FlatHashMap<std::string_view, char>*
-        segmentFnNames = nullptr;
+    const BootstrapFnNameSet* segmentFnNames = nullptr;
     std::string segmentKey;
 };
 // Content hash of one Function: fast128 of its cache
@@ -15627,8 +15721,13 @@ struct TApkCache {
         }
         return hash;
     }
-    std::string keyFor(const std::string& kind,
-                       const std::string& material) const {
+    // Seeded hasher for streaming key material
+    // (perf-energy7-archive): callers with many parts
+    // (degrade fragment keys: fingerprints, file
+    // hashes, synthetic javaText) feed a hashing
+    // CacheWriter from this seed instead of building
+    // the material string by concatenation first.
+    CacheHasher keyHasher(const std::string& kind) const {
         CacheHasher hasher;
         auto feed = [&hasher](const std::string& s) {
             hasher.update(
@@ -15640,6 +15739,11 @@ struct TApkCache {
         feed(compilerHash);
         feed(kVersion);
         feed(kind);
+        return hasher;
+    }
+    std::string keyFor(const std::string& kind,
+                       const std::string& material) const {
+        CacheHasher hasher = keyHasher(kind);
         hasher.update(
             reinterpret_cast<const uint8_t*>(material.data()),
             material.size());
@@ -15729,6 +15833,26 @@ struct TApkCache {
                        SEEK_SET);
         }
         if (fileSize > static_cast<long>(headerLen)) {
+            // Scratch buffer reuse (perf-energy7-archive):
+            // a fresh multi-MB payload string is an mmap
+            // whose pages the resize zero-fills and the
+            // fread then faults/writes again, and the
+            // munmap on destruction returns them -- per
+            // load, ~19 MB of payloads on a hot build.
+            // Swapping in a thread-local scratch (the
+            // caller's previous buffer rotates back into
+            // the scratch on the next load) keeps one
+            // warm buffer per thread: resize only fills
+            // growth past the largest payload seen, and
+            // no pages are mapped or unmapped in steady
+            // state. Ownership is a plain swap, so a
+            // caller holding several payloads at once is
+            // unaffected; the cap keeps a freak huge
+            // payload from pinning memory per thread.
+            thread_local std::string scratch;
+            if (scratch.capacity() > (32u << 20))
+                scratch = std::string();
+            payload.swap(scratch);
             payload.resize(
                 static_cast<size_t>(fileSize) - headerLen);
             size_t off = 0;
@@ -16371,10 +16495,39 @@ static void cacheSer(CacheWriter& w,
         w.str(c.enclosingMethodName);
         w.str(c.enclosingMethodDescriptor);
     }
-    w.strRaw(c.sha256);
-    w.strRaw(c.origin);
-    w.boolean(c.packaged);
-    w.str(c.archivePath);
+    w.boolean(c.hasSha256);
+    if (c.hasSha256)
+        w.appendRaw(
+            reinterpret_cast<const char*>(c.sha256.data()),
+            c.sha256.size());
+    if (w.shellClassBodies) {
+        // Derived origin as a header prefix-table index
+        // (tag 0 = full origin text follows, for an
+        // entry that is not the binary name); the
+        // archive path is the header path unless this
+        // class somehow carries a different one.
+        const uint32_t* prefixIndex = nullptr;
+        if (c.originDerived && c.origin &&
+            w.shellOriginPrefixes)
+            prefixIndex =
+                w.shellOriginPrefixes->find(*c.origin);
+        if (prefixIndex) {
+            w.u32(*prefixIndex + 1);
+        } else {
+            w.u32(0);
+            w.strRaw(c.originText());
+        }
+        w.boolean(c.packaged);
+        bool samePath = w.shellArchivePathSet &&
+            c.archivePathView() == w.shellArchivePath;
+        w.boolean(samePath);
+        if (!samePath)
+            w.str(std::string(c.archivePathView()));
+    } else {
+        w.strRaw(c.originText());
+        w.boolean(c.packaged);
+        w.str(std::string(c.archivePathView()));
+    }
     if (!w.shellClassBodies)
         cacheSer(w, c.bootstrapMethods);
 }
@@ -16401,10 +16554,37 @@ static void cacheDeser(CacheReader& r, aster::binding::ClassFile& c) {
         c.enclosingMethodName = r.str();
         c.enclosingMethodDescriptor = r.str();
     }
-    c.sha256 = r.str();
-    c.origin = r.str();
-    c.packaged = r.boolean();
-    c.archivePath = r.str();
+    c.hasSha256 = r.boolean();
+    if (c.hasSha256)
+        r.rawInto(c.sha256.data(), c.sha256.size());
+    if (r.shellClassBodies) {
+        uint32_t originTag = r.u32();
+        if (originTag == 0) {
+            c.origin =
+                aster::binding::shareString(r.str());
+            c.originDerived = false;
+        } else if (r.shellOriginPrefixes &&
+                   originTag - 1 <
+                       r.shellOriginPrefixes->size()) {
+            c.origin =
+                (*r.shellOriginPrefixes)[originTag - 1];
+            c.originDerived = true;
+        } else {
+            r.ok = false;
+        }
+        c.packaged = r.boolean();
+        if (r.boolean())
+            c.archivePath = r.shellArchivePath;
+        else
+            c.archivePath =
+                aster::binding::shareString(r.str());
+    } else {
+        c.origin = aster::binding::shareString(r.str());
+        c.originDerived = false;
+        c.packaged = r.boolean();
+        c.archivePath =
+            aster::binding::shareString(r.str());
+    }
     if (!r.shellClassBodies)
         cacheDeser(r, c.bootstrapMethods);
 }
@@ -16439,7 +16619,12 @@ static void cacheSerArchiveBodyClass(
         CacheWriter& writer,
         const aster::binding::ClassFile& cls) {
     writer.str(cls.binaryName);
-    writer.strRaw(cls.sha256);
+    writer.boolean(cls.hasSha256);
+    if (cls.hasSha256)
+        writer.appendRaw(
+            reinterpret_cast<const char*>(
+                cls.sha256.data()),
+            cls.sha256.size());
     cacheSer(writer, cls.constants);
     // D8-only shell fields (perf-energy6-archive, see
     // cacheSer ClassFile): restored onto the shell class
@@ -16504,6 +16689,27 @@ cacheSerArchiveShellAndBodies(
         header.str(payload.name);
         header.bytes(payload.bytes);
     }
+    // Origin prefix table (perf-energy7-archive): the
+    // distinct derived-origin prefixes in first-seen
+    // order (one per inner jar at most in practice).
+    // Chunk writers index into it; the reader rebuilds
+    // it as shared allocations every class points at.
+    FlatHashMap<std::string_view, uint32_t> originPrefixes;
+    std::vector<std::string_view> originPrefixOrder;
+    for (const auto& cls : a.classes) {
+        if (!cls.originDerived || !cls.origin) continue;
+        auto [slot, inserted] = originPrefixes.emplaceView(
+            *cls.origin,
+            static_cast<uint32_t>(
+                originPrefixOrder.size()));
+        (void)slot;
+        if (inserted)
+            originPrefixOrder.push_back(*cls.origin);
+    }
+    header.u32(
+        static_cast<uint32_t>(originPrefixOrder.size()));
+    for (std::string_view prefix : originPrefixOrder)
+        header.strView(prefix);
     size_t count = a.classes.size();
     size_t chunks = cacheChunkCount(count);
     std::vector<std::string> shellParts(chunks);
@@ -16517,7 +16723,10 @@ cacheSerArchiveShellAndBodies(
         CacheWriter shell;
         shell.enableIntern(hint);
         shell.shellClassBodies = true;
-        shell.buf.reserve((end - begin) * 1024);
+        shell.shellOriginPrefixes = &originPrefixes;
+        shell.shellArchivePath = a.path;
+        shell.shellArchivePathSet = true;
+        shell.buf.reserve((end - begin) * 768);
         CacheWriter body;
         body.enableIntern(hint);
         body.buf.reserve((end - begin) * 1024);
@@ -16554,6 +16763,17 @@ static bool cacheDeserArchiveShell(const std::string& payload,
             a.payloadEntries.push_back(std::move(payload));
         }
     }
+    std::vector<std::shared_ptr<const std::string>>
+        originPrefixes;
+    {
+        uint32_t prefixCount = reader.count();
+        if (!reader.ok) return false;
+        originPrefixes.reserve(prefixCount);
+        for (uint32_t i = 0; i < prefixCount && reader.ok;
+             ++i)
+            originPrefixes.push_back(
+                aster::binding::shareString(reader.str()));
+    }
     if (!reader.ok) return false;
     size_t at = reader.at;
     if (!cacheDeserChunkedItems(
@@ -16561,7 +16781,8 @@ static bool cacheDeserArchiveShell(const std::string& payload,
             [](CacheReader& r, aster::binding::ClassFile& cls) {
                 cacheDeser(r, cls);
             },
-            /*shellClassBodies=*/true))
+            /*shellClassBodies=*/true, &originPrefixes,
+            aster::binding::shareString(a.path)))
         return false;
     return at == payload.size();
 }
@@ -16571,7 +16792,8 @@ static bool cacheDeserArchiveShell(const std::string& payload,
 // back to re-reading the archive from source.
 struct ArchiveBodyEntry {
     std::string name;
-    std::string sha256;
+    std::array<uint8_t, 32> sha256{};
+    bool hasSha256 = false;
     std::vector<aster::binding::Constant> constants;
     // D8-only fields moved out of the shell
     // (perf-energy6-archive); applied with the constants
@@ -16609,7 +16831,10 @@ static bool cacheDeserArchiveBodies(
             payload, at, true, bodies,
             [](CacheReader& reader, ArchiveBodyEntry& body) {
                 body.name = reader.str();
-                body.sha256 = reader.str();
+                body.hasSha256 = reader.boolean();
+                if (body.hasSha256)
+                    reader.rawInto(body.sha256.data(),
+                                   body.sha256.size());
                 cacheDeser(reader, body.constants);
                 body.sourceFile = reader.str();
                 body.signature = reader.str();
@@ -22086,10 +22311,19 @@ static P7DegradeResult p7DegradeLeaves(
     std::vector<P7DegradeFragment> fragments(
         program.classes.size());
     {
-        std::map<std::string, int> occurrence;
-        std::map<std::string, size_t> lastIndex;
-        for (size_t i = 0; i < program.classes.size(); i++)
-            lastIndex[program.classes[i].name] = i;
+        // View-keyed flat tables (perf-energy7-archive):
+        // the std::map form allocated a node + key copy
+        // per class name for two serial passes.
+        FlatHashMap<std::string_view, int> occurrence;
+        FlatHashMap<std::string_view, size_t> lastIndex;
+        occurrence.reserve(program.classes.size());
+        lastIndex.reserve(program.classes.size());
+        for (size_t i = 0; i < program.classes.size(); i++) {
+            auto slot = lastIndex.emplace(
+                std::string_view(program.classes[i].name),
+                i);
+            *slot.first = i;
+        }
         int fragHits = 0, fragMisses = 0;
         // Phase 4: fragment keys are computed serially (file
         // hash memo + occurrence order), cache loads +
@@ -22104,32 +22338,62 @@ static P7DegradeResult p7DegradeLeaves(
         // whichever path produced the fragment; see fingerprint
         // assembly below.
         std::vector<std::string> fragHashes(program.classes.size());
+        static const std::vector<
+            std::pair<int, const aster::TCodeLeafRecord*>>
+            kNoSyntheticRecords;
         for (size_t ci = 0; ci < program.classes.size(); ci++) {
             const aster::TClassDecl& cls = program.classes[ci];
-            const int occ = occurrence[cls.name]++;
+            auto occSlot = occurrence.emplace(
+                std::string_view(cls.name), 0);
+            const int occ = (*occSlot.first)++;
+            const size_t* lastAt = lastIndex.find(cls.name);
             const auto& syntheticRecords =
-                (lastIndex[cls.name] == ci)
-                    ? syntheticByOwner[cls.name]
-                    : syntheticByOwner["\0none"];
+                (lastAt && *lastAt == ci)
+                    ? [&]() -> const std::vector<std::pair<
+                          int,
+                          const aster::TCodeLeafRecord*>>& {
+                          auto it =
+                              syntheticByOwner.find(cls.name);
+                          return it == syntheticByOwner.end()
+                              ? kNoSyntheticRecords
+                              : it->second;
+                      }()
+                    : kNoSyntheticRecords;
             std::string key;
             bool cacheable = cache && cache->enabled;
             if (cacheable) {
-                std::string material = packageName + "|" +
-                    cls.name + "|" + std::to_string(occ) + "|" +
-                    mapsFingerprint + "|" + tableFingerprint +
-                    (lowering ? "|lowering" : "|nolowering");
+                // Streaming key hash (perf-energy7-
+                // archive): the material string form
+                // concatenated the fingerprints, file
+                // hashes and every synthetic record's
+                // full javaText into a fresh string per
+                // class, then hashed it. Length-prefixed
+                // parts feed the hasher directly; the
+                // part set is exactly the old material's,
+                // so invalidation granularity is
+                // unchanged (key values differ, old
+                // entries orphan with the compiler hash).
+                CacheWriter kw;
+                kw.startHashFrom(cache->keyHasher("degrade"));
+                kw.str(packageName);
+                kw.str(cls.name);
+                kw.u32(static_cast<uint32_t>(occ));
+                kw.str(mapsFingerprint);
+                kw.str(tableFingerprint);
+                kw.boolean(lowering != nullptr);
                 if (reach && reach->active) {
                     auto rmit =
                         reach->classMaterial.find(cls.name);
-                    material += "|reach:" +
-                        (rmit == reach->classMaterial.end()
-                             ? std::string("?")
-                             : rmit->second);
+                    kw.strView(
+                        rmit == reach->classMaterial.end()
+                            ? std::string_view("?")
+                            : std::string_view(rmit->second));
                 }
                 std::string ownHash =
                     cache->fileHash(cls.sourceFile);
                 if (ownHash.empty()) cacheable = false;
-                material += "|" + cls.sourceFile + "=" + ownHash;
+                kw.str(cls.sourceFile);
+                kw.str(ownHash);
                 std::set<std::string> seen;
                 const aster::TClassDecl* cur = &cls;
                 while (cur && cur->hasBase &&
@@ -22139,8 +22403,8 @@ static P7DegradeResult p7DegradeLeaves(
                     std::string baseHash =
                         cache->fileHash(cur->sourceFile);
                     if (baseHash.empty()) cacheable = false;
-                    material += "|base:" + cur->name + "=" +
-                                baseHash;
+                    kw.str(cur->name);
+                    kw.str(baseHash);
                 }
                 if (lowering) {
                     const std::string prefix = cls.name + ".";
@@ -22151,31 +22415,33 @@ static P7DegradeResult p7DegradeLeaves(
                          kit != embeddedInlineSorted.end() &&
                          kit->rfind(prefix, 0) == 0;
                          ++kit)
-                        material += "|inline:" + *kit;
+                        kw.str(*kit);
                     for (const auto& indexed : syntheticRecords) {
                         const aster::TCodeLeafRecord& record =
                             *indexed.second;
-                        material += "|syn:" + record.symbol + "," +
-                            record.owner + "," + record.member +
-                            "," + record.kind + "," +
-                            std::to_string(record.line) + "," +
-                            (record.eventBody ? "1" : "0") + "," +
-                            record.javaText;
+                        kw.str(record.symbol);
+                        kw.str(record.owner);
+                        kw.str(record.member);
+                        kw.str(record.kind);
+                        kw.u64(record.line);
+                        kw.boolean(record.eventBody);
+                        kw.str(record.javaText);
                         for (const auto& capture :
-                             record.captures)
-                            material += ",cap:" + capture.name +
-                                ":" + capture.typeName + ":" +
-                                (capture.writeBack ? "1" : "0");
+                             record.captures) {
+                            kw.str(capture.name);
+                            kw.str(capture.typeName);
+                            kw.boolean(capture.writeBack);
+                        }
                         auto dit =
                             symbolReturnDesc.find(record.symbol);
-                        material += ",ret:" +
-                            (dit == symbolReturnDesc.end()
-                                 ? std::string()
-                                 : dit->second);
+                        kw.strView(
+                            dit == symbolReturnDesc.end()
+                                ? std::string_view()
+                                : std::string_view(
+                                      dit->second));
                     }
                 }
-                if (cacheable)
-                    key = cache->keyFor("degrade", material);
+                if (cacheable) key = kw.finishHash();
             }
             fragKeys[ci] = key;
             fragCacheable[ci] = cacheable ? 1 : 0;
@@ -22247,8 +22513,10 @@ static P7DegradeResult p7DegradeLeaves(
                     int, const aster::TCodeLeafRecord*>>
                     kNoSynthetic;
                 auto synIt = syntheticByOwner.find(cls.name);
+                const size_t* lastAt =
+                    lastIndex.find(cls.name);
                 const auto& syntheticRecords =
-                    (lastIndex.at(cls.name) == ci &&
+                    (lastAt && *lastAt == ci &&
                      synIt != syntheticByOwner.end())
                         ? synIt->second
                         : kNoSynthetic;
@@ -29507,6 +29775,7 @@ static int runBuildTApk(int argc,char**argv){
                     ArchiveBodyEntry body;
                     body.name=cls.binaryName;
                     body.sha256=cls.sha256;
+                    body.hasSha256=cls.hasSha256;
                     body.constants=std::move(cls.constants);
                     body.sourceFile=std::move(cls.sourceFile);
                     body.signature=std::move(cls.signature);
@@ -29553,7 +29822,9 @@ static int runBuildTApk(int argc,char**argv){
             for(auto& body:bodies){
                 aster::binding::ClassFile* cls=
                     table.findClassMutable(body.name);
-                if(!cls||cls->sha256!=body.sha256||
+                if(!cls||cls->hasSha256!=body.hasSha256||
+                   (cls->hasSha256&&
+                    cls->sha256!=body.sha256)||
                    !cls->constants.empty())
                     continue;
                 if(cls->methods.size()!=body.methods.size()||
@@ -35185,8 +35456,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // names are concatenated into the same holder. The
     // old form allocated + copied every bootstrap
     // function name (~35k) on every build.
-    FlatHashMap<std::string_view, char> bootstrapFnNames;
+    FlatHashMap<std::string_view, char>
+        bootstrapFnNameOwned;
+    BootstrapFnNameSet bootstrapFnNames{
+        &bootstrapFnNameOwned, nullptr};
     std::string bootstrapFnNameBytes;
+    // Function-scope holder so the snapshot (and the
+    // byName views bootstrapFnNames answers from)
+    // outlives the closure block through codegen/joint.
+    BootstrapSnapshot bootstrapDiskSnap;
     if(tapkCache.enabled){
         CacheWriter kw;
         kw.startHash();
@@ -35279,7 +35557,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // --export-all / --no-strip) materialise the whole
         // segment, exactly the old payload behaviour.
         const BootstrapSnapshot* snap=nullptr;
-        BootstrapSnapshot diskSnap;
+        BootstrapSnapshot& diskSnap=bootstrapDiskSnap;
         if(g_resident){
             auto rit=g_resident->bootstrap.find(bootstrapKey);
             if(rit!=g_resident->bootstrap.end())
@@ -35290,14 +35568,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
            tapkCache.load("bootstrap",bootstrapKey,payload)){
             tapkTimer.lap("closure-snap-read");
             if(bootstrapSnapshotParse(std::move(payload),
-                                      diskSnap))
+                                      diskSnap,
+                                      /*wantShapeFp=*/false))
                 snap=&diskSnap;
         }
         tapkTimer.lap("closure-snap-load");
         if(snap){
-            bootstrapFnNames.reserve(snap->fnCount);
-            for(size_t i=0;i<snap->fnCount;i++)
-                bootstrapFnNames.insert(snap->items[i].name);
+            bootstrapFnNames.snap=snap;
             std::vector<char> live(snap->items.size(),0);
             const bool materialiseAll=
                 noGcSections||noDexGc||noMemberGc||
@@ -36753,12 +37030,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     <<"/"<<snap->glCount
                     <<" globals materialised)\n";
             }
-            // Keep the payload bytes the name views point
-            // into (string move keeps the buffer, so the
-            // views stay valid past this block).
-            if(snap==&diskSnap)
-                bootstrapFnNameBytes=
-                    std::move(diskSnap.payload);
+            // The disk snapshot stays in the function-
+            // scope holder: bootstrapFnNames answers
+            // from its byName table through codegen and
+            // joint, so its payload/views must outlive
+            // this block (perf-energy7-archive).
         }
     }
     if(bootstrapLoaded){
@@ -36942,7 +37218,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     bootstrapFnEnd=result.functions.size();
     bootstrapGlEnd=result.globals.size();
     if(bootstrapFnNames.empty()){
-        bootstrapFnNames.reserve(
+        bootstrapFnNameOwned.reserve(
             bootstrapFnEnd-bootstrapFnBefore+1);
         size_t nameBytes=0;
         for(size_t i=bootstrapFnBefore;i<bootstrapFnEnd;i++)
@@ -36951,7 +37227,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         for(size_t i=bootstrapFnBefore;i<bootstrapFnEnd;i++){
             size_t at=bootstrapFnNameBytes.size();
             bootstrapFnNameBytes+=result.functions[i].name;
-            bootstrapFnNames.insert(std::string_view(
+            bootstrapFnNameOwned.insert(std::string_view(
                 bootstrapFnNameBytes.data()+at,
                 result.functions[i].name.size()));
         }

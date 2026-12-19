@@ -53,7 +53,7 @@ std::string baseNameOf(const std::string& path) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
-bool endsWith(const std::string& text, const std::string& suffix) {
+bool endsWith(std::string_view text, std::string_view suffix) {
     return text.size() >= suffix.size() &&
            text.compare(text.size() - suffix.size(), suffix.size(),
                         suffix) == 0;
@@ -305,18 +305,21 @@ JavaCompileResult compileJavaInputs(
         const binding::ClassFile* existing =
             table.findClass(info.binary);
         if (existing &&
-            endsWith(existing->archivePath, "/android.jar"))
+            endsWith(existing->archivePathView(),
+                     "/android.jar"))
             throw Error("java: class " + info.binary + " from " +
                         info.unit->sourceFile +
                         " collides with the platform class in " +
-                        existing->archivePath +
+                        std::string(
+                            existing->archivePathView()) +
                         " (boot-classpath classes cannot be "
                         "shadowed from an app dex)");
         binding::ClassFile shell;
         shell.binaryName = info.binary;
         shell.superName = "java/lang/Object";
         shell.sourceFile = baseNameOf(info.unit->sourceFile);
-        shell.origin = info.unit->sourceFile;
+        shell.origin =
+            binding::shareString(info.unit->sourceFile);
         shell.packaged = true;
         shell.accessFlags = static_cast<uint16_t>(
             accessOfModifiers(info.decl->modifiers, 0) & ~0x0008u);

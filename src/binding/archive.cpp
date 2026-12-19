@@ -63,6 +63,12 @@ void addJarClasses(const std::vector<uint8_t>& jarBytes,
     // appends in entry order, so the archive is identical
     // for any job count.
     std::vector<std::optional<ClassFile>> classes;
+    // Shared origin prefix / archive path: one
+    // allocation per jar, pointed at by every class
+    // (perf-energy7-archive; was a long string copy
+    // per class for both fields).
+    auto sharedPrefix = shareString(originPrefix);
+    auto sharedArchivePath = shareString(archive.path);
     std::vector<std::vector<std::string>> providers;
     std::vector<std::exception_ptr> parseErrors;
     detail::ZipEachResult result = detail::readZipEach(
@@ -80,10 +86,10 @@ void addJarClasses(const std::vector<uint8_t>& jarBytes,
             if (name.rfind("META-INF/versions/", 0) == 0)
                 return;  // multi-release variant; base already read
             try {
-                ClassFile cls = parseClassFile(
-                    data, size, originPrefix + "!" + name);
+                ClassFile cls = parseClassFileEntry(
+                    data, size, sharedPrefix, name);
                 cls.packaged = archive.packaged;
-                cls.archivePath = archive.path;
+                cls.archivePath = sharedArchivePath;
                 classes[i] = std::move(cls);
             } catch (...) {
                 parseErrors[i] = std::current_exception();

@@ -5,7 +5,9 @@
 // a behavioural reference only.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <memory>
 #include <map>
 #include <optional>
 #include <string>
@@ -81,14 +83,62 @@ struct ClassFile {
     // Raw 32-byte SHA-256 digest of the .class bytes
     // (2026-12-20 perf-energy6-archive: was 64-char hex;
     // every consumer only compares digests for equality
-    // -- duplicate-class and body-materialise checks --
-    // so the hex form doubled the shell bytes and the
-    // per-class allocation for ~8k classes a build).
-    std::string sha256;
-    std::string origin;       // archive!entry, for diagnostics
+    // -- duplicate-class and body-materialise checks).
+    // Fixed array + presence flag (perf-energy7-archive):
+    // the std::string form allocated 32 bytes per class
+    // on every shell deserialisation and cold parse
+    // (~8k allocations a build) for a value that is
+    // never resized, appended or owned variably.
+    // hasSha256 is false for synthesised shells
+    // (extra-java), exactly the old empty-string state.
+    std::array<uint8_t, 32> sha256{};
+    bool hasSha256 = false;
+    std::string_view shaView() const {
+        return hasSha256
+            ? std::string_view(
+                  reinterpret_cast<const char*>(
+                      sha256.data()),
+                  sha256.size())
+            : std::string_view();
+    }
+    // Origin / archive path (perf-energy7-archive):
+    // both were a long std::string copied per class --
+    // archivePath is the same path for every class in
+    // an archive, and origin is "<archive>!<entry>"
+    // where the entry is "<binaryName>.class" for
+    // practically every class. They are now shared
+    // strings: archivePath points at one allocation
+    // per archive, and a derived origin points at the
+    // shared "<archive>" prefix with the entry name
+    // reconstructed from binaryName on demand
+    // (originText(), diagnostics only). A non-derived
+    // origin (extra-java source file, an entry whose
+    // name is not the binary name) holds the full
+    // text. The shell payload stores the prefix table
+    // once per archive instead of ~100 bytes of origin
+    // plus the path per class.
+    std::shared_ptr<const std::string> origin;
+    bool originDerived = false;
     bool packaged = true;     // false = compile-only (仅编译/不打包/platform)
-    std::string archivePath;
+    std::shared_ptr<const std::string> archivePath;
+    std::string originText() const {
+        if (!origin) return {};
+        if (!originDerived) return *origin;
+        return *origin + "!" + binaryName + ".class";
+    }
+    std::string_view archivePathView() const {
+        return archivePath ? std::string_view(*archivePath)
+                           : std::string_view();
+    }
 };
+
+// One shared allocation for a string many ClassFiles
+// point at (archive path, origin prefix).
+inline std::shared_ptr<const std::string> shareString(
+        std::string text) {
+    return std::make_shared<const std::string>(
+        std::move(text));
+}
 
 // Parse one .class file. Throws aster::Error with the origin named.
 ClassFile parseClassFile(const std::vector<uint8_t>& bytes,
@@ -98,6 +148,17 @@ ClassFile parseClassFile(const std::vector<uint8_t>& bytes,
 // keeps.
 ClassFile parseClassFile(const uint8_t* data, size_t size,
                          const std::string& origin);
+// Archive-entry form: originPrefix is the shared
+// "<archive>" (or "<aar>!classes.jar") prefix and
+// entryName the zip entry; the class origin is the
+// derived shared form when the entry is the binary
+// name, and error messages name prefix!entry exactly
+// as the string form did, without building that
+// string per class on the success path.
+ClassFile parseClassFileEntry(
+    const uint8_t* data, size_t size,
+    const std::shared_ptr<const std::string>& originPrefix,
+    const std::string& entryName);
 
 struct REntry {
     std::string kind;  // int / int[]

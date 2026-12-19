@@ -17,6 +17,8 @@ namespace aster::binding::detail {
 // SHA-256 digest (self-written; no external crypto
 // dependency). Raw form is the 32 digest bytes.
 std::string sha256Raw(const uint8_t* data, size_t size);
+void sha256RawInto(const uint8_t* data, size_t size,
+                   uint8_t out[32]);
 std::string sha256Hex(const uint8_t* data, size_t size);
 // Compress `blocks` whole 64-byte blocks into state h[8]
 // (SHA-NI when available, scalar otherwise; identical
