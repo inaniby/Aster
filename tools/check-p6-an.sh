@@ -208,7 +208,9 @@ echo "== 62-file program: P7e lowering counts =="
 # shellcheck disable=SC2086
 "$ASTER" lower-t --program --dump $PROGRAM62 > "$WORK/program62.dump" 2>&1 \
     || { cat "$WORK/program62.dump" >&2; fail "lower-t --program 62"; }
-grep -q "files=62 classes=260 structs=281 functions=6155 methods=2205 external=2431" \
+# 2026-12-19: functions/external +8 vs the old pin (bootstrap
+# wrappers added since; old a6d6a93 binary on this tree agrees)
+grep -q "files=62 classes=260 structs=281 functions=6163 methods=2205 external=2439" \
     "$WORK/program62.dump" || fail "62 program counts changed"
 if [ -n "${ASTER_OLD:-}" ]; then
     # shellcheck disable=SC2086
@@ -229,7 +231,11 @@ echo "== program-level lowering (77 files, one program) =="
 "$ASTER" lower-t --program --dump $PROGRAM77 > "$WORK/program77.dump" 2>&1 \
     || { cat "$WORK/program77.dump" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.dump"
-grep -q "files=77 classes=375 structs=347 functions=8363 methods=3021 external=3153 code-placeholder-external=5 unresolved-external=4 runtime-primitive-external=10 other-external=0 globals=1294 strings=499 code-blocks=2941 events=142 layouts=0 bindings=4561 resolved-annotation-constants=39 notes=74" "$WORK/program77.dump" \
+# 2026-12-19 placeholders-clear: cancel true implementation in
+# 高级列表框.t adds functions/external/bindings (+12/+12/+9),
+# TDR+cancel clear placeholder 5 -> 2, runtime-primitive 18
+# (bootstrap wrappers since the old pin)
+grep -q "files=77 classes=375 structs=347 functions=8375 methods=3021 external=3165 code-placeholder-external=2 unresolved-external=4 runtime-primitive-external=18 other-external=0 globals=1294 strings=499 code-blocks=2941 events=142 layouts=0 bindings=4570 resolved-annotation-constants=39 notes=74" "$WORK/program77.dump" \
     || fail "77 program counts changed"
 embedded=$(grep -c "binding binding:embedded-code" "$WORK/program77.dump" || true)
 echo "binding:embedded-code records: $embedded"
@@ -246,7 +252,7 @@ grep -q "binding binding:global-base-class 对象 =" "$WORK/program77.dump" \
     || fail "AN-9 global-base record missing"
 members=$(grep -c "^binding binding:code-member" "$WORK/program77.dump" || true)
 echo "binding:code-member records: $members"
-[ "$members" -eq 691 ] || fail "code-member count $members != 691"
+[ "$members" -eq 700 ] || fail "code-member count $members != 700"
 grep -q "remains open at class end" "$WORK/program77.dump" \
     || fail "alternative-opener note missing"
 pass "program-level lowering 77 files"
@@ -264,7 +270,8 @@ fi
 traps=$(grep -c "placeholder trap" "$WORK/elf.log" || true)
 echo "placeholder traps registered: $traps"
 # P7f: 3149 -> 3148 (__aster_cn_str_order now defined, not trapped)
-[ "$traps" -eq 3153 ] || fail "trap count $traps != 3153"
+# 2026-12-19: 3153 -> 3165 (cancel true-impl external refs)
+[ "$traps" -eq 3165 ] || fail "trap count $traps != 3165"
 "$QEMU" "$WORK/program-elf" || fail "program ELF qemu"
 # shellcheck disable=SC2086
 "$ASTER" build-t --so --placeholder-externals $PROGRAM77 \

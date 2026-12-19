@@ -227,7 +227,7 @@ grep -qi "platform" "$WORK/platform.out" \
     || { cat "$WORK/platform.out" >&2; fail "platform collision message"; }
 pass "app-priority shadow logged; platform collision fail-closed"
 
-echo "== 79/79 program placeholder ceiling 3 =="
+echo "== 79/79 program placeholder 0 =="
 find stdlib-t -name '*.t' | sort > "$WORK/files79.txt"
 [ "$(wc -l < "$WORK/files79.txt")" -eq 79 ] \
     || fail "stdlib-t file count != 79"
@@ -248,10 +248,10 @@ m = re.search(
     # conversion helpers of the 2026-12-13 template fix).
     r"runtime-primitive-external=18 other-external=(\d+) "
     r"globals=(\d+) strings=527 code-blocks=3068 events=172 "
-    r"layouts=0 bindings=4796 resolved-annotation-constants=50 "
+    r"layouts=0 bindings=4805 resolved-annotation-constants=50 "
     r"notes=107 code-degraded=(\d+)/1962 "
     r"code-degraded-external=(\d+) code-block-degraded=(\d+)/849 "
-    r"code-member-injected=(\d+)/739 anon-classes=(\d+) "
+    r"code-member-injected=(\d+)/748 anon-classes=(\d+) "
     r"lambda-classes=6 code-synthetic-degraded=(\d+)/250 "
     r"embedded-inline=41 await-sync=17 "
     r"embedded-network-inline=0 "
@@ -259,7 +259,7 @@ m = re.search(
 assert m, "79 summary line mismatch"
 g = list(map(int, m.groups()))
 placeholder = g[2]
-assert placeholder <= 3, placeholder
+assert placeholder == 0, placeholder
 assert g[5] >= 1953 and g[7] >= 840 and g[8] >= 728, g
 assert g[10] >= 239, g
 for line, ceilings in (
@@ -283,7 +283,7 @@ assert "extra-java files=16/16 classes=55 members=880/880 " \
        "failures=0 conflicts=0" in text
 print("79/79 placeholder", placeholder)
 PYEOF
-pass "79/79 placeholder ceiling 3 (was 17, placeholder-clear)"
+pass "79/79 placeholder 0 (was 17, placeholder-clear)"
 
 echo "== demo dual-carrier APKs =="
 for carrier in activity native; do

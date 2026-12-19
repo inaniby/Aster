@@ -109,12 +109,13 @@ assert m, "embedded counts missing"
  lambda_classes, synthetic, synthetic_total, inline,
  form_expr, form_paired, form_caller, form_var) = \
     map(int, m.groups())
-assert placeholder <= 5, placeholder
+assert placeholder == 2, placeholder
 assert (total, block_total) == (1885, 814), (total, block_total)
 assert degraded >= 1878, degraded
 assert block_degraded >= 813, block_degraded
 assert degraded_ext >= 3126, degraded_ext
-assert member_injected >= 689 and member_total == 700
+# member_total 700 -> 709: cancel true-impl peer members
+assert member_injected >= 689 and member_total == 709
 assert synthetic_total == 242, synthetic_total
 assert synthetic >= 240, synthetic
 assert inline == 37, inline

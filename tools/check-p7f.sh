@@ -96,8 +96,8 @@ python3 - "$WORK/program79.out" <<'PYEOF' || fail "79 count assertions"
 import re, sys
 text = open(sys.argv[1]).read()
 m = re.search(
-    r"files=79 classes=388 structs=369 functions=8876 "
-    r"methods=3177 external=3326 "
+    r"files=79 classes=388 structs=369 functions=8880 "
+    r"methods=3177 external=3330 "
     r"code-placeholder-external=(\d+) unresolved-external=18 "
     # 18 = 16 before + 2 对象[] <-> 对象 array-crossing
     # wrappers (bootstrap-supplied, like the 对象 slot
@@ -105,10 +105,10 @@ m = re.search(
     # functions/external likewise +2 for the wrappers.
     r"runtime-primitive-external=18 other-external=20 "
     r"globals=1348 strings=527 code-blocks=3068 events=172 "
-    r"layouts=0 bindings=4796 resolved-annotation-constants=50 "
+    r"layouts=0 bindings=4805 resolved-annotation-constants=50 "
     r"notes=107 code-degraded=(\d+)/1962 "
     r"code-degraded-external=(\d+) code-block-degraded=(\d+)/849 "
-    r"code-member-injected=(\d+)/739 anon-classes=(\d+) "
+    r"code-member-injected=(\d+)/748 anon-classes=(\d+) "
     r"lambda-classes=6 code-synthetic-degraded=(\d+)/250 "
     r"embedded-inline=41 await-sync=(\d+) "
     r"embedded-network-inline=(\d+) "
@@ -121,7 +121,7 @@ assert m, "79 summary line mismatch"
 (placeholder, degraded, degraded_ext, block_degraded,
  member_injected, anon_classes, synthetic, await_sync,
  network_inline, ps_consumed, ps_total) = map(int, m.groups())
-assert placeholder <= 3, placeholder
+assert placeholder == 0, placeholder
 assert degraded >= 1953, degraded
 assert degraded_ext >= 3253, degraded_ext
 assert block_degraded >= 840, block_degraded
