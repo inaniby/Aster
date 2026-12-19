@@ -67,8 +67,15 @@
 #      NUL pairs (buffer aliasing shape).
 #   6. Old-fail: with ASTER_OLD set (pre-clear binary) the
 #      79-file program reports placeholder=17.
+#   8. Holder assignment (device SIGSEGV 2026-12-19):
+#      可扩展文本构建器 = [[AB]] constructs through the
+#      `=(字符串)` operator by assignability (文本 literal),
+#      and p7_java_of_native gates unnoted native pointers
+#      fail-closed. Old-fail: ASTER_OLD_HOLDER .so has no
+#      operator-convert method and an ungated java_of_native.
 # Env: ASTER, ASTER_OLD, ASTER_OLD_PACK, ASTER_OLD3
 # (a561dde pre-placeholders3 binary, section 7 old-fail),
+# ASTER_OLD_HOLDER (pre-holder-fix binary, section 8),
 # P7_DEMO_OUT.
 set -eu
 export ASTER_DEBUG_LOG=1
@@ -798,6 +805,162 @@ if [ -n "${ASTER_OLD3:-}" ]; then
         "$WORK/ph3-tdr-log-old.log" \
         || fail "old TDR false-positive shape"
     pass "old-fail: insert generic error, cancel unnamed, TDR false-positive; new true/named/no-false-report"
+fi
+
+echo "== holder assignment: = conversion by assignability =="
+# Device SIGSEGV 2026-12-19 (insert probe, pre-existing on
+# a561dde): 变量 构建器 : 可扩展文本构建器; 构建器 = [[AB]]
+# missed the `=(初始字符串 : 字符串)` operator (文本 literal,
+# exact base-name match), ptr-cast the native char* into the
+# proxy slot, and the holder leaf packed it as the
+# SpannableStringBuilder jobject -- ART DecodeGlobal fault in
+# CallStaticObjectMethodA. Fixture replicates the basic-
+# library shapes verbatim. Independent ELF parse of the
+# export-all .so: the operator-convert method must exist and
+# be BL-called, and p7_java_of_native must gate on the
+# known-ref registry (unnoted native pointer fails closed to
+# null instead of riding a jvalue slot raw). Old-fail with
+# ASTER_OLD_HOLDER (pre-fix binary): operator method absent
+# from the .so entirely, java_of_native ungated.
+cat > "$WORK/ph-holder.t" <<'EOF'
+包名 示例.持有者演示
+@禁止创建对象
+@指代类("CharSequence")
+类 字符串
+	属性读 长度() : 整数
+		code return #this.length();
+	结束 属性
+结束 类
+@禁止继承
+@指代类("String")
+类 文本 : 字符串
+结束 类
+@导入Java("android.text.SpannableStringBuilder")
+@指代类("android.text.SpannableStringBuilder")
+类 可扩展文本构建器 : 字符串
+	@静态
+	@运算符重载
+	方法 =(初始字符串 : 字符串): 可扩展文本构建器
+		code return new SpannableStringBuilder(#初始字符串);
+	结束 方法
+	方法 插入字符串(插入索引位置 : 整数, 插入内容 : 字符串) : 可扩展文本构建器
+		code return #this.insert(#插入索引位置,#插入内容);
+	结束 方法
+结束 类
+类 主窗口
+	事件 主窗口:创建完毕()
+		变量 构建器 : 可扩展文本构建器
+		构建器 = [[AB]]
+		构建器.插入字符串(0, [[C]])
+		显示问候(整数到文本(构建器.长度))
+	结束 事件
+结束 类
+EOF
+cat > "$WORK/check-holder-so.py" <<'PYEOF'
+import struct, sys, zipfile
+# usage: check-holder-so.py <apk> <new|old>
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read("lib/arm64-v8a/libtpl.so")
+mode = sys.argv[2]
+e_shoff = struct.unpack_from("<Q", so, 0x28)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(
+    "<HHH", so, 0x3A)
+secs = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    name, typ = struct.unpack_from("<II", so, off)
+    addr, offset, size = struct.unpack_from("<QQQ", so, off + 16)
+    link = struct.unpack_from("<I", so, off + 40)[0]
+    entsize = struct.unpack_from("<Q", so, off + 56)[0]
+    secs.append((name, typ, addr, offset, size, link, entsize))
+shstr = secs[e_shstrndx]
+def sec_name(sec):
+    start = shstr[3] + sec[0]
+    end = so.index(b"\0", start)
+    return so[start:end].decode()
+syms = {}
+text = None
+for sec in secs:
+    if sec_name(sec) == ".text":
+        text = sec
+    if sec[1] in (2, 11):
+        strsec = secs[sec[5]]
+        for j in range(sec[4] // sec[6]):
+            off = sec[3] + j * sec[6]
+            nm = struct.unpack_from("<I", so, off)[0]
+            shndx = struct.unpack_from("<H", so, off + 6)[0]
+            val, size = struct.unpack_from("<QQ", so, off + 8)
+            if nm and shndx:
+                start = strsec[3] + nm
+                end = so.index(b"\0", start)
+                syms[so[start:end].decode()] = (val, size)
+assert text is not None, "no .text"
+def bl_targets(lo, hi):
+    out = []
+    for k in range(0, text[4] - 3, 4):
+        at = text[2] + k
+        if not (lo <= at < hi):
+            continue
+        w = struct.unpack_from("<I", so, text[3] + k)[0]
+        if w & 0xFC000000 == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            out.append(at + imm * 4)
+    return out
+op = ("__aster_cn_method_"
+      "e58fafe689a9e5b195e69687e69cace69e84e5bbbae599a8"
+      "_op_assign_convert")
+assert "p7_java_of_native" in syms, "java_of_native missing"
+lo, size = syms["p7_java_of_native"]
+targets = bl_targets(lo, lo + size)
+gated = ("p7_is_known_ref" in syms
+         and syms["p7_is_known_ref"][0] in targets)
+if mode == "new":
+    assert op in syms, "operator = convert method absent"
+    n = bl_targets(text[2], text[2] + text[4]).count(
+        syms[op][0])
+    assert n >= 1, ("operator convert call sites", n)
+    assert gated, "java_of_native does not gate on known-ref"
+    print("holder: operator = convert present, %d BL site(s); "
+          "java_of_native known-ref gated" % n)
+else:
+    assert op not in syms, "old operator convert present"
+    assert not gated, "old java_of_native unexpectedly gated"
+    print("holder old shape: no operator convert, "
+          "java_of_native ungated")
+PYEOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier "$carrier" --export-all \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.phholder --label holder \
+        --so-name tpl "$WORK/ph-holder.t" \
+        -o "$WORK/ph-holder-$carrier.apk" \
+        >"$WORK/ph-holder-$carrier.log" 2>&1 \
+        || { cat "$WORK/ph-holder-$carrier.log" >&2; \
+             fail "holder $carrier build"; }
+    "$ASTER" verify-t-apk "$WORK/ph-holder-$carrier.apk" \
+        >"$WORK/ph-holder-$carrier.verify" 2>&1 \
+        || { cat "$WORK/ph-holder-$carrier.verify" >&2; \
+             fail "holder $carrier verify"; }
+    python3 "$WORK/check-holder-so.py" \
+        "$WORK/ph-holder-$carrier.apk" new \
+        || fail "holder $carrier .so shape"
+done
+pass "holder assignment constructs via = operator, dual-carrier build+verify+ELF gate"
+if [ -n "${ASTER_OLD_HOLDER:-}" ]; then
+    "$ASTER_OLD_HOLDER" build-t-apk --carrier activity \
+        --export-all --runtime-dir "$REPO/src/runtime" \
+        --package com.example.phholder --label holder \
+        --so-name tpl "$WORK/ph-holder.t" \
+        -o "$WORK/ph-holder-old.apk" \
+        >"$WORK/ph-holder-old.log" 2>&1 \
+        || { cat "$WORK/ph-holder-old.log" >&2; \
+             fail "old holder build"; }
+    python3 "$WORK/check-holder-so.py" \
+        "$WORK/ph-holder-old.apk" old \
+        || fail "old holder .so shape"
+    pass "old-fail: holder assignment ptr-cast shape (no operator, ungated), new constructs+gated"
 fi
 
 echo "check-placeholders: all PASS"

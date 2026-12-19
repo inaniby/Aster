@@ -2906,11 +2906,44 @@ TImplicitAction planImplicitConversion(TLoweringContext& ctx,
         return done(TImplicitActionKind::Identity);
     // `=` operator conversion on the target class (static, no
     // receiver) wins over @隐式操作("cast") (OP-7: `=` first).
-    if (isClassType(ctx, targetBase) && srcType != "空") {
+    // The source only has to be assignable to the conversion
+    // parameter, not spelled identically (device SIGSEGV
+    // 2026-12-19, insert probe both carriers' shape): a 文本
+    // literal assigned to 可扩展文本构建器 missed its
+    // `=(初始字符串 : 字符串)` operator (文本 : 字符串, exact
+    // base-name match failed), fell through to the ptr-cast
+    // below, and the native char* rode the proxy slot raw --
+    // the holder leaf then packed it as the
+    // SpannableStringBuilder jobject and ART faulted in
+    // DecodeGlobalJObject. 文本构建器 has the same shape.
+    // A source already assignable to the target itself keeps
+    // the upcast below (aliasing), never a construction copy.
+    if (isClassType(ctx, targetBase) && srcType != "空" &&
+        !isSubclassOf(ctx, srcBase, targetBase)) {
+        auto assignableToParam = [&](const std::string& paramType) {
+            const std::string paramBase = baseTypeName(paramType);
+            return paramBase == srcBase ||
+                   isSubclassOf(ctx, srcBase, paramBase) ||
+                   (isStringTypeName(srcBase) &&
+                    isStringTypeName(paramBase));
+        };
+        // A merely-assignable source crosses into the parameter
+        // representation by cast (subclass ptr -> base ptr,
+        // 文本 -> 字符串 string): the classic AST call checker
+        // wants the parameter Ty exactly. Exact matches keep
+        // the old uncast shape, byte for byte.
+        auto noteParamCast = [&](const std::string& paramType) {
+            if (baseTypeName(paramType) != srcBase) {
+                action.detail = paramType;
+                action.targetTy = resolveTy(ctx, paramType, pos);
+                action.hasTargetTy = true;
+            }
+        };
         if (const TMethodInfo* conv = findOperator(ctx, targetBase, "=")) {
             if (!conv->paramTypeNames.empty() &&
-                baseTypeName(conv->paramTypeNames[0]) == srcBase) {
+                assignableToParam(conv->paramTypeNames[0])) {
                 action.symbol = conv->symbol;
+                noteParamCast(conv->paramTypeNames[0]);
                 return done(TImplicitActionKind::AssignConstruct);
             }
         }
@@ -2920,8 +2953,9 @@ TImplicitAction planImplicitConversion(TLoweringContext& ctx,
                 for (const auto& m : entry.second)
                     if (m.decl && hasAnn(m.decl->annotations, "隐式操作") &&
                         !m.paramTypeNames.empty() &&
-                        baseTypeName(m.paramTypeNames[0]) == srcBase) {
+                        assignableToParam(m.paramTypeNames[0])) {
                         action.symbol = m.symbol;
+                        noteParamCast(m.paramTypeNames[0]);
                         return done(TImplicitActionKind::UserCast);
                     }
     }
@@ -3013,6 +3047,31 @@ TImplicitAction planImplicitConversion(TLoweringContext& ctx,
             return done(TImplicitActionKind::UnboxScalar);
         }
     }
+    // Class instance into a 文本/字符串 slot (device round
+    // 2026-12-19, insert probe): [[TD-INSERT5 text=]] + 构建器
+    // ptr-cast the SpannableStringBuilder jobject to char*
+    // and the concat copied jobject bytes as text. The slot
+    // representation is a native char*, so a proxy/peer
+    // instance crosses through object-to-text (peer half
+    // resolved, toString; unnoted values fail closed to
+    // empty there), like 对象 above. String-family sources
+    // already are char*; numeric/bool/char and value-typed
+    // sources keep their scalar paths below.
+    if (isStringTypeName(targetBase) &&
+        !isArrayTypeName(targetType) &&
+        isClassType(ctx, srcBase) &&
+        !isArrayTypeName(srcType) &&
+        !isStringTypeName(srcBase) &&
+        !isNumericTypeName(srcBase) &&
+        srcBase != "逻辑型" && srcBase != "字符") {
+        auto srcCls = ctx.classes.find(srcBase);
+        if (srcCls == ctx.classes.end() ||
+            srcCls->second.valueTypeName.empty()) {
+            action.targetTy = Ty::string();
+            action.hasTargetTy = true;
+            return done(TImplicitActionKind::ObjectToText);
+        }
+    }
     // Upcast to a base class / to 对象. A peer/proxy instance
     // upcast to 对象 keeps its native/proxy representation; the
     // leaf pack resolves a peer native half to its Java half
@@ -3089,11 +3148,15 @@ E expandImplicitConversion(TLoweringContext& ctx,
     case TImplicitActionKind::AssignConstruct: {
         E call = mkCall(action.symbol, pos);
         call->sourceName = "=";
+        if (action.hasTargetTy)
+            value = mkCast(std::move(value), action.targetTy, pos);
         call->args.push_back(std::move(value));
         return call;
     }
     case TImplicitActionKind::UserCast: {
         E call = mkCall(action.symbol, pos);
+        if (action.hasTargetTy)
+            value = mkCast(std::move(value), action.targetTy, pos);
         call->args.push_back(std::move(value));
         return call;
     }
@@ -4218,10 +4281,22 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
                       isStringTypeName(baseTypeName(rightType)))) {
         ensureStrConcat(ctx, e->pos);
         E call = mkCall("__aster_cn_str_concat", e->pos);
-        call->args.push_back(mkCast(lowerExpr(ctx, e->object, "文本"),
-                                    tyPtrToElem(Ty::U8), e->pos));
-        call->args.push_back(mkCast(lowerExpr(ctx, e->rhs, "文本"),
-                                    tyPtrToElem(Ty::U8), e->pos));
+        // A non-text operand (proxy/peer instance, 对象)
+        // converts to 文本 first (object-to-text); casting
+        // its jobject/native pointer straight to char* copied
+        // object bytes as text (insert probe, 2026-12-19).
+        auto operand = [&](const TExprPtr& side,
+                           const std::string& sideType) {
+            E value = lowerExpr(ctx, side, "文本");
+            if (!sideType.empty() &&
+                !isStringTypeName(baseTypeName(sideType)))
+                value = convertValue(ctx, std::move(value),
+                                     sideType, "文本", e->pos);
+            return mkCast(std::move(value), tyPtrToElem(Ty::U8),
+                          e->pos);
+        };
+        call->args.push_back(operand(e->object, leftType));
+        call->args.push_back(operand(e->rhs, rightType));
         return mkCast(std::move(call), Ty::string(), e->pos);
     }
     if ((op == "==" || op == "!=" || op == "<" || op == ">" ||

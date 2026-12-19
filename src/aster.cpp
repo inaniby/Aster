@@ -23750,7 +23750,21 @@ __TEXTLIST_ESCAPE__
     let ref: ptr = p7_ref_of_native(native);
     let z: ptr = 0;
     if (ref != z) { return ref; }
-    return native;
+    if (native == z) { return z; }
+    if (p7_is_known_ref(native) != 0) { return native; }
+    // Fail closed (device SIGSEGV 2026-12-19, insert probe):
+    // an unnoted non-null value with no slot peer half is a
+    // native pointer (there, a 文本 char* that a missed `=`
+    // operator conversion left in a proxy slot), never a
+    // jobject. Returning it raw packed it into the holder
+    // leaf's jvalue array and ART faulted decoding it in
+    // CallStaticObjectMethodA. Every real jobject crossing
+    // here is noted (leaf/forwarding returns, global refs,
+    // carrier capture, peer slot refs), so null + log loses
+    // no working path and matches the round-3 unnoted rule
+    // the monitor/object-to-text/pack-get gates already use.
+    p4_show_log("p7 java-of-native: unnoted value (native pointer, no Java half), null");
+    return z;
 }
 // Template device crash round 2 (2026-12-13): the entry window
 // native half (p4_on_create new_class) has no peer half and no
@@ -24685,7 +24699,11 @@ fn p7_object_array_to_java(env: ptr, native: ptr) : ptr {
     while (i < n) {
         let elem: ptr = load_ptr(native + i32(i * 8));
         let jelem: ptr = p7_java_of_native(elem);
-        if (jelem != z && p7_is_known_ref(jelem) == 0) {
+        // p7_java_of_native fails closed to null for an
+        // unnoted element; a non-null element resolving to
+        // null is the raw-native-value shape, not a null
+        // element, so the whole conversion still fails.
+        if (elem != z && jelem == z) {
             p4_show_log("p7 object-array-to-java: element is not a noted jobject (raw native value in object slot), null");
             p7_delete_local(env, jarr);
             return z;

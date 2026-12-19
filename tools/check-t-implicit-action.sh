@@ -14,7 +14,10 @@
 #
 # Old binary (ASTER_OLD) must fail the context fixture and the
 # value-rule dump; a no-context fixture must stay byte-identical
-# between old and new.
+# between old and new. The holder fixture (2026-12-19 device
+# SIGSEGV) pins `=` conversion matching by assignability:
+# subclass source and 文本 literal into a 字符串 parameter
+# construct, subclass-of-target still aliases by upcast.
 # Usage: sh tools/check-t-implicit-action.sh [aster-binary]
 set -eu
 BIN="${1:-build/aster}"
@@ -156,6 +159,123 @@ do
         echo "FAIL dump missing: $want"; grep implicit-action "$TMP/dump.txt"; exit 1; }
 done
 echo "PASS implicit-action ledger counts in lower-t dump"
+
+# Holder assignment (device SIGSEGV 2026-12-19, insert probe):
+# the `=` conversion parameter only has to accept the source,
+# not spell its type. 可扩展文本构建器.=(初始字符串 : 字符串)
+# assigned a 文本 literal missed the operator on exact
+# base-name match, ptr-cast the native char* into the proxy
+# slot, and the holder leaf packed it as the
+# SpannableStringBuilder jobject (ART DecodeGlobal fault).
+# Subclass source and 文本-literal -> 字符串 parameter must
+# construct; a source already assignable to the target keeps
+# the upcast alias, never a construction copy.
+cat >"$TMP/holder.t" <<'EOF'
+包名 示例.持有者赋值
+
+类 字符序列
+    变量 值 : 整数
+结束 类
+
+类 我的文本 : 字符序列
+结束 类
+
+类 构建器 : 字符序列
+    @静态
+    @运算符重载
+    方法 =(源 : 字符序列) : 构建器
+        变量 结果 : 构建器
+        结果.值 = 源.值 + 100
+        返回 结果
+    结束 方法
+结束 类
+
+类 子构建器 : 构建器
+结束 类
+
+类 文本盒
+    变量 内容 : 文本
+
+    @静态
+    @运算符重载
+    方法 =(源 : 字符串) : 文本盒
+        变量 结果 : 文本盒
+        结果.内容 = 源
+        返回 结果
+    结束 方法
+结束 类
+
+类 启动类
+    @静态
+    方法 启动方法() : 整数
+        变量 源 : 我的文本
+        源.值 = 1
+        变量 甲 : 构建器
+        甲 = 源
+        如果 甲.值 != 101 则
+            返回 31
+        结束 如果
+        甲.值 = 7
+        如果 源.值 != 1 则
+            返回 32
+        结束 如果
+        变量 乙 : 文本盒
+        乙 = [[hi]]
+        变量 子 : 子构建器
+        子.值 = 5
+        变量 丙 : 构建器 = 子
+        如果 丙.值 != 5 则
+            返回 34
+        结束 如果
+        丙.值 = 6
+        如果 子.值 != 6 则
+            返回 35
+        结束 如果
+        控制台.输出([[HOLDER-OK]] + 乙.内容)
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t stdlib-t-linux/控制台.t "$TMP/holder.t" \
+    -o "$TMP/holder" >"$TMP/holder-build.log" 2>&1
+out=$(qemu-aarch64 "$TMP/holder")
+[ "$out" = "HOLDER-OKhi" ] || {
+    echo "FAIL holder assignment run: $out"; exit 1; }
+"$BIN" lower-t --program --dump stdlib-t-linux/控制台.t \
+    "$TMP/holder.t" >"$TMP/holder-dump.txt" 2>&1
+grep -qx "implicit-action assign-construct 2" \
+    "$TMP/holder-dump.txt" || {
+    echo "FAIL holder assign-construct count"
+    grep implicit-action "$TMP/holder-dump.txt"; exit 1; }
+grep -qx "implicit-action upcast 1" "$TMP/holder-dump.txt" || {
+    echo "FAIL holder upcast-alias count"
+    grep implicit-action "$TMP/holder-dump.txt"; exit 1; }
+# [[v=]] + 构建器 converts through object-to-text, never a
+# char* cast of the jobject/native pointer (insert probe
+# garbage-text shape, same device round). Dump-only: the
+# object-to-text primitive is APK-bootstrap supplied, an ELF
+# link of it is the pre-existing undefined-symbol shape.
+cat >"$TMP/holder-concat.t" <<'EOF'
+包名 示例.持有者拼接
+
+类 构建器
+    变量 值 : 整数
+结束 类
+
+类 启动类
+    @静态
+    方法 拼接(源 : 构建器) : 文本
+        返回 [[v=]] + 源
+    结束 方法
+结束 类
+EOF
+"$BIN" lower-t --program --dump "$TMP/holder-concat.t" \
+    >"$TMP/holder-concat-dump.txt" 2>&1
+grep -qx "implicit-action object-to-text 1" \
+    "$TMP/holder-concat-dump.txt" || {
+    echo "FAIL holder concat object-to-text count"
+    grep implicit-action "$TMP/holder-concat-dump.txt"; exit 1; }
+echo "PASS holder = conversion: subclass + literal construct, subclass-of-target aliases"
 
 # Ambiguous members and 对象 holes must NOT context-fill.
 cat >"$TMP/guard.t" <<'EOF'
@@ -311,5 +431,21 @@ EOF
     out_id=$(qemu-aarch64 "$TMP/identity-new")
     [ "$out_id" = "IDENTITY-OK" ] || { echo "FAIL identity run: $out_id"; exit 1; }
     echo "PASS no-context product byte-identical old vs new"
+fi
+
+# Holder old-fail (ASTER_OLD_HOLDER: pre-fix binary, e.g.
+# 733c4dd/a561dde): exact base-name `=` match ptr-casts the
+# subclass/literal source into the holder slot (the
+# 2026-12-19 device SIGSEGV shape) -> fixture must fail.
+if [ -n "${ASTER_OLD_HOLDER:-}" ]; then
+    if "$ASTER_OLD_HOLDER" build-t stdlib-t-linux/控制台.t \
+            "$TMP/holder.t" -o "$TMP/holder-old" \
+            >"$TMP/holder-old.log" 2>&1 \
+        && out_old=$(qemu-aarch64 "$TMP/holder-old" 2>/dev/null) \
+        && [ "$out_old" = "HOLDER-OKhi" ]; then
+        echo "FAIL old binary unexpectedly passes holder fixture"
+        exit 1
+    fi
+    echo "PASS old binary fails holder fixture (old-fail/new-pass)"
 fi
 echo "ALL PASS check-t-implicit-action"
