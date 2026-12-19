@@ -3468,6 +3468,11 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         fnCache->orderedKeys.clear();
         fnCache->orderedKeys.reserve(order.size()+1);
         fnCache->orderedKeys.resize(order.size());
+        // Every hit/miss key lands in movedKeys; without a
+        // reserve the flat table rehashed ~9k 32-char keys
+        // through every doubling on each build
+        // (perf-energy5-joint).
+        fnCache->movedKeys.reserve(order.size()+1);
         std::vector<std::string>& keys=fnCache->orderedKeys;
         std::vector<char> hit(order.size(),0);
         std::vector<std::string> collisions(order.size());
@@ -36961,6 +36966,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                std::string_view>>
             glueMethod;
         if(jointGc){
+            size_t glueTotal=0;
+            for(const auto& peer:peers)
+                glueTotal+=peer.methods.size();
+            glueMethod.reserve(glueTotal);
             for(const auto& peer:peers){
                 generatedClasses.insert(peer.binaryName);
                 for(const auto& extra:peer.extraClasses)
@@ -37176,28 +37185,66 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // so index defined names (binary + dotted) by view and
         // probe only suffixes whose length is a defined-name
         // length.
+        // Phase 4: nameRoots/reflectionNames are only ever
+        // tested against dex member names in pruneDexJoint, so
+        // filter both to names that exist. The unfiltered
+        // nameRoots set held every string in the .so, so a
+        // string-literal edit changed the dex-prune cache key
+        // and re-ran the prune over 2436 classes for nothing.
+        // View set: ~30k member names of the defined classes,
+        // membership-tested only; views into dexClasses.
+        // Built before the reflection scan (perf-energy5-joint)
+        // so tokens probe it as views and only matching names
+        // pay a std::set insert + string copy; the old form
+        // inserted every token of every resource byte string
+        // into the set, then erased the non-members. The
+        // reserve counts members exactly: dexClasses.size()*3
+        // under-reserved ~5x and rehashed the table repeatedly.
+        FlatHashMap<std::string_view,char> dexMemberNames;
+        {
+            size_t memberTotal=0;
+            for(const auto& cls:dexClasses)
+                memberTotal+=cls.methods.size()+cls.fields.size();
+            dexMemberNames.reserve(memberTotal);
+            for(const auto& cls:dexClasses){
+                for(const auto& m:cls.methods)
+                    dexMemberNames.emplace(m.name,1);
+                for(const auto& f:cls.fields)
+                    dexMemberNames.emplace(f.name,1);
+            }
+        }
         std::set<std::string> reflectionNamesCache;
         {
-            auto scanTokens=[&](const std::string& text){
-                std::string token;
-                auto flush=[&]{
-                    if(token.size()>=2)
-                        reflectionNamesCache.insert(token);
-                    token.clear();
+            auto scanTokens=[&](std::string_view text){
+                size_t start=0;
+                auto flush=[&](size_t end){
+                    if(end-start>=2){
+                        std::string_view token=
+                            text.substr(start,end-start);
+                        if(dexMemberNames.count(token))
+                            reflectionNamesCache.insert(
+                                std::string(token));
+                    }
                 };
-                for(unsigned char c:text){
+                for(size_t at=0;at<text.size();at++){
+                    unsigned char c=
+                        static_cast<unsigned char>(text[at]);
                     bool part=(c>='a'&&c<='z')||
                         (c>='A'&&c<='Z')||
                         (c>='0'&&c<='9')||c=='_'||c=='$'||
                         c>=0x80;
-                    if(part)token.push_back(char(c));
-                    else flush();
+                    if(!part){
+                        flush(at);
+                        start=at+1;
+                    }
                 }
-                flush();
+                flush(text.size());
             };
             for(const auto& res:apkResources)
-                scanTokens(std::string(res.bytes.begin(),
-                                       res.bytes.end()));
+                scanTokens(std::string_view(
+                    reinterpret_cast<const char*>(
+                        res.bytes.data()),
+                    res.bytes.size()));
             for(const auto& fragment:decl.fragments)
                 scanTokens(fragment.content);
         }
@@ -37269,7 +37316,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         FlatHashMap<std::string_view,
                     std::set<std::string>>
             literalScanCache;
-        literalScanCache.reserve(result.functions.size());
+        // Only kept functions are ever scanned (hundreds);
+        // reserving for every function zeroed a 32k-slot
+        // table of std::set values per build
+        // (perf-energy5-joint). Growth handles larger kept
+        // sets exactly as before.
+        literalScanCache.reserve(1024);
         // .t class names as a flat view set: the seed
         // fingerprint's exact-name projection and the kept
         // literal scan probed degrade.tClassBinary (a tree)
@@ -37278,27 +37330,6 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         tClassNames.reserve(degrade.tClassBinary.size());
         for(const auto& kv:degrade.tClassBinary)
             tClassNames.emplace(kv.first,1);
-        // Phase 4: nameRoots/reflectionNames are only ever
-        // tested against dex member names in pruneDexJoint, so
-        // filter both to names that exist. The unfiltered
-        // nameRoots set held every string in the .so, so a
-        // string-literal edit changed the dex-prune cache key
-        // and re-ran the prune over 2436 classes for nothing.
-        // View set: ~30k member names of the defined classes,
-        // membership-tested only; views into dexClasses.
-        FlatHashMap<std::string_view,char> dexMemberNames;
-        dexMemberNames.reserve(dexClasses.size()*3);
-        for(const auto& cls:dexClasses){
-            for(const auto& m:cls.methods)
-                dexMemberNames.emplace(m.name,1);
-            for(const auto& f:cls.fields)
-                dexMemberNames.emplace(f.name,1);
-        }
-        for(auto it=reflectionNamesCache.begin();
-            it!=reflectionNamesCache.end();)
-            if(!dexMemberNames.count(*it))
-                it=reflectionNamesCache.erase(it);
-            else ++it;
         // .so bytes cached per fixpoint iteration (the named-
         // string scan and the nameRoots scan both read it).
         std::vector<uint8_t> soRawCache;
