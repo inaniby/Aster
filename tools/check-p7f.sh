@@ -153,7 +153,7 @@ print("79/79 placeholder %d await-sync %d prefix-suffix %d/%d"
 PYEOF
 pass "79/79 program counts"
 
-echo "== 77-file placeholder ceiling (145 -> 13 P7g -> 5 placeholder-clear) =="
+echo "== 77-file placeholder ceiling (145 -> 13 P7g -> 5 placeholder-clear -> 3 cancel true impl) =="
 PROGRAM62=$(sed -n 's/^PROGRAM62="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 [ -n "$PROGRAM62" ] && [ -n "$AN15" ] || fail "program list extraction"
@@ -162,9 +162,9 @@ AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
     > "$WORK/program77.out" 2>&1 \
     || { cat "$WORK/program77.out" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.out"
-grep -q "files=77 .*code-placeholder-external=4 .*await-sync=0 embedded-network-inline=0 prefix-suffix-consumed=21/21" \
+grep -q "files=77 .*code-placeholder-external=3 .*await-sync=0 embedded-network-inline=0 prefix-suffix-consumed=21/21" \
     "$WORK/program77.out" || fail "77 placeholder/prefix-suffix line"
-pass "77-file placeholder 5 (ceiling lowered from 13, placeholder-clear)"
+pass "77-file placeholder 3 (ceiling lowered from 13, placeholder-clear, cancel true impl)"
 
 echo "== true-library network paired-block call site =="
 cat > "$WORK/net-main.t" <<'T'
