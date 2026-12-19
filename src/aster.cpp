@@ -18622,26 +18622,66 @@ static ReachFront computeReachFront(
     // reach-front. The closure is the same monotone fixpoint;
     // only the discovery order changes.
     // Symbol -> member (method/property/event/thunk forms).
+    // Mangled parts are pure hex (cnMangleSymbolPart), so a
+    // generated symbol parses unambiguously back to
+    // (mangledOwner, mangledName): the five forms per member
+    // (__aster_cn_method_<owner>_<name>, _get_/_set_/_event_
+    // variants, __aster_cn_class_thunk_<owner>_<name>) share
+    // one composite index entry instead of five constructed
+    // string keys per member (2026-12-19: 22.5k keys built
+    // per template build for ~324 live-symbol lookups). The
+    // parse validates the exact generated shape (hex parts,
+    // known infixes), so a symbol the five-key map would
+    // have missed still misses.
     std::unordered_map<std::string, std::vector<size_t>>
-        memberBySymbol;
-    memberBySymbol.reserve(members.size() * 8);
+        memberByOwnerName;
+    memberByOwnerName.reserve(members.size() * 2);
     for (size_t i = 0; i < members.size(); i++) {
         const MemberInfo& info = members[i];
-        std::string prefix =
-            "__aster_cn_method_" + info.mangledOwner;
-        memberBySymbol[prefix + "_" + info.mangledName]
-            .push_back(i);
-        memberBySymbol[prefix + "_get_" + info.mangledName]
-            .push_back(i);
-        memberBySymbol[prefix + "_set_" + info.mangledName]
-            .push_back(i);
-        memberBySymbol[prefix + "_event_" + info.mangledName]
-            .push_back(i);
-        memberBySymbol["__aster_cn_class_thunk_" +
-                       info.mangledOwner + "_" +
-                       info.mangledName]
+        memberByOwnerName[info.mangledOwner + "_" +
+                          info.mangledName]
             .push_back(i);
     }
+    auto membersForSymbol =
+        [&](const std::string& symbol)
+        -> const std::vector<size_t>* {
+        std::string_view rest(symbol);
+        bool thunk = false;
+        if (rest.rfind("__aster_cn_method_", 0) == 0)
+            rest.remove_prefix(18);
+        else if (rest.rfind("__aster_cn_class_thunk_", 0) ==
+                 0) {
+            rest.remove_prefix(23);
+            thunk = true;
+        } else
+            return nullptr;
+        size_t us = rest.find('_');
+        if (us == std::string_view::npos) return nullptr;
+        std::string_view owner = rest.substr(0, us);
+        std::string_view name = rest.substr(us + 1);
+        if (!thunk) {
+            if (name.rfind("get_", 0) == 0)
+                name.remove_prefix(4);
+            else if (name.rfind("set_", 0) == 0)
+                name.remove_prefix(4);
+            else if (name.rfind("event_", 0) == 0)
+                name.remove_prefix(6);
+        }
+        auto isHex = [](std::string_view part) {
+            for (char c : part)
+                if (!((c >= '0' && c <= '9') ||
+                      (c >= 'a' && c <= 'f')))
+                    return false;
+            return true;
+        };
+        if (!isHex(owner) || !isHex(name)) return nullptr;
+        std::string key(owner);
+        key += '_';
+        key += name;
+        auto it = memberByOwnerName.find(key);
+        return it == memberByOwnerName.end() ? nullptr
+                                             : &it->second;
+    };
     // Sorted symbol names for static-field prefix ranges:
     // the class-work step used to scan the whole symbol map
     // for every live class.
@@ -18687,8 +18727,8 @@ static ReachFront computeReachFront(
                 nodeWork.push_back(id);
             }
         };
-    std::function<void(const std::string&)> rootSymbol =
-        [&](const std::string& name) {
+    std::function<void(std::string_view)> rootSymbol =
+        [&](std::string_view name) {
             auto it = bySymbol.find(name);
             if (it != bySymbol.end())
                 for (uint32_t id : it->second) rootNode(id);
@@ -18709,21 +18749,33 @@ static ReachFront computeReachFront(
                 reach.liveClasses.insert(base).second)
                 classWork.push_back(base);
         };
+    // Candidate symbols built in one reused buffer
+    // (2026-12-19): 22 heap-allocated strings per live
+    // member before, each only hashed for a bySymbol probe.
+    std::string symbolBuf;
     auto rootMemberSymbols = [&](const MemberInfo& info) {
-        std::string prefix =
-            "__aster_cn_method_" + info.mangledOwner;
-        std::string base = prefix + "_" + info.mangledName;
-        rootSymbol(base);
+        auto probe = [&](const char* head,
+                         const char* infix,
+                         int suffix) {
+            symbolBuf.assign(head);
+            symbolBuf += info.mangledOwner;
+            symbolBuf += infix;
+            symbolBuf += info.mangledName;
+            if (suffix >= 0) {
+                symbolBuf += '_';
+                symbolBuf += std::to_string(suffix);
+            }
+            rootSymbol(symbolBuf);
+        };
+        probe("__aster_cn_method_", "_", -1);
         for (int arity = 0; arity <= 12; arity++)
-            rootSymbol(base + "_" + std::to_string(arity));
-        rootSymbol(prefix + "_get_" + info.mangledName);
-        rootSymbol(prefix + "_set_" + info.mangledName);
-        rootSymbol(prefix + "_event_" + info.mangledName);
+            probe("__aster_cn_method_", "_", arity);
+        probe("__aster_cn_method_", "_get_", -1);
+        probe("__aster_cn_method_", "_set_", -1);
+        probe("__aster_cn_method_", "_event_", -1);
         for (int suffix = 0; suffix <= 4; suffix++)
-            rootSymbol(prefix + "_event_" + info.mangledName +
-                       "_" + std::to_string(suffix));
-        rootSymbol("__aster_cn_class_thunk_" +
-                   info.mangledOwner + "_" + info.mangledName);
+            probe("__aster_cn_method_", "_event_", suffix);
+        probe("__aster_cn_class_thunk_", "_", -1);
     };
 
     // Seed roots.
@@ -18815,9 +18867,8 @@ static ReachFront computeReachFront(
                 id < fnCount ? result.functions[id].name
                              : result.globals[id - fnCount].name;
             reach.liveSymbols.insert(symbol);
-            auto mit = memberBySymbol.find(symbol);
-            if (mit != memberBySymbol.end())
-                for (size_t mi : mit->second) rootMember(mi);
+            if (const auto* mit = membersForSymbol(symbol))
+                for (size_t mi : *mit) rootMember(mi);
             // Arity-suffixed method symbol.
             size_t us = symbol.rfind('_');
             if (us != std::string::npos &&
@@ -18825,11 +18876,9 @@ static ReachFront computeReachFront(
                 symbol.find_first_not_of("0123456789",
                                          us + 1) ==
                     std::string::npos) {
-                auto ait =
-                    memberBySymbol.find(symbol.substr(0, us));
-                if (ait != memberBySymbol.end())
-                    for (size_t mi : ait->second)
-                        rootMember(mi);
+                if (const auto* ait = membersForSymbol(
+                        symbol.substr(0, us)))
+                    for (size_t mi : *ait) rootMember(mi);
             }
             auto lit = leafBySymbol.find(symbol);
             if (lit != leafBySymbol.end())
@@ -19042,7 +19091,11 @@ static P7DegradeResult p7DegradeLeaves(
         const aster::TLoweringResult* lowering = nullptr,
         TApkCache* cache = nullptr,
         const std::string& tableFingerprint = "",
-        const ReachFront* reach = nullptr) {
+        const ReachFront* reach = nullptr,
+        ResidentModels* prefetchedModels = nullptr,
+        const std::string* prefetchedModelsKey = nullptr,
+        const std::string* prefetchedSignature = nullptr,
+        bool prefetchedModelsLoaded = false) {
     TApkTimer degradeTimer;
     P7DegradeResult out;
     if (lowering)
@@ -19072,15 +19125,42 @@ static P7DegradeResult p7DegradeLeaves(
     std::string modelsKey;
     bool modelsLoaded = false;
     if (cache && cache->enabled) {
+        // Prefetched signature/models (2026-12-19): computed
+        // and loaded in the background during reach-front;
+        // usable only when the prefetched key matches the key
+        // derived here from the same inputs.
         out.programSignatureFingerprint =
-            p7ProgramSignatureFingerprint(program);
+            prefetchedSignature &&
+                    !prefetchedSignature->empty()
+                ? *prefetchedSignature
+                : p7ProgramSignatureFingerprint(program);
         modelsKey = cache->keyFor(
             "degrade-models",
             packageName + "|" + tableFingerprint + "|" +
                 out.programSignatureFingerprint);
+        if (prefetchedModelsLoaded && prefetchedModels &&
+            prefetchedModelsKey &&
+            *prefetchedModelsKey == modelsKey) {
+            out.peers = std::move(prefetchedModels->peers);
+            out.tClassBinary =
+                std::move(prefetchedModels->tClassBinary);
+            out.proxyTarget =
+                std::move(prefetchedModels->proxyTarget);
+            out.receiverDesc =
+                std::move(prefetchedModels->receiverDesc);
+            out.valueTypes =
+                std::move(prefetchedModels->valueTypes);
+            out.nestedTypesByOwner = std::move(
+                prefetchedModels->nestedTypesByOwner);
+            out.holderBinary =
+                std::move(prefetchedModels->holderBinary);
+            modelsLoaded = true;
+            std::cerr << "aster build-t-apk: cache "
+                         "degrade-models hit\n";
+        }
         // Resident daemon: move the live models out of the
         // parent store (fork COW keeps the parent's copy).
-        if (g_resident) {
+        if (g_resident && !modelsLoaded) {
             auto rit = g_resident->models.find(modelsKey);
             if (rit != g_resident->models.end()) {
                 out.peers = std::move(rit->second.peers);
@@ -28279,6 +28359,29 @@ static int runBuildTApk(int argc,char**argv){
             // Thread creation refused: inline load at lower.
         }
     }
+    // Stage prefetches (2026-12-19 perf-20261219b): three
+    // cache-unit loads whose inputs are known well before the
+    // stage that consumes them, started on background threads
+    // so their deserialisation overlaps serial stages that
+    // leave cores idle -- extra-java (key predicted from the
+    // dependency list after binding-consume, verified against
+    // the real archive/platform keys at the extra-java site;
+    // overlaps archive-load + archive-read), the AAR resource
+    // collect (pure over the archive shells; overlaps
+    // extra-java+validate) and the degrade-models unit (key
+    // from the table fingerprint + program signature; overlaps
+    // reach-front). Same contract as the prefetches above:
+    // results, log order and error precedence are unchanged, a
+    // prefetch failure is rethrown only at the original site
+    // (and only when its key proves it was computing the same
+    // unit), an earlier stage error still wins via the joining
+    // destructor, and ASTER_T_JOBS=1 keeps the serial shape.
+    // The resident daemon keeps its live-object moves on the
+    // main thread; only one-shot disk loads prefetch. Each
+    // prefetch's holders + Prefetch are declared at its start
+    // site, after every input the thread reads, so on an
+    // exception unwind the Prefetch destructor joins the
+    // thread before its inputs and holders are destroyed.
     TApkTimer tapkTimer;
     // Resident daemon: unchanged input files move their parsed
     // program out of the parent store (stat-validated); only
@@ -28981,12 +29084,100 @@ static int runBuildTApk(int argc,char**argv){
         }
     }
     tapkTimer.mark("binding-consume");
+    // Extra-java prefetch: the unit key is a pure function of
+    // the archive keys, the platform key and the extra-java
+    // file hashes, and an archive key is a pure function of
+    // path + packaged + file hash -- all known now that
+    // binding consumption fixed the dependency list. Predict
+    // the key, load + deserialise in the background while the
+    // archive shells load, and verify the predicted key
+    // against the real one at the extra-java site; any
+    // mismatch discards the prefetched unit and loads inline
+    // exactly as before.
+    aster::dex::JavaCompileResult prefetchedExtraJava;
+    std::string prefetchedExtraJavaKey;
+    bool prefetchedExtraJavaLoaded=false;
+    Prefetch extraJavaPrefetch;
+    if(tapkJobs()>1&&!g_resident&&tapkCache.enabled&&
+       !extraJavaFiles.empty()){
+        try{
+            extraJavaPrefetch.worker=std::thread([&]{
+                tapkJobsCap=2;
+                auto start=std::chrono::steady_clock::now();
+                try{
+                    std::string material;
+                    bool cacheable=true;
+                    for(const auto& dep:dependencies){
+                        std::string hash=tapkCache.fileHash(
+                            dep.resolvedPath);
+                        if(hash.empty())cacheable=false;
+                        material+="|archive:"+tapkCache.keyFor(
+                            "archive",dep.resolvedPath+"|"+
+                            (dep.packaged?"packaged"
+                                         :"compile-only")+
+                            "|"+hash+"|bootstrap-v1");
+                    }
+                    std::string jar=aster::binding::
+                        findAndroidJar(androidJar,minSdk);
+                    std::string jarHash=
+                        tapkCache.fileHash(jar);
+                    if(jarHash.empty())cacheable=false;
+                    material+="|platform:"+tapkCache.keyFor(
+                        "archive",jar+"|compile-only|"+
+                        jarHash+"|bootstrap-v1");
+                    for(const std::string& file:
+                            extraJavaFiles){
+                        std::string hash=
+                            tapkCache.fileHash(file);
+                        if(hash.empty())cacheable=false;
+                        material+="|java:"+file+"="+hash;
+                    }
+                    if(cacheable){
+                        prefetchedExtraJavaKey=
+                            tapkCache.keyFor("extra-java",
+                                             material);
+                        std::string payload;
+                        if(tapkCache.load(
+                               "extra-java",
+                               prefetchedExtraJavaKey,
+                               payload)){
+                            CacheReader reader(payload);
+                            reader.enableIntern();
+                            cacheDeser(reader,
+                                       prefetchedExtraJava);
+                            prefetchedExtraJavaLoaded=
+                                reader.done();
+                            if(!prefetchedExtraJavaLoaded)
+                                prefetchedExtraJava=
+                                    aster::dex::
+                                        JavaCompileResult{};
+                        }
+                    }
+                }catch(...){
+                    extraJavaPrefetch.error=
+                        std::current_exception();
+                }
+                extraJavaPrefetch.ms=
+                    std::chrono::duration<double,
+                        std::milli>(
+                        std::chrono::steady_clock::now()-
+                        start).count();
+            });
+            extraJavaPrefetch.started=true;
+        }catch(...){
+            // Thread creation refused: inline load below.
+        }
+    }
 
     aster::binding::BindingTable table;
     std::vector<aster::binding::Archive> archives;
     std::vector<std::string> archiveKeys;
     std::string jarPath;
     std::string platformKey;
+    // AAR collect prefetch holders (started inside the
+    // archive block once the shells are built, below).
+    aster::resources::Set prefetchedAarSet;
+    Prefetch aarPrefetch;
     {
         // Phase 4: dependency archives + android.jar load in
         // parallel (hash + cache load + shell deserialisation,
@@ -29112,7 +29303,6 @@ static int runBuildTApk(int argc,char**argv){
             shell.entryNames=slot.archive.entryNames;
             shell.serviceProviders=slot.archive.serviceProviders;
             shell.payloadEntries=slot.archive.payloadEntries;
-            table.addArchive(std::move(slot.archive));
             archives.push_back(std::move(shell));
         }
         ArchiveSlot& platformSlot=slots.back();
@@ -29126,7 +29316,6 @@ static int runBuildTApk(int argc,char**argv){
         std::cerr<<"aster build-t-apk: android.jar "<<jarPath<<" ("
                  <<platformSlot.archive.classes.size()
                  <<" platform classes, compile-only)\n";
-        table.addArchive(std::move(platformSlot.archive));
         if(tapkCache.enabled){
             size_t shellHits=0;
             for(const auto& slot:slots)
@@ -29136,12 +29325,58 @@ static int runBuildTApk(int argc,char**argv){
                      <<(slots.size()-shellHits)
                      <<" miss (chunked shell, lazy body)\n";
         }
+        // AAR resource collect prefetch: collect() is pure
+        // over the archive shells (payload entries, R
+        // entries), which are final now; the manifest stage
+        // that consumes the set sits behind the binding-table
+        // insertion below plus extra-java+validate. Start it
+        // before the insertion so both overlap it, join at
+        // the collect site, and rethrow a failure there so
+        // error precedence is unchanged. The shells are not
+        // mutated between here and the join (insertion moves
+        // the slot classes, extra-java replaces binding-table
+        // classes, validation only reads the table).
+        if(tapkJobs()>1){
+            try{
+                aarPrefetch.worker=std::thread([&]{
+                    tapkJobsCap=2;
+                    auto start=
+                        std::chrono::steady_clock::now();
+                    try{
+                        prefetchedAarSet=aster::resources::
+                            collect(archives);
+                    }catch(...){
+                        aarPrefetch.error=
+                            std::current_exception();
+                    }
+                    aarPrefetch.ms=
+                        std::chrono::duration<double,
+                            std::milli>(
+                            std::chrono::steady_clock::now()-
+                            start).count();
+                });
+                aarPrefetch.started=true;
+            }catch(...){
+                // Thread creation refused: collect inline
+                // at the manifest stage.
+            }
+        }
+        // Binding-table insertion in the original serial
+        // order (dependencies, then platform), so
+        // duplicate-class resolution is unchanged.
+        for(size_t i=0;i<dependencies.size();i++)
+            table.addArchive(std::move(slots[i].archive));
+        table.addArchive(std::move(platformSlot.archive));
     }
     tapkTimer.mark("archive-read");
     aster::dex::JavaCompileResult extraJava;
     std::string extraJavaKey;
     if(!extraJavaFiles.empty()){
         bool extraJavaLoaded=false;
+        if(extraJavaPrefetch.started){
+            extraJavaPrefetch.join();
+            tapkTimer.lap("extra-java-prefetch");
+        }
         if(tapkCache.enabled){
             std::string material;
             bool cacheable=true;
@@ -29158,7 +29393,28 @@ static int runBuildTApk(int argc,char**argv){
             }
             if(cacheable){
                 extraJavaKey=tapkCache.keyFor("extra-java",material);
-                if(g_resident){
+                // Prefetched unit: usable only when the
+                // predicted key proves it is this exact unit;
+                // a prefetch failure for this key rethrows
+                // here, a mismatched prediction is discarded
+                // and the inline load below runs as before.
+                if(extraJavaPrefetch.started&&
+                   prefetchedExtraJavaKey==extraJavaKey){
+                    if(extraJavaPrefetch.error)
+                        std::rethrow_exception(
+                            extraJavaPrefetch.error);
+                    if(prefetchedExtraJavaLoaded){
+                        extraJava=std::move(
+                            prefetchedExtraJava);
+                        extraJavaLoaded=true;
+                        for(const auto& shell:
+                                extraJava.tableShells)
+                            table.replaceClass(shell);
+                        std::cerr<<"aster build-t-apk: cache "
+                            "extra-java hit\n";
+                    }
+                }
+                if(g_resident&&!extraJavaLoaded){
                     auto rit=g_resident->extraJava.find(
                         extraJavaKey);
                     if(rit!=g_resident->extraJava.end()){
@@ -29269,6 +29525,15 @@ static int runBuildTApk(int argc,char**argv){
         throw Error("build-t-apk: @指代类 target "+kv.second+" (owner "+kv.first+
                     ") not found in android.jar/dependencies");
     }
+    // Wildcard resolutions memoised per import string
+    // (2026-12-19): the basic library repeats the same
+    // wildcard imports across classes (198 in the template
+    // program, ~40 distinct), and each unmemoised resolution
+    // prefix-scanned the whole binding table (~8k classes,
+    // platform packages only match near the end). The first
+    // occurrence still scans and still throws naming that
+    // import; repeats reuse its result.
+    std::unordered_map<std::string,bool> wildcardMemo;
     for(const auto& imp:consumption.javaImports){
         std::string binary=imp;
         for(auto& c:binary)if(c=='.')c='/';
@@ -29276,18 +29541,25 @@ static int runBuildTApk(int argc,char**argv){
         // common in the stdlib) resolve when the package exists in
         // android.jar/dependencies; a missing package still errors.
         if(binary.size()>2&&binary.compare(binary.size()-2,2,"/*")==0){
-            std::string prefix=binary.substr(0,binary.size()-1);
-            bool found=false;
-            // Inner-class wildcard (android.widget.AdapterView.*):
-            // binary names join inner classes with $, not /.
-            std::string innerPrefix=prefix;
-            if(!innerPrefix.empty()&&innerPrefix.back()=='/')
-                innerPrefix.back()='$';
-            for(const auto& cls:table.classes())
-                if(cls.binaryName.rfind(prefix,0)==0||
-                   cls.binaryName.rfind(innerPrefix,0)==0){
-                    found=true;break;
-                }
+            auto memo=wildcardMemo.find(imp);
+            bool found;
+            if(memo!=wildcardMemo.end()){
+                found=memo->second;
+            }else{
+                std::string prefix=binary.substr(0,binary.size()-1);
+                found=false;
+                // Inner-class wildcard (android.widget.AdapterView.*):
+                // binary names join inner classes with $, not /.
+                std::string innerPrefix=prefix;
+                if(!innerPrefix.empty()&&innerPrefix.back()=='/')
+                    innerPrefix.back()='$';
+                for(const auto& cls:table.classes())
+                    if(cls.binaryName.rfind(prefix,0)==0||
+                       cls.binaryName.rfind(innerPrefix,0)==0){
+                        found=true;break;
+                    }
+                wildcardMemo.emplace(imp,found);
+            }
             if(!found)
                 throw Error("build-t-apk: @导入Java "+imp+" package not found in android.jar/dependencies");
             continue;
@@ -29514,7 +29786,15 @@ static int runBuildTApk(int argc,char**argv){
         }
     }
     {
-        aarResSet=aster::resources::collect(archives);
+        if(aarPrefetch.started){
+            aarPrefetch.join();
+            tapkTimer.lap("aar-collect-prefetch");
+            if(aarPrefetch.error)
+                std::rethrow_exception(aarPrefetch.error);
+            aarResSet=std::move(prefetchedAarSet);
+        }else{
+            aarResSet=aster::resources::collect(archives);
+        }
         aarExtraEntries=aarResSet.extraEntries;
         for(size_t i=0;i<aarResSet.notes.size()&&i<20;++i)
             std::cerr<<"aster build-t-apk: aar resources: "
@@ -29621,6 +29901,70 @@ static int runBuildTApk(int argc,char**argv){
         material+="|extra-java:"+extraJavaKey;
         tableFingerprint=cacheHashHex(material);
     }
+    // Degrade-models prefetch: the unit key needs only the
+    // table fingerprint (final now) and the program signature
+    // fingerprint (pure read of the parsed program, which
+    // reach-front also only reads). Load + deserialise in the
+    // background during reach-front; join before degrade and
+    // let p7DegradeLeaves verify the key.
+    ResidentModels prefetchedModels;
+    std::string prefetchedModelsKey;
+    std::string prefetchedModelsSignature;
+    bool prefetchedModelsLoaded=false;
+    Prefetch modelsPrefetch;
+    if(tapkJobs()>1&&!g_resident&&tapkCache.enabled){
+        try{
+            modelsPrefetch.worker=std::thread([&]{
+                tapkJobsCap=2;
+                auto start=std::chrono::steady_clock::now();
+                try{
+                    prefetchedModelsSignature=
+                        p7ProgramSignatureFingerprint(merged);
+                    prefetchedModelsKey=tapkCache.keyFor(
+                        "degrade-models",
+                        packageName+"|"+tableFingerprint+
+                        "|"+prefetchedModelsSignature);
+                    std::string payload;
+                    if(tapkCache.load(
+                           "degrade-models",
+                           prefetchedModelsKey,payload)){
+                        CacheReader reader(payload);
+                        reader.enableIntern();
+                        cacheDeser(reader,
+                                   prefetchedModels.peers);
+                        cacheDeser(reader,
+                            prefetchedModels.tClassBinary);
+                        cacheDeser(reader,
+                            prefetchedModels.proxyTarget);
+                        cacheDeser(reader,
+                            prefetchedModels.receiverDesc);
+                        cacheDeser(reader,
+                            prefetchedModels.valueTypes);
+                        cacheDeser(reader,prefetchedModels
+                                       .nestedTypesByOwner);
+                        cacheDeser(reader,
+                            prefetchedModels.holderBinary);
+                        prefetchedModelsLoaded=
+                            reader.done();
+                        if(!prefetchedModelsLoaded)
+                            prefetchedModels=
+                                ResidentModels{};
+                    }
+                }catch(...){
+                    modelsPrefetch.error=
+                        std::current_exception();
+                }
+                modelsPrefetch.ms=
+                    std::chrono::duration<double,
+                        std::milli>(
+                        std::chrono::steady_clock::now()-
+                        start).count();
+            });
+            modelsPrefetch.started=true;
+        }catch(...){
+            // Thread creation refused: inline load in degrade.
+        }
+    }
     // Reach-front: symbol-level reachability before degrade /
     // derive / bootstrap, so unused classes/methods/fields
     // generate no glue. Inspection modes and dev hot-patch
@@ -29686,10 +30030,21 @@ static int runBuildTApk(int argc,char**argv){
                       << "); whole-library degrade\n";
     }
     tapkTimer.mark("reach-front");
+    if(modelsPrefetch.started){
+        modelsPrefetch.join();
+        tapkTimer.lap("degrade-models-prefetch");
+        if(modelsPrefetch.error)
+            std::rethrow_exception(modelsPrefetch.error);
+    }
     P7DegradeResult degrade=p7DegradeLeaves(
         merged,table,packageName,&result,
         tapkCache.enabled?&tapkCache:nullptr,tableFingerprint,
-        &reach);
+        &reach,
+        modelsPrefetch.started?&prefetchedModels:nullptr,
+        modelsPrefetch.started?&prefetchedModelsKey:nullptr,
+        modelsPrefetch.started?&prefetchedModelsSignature
+                              :nullptr,
+        prefetchedModelsLoaded);
     std::cerr<<"aster build-t-apk: synthetic mixed/event leaves degraded "
              <<degrade.syntheticDegraded<<"/"<<degrade.syntheticTotal<<"\n";
     std::cerr<<"aster build-t-apk: single-line code leaves degraded "
@@ -30663,7 +31018,12 @@ static int runBuildTApk(int argc,char**argv){
             // sources: reflection / class_of / layout inflation
             // resolve these strings with no static edge.
             {
-                std::map<std::string, std::string> nameForms;
+                // Hash map, not std::map (2026-12-19): ~4.4k
+                // name forms built and probed per token on
+                // every build; iteration order is never used.
+                std::unordered_map<std::string, std::string>
+                    nameForms;
+                nameForms.reserve(defined.size() * 2);
                 for (const auto& binary : defined) {
                     nameForms[binary] = binary;
                     std::string dotted = binary;
@@ -30784,10 +31144,30 @@ static int runBuildTApk(int argc,char**argv){
         {"菜单被创建",1},{"菜单项被选中",1},
         {"获得返回数据",3},{"申请权限完毕",3},{"onInit",0},
     };
+    // Defined-function index (2026-12-19): findFn used to
+    // linear-scan ~10k functions per window-event spec
+    // (17 specs x handler + override forms, entry symbols
+    // sit at the tail), and the constructor lookups below
+    // scanned again per candidate. One pass builds both
+    // indexes with the scans' exact tie rules: findFn keeps
+    // the first defined function of a name, the constructor
+    // map keeps the last __aster_cn_new_class_ symbol per
+    // source class (the newSymbol scan did not break).
+    FlatHashMap<std::string_view,const Function*> definedFnByName;
+    definedFnByName.reserve(result.functions.size());
+    std::unordered_map<std::string_view,std::string_view>
+        newClassBySource;
+    for(const auto& fn:result.functions){
+        if(fn.external)continue;
+        definedFnByName.emplace(
+            std::string_view(fn.name),&fn);
+        if(fn.name.rfind("__aster_cn_new_class_",0)==0)
+            newClassBySource[fn.sourceName]=fn.name;
+    }
     auto findFn=[&](const std::string& symbol)->const Function*{
-        for(const auto& fn:result.functions)
-            if(fn.name==symbol&&!fn.external)return &fn;
-        return nullptr;
+        const Function* const* found=
+            definedFnByName.find(symbol);
+        return found?*found:nullptr;
     };
     auto methodSymbolFor=[&](const std::string& owner,
                              const std::string& name){
@@ -30820,12 +31200,7 @@ static int runBuildTApk(int argc,char**argv){
             // user override. (fn->sourceFile is the program's
             // first file, not the method's file, and must not
             // be used to tell stdlib from user source.)
-            bool hasNew=false;
-            for(const auto& cand:result.functions)
-                if(!cand.external&&cand.sourceName==st.name&&
-                   cand.name.rfind("__aster_cn_new_class_",0)==0)
-                    hasNew=true;
-            if(!hasNew)continue;
+            if(!newClassBySource.count(st.name))continue;
             eventOwner=st.name;
             eventSymbol=fn->name;
             entryIsMethod=true;
@@ -30905,10 +31280,9 @@ static int runBuildTApk(int argc,char**argv){
             else ++it;
     }
     if(!eventOwner.empty()){
-        for(const auto& fn:result.functions){
-            if(!fn.external&&fn.sourceName==eventOwner&&
-               fn.name.rfind("__aster_cn_new_class_",0)==0)newSymbol=fn.name;
-        }
+        auto newIt=newClassBySource.find(eventOwner);
+        if(newIt!=newClassBySource.end())
+            newSymbol=std::string(newIt->second);
         if(newSymbol.empty())
             throw Error("build-t-apk: 创建完毕 handler of '"+eventOwner+
                         "' has no constructor symbol; refusing to "
