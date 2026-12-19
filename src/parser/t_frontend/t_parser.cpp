@@ -169,8 +169,14 @@ public:
         }
         // Members until `结束 类`. TMember is fat (all decl
         // variants inline, ~1.4 KB), so vector growth moves
-        // were a visible parse cost; most classes fit.
-        cls.members.reserve(32);
+        // were a visible parse cost. Reserve 12 (energy7,
+        // measured distribution over the 79-file basic
+        // library: 369 classes, median 5 members, mean
+        // 10.7, 297 classes <= 12): the old reserve(32)
+        // allocated ~43 KB per class, most of it never
+        // touched and retained in the program; 12 covers
+        // four fifths of classes with no growth at ~16 KB.
+        cls.members.reserve(12);
         while (true) {
             AnnotationResult mAnn = parseAnnotations();
             if (atEnd())

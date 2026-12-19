@@ -115,6 +115,10 @@ public:
 
     std::vector<TJStmtPtr> parseStatementList() {
         std::vector<TJStmtPtr> out;
+        // Same reserve as parseStatementListUntilRBrace
+        // (energy7): this top-level slice list grew
+        // 1->2->4->8 per @code block.
+        if (!atEnd()) out.reserve(8);
         while (!atEnd()) {
             if (check(TTokenKind::Semicolon)) {
                 advance();

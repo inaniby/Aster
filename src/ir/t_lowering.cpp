@@ -251,8 +251,26 @@ Stmt mkStmt(Stmt::Kind kind, const TNodePos& pos) {
     s.col = pos.column;
     return s;
 }
-void addParam(Function& fn, const std::string& name, Ty ty) {
-    fn.params.push_back(name);
+void addParam(Function& fn, std::string_view name, Ty ty) {
+    // Nine parallel param vectors (energy7): without a
+    // reserve each grows 1->2->4, so a typical 2-4 param
+    // function pays ~18 small allocations/realloc copies
+    // across the set. Reserving 4 on the first parameter
+    // (most functions fit) cuts that to one allocation
+    // per vector; zero-param functions still allocate
+    // nothing.
+    if (fn.params.empty()) {
+        fn.params.reserve(4);
+        fn.paramTypes.reserve(4);
+        fn.paramPtr.reserve(4);
+        fn.paramBool.reserve(4);
+        fn.paramDims.reserve(4);
+        fn.paramFuncSig.reserve(4);
+        fn.paramIsFunc.reserve(4);
+        fn.paramReturnFuncSig.reserve(4);
+        fn.paramReturnIsFunc.reserve(4);
+    }
+    fn.params.emplace_back(name);
     fn.paramTypes.push_back(ty);
     fn.paramPtr.push_back(ty.k == Ty::Ptr);
     fn.paramBool.push_back(ty == Ty::Bool);
@@ -769,7 +787,6 @@ TRegisterSnapshot regCapture(TLoweringContext& ctx,
 // Forward declarations for the mutually recursive lowering core.
 Ty resolveTy(TLoweringContext& ctx, std::string_view typeName,
              const TNodePos& pos);
-std::string substType(const TClassInfo& cls, const std::string& typeName);
 E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
             const std::string& expectedType = "");
 std::vector<Stmt> lowerStmts(TLoweringContext& ctx,
@@ -1077,6 +1094,9 @@ void injectCodeMember(TLoweringContext& ctx, TClassInfo* self,
         info.isStatic = javaHasModifier(member, "static");
         info.returnTypeName = javaTypeToTName(ctx, member.type);
         std::vector<Ty> paramTys;
+        paramTys.reserve(member.params.size() + 1);
+        if (!member.params.empty())
+            info.paramTypeNames.reserve(member.params.size());
         if (!info.isStatic) paramTys.push_back(Ty::Ptr);
         for (const TJParam& param : member.params) {
             std::string typeName = javaTypeToTName(ctx, param.type);
@@ -1236,7 +1256,7 @@ bool annSkipsDecl(const std::vector<TAnnotation>& anns) {
 // explicitly unchanged (对象 stays the special builtin type; making
 // it every class's implicit base is the P7 decision).
 
-std::string trimText(const std::string& text) {
+std::string_view trimTextView(std::string_view text) {
     size_t begin = 0, end = text.size();
     while (begin < end &&
            std::isspace(static_cast<unsigned char>(text[begin])))
@@ -1246,12 +1266,15 @@ std::string trimText(const std::string& text) {
         --end;
     return text.substr(begin, end - begin);
 }
+std::string trimText(const std::string& text) {
+    return std::string(trimTextView(text));
+}
 bool isIdentByte(unsigned char c) {
     return c >= 0x80 || std::isalnum(c) || c == '_';
 }
 // Brace balance of Java body text, ignoring braces inside string
 // and char literals and // /* */ comments.
-int braceDelta(const std::string& text) {
+int braceDelta(std::string_view text) {
     int delta = 0;
     for (size_t i = 0; i < text.size(); ++i) {
         char c = text[i];
@@ -1284,7 +1307,7 @@ int braceDelta(const std::string& text) {
 // Every #reference in body order, deduplicated. #cls<X>/#mem<X>/
 // #sys<X> keep their bracket form; plain #name stops at the first
 // non-identifier byte.
-std::vector<std::string> embeddedRefs(const std::string& text) {
+std::vector<std::string> embeddedRefs(std::string_view text) {
     std::vector<std::string> refs;
     for (size_t i = 0; i < text.size(); ++i) {
         if (text[i] != '#') continue;
@@ -1293,14 +1316,25 @@ std::vector<std::string> embeddedRefs(const std::string& text) {
                isIdentByte(static_cast<unsigned char>(text[j])))
             ++j;
         if (j == i + 1) continue;
-        std::string ref = text.substr(i, j - i);
+        // Dedup on a view (energy7): the substr form built
+        // (and for Chinese names heap-allocated) a string
+        // for every occurrence, duplicates included; only
+        // first occurrences now construct one. The vector
+        // reserves on the first ref so the common handful
+        // of refs does not grow 1->2->4.
+        std::string_view ref = text.substr(i, j - i);
         if (j < text.size() && text[j] == '<') {
             size_t close = text.find('>', j);
-            if (close != std::string::npos)
+            if (close != std::string_view::npos)
                 ref = text.substr(i, close - i + 1);
         }
-        if (std::find(refs.begin(), refs.end(), ref) == refs.end())
-            refs.push_back(ref);
+        bool seen = false;
+        for (const std::string& kept : refs)
+            if (kept == ref) { seen = true; break; }
+        if (!seen) {
+            if (refs.empty()) refs.reserve(8);
+            refs.emplace_back(ref);
+        }
         i = j - 1;
     }
     return refs;
@@ -1318,11 +1352,16 @@ std::string joinOrDash(const std::vector<std::string>& parts) {
 // as a statement (`#name;` / `#name }`) in the body: the caller-
 // variable reference form, as opposed to a value/type use such as
 // `#类型.class` or `new #类型()`.
-bool isVarRefUse(const std::string& text, const std::string& name) {
-    const std::string needle = "#" + name;
+bool isVarRefUse(std::string_view text, std::string_view name) {
+    // View form (energy7): the "#" + name needle string
+    // heap-allocated for Chinese names on every probe.
     size_t at = 0;
-    while ((at = text.find(needle, at)) != std::string::npos) {
-        size_t j = at + needle.size();
+    while ((at = text.find('#', at)) != std::string_view::npos) {
+        if (text.substr(at + 1, name.size()) != name) {
+            ++at;
+            continue;
+        }
+        size_t j = at + 1 + name.size();
         if (j < text.size() &&
             isIdentByte(static_cast<unsigned char>(text[j]))) {
             at = j;
@@ -1372,7 +1411,7 @@ void registerEmbeddedCode(TLoweringContext& ctx, const TAnnotation& ann,
                               "' (known: 语句块标记/下一条语句/"
                               "语句块类型); refusing to drop it");
     }
-    const std::string body = trimText(info.bodyText);
+    const std::string_view body = trimTextView(info.bodyText);
     const int delta = braceDelta(body);
     const bool startsClose = !body.empty() && body[0] == '}';
     std::vector<std::string> varRefs;
@@ -1383,11 +1422,11 @@ void registerEmbeddedCode(TLoweringContext& ctx, const TAnnotation& ann,
     if (!marker.empty() || !next.empty() || !blockType.empty()) {
         form = "paired-block";
         role = blockType == "start" || !next.empty() ? "open" : "close";
-    } else if (body.find("#sys<line>") != std::string::npos ||
-               body.find("#sys<source>") != std::string::npos) {
+    } else if (body.find("#sys<line>") != std::string_view::npos ||
+               body.find("#sys<source>") != std::string_view::npos) {
         form = "caller-context";
         role = "context";
-        context = body.find("#sys<line>") != std::string::npos
+        context = body.find("#sys<line>") != std::string_view::npos
                       ? "#sys<line>"
                       : "#sys<source>";
     } else if (delta != 0 || startsClose) {
@@ -1399,9 +1438,10 @@ void registerEmbeddedCode(TLoweringContext& ctx, const TAnnotation& ann,
         // Bare context variable (`code e`, `code httpGetResult`):
         // a name the paired block introduced in the caller, not a
         // parameter or a #reference.
-        std::string bare = body;
-        if (!bare.empty() && bare.back() == ';') bare.pop_back();
-        bare = trimText(bare);
+        std::string_view bare = body;
+        if (!bare.empty() && bare.back() == ';')
+            bare.remove_suffix(1);
+        bare = trimTextView(bare);
         bool bareName = !bare.empty() && bare[0] != '#';
         for (char c : bare)
             if (!isIdentByte(static_cast<unsigned char>(c)))
@@ -1409,9 +1449,9 @@ void registerEmbeddedCode(TLoweringContext& ctx, const TAnnotation& ann,
         if (bareName) {
             form = "caller-context";
             role = "context";
-            context = "bare:" + bare;
+            context = "bare:" + std::string(bare);
         } else if (member.find("等待") != std::string::npos &&
-                   body.find("thread") != std::string::npos &&
+                   body.find("thread") != std::string_view::npos &&
                    (ctx.embeddedOpenPairs[owner].size() > 0 ||
                     ctx.embeddedLastPair.count(owner))) {
             // 等待新线程执行完毕: balanced body, but it reads the
@@ -1818,9 +1858,18 @@ std::string substType(const std::map<std::string, std::string>& subst,
     }
     return out;
 }
+// Rvalue form (energy7): registration renders a type name
+// into a temporary and substitutes into it; with an empty
+// substitution (non-generic class) the const& form copied
+// that temporary a second time. Move it through instead.
+std::string substType(const std::map<std::string, std::string>& subst,
+                      std::string&& typeName) {
+    if (subst.empty()) return std::move(typeName);
+    return substType(subst, typeName);
+}
 std::string substType(const TClassInfo& cls,
-                      const std::string& typeName) {
-    return substType(cls.genericSubst, typeName);
+                      std::string&& typeName) {
+    return substType(cls.genericSubst, std::move(typeName));
 }
 
 // Base name of a type name with generic args / array dims stripped:
@@ -2209,8 +2258,18 @@ void ensureExternal(TLoweringContext& ctx, const std::string& symbol,
     fn.retType = ret;
     fn.returnPtr = ret.k == Ty::Ptr;
     fn.returnBool = ret == Ty::Bool;
-    for (size_t i = 0; i < params.size(); ++i)
-        addParam(fn, "__aster_cn_t_arg_" + std::to_string(i), params[i]);
+    for (size_t i = 0; i < params.size(); ++i) {
+        // 18+ chars: the concatenated form heap-allocated
+        // per parameter (energy7); a stack buffer plus the
+        // string_view addParam avoids it.
+        char argName[32];
+        int len = std::snprintf(argName, sizeof(argName),
+                                "__aster_cn_t_arg_%zu", i);
+        addParam(fn,
+                 std::string_view(argName,
+                                  static_cast<size_t>(len)),
+                 params[i]);
+    }
     ctx.result.functions.push_back(std::move(fn));
     ++ctx.result.externalCount;
 }
@@ -5180,7 +5239,7 @@ std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
     if (!ctx.frame.className.empty()) {
         auto cls = ctx.classes.find(ctx.frame.className);
         if (cls != ctx.classes.end())
-            typeName = substType(cls->second, typeName);
+            typeName = substType(cls->second, std::move(typeName));
     }
     if (typeName.empty() && field.hasInit)
         typeName = typeOfExpr(ctx, field.init);
@@ -5528,11 +5587,15 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
 // a .t local/parameter of the enclosing frame. #this, #字段,
 // #cls<>/ #mem<>/ #set<>/ #sys<> are resolved by tj_lower itself
 // and are not captures. writeBack = Java assigns to #name.
-bool isCodeWriteBack(const std::string& text, const std::string& name) {
-    const std::string needle = "#" + name;
+bool isCodeWriteBack(std::string_view text, std::string_view name) {
+    // View form (energy7): no "#" + name needle allocation.
     size_t at = 0;
-    while ((at = text.find(needle, at)) != std::string::npos) {
-        size_t j = at + needle.size();
+    while ((at = text.find('#', at)) != std::string_view::npos) {
+        if (text.substr(at + 1, name.size()) != name) {
+            ++at;
+            continue;
+        }
+        size_t j = at + 1 + name.size();
         if (j < text.size() &&
             isIdentByte(static_cast<unsigned char>(text[j]))) {
             at = j;
@@ -5924,8 +5987,9 @@ std::vector<TCodeLeafRecord::Capture> collectCodeCaptures(
     std::vector<TCodeLeafRecord::Capture> captures;
     for (const std::string& ref : embeddedRefs(rawText)) {
         if (ref.size() < 2 || ref[0] != '#') continue;
-        std::string name = ref.substr(1);
-        if (name.find('<') != std::string::npos) continue;
+        std::string_view name =
+            std::string_view(ref).substr(1);
+        if (name.find('<') != std::string_view::npos) continue;
         if (name == "this") continue;
         auto local = ctx.frame.locals.find(name);
         if (local == ctx.frame.locals.end()) continue;
@@ -5936,8 +6000,8 @@ std::vector<TCodeLeafRecord::Capture> collectCodeCaptures(
         for (const auto& capture : captures)
             if (capture.name == name) seen = true;
         if (seen) continue;
-        captures.push_back(
-            {name, local->second, isCodeWriteBack(rawText, name)});
+        captures.push_back({std::string(name), local->second,
+                            isCodeWriteBack(rawText, name)});
     }
     return captures;
 }
@@ -5994,10 +6058,10 @@ std::vector<Stmt> lowerCodeStmt(TLoweringContext& ctx, const TStmt& stmt) {
     if (stmt.javaStmts.empty()) {
         // Synthetic split-fragment text (no TJ parse): a
         // statement-level return makes the placeholder return.
-        std::string raw = trimText(stmt.javaRawText);
+        std::string_view raw = trimTextView(stmt.javaRawText);
         if (raw.rfind("return", 0) == 0 ||
-            raw.find("\nreturn") != std::string::npos ||
-            raw.find("; return") != std::string::npos)
+            raw.find("\nreturn") != std::string_view::npos ||
+            raw.find("; return") != std::string_view::npos)
             javaReturns = true;
     }
     const std::string& retType = ctx.frame.returnTypeName;
@@ -6481,7 +6545,7 @@ enum class EmbKind {
     SubmitOpenNetwork, SubmitCloseNetwork, Other
 };
 EmbKind classifyEmbedded(const TEmbeddedMethod& method) {
-    const std::string body = trimText(method.bodyText);
+    const std::string_view body = trimTextView(method.bodyText);
     if (method.form == "variable-reference") return EmbKind::Variable;
     if (method.form == "caller-context") return EmbKind::Caller;
     if (method.context == "thread") return EmbKind::ThreadWait;
@@ -6497,7 +6561,7 @@ EmbKind classifyEmbedded(const TEmbeddedMethod& method) {
     }
     if (body.rfind("} finally", 0) == 0) return EmbKind::TryFinally;
     if (body == "}") return EmbKind::CloseBrace;
-    if (body.find("synchronized") != std::string::npos)
+    if (body.find("synchronized") != std::string_view::npos)
         return EmbKind::SyncOpen;
     if (body.find("httpGetCallback.run") != std::string::npos)
         return EmbKind::SubmitCloseNetwork;
@@ -7083,8 +7147,8 @@ std::vector<Stmt> lowerSyncSequence(TLoweringContext& ctx,
 // otherwise silently land in the synthetic copy).
 struct EmbCaptureScan {
     std::vector<std::pair<std::string, std::string>> captures;
-    std::set<std::string> declared;
-    std::set<std::string> assigned;
+    std::set<std::string, std::less<>> declared;
+    std::set<std::string, std::less<>> assigned;
     bool usesSelf = false;
 };
 void embScanExpr(TLoweringContext& ctx, const TExprPtr& e,
@@ -7092,7 +7156,7 @@ void embScanExpr(TLoweringContext& ctx, const TExprPtr& e,
 void embScanStmts(TLoweringContext& ctx,
                   const std::vector<TStmtPtr>& stmts,
                   EmbCaptureScan& scan);
-void embNoteName(TLoweringContext& ctx, const std::string& name,
+void embNoteName(TLoweringContext& ctx, std::string_view name,
                  EmbCaptureScan& scan) {
     if (name == "__aster_cn_this" ||
         name == ctx.frame.eventReceiverName) {
@@ -7104,7 +7168,7 @@ void embNoteName(TLoweringContext& ctx, const std::string& name,
         !scan.declared.count(name)) {
         for (const auto& capture : scan.captures)
             if (capture.first == name) return;
-        scan.captures.push_back({name, local->second});
+        scan.captures.push_back({std::string(name), local->second});
         return;
     }
     if (scan.declared.count(name) || ctx.classes.count(name))
@@ -7149,13 +7213,15 @@ void embScanExpr(TLoweringContext& ctx, const TExprPtr& e,
         return;
     case TExprKind::Code:
         for (const std::string& ref : embeddedRefs(e->javaRawText)) {
-            std::string name = ref.substr(1);
-            if (name.find('<') != std::string::npos) continue;
+            std::string_view name =
+                std::string_view(ref).substr(1);
+            if (name.find('<') != std::string_view::npos)
+                continue;
             if (name == "this") { scan.usesSelf = true; continue; }
             if (ctx.frame.locals.count(name) &&
                 !scan.declared.count(name) &&
                 isCodeWriteBack(e->javaRawText, name))
-                scan.assigned.insert(name);
+                scan.assigned.emplace(name);
             embNoteName(ctx, name, scan);
         }
         return;
@@ -7187,8 +7253,10 @@ void embScanStmts(TLoweringContext& ctx,
         case TStmtKind::CodeBlock:
             for (const std::string& ref :
                  embeddedRefs(stmt->javaRawText)) {
-                std::string name = ref.substr(1);
-                if (name.find('<') != std::string::npos) continue;
+                std::string_view name =
+                    std::string_view(ref).substr(1);
+                if (name.find('<') != std::string_view::npos)
+                    continue;
                 if (name == "this") {
                     scan.usesSelf = true;
                     continue;
@@ -7196,7 +7264,7 @@ void embScanStmts(TLoweringContext& ctx,
                 if (ctx.frame.locals.count(name) &&
                     !scan.declared.count(name) &&
                     isCodeWriteBack(stmt->javaRawText, name))
-                    scan.assigned.insert(name);
+                    scan.assigned.emplace(name);
                 embNoteName(ctx, name, scan);
             }
             break;
@@ -7310,7 +7378,7 @@ void embAddSpillCaptures(TLoweringContext& ctx,
         if (!seen)
             scan.captures.push_back(
                 {name, javaSpillTName(ctx.frame.javaSpills[name])});
-        if (assigned) scan.assigned.insert(name);
+        if (assigned) scan.assigned.emplace(name);
     }
 }
 void embCarrySpills(TLoweringContext& ctx,
@@ -7846,7 +7914,7 @@ std::vector<Stmt> lowerVariableStatement(TLoweringContext& ctx,
                                          const EmbeddedCall& call) {
     const TEmbeddedMethod& method = *call.method;
     const std::string qualified = method.owner + "." + method.name;
-    const std::string body = trimText(method.bodyText);
+    const std::string_view body = trimTextView(method.bodyText);
     auto argAt = [&](size_t i) -> TExprPtr {
         if (i >= e->args.size() || e->args[i].isHole)
             return nullptr;
@@ -8116,7 +8184,10 @@ std::vector<Stmt> lowerStmts(TLoweringContext& ctx,
     std::vector<Stmt> out;
     // Output is at least one classic Stmt per .t statement
     // typically; reserve avoids fat-Stmt growth moves (energy5).
-    out.reserve(stmts.size());
+    // +1 (energy7): the caller appends the fallthrough
+    // return, which at exact capacity realloc-copied the
+    // whole fat-Stmt body per method.
+    out.reserve(stmts.size() + 1);
     for (size_t i = 0; i < stmts.size();) {
         if (!stmts[i]) { ++i; continue; }
         size_t consumed = 0;
@@ -8178,7 +8249,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
     if (cls.hasBase) {
         std::string base = renderTypeName(cls.base);
         // Substitute generic parameters in the base name.
-        base = substType(subst, base);
+        base = substType(subst, std::move(base));
         auto baseIt = ctx.classes.find(baseTypeNameView(base));
         Ty builtin;
         if (baseIt != ctx.classes.end()) {
@@ -8227,8 +8298,8 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
         g_structIndex[registryName] = self.sid;
         segNoteStructIndex(ctx, registryName, self.sid);
     }
-    auto substName = [&](const std::string& typeName) {
-        return substType(subst, typeName);
+    auto substName = [&](std::string&& typeName) {
+        return substType(subst, std::move(typeName));
     };
     for (const auto& member : cls.members) {
         switch (member.kind) {
@@ -8318,6 +8389,9 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                 method.hasReturnType
                     ? substName(renderTypeName(method.returnType))
                     : "";
+            if (!method.params.empty())
+                methodInfo.paramTypeNames.reserve(
+                    method.params.size());
             for (const auto& param : method.params)
                 methodInfo.paramTypeNames.push_back(
                     substName(paramTypeNameOf(ctx, param)));
@@ -9534,6 +9608,7 @@ void lowerAsyncMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
         }
     }
     std::vector<std::pair<std::string, std::string>> params;
+    if (!decl.params.empty()) params.reserve(decl.params.size());
     for (size_t i = 0; i < decl.params.size(); ++i)
         params.push_back({decl.params[i].name, method.paramTypeNames[i]});
 
@@ -9754,6 +9829,7 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
         return;
     }
     std::vector<std::pair<std::string, std::string>> params;
+    if (!decl.params.empty()) params.reserve(decl.params.size());
     for (size_t i = 0; i < decl.params.size(); ++i)
         params.push_back({decl.params[i].name, method.paramTypeNames[i]});
     std::string sourceName = decl.name;
@@ -9935,17 +10011,23 @@ void tLowerEventDeclaration(TLoweringContext& ctx, const TClassDecl& cls,
     sig.ownerClass = owner;
     sig.name = decl.name;
     auto ownerInfo = ctx.classes.find(owner);
+    if (!decl.params.empty()) {
+        sig.paramTypeNames.reserve(decl.params.size());
+        sig.paramTypes.reserve(decl.params.size());
+    }
     for (const auto& param : decl.params) {
         std::string typeName = paramTypeNameOf(ctx, param);
         if (ownerInfo != ctx.classes.end())
-            typeName = substType(ownerInfo->second, typeName);
+            typeName = substType(ownerInfo->second,
+                                 std::move(typeName));
         sig.paramTypeNames.push_back(typeName);
         sig.paramTypes.push_back(resolveTy(ctx, typeName, decl.pos));
     }
     sig.returnTypeName =
         decl.hasReturnType ? renderTypeName(decl.returnType) : "";
     if (ownerInfo != ctx.classes.end())
-        sig.returnTypeName = substType(ownerInfo->second, sig.returnTypeName);
+        sig.returnTypeName = substType(ownerInfo->second,
+                                       std::move(sig.returnTypeName));
     sig.returnType = sig.returnTypeName.empty()
                          ? Ty::Void
                          : resolveTy(ctx, sig.returnTypeName, decl.pos);
@@ -9996,6 +10078,7 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
         }
     }
     std::vector<std::pair<std::string, std::string>> params;
+    if (!block.params.empty()) params.reserve(block.params.size());
     for (const auto& param : block.params)
         params.push_back({param.name, paramTypeNameOf(ctx, param)});
     std::string returnTypeName =
