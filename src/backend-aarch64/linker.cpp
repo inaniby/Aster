@@ -3474,7 +3474,7 @@ static GcStats pruneUnreachableFunctions(
 void resolveRelocations(std::vector<uint8_t>& text,const std::vector<LinkPending>& pending,
                         const std::map<std::string,uint64_t>& symbolVaddr,const std::map<std::string,int>& symbolKind,
                         uint64_t textVaddr,bool funcAddrDirect=false,uint64_t tlsVaddr=0,
-                        const std::set<std::string>* directAddrOk=nullptr){
+                        const std::unordered_set<std::string_view>* directAddrOk=nullptr){
     for(const auto& r:pending){
         // v0.23.81-dev (audit ELF-P2-5 / S-01): the patch is an offset into
         // `text`, and every branch below reads (and, for TLS, writes) 4 or 8
@@ -4231,10 +4231,13 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // A plain global spelled __aster_tls_* is excluded: its GAT
     // name collides with a thread-local's descriptor name, and
     // that ambiguity must keep the historical slot.
-    std::set<std::string> relaxNames;
+    // Name membership as hash sets of views into spec
+    // storage (perf-energy7-joint): the std::set forms paid
+    // a tree walk plus a substr allocation per relocation.
+    std::unordered_set<std::string_view> relaxNames;
     size_t nGotGlobals=nDef,nGotFunc=nFunc;
     if(spec.relaxGot){
-        std::set<std::string> exportNames;
+        std::unordered_set<std::string_view> exportNames;
         for(const auto& e:spec.exports)exportNames.insert(e.name);
         nGotGlobals=0;
         for(size_t i=0;i<nDef;++i){
@@ -4348,7 +4351,8 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const bool hasInit=spec.initOffset>=0;
     // Calls to an imported function are retargeted at that function's PLT stub before resolution.
     std::vector<LinkPending> pending=pendingIn;
-    std::set<std::string> importFuncSet(spec.importFuncs.begin(),spec.importFuncs.end());
+    std::unordered_set<std::string_view> importFuncSet;
+    for(const auto& n:spec.importFuncs)importFuncSet.insert(n);
     for(auto& r:pending)if(r.type==283&&importFuncSet.count(r.symbol))r.symbol=pltSymbol(r.symbol);
 
     // ---- NOP compaction (2026-12-14) ----------------------------------
@@ -4383,11 +4387,41 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         if(text.size()%4)throw Error("NOP compaction: .text size "+
             std::to_string(text.size())+" is not instruction aligned");
         auto wordAt=[&](uint64_t off)->uint32_t{
-            uint32_t w=0;for(int k=0;k<4;++k)w|=uint32_t(text[(size_t)off+k])<<(k*8);return w;
+            uint32_t w;
+            std::memcpy(&w,text.data()+(size_t)off,4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            w=__builtin_bswap32(w);
+#endif
+            return w;
         };
-        std::set<uint64_t> patchSites;
-        for(const auto& r:pending)patchSites.insert(r.patch);
-        std::set<uint64_t> removed;
+        // Patch/removed membership as word bitmaps
+        // (perf-energy7-joint): every peephole below scans
+        // the whole .text and asked two std::set<uint64_t>
+        // per instruction word. Bitmap answers are the same
+        // membership; range questions (any patch in a body,
+        // any removal before a target) go through prefix
+        // sums built once each set is final.
+        const size_t nWords=text.size()/4;
+        std::vector<uint8_t> patchBmp(nWords,0),removedBmp(nWords,0);
+        size_t removedCount=0;
+        for(const auto& r:pending)
+            if(r.patch%4==0&&r.patch/4<nWords)
+                patchBmp[(size_t)(r.patch/4)]=1;
+        std::vector<uint32_t> patchPrefix(nWords+1,0);
+        for(size_t i=0;i<nWords;++i)
+            patchPrefix[i+1]=patchPrefix[i]+patchBmp[i];
+        auto isPatch=[&](uint64_t off)->bool{
+            return off%4==0&&off/4<nWords&&patchBmp[(size_t)(off/4)];
+        };
+        auto isRemoved=[&](uint64_t off)->bool{
+            return off%4==0&&off/4<nWords&&removedBmp[(size_t)(off/4)];
+        };
+        auto insertRemoved=[&](uint64_t off)->bool{
+            if(isRemoved(off))return false;
+            removedBmp[(size_t)(off/4)]=1;
+            ++removedCount;
+            return true;
+        };
         // Pair-fusion rewrites (size-20261219b): offset -> the
         // fused instruction word that replaces the pair's first
         // instruction; the second joins `removed`. Applied at
@@ -4398,7 +4432,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         for(const auto& r:pending){
             if(r.type!=275)continue;
             if(r.symbol.compare(0,12,"__aster_gat_")!=0)continue;
-            if(!relaxNames.count(r.symbol.substr(12)))continue;
+            if(!relaxNames.count(std::string_view(r.symbol).substr(12)))continue;
             // Size2: the triple may sit in any register (codegen
             // materializes into the destination temporary, not
             // only x16): ADRP Rd / ADD Rd,Rd / LDR Rd,[Rd].
@@ -4409,7 +4443,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                (wordAt(r.patch+4)&0xff8003ffu)!=(0x91000000u|(rd<<5)|rd))
                 throw Error("NOP compaction: relaxed site for '"+
                     r.symbol.substr(12)+"' does not end in LDR Rd,[Rd]; refusing to compact");
-            if(!removed.insert(r.patch+8).second)
+            if(!insertRemoved(r.patch+8))
                 throw Error("NOP compaction: duplicate removable site at .text offset "+
                     std::to_string(r.patch+8));
             relaxAdrps.insert(r.patch);
@@ -4466,16 +4500,42 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
             // address-taking reference mentions.
             std::vector<std::pair<uint64_t,int64_t>> pcRels;
             for(uint64_t off=0;off+4<=text.size();off+=4){
-                if(patchSites.count(off))continue;
+                if(isPatch(off))continue;
                 const int64_t tgt=pcRelTarget(wordAt(off),off);
                 if(tgt!=-1)pcRels.push_back({off,tgt});
             }
-            std::set<std::string> addrTaken(spec.funcAddrRefs.begin(),
-                                            spec.funcAddrRefs.end());
+            // Candidate checks indexed both ways
+            // (perf-energy7-joint): the per-candidate scan of
+            // every pcRel was quadratic in candidate count.
+            // pcRels is offset-sorted by construction (the
+            // internal range is a binary-search slice); the
+            // by-target copy answers "who branches into
+            // [lo,hi)" the same way. The bad conditions are
+            // unchanged.
+            std::vector<std::pair<int64_t,uint64_t>> pcByTarget;
+            pcByTarget.reserve(pcRels.size());
+            for(const auto& pr:pcRels)
+                if(pr.second>=0)pcByTarget.push_back({pr.second,pr.first});
+            std::sort(pcByTarget.begin(),pcByTarget.end());
+            // Export-overlap index: offsets sorted, prefix
+            // maximum end; overlap with [lo,hi) iff some
+            // export starts before hi and the largest end
+            // among those passes lo.
+            std::vector<std::pair<uint64_t,uint64_t>> expRanges;
+            expRanges.reserve(spec.exports.size());
+            for(const auto& o:spec.exports)
+                expRanges.push_back({o.offset,o.offset+o.size});
+            std::sort(expRanges.begin(),expRanges.end());
+            std::vector<uint64_t> expMaxEnd(expRanges.size(),0);
+            for(size_t i=0;i<expRanges.size();++i)
+                expMaxEnd[i]=std::max(expRanges[i].second,
+                                      i?expMaxEnd[i-1]:0);
+            std::unordered_set<std::string_view> addrTaken;
+            for(const auto& n:spec.funcAddrRefs)addrTaken.insert(n);
             for(const auto& r:pending){
                 if(r.type!=283||r.addend!=0)addrTaken.insert(r.symbol);
                 if(r.symbol.compare(0,12,"__aster_gat_")==0)
-                    addrTaken.insert(r.symbol.substr(12));
+                    addrTaken.insert(std::string_view(r.symbol).substr(12));
             }
             for(const auto& r:spec.dataRelocs)addrTaken.insert(r.symbol);
             std::vector<const SoExport*> cand;
@@ -4483,7 +4543,15 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
             std::stable_sort(cand.begin(),cand.end(),
                 [](const SoExport* a,const SoExport* b){
                     return a->offset<b->offset;});
-            std::map<std::string,std::string> canonicalOf; // bytes -> name
+            // Canonical bodies by content hash
+            // (perf-energy7-joint): the map key copied every
+            // candidate body and tree-compared bytes per
+            // lookup. Hash hits still compare the full bytes
+            // against the canonical body in .text, and the
+            // first canonical in candidate order wins, as
+            // before.
+            struct CanonBody{uint64_t lo,size;const std::string* name;};
+            std::unordered_map<uint64_t,std::vector<CanonBody>> canonicalOf;
             for(size_t ci=0;ci<cand.size();++ci){
                 const SoExport* e=cand[ci];
                 const uint64_t lo=e->offset,hi=e->offset+e->size;
@@ -4507,43 +4575,75 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                             (prev&0xfffffc1fu)==0xd65f0000u||
                             (prev&0xfffffc1fu)==0xd61f0000u||
                             ((prev>>26)==0x05&&
-                             !patchSites.count(lo-4));
+                             !isPatch(lo-4));
                         if(!prevOut)continue;
                     }
                 }
                 bool bad=false;
-                for(const auto& o:spec.exports)
-                    if(lo<o.offset+o.size&&o.offset<hi)bad=true;
+                {
+                    const size_t before=(size_t)(std::lower_bound(
+                        expRanges.begin(),expRanges.end(),hi,
+                        [](const std::pair<uint64_t,uint64_t>& r,
+                           uint64_t v){return r.first<v;})-
+                        expRanges.begin());
+                    if(before>0&&expMaxEnd[before-1]>lo)bad=true;
+                }
                 // Sorted by offset: any hidden overlap shows up
                 // against a neighbour.
                 if(ci>0&&cand[ci-1]->offset+cand[ci-1]->size>lo)
                     bad=true;
                 if(ci+1<cand.size()&&cand[ci+1]->offset<hi)bad=true;
-                auto pit=patchSites.lower_bound(lo);
-                if(pit!=patchSites.end()&&*pit<hi)bad=true;
+                if(patchPrefix[(size_t)(hi/4)]-
+                   patchPrefix[(size_t)(lo/4)]>0)bad=true;
                 if(bad)continue;
-                for(const auto& pr:pcRels){
-                    const uint64_t off=pr.first;
-                    const int64_t tgt=pr.second;
-                    if(off>=lo&&off<hi){
+                {
+                    auto first=std::lower_bound(
+                        pcRels.begin(),pcRels.end(),lo,
+                        [](const std::pair<uint64_t,int64_t>& pr,
+                           uint64_t v){return pr.first<v;});
+                    for(auto it=first;it!=pcRels.end()&&it->first<hi;++it){
+                        const int64_t tgt=it->second;
                         if(tgt==-2||(tgt>=0&&
                            (tgt<(int64_t)lo||tgt>=(int64_t)hi))){
                             bad=true;break;
                         }
-                    }else if(tgt>=(int64_t)lo&&tgt<(int64_t)hi){
-                        bad=true;break;
+                    }
+                }
+                if(!bad){
+                    auto first=std::lower_bound(
+                        pcByTarget.begin(),pcByTarget.end(),
+                        (int64_t)lo,
+                        [](const std::pair<int64_t,uint64_t>& pr,
+                           int64_t v){return pr.first<v;});
+                    for(auto it=first;it!=pcByTarget.end()&&
+                        it->first<(int64_t)hi;++it){
+                        if(it->second<lo||it->second>=hi){
+                            bad=true;break;
+                        }
                     }
                 }
                 if(bad)continue;
-                std::string key((const char*)text.data()+(size_t)lo,
-                                (size_t)e->size);
-                auto it=canonicalOf.find(key);
-                if(it==canonicalOf.end()){
-                    canonicalOf[key]=e->name;
+                uint64_t bodyHash=1469598103934665603ull^e->size;
+                for(uint64_t k=0;k<e->size;++k){
+                    bodyHash^=text[(size_t)(lo+k)];
+                    bodyHash*=1099511628211ull;
+                }
+                const CanonBody* canon=nullptr;
+                for(const auto& cb:canonicalOf[bodyHash]){
+                    if(cb.size==e->size&&
+                       std::memcmp(text.data()+(size_t)cb.lo,
+                                   text.data()+(size_t)lo,
+                                   (size_t)e->size)==0){
+                        canon=&cb;
+                        break;
+                    }
+                }
+                if(!canon){
+                    canonicalOf[bodyHash].push_back({lo,e->size,&e->name});
                     continue;
                 }
-                foldedTo[e->name]=it->second;
-                for(uint64_t off=lo;off<hi;off+=4)removed.insert(off);
+                foldedTo[e->name]=*canon->name;
+                for(uint64_t off=lo;off<hi;off+=4)insertRemoved(off);
             }
             if(!foldedTo.empty())
                 for(auto& r:pending){
@@ -4561,7 +4661,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         // touched (their word is a relocation placeholder), and
         // the W identity form stays: it zero-extends (UXTW).
         for(uint64_t off=0;off+4<=text.size();off+=4){
-            if(patchSites.count(off)||removed.count(off))continue;
+            if(isPatch(off)||isRemoved(off))continue;
             const uint32_t w=wordAt(off);
             const bool deadBranch=w==0x14000001u;
             const bool deadMov=
@@ -4569,7 +4669,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                  ((w>>16)&31u)==(w&31u))||
                 ((w&0xfffffc00u)==0x91000000u&&
                  ((w>>5)&31u)==(w&31u));
-            if(deadBranch||deadMov)removed.insert(off);
+            if(deadBranch||deadMov)insertRemoved(off);
         }
         // ---- Spill/reload peephole (size2, 2026-12-16) ---------
         // The stack-slot codegen spills a value to its frame slot
@@ -4618,23 +4718,32 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                     return (int64_t)off+signExt2((w>>5)&0x7ffffu,19)*4;
                 return -1;
             };
-            std::set<uint64_t> branchTargets;
+            // Entry-point membership as a word bitmap
+            // (perf-energy7-joint): entryPoint() is asked
+            // per instruction word by three peepholes.
+            // Targets/starts that are not word offsets
+            // inside .text can never equal a queried
+            // offset, so dropping them is exact.
+            std::vector<uint8_t> entryBmp(nWords,0);
+            auto markEntry=[&](uint64_t off){
+                if(off%4==0&&off/4<nWords)
+                    entryBmp[(size_t)(off/4)]=1;
+            };
             for(uint64_t off=0;off+4<=text.size();off+=4){
-                if(patchSites.count(off)||removed.count(off))continue;
+                if(isPatch(off)||isRemoved(off))continue;
                 const int64_t tgt=pcRelTarget2(wordAt(off),off);
-                if(tgt>=0)branchTargets.insert((uint64_t)tgt);
+                if(tgt>=0)markEntry((uint64_t)tgt);
             }
-            std::set<uint64_t> fnStarts;
             std::map<std::string,std::pair<uint64_t,uint64_t>> textRanges;
             for(const auto& e:spec.exports){
-                fnStarts.insert(e.offset);
+                markEntry(e.offset);
                 textRanges[e.name]={e.offset,e.offset+e.size};
             }
             for(const auto& e:spec.hiddenFuncs){
-                fnStarts.insert(e.offset);
+                markEntry(e.offset);
                 textRanges[e.name]={e.offset,e.offset+e.size};
             }
-            if(spec.initOffset>=0)fnStarts.insert((uint64_t)spec.initOffset);
+            if(spec.initOffset>=0)markEntry((uint64_t)spec.initOffset);
             std::vector<std::pair<uint64_t,uint64_t>> addendRanges;
             auto noteAddend=[&](const std::string& sym,int64_t addend){
                 if(addend==0)return;
@@ -4643,13 +4752,32 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
             };
             for(const auto& r:pending)noteAddend(r.symbol,r.addend);
             for(const auto& r:spec.dataRelocs)noteAddend(r.symbol,r.addend);
+            // Merged addend intervals + binary search
+            // (perf-energy7-joint): the linear scan ran per
+            // peephole candidate. Merging preserves the
+            // union the overlap test asks about.
+            std::sort(addendRanges.begin(),addendRanges.end());
+            std::vector<std::pair<uint64_t,uint64_t>> addendMerged;
+            for(const auto& rg:addendRanges){
+                if(!addendMerged.empty()&&
+                   rg.first<=addendMerged.back().second)
+                    addendMerged.back().second=
+                        std::max(addendMerged.back().second,rg.second);
+                else addendMerged.push_back(rg);
+            }
             auto inAddendRange=[&](uint64_t lo,uint64_t hi){
-                for(const auto& rg:addendRanges)
-                    if(lo<rg.second&&rg.first<hi)return true;
-                return false;
+                const size_t idx=(size_t)(std::upper_bound(
+                    addendMerged.begin(),addendMerged.end(),lo,
+                    [](uint64_t v,
+                       const std::pair<uint64_t,uint64_t>& rg){
+                        return v<rg.second;
+                    })-addendMerged.begin());
+                return idx<addendMerged.size()&&
+                       addendMerged[idx].first<hi;
             };
             auto entryPoint=[&](uint64_t off){
-                return branchTargets.count(off)||fnStarts.count(off);
+                return off%4==0&&off/4<nWords&&
+                       entryBmp[(size_t)(off/4)];
             };
             // Spill/reload pairs.
             auto ldstSp=[&](uint32_t w,int& opc)->bool{
@@ -4659,8 +4787,8 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                 return opc==0||opc==1;
             };
             for(uint64_t off=0;off+8<=text.size();off+=4){
-                if(patchSites.count(off)||patchSites.count(off+4))continue;
-                if(removed.count(off)||removed.count(off+4))continue;
+                if(isPatch(off)||isPatch(off+4))continue;
+                if(isRemoved(off)||isRemoved(off+4))continue;
                 const uint32_t a=wordAt(off),b=wordAt(off+4);
                 int opcA=0,opcB=0;
                 if(!ldstSp(a,opcA)||!ldstSp(b,opcB))continue;
@@ -4670,7 +4798,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                 if((a&~0x00c00000u)!=(b&~0x00c00000u))continue;
                 if(entryPoint(off+4))continue;
                 if(inAddendRange(off,off+8))continue;
-                removed.insert(off+4);
+                insertRemoved(off+4);
             }
             // ---- Redundant reload peephole (size-next) ----------
             // The pair rule above only catches a reload directly
@@ -4692,16 +4820,40 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
             // Partial-width sp stores invalidate the overlapped
             // slot; partial loads write their register.
             {
-                std::map<uint64_t,uint32_t> slotReg; // slot -> rt
+                // Slot -> register tracking in a flat array
+                // (perf-energy7-joint): tracked slots are
+                // 8-byte frame slots (imm12<<3, at most
+                // 4096 of them); the std::map form paid a
+                // tree walk per load/store and a full-map
+                // scan with node chasing per register write.
+                // activeSlots lists slots ever set since the
+                // last clear so clear/clearReg stay
+                // proportional to the tracked set.
+                std::vector<int32_t> slotReg(4096,-1);
+                std::vector<uint32_t> activeSlots;
+                auto slotClearAll=[&]{
+                    for(uint32_t idx:activeSlots)slotReg[idx]=-1;
+                    activeSlots.clear();
+                };
                 auto clearReg=[&](uint32_t rd){
-                    for(auto it=slotReg.begin();it!=slotReg.end();)
-                        if(it->second==rd)it=slotReg.erase(it);
-                        else ++it;
+                    size_t keep=0;
+                    for(size_t i=0;i<activeSlots.size();++i){
+                        const uint32_t idx=activeSlots[i];
+                        if(slotReg[idx]==(int32_t)rd)slotReg[idx]=-1;
+                        else if(slotReg[idx]>=0)
+                            activeSlots[keep++]=idx;
+                    }
+                    activeSlots.resize(keep);
+                };
+                auto slotSet=[&](uint64_t slot,uint32_t rd){
+                    const uint32_t idx=(uint32_t)(slot/8);
+                    if(slotReg[idx]<0)activeSlots.push_back(idx);
+                    slotReg[idx]=(int32_t)rd;
                 };
                 for(uint64_t off=0;off+4<=text.size();off+=4){
-                    if(entryPoint(off))slotReg.clear();
-                    if(patchSites.count(off)||removed.count(off)){
-                        slotReg.clear();
+                    if(entryPoint(off))slotClearAll();
+                    if(isPatch(off)||isRemoved(off)){
+                        slotClearAll();
                         continue;
                     }
                     const uint32_t w=wordAt(off);
@@ -4721,36 +4873,32 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                         }
                         if(rn==31){
                             if(size==3&&opc==1&&rd!=31){
-                                auto it=slotReg.find(slot);
-                                if(it!=slotReg.end()&&it->second==rd&&
+                                if(slotReg[(size_t)(slot/8)]==(int32_t)rd&&
                                    !entryPoint(off)&&
                                    !inAddendRange(off,off+4)){
-                                    removed.insert(off);
+                                    insertRemoved(off);
                                     continue;
                                 }
                                 clearReg(rd);
-                                slotReg[slot]=rd;
+                                slotSet(slot,rd);
                             }else if(size==3&&opc==0){
-                                if(rd==31)slotReg.erase(slot);
+                                if(rd==31)slotReg[(size_t)(slot/8)]=-1;
                                 else{
                                     clearReg(rd);
-                                    slotReg[slot]=rd;
+                                    slotSet(slot,rd);
                                 }
                             }else if(opc==0){
                                 // Partial store: invalidate the
                                 // overlapped 8-byte slot(s).
                                 const uint64_t lo=slot>=7?slot-7:0;
                                 const uint64_t hi=slot+(1u<<size);
-                                for(auto it=slotReg.begin();
-                                    it!=slotReg.end();)
-                                    if(it->first>=lo&&it->first<hi)
-                                        it=slotReg.erase(it);
-                                    else ++it;
+                                for(uint64_t at=(lo+7)/8*8;at<hi;at+=8)
+                                    slotReg[(size_t)(at/8)]=-1;
                             }else{
                                 clearReg(rd); // partial load writes rd
                             }
                         }else if(opc==0){
-                            slotReg.clear(); // may alias a frame slot
+                            slotClearAll(); // may alias a frame slot
                         }else{
                             clearReg(rd); // non-sp load writes rd
                         }
@@ -4793,11 +4941,11 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                         if(rd==31){
                             // cmp/tst write nothing; anything else
                             // with rd=31 touches sp.
-                            if(!setsFlags)slotReg.clear();
+                            if(!setsFlags)slotClearAll();
                         }else clearReg(rd);
                         continue;
                     }
-                    slotReg.clear(); // unmodelled: barrier
+                    slotClearAll(); // unmodelled: barrier
                 }
             }
             // ---- Pair fusion + redundant widening (size-20261219b) --
@@ -4875,15 +5023,15 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                 uint32_t prevWord=0;
                 bool havePrev=false;
                 for(uint64_t off=0;off+4<=text.size();off+=4){
-                    if(patchSites.count(off)||removed.count(off)){
+                    if(isPatch(off)||isRemoved(off)){
                         havePrev=false;
                         continue;
                     }
                     const uint32_t w=wordAt(off);
                     bool fused=false;
                     if(off+8<=text.size()&&
-                       !patchSites.count(off+4)&&
-                       !removed.count(off+4)&&
+                       !isPatch(off+4)&&
+                       !isRemoved(off+4)&&
                        !entryPoint(off+4)&&
                        !inAddendRange(off,off+8)){
                         const uint32_t b=wordAt(off+4);
@@ -4915,7 +5063,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                             rewritten[off]=base|
                                 (((lo/scale)&0x7fu)<<15)|
                                 (rt2<<10)|(31u<<5)|rt1;
-                            removed.insert(off+4);
+                            insertRemoved(off+4);
                             fused=true;
                         }
                         // (2) ldrsw fusion.
@@ -4927,7 +5075,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                                b==(0x93407c00u|(rt<<5)|rt)){
                                 rewritten[off]=(w&~(3u<<22))|
                                     (2u<<22);
-                                removed.insert(off+4);
+                                insertRemoved(off+4);
                                 fused=true;
                             }
                         }
@@ -4944,7 +5092,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                        (w&0xffe0ffe0u)==0x2a0003e0u&&
                        ((w>>16)&31u)==(w&31u)&&
                        writesW(prevWord,w&31u)){
-                        removed.insert(off);
+                        insertRemoved(off);
                         havePrev=false;
                         continue;
                     }
@@ -4960,26 +5108,31 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
             // A weak NOP inside a folded duplicate is already gone
             // with the whole body; that is the one legitimate
             // duplicate, every other still fails closed.
-            if(removed.count(off))continue;
-            if(!removed.insert(off).second)
-                throw Error("NOP compaction: duplicate removable site at .text offset "+
-                    std::to_string(off));
+            if(isRemoved(off))continue;
+            insertRemoved(off);
         }
-        for(uint64_t off:removed)
-            if(patchSites.count(off))
+        for(size_t wi=0;wi<nWords;++wi)
+            if(removedBmp[wi]&&patchBmp[wi])
                 throw Error("NOP compaction: removable site at .text offset "+
-                    std::to_string(off)+" carries a relocation; refusing to compact");
-        if(!removed.empty()){
+                    std::to_string(wi*4)+" carries a relocation; refusing to compact");
+        if(removedCount>0){
             // f(old) = new offset of the instruction at old (a
             // branch to a removed NOP lands on the next kept
             // instruction, which is where execution would have
-            // fallen through to anyway).
-            std::vector<uint64_t> removedSorted(removed.begin(),removed.end());
+            // fallen through to anyway). Prefix counts over
+            // the bitmap (perf-energy7-joint) replace the
+            // per-branch binary search over the sorted set;
+            // non-word offsets keep the sorted-set answer.
+            std::vector<uint32_t> removedPrefix(nWords+1,0);
+            for(size_t i=0;i<nWords;++i)
+                removedPrefix[i+1]=removedPrefix[i]+removedBmp[i];
             auto remap=[&](uint64_t old)->uint64_t{
-                const size_t before=(size_t)(std::lower_bound(
-                    removedSorted.begin(),removedSorted.end(),old)-
-                    removedSorted.begin());
-                return old-4*before;
+                // Removed offsets are word offsets; the count
+                // strictly below old is the prefix at
+                // ceil(old/4) for non-word old, old/4 else.
+                size_t idx=(size_t)(old/4)+(old%4?1:0);
+                if(idx>nWords)idx=nWords;
+                return old-4ull*removedPrefix[idx];
             };
             // An addend into a defined text symbol must not reach
             // past a removed instruction: resolution computes
@@ -4995,8 +5148,10 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                 const uint64_t lo=it->second.first;
                 const int64_t target=(int64_t)lo+addend;
                 if(target<0)return;
-                auto r=removed.lower_bound(lo);
-                if(r!=removed.end()&&*r<(uint64_t)target)
+                const size_t rLo=lo/4<nWords?(size_t)(lo/4):nWords;
+                const size_t rHi=(uint64_t)target/4+(target%4?1:0)<nWords
+                    ?(size_t)((uint64_t)target/4+(target%4?1:0)):nWords;
+                if(rHi>rLo&&removedPrefix[rHi]>removedPrefix[rLo])
                     throw Error("NOP compaction: relocation addend into '"+
                         sym+"' reaches past a removed instruction; refusing to compact");
             };
@@ -5007,13 +5162,13 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                 return int64_t(int32_t((v^sign)-sign));
             };
             std::vector<uint8_t> compacted;
-            compacted.reserve(text.size()-4*removed.size());
+            compacted.reserve(text.size()-4*removedCount);
             for(uint64_t off=0;off<text.size();off+=4){
-                if(removed.count(off))continue;
+                if(isRemoved(off))continue;
                 uint32_t w=wordAt(off);
                 auto rw=rewritten.find(off);
                 if(rw!=rewritten.end())w=rw->second;
-                if(!patchSites.count(off)){
+                if(!isPatch(off)){
                     // Decode every PC-relative form (AArch64
                     // encoding, ARM ARM C4): the immediate is
                     // recomputed from the remapped target.
@@ -5105,7 +5260,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                 }
             }
             if(spec.initOffset>=0)spec.initOffset=(int64_t)remap((uint64_t)spec.initOffset);
-            compactedCount=removed.size();
+            compactedCount=removedCount;
         }
     }
 
@@ -5145,14 +5300,19 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // carrier survived; removing only this rewrite revived
     // it).
     if(spec.antiTamperEnabled){
-        std::set<uint64_t> patchSites;
-        for(const auto& r:pending)patchSites.insert(r.patch);
+        std::vector<uint8_t> patchBmp(text.size()/4,0);
+        for(const auto& r:pending)
+            if(r.patch%4==0&&r.patch/4<patchBmp.size())
+                patchBmp[(size_t)(r.patch/4)]=1;
         const uint64_t movForm=0; // ADD form (measured cheapest)
         size_t stur=0,mov=0,pair=0,movz=0;
         for(uint64_t off=0;off+4<=text.size();off+=4){
-            if(patchSites.count(off))continue;
-            uint32_t w=0;
-            for(int k=0;k<4;++k)w|=uint32_t(text[(size_t)off+k])<<(k*8);
+            if(patchBmp[(size_t)(off/4)])continue;
+            uint32_t w;
+            std::memcpy(&w,text.data()+(size_t)off,4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            w=__builtin_bswap32(w);
+#endif
             uint32_t nw=w;
             // Scaled store -> unscaled store. Bases are the
             // unsigned-immediate store encodings (opc=00);
@@ -6570,13 +6730,19 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             throw Error("anti-tamper: merged .text is not tiled "
                         "by defined functions; refusing to "
                         "transform a shape the pass does not model");
-        std::set<uint64_t> patchSites;
-        for(const auto& r:pending)patchSites.insert(r.patch);
+        std::vector<uint8_t> patchBmp(mergedText.size()/4,0);
+        for(const auto& r:pending)
+            if(r.patch%4==0&&r.patch/4<patchBmp.size())
+                patchBmp[(size_t)(r.patch/4)]=1;
+        auto isPatch=[&](uint64_t off)->bool{
+            return off%4==0&&off/4<patchBmp.size()&&
+                   patchBmp[(size_t)(off/4)];
+        };
         // A relocation addend into a function names a byte
         // offset inside it; inserting before that offset would
         // move the target the addend means. Such functions
         // keep their plain immediates.
-        std::set<std::string> addendFuncs;
+        std::unordered_set<std::string_view> addendFuncs;
         for(const auto& r:pending)
             if(r.addend!=0)addendFuncs.insert(r.symbol);
         for(const auto& r:mergedDataRelocs)
@@ -6608,7 +6774,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                 for(uint64_t i=0;i<words&&shapeOk;++i){
                     const uint64_t off=f.off+i*4;
                     const uint32_t w=wordAt(mergedText,off);
-                    if(patchSites.count(off))continue;
+                    if(isPatch(off))continue;
                     // Internal PC-relative branches must land
                     // inside this function (or on its end):
                     // their immediate is recomputed below for
@@ -6646,7 +6812,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                 if(shapeOk){
                     for(uint64_t i=0;i<words;++i){
                         const uint64_t off=f.off+i*4;
-                        if(patchSites.count(off))continue;
+                        if(isPatch(off))continue;
                         const uint32_t w=wordAt(mergedText,off);
                         if((w&0xffe00000u)==0x52800000u||
                            (w&0xffe00000u)==0xd2800000u){
@@ -6656,9 +6822,9 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                     }
                 }
                 auto insBefore=[&](uint64_t wordIdx)->uint64_t{
-                    uint64_t n=0;
-                    for(uint64_t q:inserts)if(q<wordIdx)++n;
-                    return n;
+                    return (uint64_t)(std::lower_bound(
+                        inserts.begin(),inserts.end(),wordIdx)-
+                        inserts.begin());
                 };
                 const uint64_t newOff=newText.size();
                 for(uint64_t i=0;i<words;++i){
@@ -6666,13 +6832,12 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                     uint32_t w=wordAt(mergedText,off);
                     textWordRemap[(size_t)(off/4)]=
                         newText.size()/4;
-                    const bool encoded=
-                        std::find(inserts.begin(),inserts.end(),i)!=
-                        inserts.end();
+                    const bool encoded=std::binary_search(
+                        inserts.begin(),inserts.end(),i);
                     if(encoded){
                         const uint32_t imm=(w>>5)&0xffffu;
                         w=(w&~0x001fffe0u)|((imm^0xffffu)<<5);
-                    }else if(!patchSites.count(off)){
+                    }else if(!isPatch(off)){
                         // Recompute internal branch immediates
                         // for the insertions they cross.
                         int64_t target=-1;
@@ -6939,17 +7104,20 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                         }
                         if(!alignOk)continue;
                         // Data-relocation slots ride their owner.
+                        // Slots are offset-sorted (names were
+                        // sorted by offset above), so the
+                        // owning slot is a binary search
+                        // (perf-energy7-joint).
                         for(auto& r:mergedDataRelocs){
-                            for(size_t i=0;i<names.size();++i){
-                                const uint64_t oldOff=slots[i];
-                                if(r.offset>=oldOff&&
-                                   r.offset<oldOff+kv.first){
-                                    r.offset=
-                                        slots[(i+rot)%names.size()]+
-                                        (r.offset-oldOff);
-                                    break;
-                                }
-                            }
+                            const size_t i=(size_t)(std::upper_bound(
+                                slots.begin(),slots.end(),r.offset)-
+                                slots.begin());
+                            if(i==0)continue;
+                            const uint64_t oldOff=slots[i-1];
+                            if(r.offset<oldOff+kv.first)
+                                r.offset=
+                                    slots[(i-1+rot)%names.size()]+
+                                    (r.offset-oldOff);
                         }
                         mergedData.swap(bytes);
                     }
@@ -6975,7 +7143,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     // from these two sizes — an object's own .tbss offsets already sit past its
     // .tdata, so nothing here is added twice.
     spec.tls=mergedTls;spec.tbssSize=mergedTbss;
-    std::set<std::string> defFuncs,defObjs,impF,impO,funcAddrSeen;
+    std::unordered_set<std::string_view> defFuncs,defObjs,impF,impO,funcAddrSeen;
     for(const auto& d:definitions){
         if(d.second.kind==0){defFuncs.insert(d.first);spec.exports.push_back({d.first,d.second.off,d.second.size});}
         else{defObjs.insert(d.first);spec.globals.push_back({d.first,int(d.second.kind),d.second.off,d.second.size});}
@@ -6994,10 +7162,10 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             if(impF.insert(r.symbol).second)spec.importFuncs.push_back(r.symbol);
         } else {
             if(r.symbol.compare(0,12,"__aster_gat_")!=0)throw Error("PIC object relocation references unexpected symbol: "+r.symbol);
-            const std::string src=r.symbol.substr(12);
+            const std::string_view src=std::string_view(r.symbol).substr(12);
             // v0.23.52-dev: a thread-local's slot is the GAT of `__aster_tls_<name>`,
             // so the name a definition was recorded under is one prefix shorter.
-            const std::string base=(src.compare(0,12,"__aster_tls_")==0)?src.substr(12):src;
+            const std::string_view base=(src.compare(0,12,"__aster_tls_")==0)?src.substr(12):src;
             if(defObjs.count(base))continue;
             // v0.23.81-dev (H-2): a defined function's address (a callback
             // table entry) is a RELATIVE GOT slot, not a GLOB_DAT import —
@@ -7005,8 +7173,8 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             // writeSharedObjectDyn already consumes funcAddrRefs that way.
             // Without this the link-so .so carried an UND OBJECT duplicate of
             // every such function and a GLOB_DAT self-reference to it.
-            if(defFuncs.count(base)){ if(funcAddrSeen.insert(base).second) spec.funcAddrRefs.push_back(base); continue; }
-            if(impO.insert(base).second)spec.importObjects.push_back(base);
+            if(defFuncs.count(base)){ if(funcAddrSeen.insert(base).second) spec.funcAddrRefs.emplace_back(base); continue; }
+            if(impO.insert(base).second)spec.importObjects.emplace_back(base);
         }
     }
     // P5c: a data-relocation target this link does not define is an

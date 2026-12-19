@@ -804,13 +804,9 @@ static const Big& ecB() { static const Big v = bigFromHex("5ac635d8aa3a93e7b3ebb
 static const Big& ecGx() { static const Big v = bigFromHex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"); return v; }
 static const Big& ecGy() { static const Big v = bigFromHex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"); return v; }
 static const Big& ecN() { static const Big v = bigFromHex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"); return v; }
-static Big bigU32(uint32_t x) { return Big(std::vector<uint32_t>{x}); }
 static Big addMod(const Big& a, const Big& b, const Big& m) {
     Big s = add(a, b);
     return cmp(s, m) >= 0 ? sub(s, m) : s;
-}
-static Big subMod(const Big& a, const Big& b, const Big& m) {
-    return cmp(a, b) >= 0 ? sub(a, b) : sub(add(a, m), b);
 }
 static Big mulMod(const Big& a, const Big& b, const Big& m) { return mod(mul(a, b), m); }
 // P-256 field arithmetic in Montgomery form on fixed
@@ -1058,20 +1054,30 @@ static Fe feSub(const Fe& a, const Fe& b) {
     uint32_t carry = 0;
     return feSubRaw(feAddRaw(a, feP(), carry), b);
 }
+// Small multiples by addition (perf-energy7-joint): the
+// Jacobian formulas multiply by 2/3/4/8 nine times per
+// point operation; a full Montgomery multiply for a
+// constant that is three additions is the largest single
+// waste in ECDSA sign/verify. Residues are exact, so
+// signatures stay byte-identical.
+static Fe feMul2(const Fe& a) { return feAdd(a, a); }
+static Fe feMul3(const Fe& a) { return feAdd(feMul2(a), a); }
+static Fe feMul4(const Fe& a) { return feMul2(feMul2(a)); }
+static Fe feMul8(const Fe& a) { return feMul2(feMul4(a)); }
 struct EcJac { Fe x, y, z; bool inf = true; };
 static EcJac ecDouble(const EcJac& P) {
     if (P.inf || feIsZero(P.y)) return EcJac();
     const Fe delta = feMul(P.z, P.z);
     const Fe gamma = feMul(P.y, P.y);
     const Fe beta = feMul(P.x, gamma);
-    const Fe alpha = feMul(feSmall(3),
+    const Fe alpha = feMul3(
         feMul(feSub(P.x, delta), feAdd(P.x, delta)));
     EcJac R; R.inf = false;
-    R.x = feSub(feMul(alpha, alpha), feMul(feSmall(8), beta));
+    R.x = feSub(feMul(alpha, alpha), feMul8(beta));
     const Fe yz = feAdd(P.y, P.z);
     R.z = feSub(feSub(feMul(yz, yz), gamma), delta);
-    R.y = feSub(feMul(alpha, feSub(feMul(feSmall(4), beta), R.x)),
-                feMul(feSmall(8), feMul(gamma, gamma)));
+    R.y = feSub(feMul(alpha, feSub(feMul4(beta), R.x)),
+                feMul8(feMul(gamma, gamma)));
     return R;
 }
 // Jacobian P + affine Q (mixed addition); Q in Montgomery form.
@@ -1089,19 +1095,16 @@ static EcJac ecAddAffineFe(const EcJac& P, const Fe& qx, const Fe& qy) {
         return EcJac();                                     // P + (-P)
     }
     const Fe hh = feMul(h, h);
-    const Fe i = feMul(feSmall(4), hh);
+    const Fe i = feMul4(hh);
     const Fe j = feMul(h, i);
-    const Fe r = feMul(feSmall(2), feSub(s2, P.y));
+    const Fe r = feMul2(feSub(s2, P.y));
     const Fe v = feMul(P.x, i);
     EcJac R; R.inf = false;
-    R.x = feSub(feSub(feMul(r, r), j), feMul(feSmall(2), v));
+    R.x = feSub(feSub(feMul(r, r), j), feMul2(v));
     R.y = feSub(feMul(r, feSub(v, R.x)),
-                feMul(feSmall(2), feMul(P.y, j)));
-    R.z = feMul(feMul(feSmall(2), P.z), h);
+                feMul2(feMul(P.y, j)));
+    R.z = feMul(feMul2(P.z), h);
     return R;
-}
-static EcJac ecAddAffine(const EcJac& P, const Big& qx, const Big& qy) {
-    return ecAddAffineFe(P, feFromBig(qx), feFromBig(qy));
 }
 static bool ecToAffine(const EcJac& P, Big& x, Big& y) {
     if (P.inf) return false;
@@ -1124,16 +1127,59 @@ static EcJac ecScalarMult(const Big& k, const Big& qx, const Big& qy) {
     }
     return R;
 }
+// u1*G + u2*Q by Shamir's trick (perf-energy7-joint):
+// ECDSA verification ran two independent scalar
+// multiplications (512 doublings) plus two affine
+// conversions; sharing the doublings and converting once
+// removes roughly a third of the point operations. The
+// table is {G, Q, G+Q} in affine form; G+Q = infinity
+// (Q = -G) makes the 11 entry a no-op, which is exactly
+// what the sum requires. Result point is identical.
+static EcJac ecDoubleScalarMult(const Big& u1, const Big& u2,
+                                const Big& qx, const Big& qy) {
+    const Fe gx = feFromBig(ecGx()), gy = feFromBig(ecGy());
+    const Fe fx = feFromBig(qx), fy = feFromBig(qy);
+    EcJac gJac; gJac.inf = false;
+    gJac.x = gx; gJac.y = gy; gJac.z = feSmall(1);
+    Big sumX, sumY;
+    const bool haveSum =
+        ecToAffine(ecAddAffineFe(gJac, fx, fy), sumX, sumY);
+    const Fe sx = haveSum ? feFromBig(sumX) : Fe{};
+    const Fe sy = haveSum ? feFromBig(sumY) : Fe{};
+    const std::vector<uint8_t> b1 = u1.toBE(), b2 = u2.toBE();
+    const size_t bits = std::max(b1.size(), b2.size()) * 8;
+    auto bitOf = [](const std::vector<uint8_t>& b, size_t total,
+                    size_t i) {
+        const size_t skip = total - b.size() * 8;
+        if (i < skip) return 0;
+        const size_t j = i - skip;
+        return (b[j / 8] >> (7 - (j % 8))) & 1;
+    };
+    EcJac R;
+    for (size_t i = 0; i < bits; ++i) {
+        R = ecDouble(R);
+        const int sel = bitOf(b1, bits, i) * 2 +
+                        bitOf(b2, bits, i);
+        if (sel == 2) R = ecAddAffineFe(R, gx, gy);
+        else if (sel == 1) R = ecAddAffineFe(R, fx, fy);
+        else if (sel == 3 && haveSum)
+            R = ecAddAffineFe(R, sx, sy);
+    }
+    return R;
+}
 static bool ecPointValid(const std::vector<uint8_t>& point) {
     if (point.size() != 65 || point[0] != 0x04) return false;
     const Big x = Big::fromBE(point.data() + 1, 32);
     const Big y = Big::fromBE(point.data() + 33, 32);
     if (cmp(x, ecP()) >= 0 || cmp(y, ecP()) >= 0) return false;
-    const Big lhs = mulMod(y, y, ecP());
-    const Big rhs = addMod(subMod(mulMod(mulMod(x, x, ecP()), x, ecP()),
-                                  mulMod(bigU32(3), x, ecP()), ecP()),
-                           ecB(), ecP());
-    return cmp(lhs, rhs) == 0;
+    // Curve equation in Montgomery form (perf-energy7-joint):
+    // the BigInt form ran five Knuth divisions per verify.
+    static const Fe bMont = feFromBig(ecB());
+    const Fe fx = feFromBig(x), fy = feFromBig(y);
+    const Fe lhs = feMul(fy, fy);
+    const Fe rhs = feAdd(
+        feSub(feMul(feMul(fx, fx), fx), feMul3(fx)), bMont);
+    return feCmp(lhs, rhs) == 0;
 }
 static std::vector<uint8_t> ecPublicPoint(const std::vector<uint8_t>& priv) {
     Big x, y;
@@ -1219,14 +1265,8 @@ static bool ecdsaVerify(const std::vector<uint8_t>& hash,
     const Big qx = Big::fromBE(point.data() + 1, 32);
     const Big qy = Big::fromBE(point.data() + 33, 32);
     Big px, py;
-    if (cmp(u1, Big()) == 0) {
-        if (!ecToAffine(ecScalarMult(u2, qx, qy), px, py)) return false;
-    } else {
-        Big ax, ay;
-        if (!ecToAffine(ecScalarMult(u1, ecGx(), ecGy()), ax, ay)) return false;
-        if (!ecToAffine(ecAddAffine(ecScalarMult(u2, qx, qy), ax, ay), px, py))
-            return false;
-    }
+    if (!ecToAffine(ecDoubleScalarMult(u1, u2, qx, qy), px, py))
+        return false;
     return cmp(mod(px, ecN()), r) == 0;
 }
 static std::vector<uint8_t> signHash(const SigningKey& key,
@@ -3180,14 +3220,12 @@ inline const uint8_t* fixedLitLengths() {
         7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,8,8,8,8,8,8,8,8};
     return t;
 }
-inline void planBlock(const Symbol* syms, size_t symCount,
-                      BlockPlan& plan) {
-    uint32_t litFreq[288] = {}, distFreq[30] = {};
-    for (size_t si = 0; si < symCount; ++si) {
-        const Symbol& s = syms[si];
-        litFreq[s.lit]++;
-        if (s.lit >= 257) distFreq[s.dist]++;
-    }
+inline void planBlockFreq(const uint32_t* litFreqIn,
+                          const uint32_t* distFreqIn,
+                          BlockPlan& plan) {
+    uint32_t litFreq[288], distFreq[30];
+    std::memcpy(litFreq, litFreqIn, sizeof(litFreq));
+    std::memcpy(distFreq, distFreqIn, sizeof(distFreq));
     litFreq[256]++;
     bool anyDist = false;
     for (int i = 0; i < 30; i++)
@@ -3282,6 +3320,16 @@ inline void planBlock(const Symbol* syms, size_t symCount,
         3 + dataBits(fixedLitLengths(), fixedDist);
     plan.useFixed = fixedBits <= dynBits;
     plan.totalBits = plan.useFixed ? fixedBits : dynBits;
+}
+inline void planBlock(const Symbol* syms, size_t symCount,
+                      BlockPlan& plan) {
+    uint32_t litFreq[288] = {}, distFreq[30] = {};
+    for (size_t si = 0; si < symCount; ++si) {
+        const Symbol& s = syms[si];
+        litFreq[s.lit]++;
+        if (s.lit >= 257) distFreq[s.dist]++;
+    }
+    planBlockFreq(litFreq, distFreq, plan);
 }
 inline void emitPlan(BitWriter& bw, const BlockPlan& plan,
                      const Symbol* syms, size_t symCount,
@@ -3827,6 +3875,15 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         bool finalBlock;
         BlockPlan plan;
         int left = -1, right = -1;
+        // Segment frequencies without the end-of-block
+        // count, summed bottom-up (perf-energy7-joint):
+        // planBlock scanned the segment at every tree
+        // level (4x the symbols per emission); leaves scan
+        // once and internal nodes add their children's
+        // tables. The plan is a pure function of the
+        // frequencies, so plans and bytes are unchanged.
+        uint32_t litFreq[288] = {};
+        uint32_t distFreq[30] = {};
     };
     std::function<int(std::vector<EmitNode>&, const Symbol*,
                       size_t, bool, int)>
@@ -3835,16 +3892,33 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                             bool finalBlock, int depth) -> int {
             const int idx = int(nodes.size());
             nodes.push_back(EmitNode{s, cnt, finalBlock, {}, -1, -1});
-            planBlock(s, cnt, nodes[size_t(idx)].plan);
             if (cnt >= 4096 && depth < 3) {
                 const int left = buildEmitTree(
                     nodes, s, cnt / 2, false, depth + 1);
                 const int right = buildEmitTree(
                     nodes, s + cnt / 2, cnt - cnt / 2,
                     finalBlock, depth + 1);
-                nodes[size_t(idx)].left = left;
-                nodes[size_t(idx)].right = right;
+                EmitNode& node = nodes[size_t(idx)];
+                node.left = left;
+                node.right = right;
+                for (int i = 0; i < 288; i++)
+                    node.litFreq[i] =
+                        nodes[size_t(left)].litFreq[i] +
+                        nodes[size_t(right)].litFreq[i];
+                for (int i = 0; i < 30; i++)
+                    node.distFreq[i] =
+                        nodes[size_t(left)].distFreq[i] +
+                        nodes[size_t(right)].distFreq[i];
+            } else {
+                EmitNode& node = nodes[size_t(idx)];
+                for (size_t si = 0; si < cnt; ++si) {
+                    node.litFreq[s[si].lit]++;
+                    if (s[si].lit >= 257)
+                        node.distFreq[s[si].dist]++;
+                }
             }
+            EmitNode& node = nodes[size_t(idx)];
+            planBlockFreq(node.litFreq, node.distFreq, node.plan);
             return idx;
         };
     // (bytes emitted, outgoing bit count) for a node given
@@ -3943,11 +4017,75 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     std::vector<MatchRec> matches;
     {
         std::fill(head.begin(), head.end(), -1);
-        std::fill(prev.begin(), prev.end(), -1);
         matches.assign(n, MatchRec{});
         if (matchReuse > 0)
             std::memcpy(matches.data(), cachedMatches.data(),
                         matchReuse * sizeof(MatchRec));
+        // Exact-trigram chains for the optimal search
+        // (perf-energy7-joint). The hash-chain walk examined
+        // ~111 candidates per position on the template .so
+        // (7.5M examinations, 0.4M measurements): most chain
+        // entries are hash collisions whose first three bytes
+        // differ, so their match length is < 3 and they can
+        // update neither the longest match nor any frontier
+        // slot. Walking only the positions whose trigram
+        // matches exactly visits every candidate that could
+        // update anything, in the same newest-first order --
+        // provided the walk stops where the old walk stopped:
+        // after the first 1024 hash-chain entries at or past
+        // the window limit. That stop position is maintained
+        // per hash bucket in O(1) per insert: kth[h] is the
+        // 1024th newest inserted position in bucket h (the
+        // oldest entry once the bucket holds 1024, advanced
+        // through the successor link on each later insert),
+        // so the exact walk examines positions >=
+        // max(limit, kth) -- exactly the updating subset of
+        // the old examined set. The maxLen early break fires
+        // at the same candidate, after the same frontier
+        // updates. Frontier, parse and emitted bytes are
+        // therefore unchanged; only collision examinations
+        // disappear.
+        std::vector<int32_t> bucketCount(size_t(kHashSize), 0);
+        std::vector<int32_t> bucketKth(size_t(kHashSize), -1);
+        std::vector<int32_t> bucketOldest(size_t(kHashSize), -1);
+        std::vector<int32_t> hashNext(n, -1);
+        std::vector<int32_t> prevExact(n, -1);
+        size_t triSize = 1 << 15;
+        while (triSize < 2 * n && triSize < (size_t(1) << 19))
+            triSize <<= 1;
+        std::vector<uint32_t> triKeys(triSize, 0xffffffffu);
+        std::vector<int32_t> triHead(triSize, -1);
+        const size_t triMask = triSize - 1;
+        auto trigramAt = [&](size_t pos) -> uint32_t {
+            return uint32_t(p[pos]) | (uint32_t(p[pos + 1]) << 8) |
+                   (uint32_t(p[pos + 2]) << 16);
+        };
+        auto triSlot = [&](uint32_t tri) -> size_t {
+            size_t at = (tri * 2654435761u) >> 13 & triMask;
+            while (triKeys[at] != 0xffffffffu &&
+                   triKeys[at] != tri)
+                at = (at + 1) & triMask;
+            return at;
+        };
+        auto insertOptimal = [&](size_t pos) {
+            if (pos + 2 >= n) return;
+            const int h = hash3(pos);
+            const int32_t oldHead = head[size_t(h)];
+            if (oldHead >= 0) hashNext[size_t(oldHead)] = int32_t(pos);
+            head[size_t(h)] = int32_t(pos);
+            if (bucketCount[size_t(h)] == 0)
+                bucketOldest[size_t(h)] = int32_t(pos);
+            if (++bucketCount[size_t(h)] == 1024)
+                bucketKth[size_t(h)] = bucketOldest[size_t(h)];
+            else if (bucketCount[size_t(h)] > 1024)
+                bucketKth[size_t(h)] =
+                    hashNext[size_t(bucketKth[size_t(h)])];
+            const uint32_t tri = trigramAt(pos);
+            const size_t slot = triSlot(tri);
+            triKeys[slot] = tri;
+            prevExact[pos] = triHead[slot];
+            triHead[slot] = int32_t(pos);
+        };
         // Rebuild only the chain window the first searched
         // position can reach (see the greedy resume above);
         // positions before it are neither searched (cached)
@@ -3955,19 +4093,94 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         const size_t insertFrom =
             matchReuse > 32768 ? matchReuse - 32768 : 0;
         for (size_t pos = insertFrom; pos < matchReuse; pos++)
-            insert(pos);
+            insertOptimal(pos);
         for (size_t pos = matchReuse; pos < n; pos++) {
             if (pos + 2 < n) {
-                int cand[3][2];
+                int cand[3][2] = {};
                 int bestLen = 0, bestDist = 0;
-                findMatch(pos, bestLen, bestDist, cand, 1024);
+                const int maxLen =
+                    int(std::min<size_t>(258, n - pos));
+                if (maxLen >= 3) {
+                    const size_t limit =
+                        pos > 32768 ? pos - 32768 : 0;
+                    const int32_t kth =
+                        bucketKth[size_t(hash3(pos))];
+                    const size_t stop =
+                        kth >= 0 && size_t(kth) > limit
+                            ? size_t(kth)
+                            : limit;
+                    const size_t slot = triSlot(trigramAt(pos));
+                    int32_t at = triKeys[slot] == 0xffffffffu
+                                     ? -1
+                                     : triHead[slot];
+                    while (at >= 0 && size_t(at) >= stop) {
+                        const int dist = int(pos - size_t(at));
+                        int thresh = bestLen;
+                        if (dist <= 256)
+                            thresh = std::min(thresh, cand[1][0]);
+                        else if (dist <= 4096)
+                            thresh = std::min(thresh, cand[2][0]);
+                        if (cand[0][0] == 0)
+                            thresh = std::min(thresh, 2);
+                        if (thresh == 0 ||
+                            (thresh < maxLen &&
+                             p[size_t(at) + size_t(thresh)] ==
+                                 p[pos + size_t(thresh)])) {
+                            int len = 0;
+                            while (len + 8 <= maxLen) {
+                                uint64_t a, b;
+                                std::memcpy(&a, p + size_t(at) +
+                                                    size_t(len), 8);
+                                std::memcpy(&b, p + pos +
+                                                    size_t(len), 8);
+                                const uint64_t x = a ^ b;
+                                if (x) {
+#if defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                                    len += __builtin_clzll(x) / 8;
+#else
+                                    len += __builtin_ctzll(x) / 8;
+#endif
+                                    break;
+                                }
+                                len += 8;
+                            }
+                            if (len + 8 > maxLen)
+                                while (len < maxLen &&
+                                       p[size_t(at) + size_t(len)] ==
+                                           p[pos + size_t(len)])
+                                    len++;
+                            if (len >= 3) {
+                                if (cand[0][0] == 0) {
+                                    cand[0][0] = len;
+                                    cand[0][1] = dist;
+                                }
+                                if (dist <= 256 && len > cand[1][0]) {
+                                    cand[1][0] = len;
+                                    cand[1][1] = dist;
+                                }
+                                if (dist <= 4096 &&
+                                    len > cand[2][0]) {
+                                    cand[2][0] = len;
+                                    cand[2][1] = dist;
+                                }
+                                if (len > bestLen) {
+                                    bestLen = len;
+                                    bestDist = dist;
+                                    if (len >= maxLen) break;
+                                }
+                            }
+                        }
+                        at = prevExact[size_t(at)];
+                    }
+                }
                 matches[pos] = MatchRec{
                     uint16_t(bestLen), uint16_t(bestDist),
                     uint16_t(cand[0][0]), uint16_t(cand[0][1]),
                     uint16_t(cand[1][0]), uint16_t(cand[1][1]),
                     uint16_t(cand[2][0]), uint16_t(cand[2][1])};
             }
-            insert(pos);
+            insertOptimal(pos);
         }
         deflateLap("match-search");
         auto lengthsOf = [&](const std::vector<Symbol>& v,
@@ -4072,16 +4285,41 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                     int distCost = distLen[dc] + kDistExtra[dc];
                     if (distCost + lenCostSuffix[3] >= bestCost)
                         continue;
+                    // Min-reduction form (perf-energy7-joint):
+                    // the sequential form updated the
+                    // incumbent inside the length loop, which
+                    // kept the loop scalar and branchy. The
+                    // final choice is the first length
+                    // achieving this candidate's minimum cost
+                    // when that minimum strictly beats the
+                    // incumbent -- lengths past the suffix
+                    // break cannot beat (or tie-improve) the
+                    // incumbent, exactly as the sequential
+                    // break proved -- so reduce first, then
+                    // rescan for the first attaining length
+                    // only on an actual improvement.
+                    int minV = 1 << 28;
+                    int scanEnd = maxL;
                     for (int len = 3; len <= maxL; len++) {
                         if (distCost + lenCostSuffix[len] >=
-                            bestCost)
+                            bestCost) {
+                            scanEnd = len - 1;
                             break;
-                        int c = lenCost[len] + distCost +
-                                costData[pos + size_t(len)];
-                        if (c < bestCost) {
-                            bestCost = c;
-                            bestLen = len;
-                            bestDist = dist;
+                        }
+                        const int v = lenCost[len] +
+                                      costData[pos + size_t(len)];
+                        if (v < minV) minV = v;
+                    }
+                    if (distCost + minV < bestCost) {
+                        for (int len = 3; len <= scanEnd; len++) {
+                            if (lenCost[len] +
+                                    costData[pos + size_t(len)] ==
+                                minV) {
+                                bestCost = distCost + minV;
+                                bestLen = len;
+                                bestDist = dist;
+                                break;
+                            }
                         }
                     }
                 }
