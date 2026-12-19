@@ -21807,6 +21807,143 @@ static P7DegradeResult p7DegradeLeaves(
     return out;
 }
 
+// tdr.util.TDRSender true implementation (2026-12-19, was
+// upstream-missing fail-closed): the Tiecode host-internal
+// debug sender behind 调试操作.发送调试信息
+// (结绳_调试工具.t: Exception -> sendCrash, else
+// sendLogcatLine(String.valueOf)). The class is in no
+// android.jar/dependency/extra_java, so the compiler
+// synthesises it from the Java source below through the
+// extra_java frontend, only when a program imports/proxies
+// it and no supplied archive defines it (a user-supplied
+// --dependency or extra_java definition wins and this never
+// runs). Dex-gc prunes it when 发送调试信息 is unreachable,
+// so programs that never send debug info ship no trace of it.
+//
+// Wire protocol is the original host's, read from the host
+// APK (host_develop_5_ushs.apk, AppLogReceiver.onReceive
+// dexdump 2026-12-19): exported receiver, no permission or
+// token check, actions debug.intent.action.SEND_LOG_LINE
+// (String extra "log_line") and
+// debug.intent.action.SEND_STACKTRACE (Serializable extra
+// "crash", cast to Throwable host-side). The broadcast is
+// addressed with setPackage("com.tiecode.develop") so it is
+// explicit (an implicit custom-action broadcast never
+// reaches a manifest receiver on Android 8+) and carries
+// FLAG_INCLUDE_STOPPED_PACKAGES. Every send also writes the
+// logcat line under the TieApp tag -- the tag 调试输出
+// documents the host log filter by -- so the line is visible
+// to logcat/adb and to a host reading logcat even when the
+// broadcast cannot be delivered (host absent/stopped, or no
+// application Context obtainable). Context comes from
+// ActivityThread.currentApplication() by reflection (the
+// sender API takes no Context; the carrier cannot inject
+// one without keeping this class alive in every package);
+// any failure there degrades to the logcat line only, never
+// to a crash in the sending program.
+static bool synthesizeTdrSender(
+        aster::binding::BindingTable& table,
+        aster::dex::JavaCompileResult* out) {
+    if (table.findClass("tdr/util/TDRSender")) return false;
+    static const char* kSource = R"JAVA(
+package tdr.util;
+
+import android.content.Context;
+import android.content.Intent;
+import android.util.Log;
+import java.io.Serializable;
+import java.lang.reflect.Method;
+
+public final class TDRSender {
+    private static Context cachedContext;
+
+    private TDRSender() {
+    }
+
+    public static void sendLogcatLine(String line) {
+        String text = line;
+        if (text == null) text = "";
+        Log.i("TieApp", text);
+        try {
+            Context context = applicationContext();
+            if (context != null) {
+                Intent intent = new Intent(
+                        "debug.intent.action.SEND_LOG_LINE");
+                intent.setPackage("com.tiecode.develop");
+                intent.addFlags(
+                        Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                intent.putExtra("log_line", text);
+                context.sendBroadcast(intent);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void sendCrash(Exception exception) {
+        if (exception == null) {
+            sendLogcatLine("");
+            return;
+        }
+        Log.e("TieApp", Log.getStackTraceString(exception));
+        try {
+            Context context = applicationContext();
+            if (context != null) {
+                Intent intent = new Intent(
+                        "debug.intent.action.SEND_STACKTRACE");
+                intent.setPackage("com.tiecode.develop");
+                intent.addFlags(
+                        Intent.FLAG_INCLUDE_STOPPED_PACKAGES);
+                intent.putExtra("crash",
+                        (Serializable) exception);
+                context.sendBroadcast(intent);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Context applicationContext() {
+        if (cachedContext != null) return cachedContext;
+        try {
+            Class threadClass =
+                    Class.forName("android.app.ActivityThread");
+            Method[] methods = threadClass.getMethods();
+            for (int i = 0; i < methods.length; i++) {
+                if ("currentApplication".equals(
+                        methods[i].getName())) {
+                    Object application = methods[i].invoke(
+                            null, new Object[0]);
+                    if (application instanceof Context) {
+                        cachedContext = (Context) application;
+                        return cachedContext;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+}
+)JAVA";
+    aster::dex::JavaCompileResult result =
+        aster::dex::compileJavaSourceTexts(
+            {{"tdr/util/TDRSender.java (synthesised)",
+              kSource}},
+            table);
+    if (!result.fileFailures.empty() ||
+        !result.memberFailures.empty() ||
+        result.classes.size() != 1) {
+        std::string message =
+            "build-t-apk: synthesised tdr.util.TDRSender "
+            "failed to compile:";
+        for (const auto& failure : result.fileFailures)
+            message += "\n  " + failure;
+        for (const auto& failure : result.memberFailures)
+            message += "\n  " + failure;
+        throw Error(message);
+    }
+    if (out) *out = std::move(result);
+    return true;
+}
 
 static P7DegradeSummary p7DegradeSummary(
         const aster::TProgram& program,
@@ -21883,6 +22020,39 @@ static P7DegradeSummary p7DegradeSummary(
     } catch (const std::exception& e) {
         summary.extraJavaFailures++;
         summary.extraJavaFailureLines.push_back(e.what());
+    }
+    // TDRSender synthesis (see synthesizeTdrSender): register
+    // the class when the program imports/proxies it, so the
+    // report counts 发送调试信息 as degraded, matching
+    // build-t-apk. A supplied definition already in the table
+    // wins inside the helper.
+    {
+        bool referenced = false;
+        auto scanAnns = [&](const std::vector<aster::TAnnotation>&
+                                anns) {
+            for (const auto& ann : anns)
+                if ((ann.name == "导入Java" ||
+                     ann.name == "指代类") &&
+                    p7AnnText(ann) == "tdr.util.TDRSender")
+                    referenced = true;
+        };
+        for (const auto& cls : program.classes) {
+            scanAnns(cls.annotations);
+            for (const auto& member : cls.members) {
+                scanAnns(member.annotations);
+                scanAnns(member.method.annotations);
+                scanAnns(member.property.annotations);
+                scanAnns(member.field.annotations);
+            }
+        }
+        if (referenced) {
+            try {
+                synthesizeTdrSender(table, nullptr);
+            } catch (const std::exception& e) {
+                summary.extraJavaFailures++;
+                summary.extraJavaFailureLines.push_back(e.what());
+            }
+        }
     }
     P7DegradeResult degraded = p7DegradeLeaves(
         program, table, program.packageName, &result);
@@ -30165,6 +30335,44 @@ static int runBuildTApk(int argc,char**argv){
             throw Error(message);
         }
     }
+    // TDRSender synthesis (see synthesizeTdrSender): when the
+    // program imports/proxies tdr.util.TDRSender and no
+    // dependency/extra_java definition exists, compile the
+    // true implementation and merge it into the extra-java
+    // result so dex assembly, d8 exclusion, nest accessors
+    // and dex-gc treat it exactly like an extra_java class
+    // (pruned when unreachable). The extra-java cache payload
+    // was already stored above without it; synthesis is cheap
+    // and reruns per build, and tableFingerprint below marks
+    // its presence for the degrade/derive caches.
+    bool tdrSynthesized=false;
+    {
+        bool referenced=false;
+        for(const auto& imp:consumption.javaImports)
+            if(imp=="tdr.util.TDRSender")referenced=true;
+        for(const auto& kv:consumption.proxyTargets)
+            if(kv.second=="tdr.util.TDRSender")referenced=true;
+        if(referenced){
+            aster::dex::JavaCompileResult tdr;
+            if(synthesizeTdrSender(table,&tdr)){
+                tdrSynthesized=true;
+                for(auto& cls:tdr.classes)
+                    extraJava.classes.push_back(std::move(cls));
+                for(auto& name:tdr.definedBinaries)
+                    extraJava.definedBinaries.push_back(
+                        std::move(name));
+                for(auto& accessor:tdr.accessors)
+                    extraJava.accessors.push_back(
+                        std::move(accessor));
+                std::cerr<<"aster build-t-apk: "
+                    "tdr.util.TDRSender synthesised (Tiecode "
+                    "host debug sender: logcat TieApp + "
+                    "broadcast debug.intent.action."
+                    "SEND_LOG_LINE/SEND_STACKTRACE to "
+                    "com.tiecode.develop)\n";
+            }
+        }
+    }
     // Inner classes are written with dots in .t (@指代类(
     // "android.content.pm.ActivityInfo.WindowLayout")) but stored
     // with $ in the jar; try progressively $-joining trailing
@@ -30220,7 +30428,6 @@ static int runBuildTApk(int argc,char**argv){
     // occurrence still scans and still throws naming that
     // import; repeats reuse its result.
     std::unordered_map<std::string,bool> wildcardMemo;
-    bool tdrImportDeferred=false;
     for(const auto& imp:consumption.javaImports){
         std::string binary=imp;
         for(auto& c:binary)if(c=='.')c='/';
@@ -30252,50 +30459,17 @@ static int runBuildTApk(int argc,char**argv){
             continue;
         }
         if(!findBinaryClass(imp)){
-            // P6 fifth segment: an import whose class is in no
-            // jar/aar (tdr.util.TDRSender from 结绳_调试工具,
-            // the Tiecode debug sender) registers as a
-            // placeholder trap under the explicit
-            // --placeholder-externals switch; without the switch
-            // it stays fail-closed. (extra_java classes compile
-            // for real since P7g and resolve above.)
-            // placeholders3: when every TDRSender import site
-            // is the basic library's own
-            // 调试操作.发送调试信息, defer the disposition
-            // until reach-front: a program that only uses
-            // 调试操作.调试输出 (or never touches 调试操作)
-            // must not be failed for an unreachable sender,
-            // while a reachable 发送调试信息 still fails
-            // closed by name below. A user-written import of
-            // the same class keeps the immediate disposition.
-            if(imp=="tdr.util.TDRSender"){
-                int sites=0;bool onlyStdlibSender=true;
-                for(const auto& r:bindingRecords)
-                    if(r.kind=="binding:导入Java"&&
-                       r.value==imp){
-                        sites++;
-                        if(r.owner!="调试操作"||
-                           r.name!="发送调试信息")
-                            onlyStdlibSender=false;
-                    }
-                if(sites&&onlyStdlibSender){
-                    tdrImportDeferred=true;
-                    continue;
-                }
-            }
+            // An import whose class is in no jar/aar registers
+            // as a placeholder trap under the explicit
+            // --placeholder-externals switch; without the
+            // switch it stays fail-closed. (extra_java classes
+            // compile for real since P7g and resolve above;
+            // tdr.util.TDRSender is synthesised above and
+            // resolves here too.)
             if(!placeholder)
-                throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies"+
-                            (imp=="tdr.util.TDRSender"
-                                 ? " (Tiecode host-internal debug sender from 结绳_调试工具, missing upstream: supply it via --dependency, or rerun with --placeholder-externals to register an explicit placeholder trap that traps at runtime if reached; it is never silently faked)"
-                                 : " (supply it via --dependency, or rerun with --placeholder-externals to register an explicit placeholder trap that traps at runtime if reached)"));
+                throw Error("build-t-apk: @导入Java "+imp+" not found in android.jar/dependencies (supply it via --dependency, or rerun with --placeholder-externals to register an explicit placeholder trap that traps at runtime if reached)");
             std::cerr<<"aster build-t-apk: placeholder trap java-import "
-                     <<imp<<" (not in android.jar/dependencies"
-                     <<(imp=="tdr.util.TDRSender"
-                            ? "; upstream-missing Tiecode host class, "
-                              "runtime trap if the debug sender is "
-                              "reached"
-                            : "")
-                     <<")\n";
+                     <<imp<<" (not in android.jar/dependencies)\n";
         }
     }
     if(!consumption.codeBlocks.empty())
@@ -30610,6 +30784,7 @@ static int runBuildTApk(int argc,char**argv){
             material+="|archive:"+key;
         material+="|platform:"+platformKey;
         material+="|extra-java:"+extraJavaKey;
+        if(tdrSynthesized)material+="|tdr-sender:synthesised-1";
         tableFingerprint=cacheHashHex(material);
     }
     // Degrade-models prefetch: the unit key needs only the
@@ -30741,41 +30916,6 @@ static int runBuildTApk(int argc,char**argv){
                       << "); whole-library degrade\n";
     }
     tapkTimer.mark("reach-front");
-    // Deferred TDRSender disposition (placeholders3, see the
-    // import validation above): reachable 发送调试信息
-    // fails closed by name (or traps under the explicit
-    // switch, log-identical to before); unreachable is a
-    // note, never an error. Reach-inactive inspection modes
-    // keep the whole-library disposition.
-    if(tdrImportDeferred){
-        if(placeholder)
-            std::cerr<<"aster build-t-apk: placeholder trap "
-                     "java-import tdr.util.TDRSender (not in "
-                     "android.jar/dependencies; "
-                     "upstream-missing Tiecode host class, "
-                     "runtime trap if the debug sender is "
-                     "reached)\n";
-        else if(reach.active&&
-                !reach.memberLive("调试操作","发送调试信息"))
-            std::cerr<<"aster build-t-apk: note: "
-                     "tdr.util.TDRSender missing upstream but "
-                     "调试操作.发送调试信息 is unreachable; "
-                     "not failing the build\n";
-        else
-            throw Error("build-t-apk: 调试操作.发送调试信息 "
-                        "is reachable but @导入Java "
-                        "tdr.util.TDRSender not found in "
-                        "android.jar/dependencies (Tiecode "
-                        "host-internal debug sender from "
-                        "结绳_调试工具, missing upstream: "
-                        "supply it via --dependency, use "
-                        "调试操作.调试输出 for logcat output, "
-                        "or rerun with "
-                        "--placeholder-externals to register "
-                        "an explicit placeholder trap that "
-                        "traps at runtime if reached; it is "
-                        "never silently faked)");
-    }
     if(modelsPrefetch.started){
         modelsPrefetch.join();
         tapkTimer.lap("degrade-models-prefetch");

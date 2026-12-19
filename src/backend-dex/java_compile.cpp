@@ -121,12 +121,17 @@ struct TypeInfo {
     TjClassModel model;
 };
 
-}  // namespace
-
-JavaCompileResult compileJavaSources(
-        const std::vector<std::string>& files,
+// inputs: (label, source text); empty text reads the label
+// as a file path (extra_java), non-empty text is an in-memory
+// source (compiler-synthesised classes).
+JavaCompileResult compileJavaInputs(
+        const std::vector<std::pair<std::string, std::string>>&
+            inputs,
         binding::BindingTable& table,
         const std::map<std::string, TjClassModel>& extraPeers) {
+    std::vector<std::string> files;
+    files.reserve(inputs.size());
+    for (const auto& input : inputs) files.push_back(input.first);
     JavaCompileResult result;
     result.filesTotal = static_cast<int>(files.size());
 
@@ -144,8 +149,10 @@ JavaCompileResult compileJavaSources(
         std::vector<ParseSlot> slots(files.size());
         parallelDynamic(files.size(), [&](size_t i) {
             try {
-                slots[i].unit =
-                    javafrontend::parseJavaFile(files[i]);
+                slots[i].unit = inputs[i].second.empty()
+                    ? javafrontend::parseJavaFile(inputs[i].first)
+                    : javafrontend::parseJavaSource(
+                          inputs[i].second, inputs[i].first);
                 slots[i].ok = true;
             } catch (const std::exception& e) {
                 slots[i].failure = e.what();
@@ -753,6 +760,27 @@ JavaCompileResult compileJavaSources(
             std::to_string(members.second));
     }
     return result;
+}
+
+}  // namespace
+
+JavaCompileResult compileJavaSources(
+        const std::vector<std::string>& files,
+        binding::BindingTable& table,
+        const std::map<std::string, TjClassModel>& extraPeers) {
+    std::vector<std::pair<std::string, std::string>> inputs;
+    inputs.reserve(files.size());
+    for (const std::string& file : files)
+        inputs.emplace_back(file, std::string());
+    return compileJavaInputs(inputs, table, extraPeers);
+}
+
+JavaCompileResult compileJavaSourceTexts(
+        const std::vector<std::pair<std::string, std::string>>&
+            sources,
+        binding::BindingTable& table,
+        const std::map<std::string, TjClassModel>& extraPeers) {
+    return compileJavaInputs(sources, table, extraPeers);
 }
 
 }  // namespace aster::dex

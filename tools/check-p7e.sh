@@ -126,13 +126,13 @@ for line, ceilings in (
         "unresolved-name": 0}),
     ("code-block-categories", {
         "t-field": 0, "unresolved-method": 0,
-        "unresolved-name": 0, "upstream-missing": 1,
+        "unresolved-name": 0, "upstream-missing": 0,
         "write-back-multi": 0}),
 ):
-    cm = re.search(r"^" + line + r" (.*)$", text, re.M)
+    cm = re.search(r"^" + line + r"(?: (.*))?$", text, re.M)
     assert cm, line + " missing"
     cats = dict((k, int(v)) for k, v in
-                re.findall(r"([\w-]+)=(\d+)", cm.group(1)))
+                re.findall(r"([\w-]+)=(\d+)", cm.group(1) or ""))
     for k, v in cats.items():
         assert k in ceilings, (line, "unknown category", k, v)
         assert v <= ceilings[k], (line, k, v, ceilings[k])

@@ -28,6 +28,7 @@
 
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "backend-dex/dex_model.h"
@@ -80,6 +81,15 @@ struct JavaCompileResult {
 // the result instead (the caller decides fail-closed vs report).
 JavaCompileResult compileJavaSources(
     const std::vector<std::string>& files, binding::BindingTable& table,
+    const std::map<std::string, TjClassModel>& extraPeers = {});
+
+// Same compilation for in-memory sources: (diagnostic label,
+// source text) pairs. Used for compiler-synthesised classes
+// (tdr.util.TDRSender) that have no file on disk; the label is
+// what fileReports/fileFailures/origin name.
+JavaCompileResult compileJavaSourceTexts(
+    const std::vector<std::pair<std::string, std::string>>& sources,
+    binding::BindingTable& table,
     const std::map<std::string, TjClassModel>& extraPeers = {});
 
 }  // namespace aster::dex

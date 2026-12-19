@@ -13,18 +13,24 @@
 #   implementation: insert(index, new String(Character
 #   .toChars(codePoint))) composed in the degrade layer, so
 #   upstream basic-library copies benefit too.
-#   调试操作.发送调试信息 tdr.util.TDRSender absent and
+#   调试操作.发送调试信息 tdr.util.TDRSender absent from
+#   every archive is now a true implementation too
+#   (2026-12-19): the compiler synthesises the sender class
+#   (logcat TieApp + explicit broadcast to the original host
+#   receiver protocol debug.intent.action.SEND_LOG_LINE /
+#   SEND_STACKTRACE, extras log_line/crash, read from the
+#   host APK AppLogReceiver dexdump), dex-gc prunes it when
+#   unreachable, and a supplied dependency definition wins.
 #   高级列表项目触摸辅助器.取消项目操作
 #   ItemTouchHelper.cancel() absent in the bundled
 #   recyclerview-1.2.1 (javap AAR classes.jar, no such
-#   method at all) stay upstream-missing: reachable calls
+#   method at all) stays upstream-missing: reachable calls
 #   fail closed at compile time naming the member and the
 #   missing API, unreachable ones never fail the build
-#   (section 7; the old TDR import gate also failed
-#   调试输出-only programs).
-#   1. 79/79 program placeholder=2, categories exactly
-#      leaf upstream-missing=1, block upstream-missing=1,
-#      synthetic 250/250; 77-file placeholder=4.
+#   (section 7).
+#   1. 79/79 program placeholder=1, categories exactly
+#      leaf upstream-missing=1, block categories empty,
+#      synthetic 250/250; 77-file placeholder=3.
 #   2. Demo dual-carrier APKs （安卓窗口/安卓原生窗口）:
 #      build + verify-t-apk, independent DEX string parse
 #      (pack Object[] descriptor, lambda bridge + narrowed
@@ -75,6 +81,8 @@
 #      operator-convert method and an ungated java_of_native.
 # Env: ASTER, ASTER_OLD, ASTER_OLD_PACK, ASTER_OLD3
 # (a561dde pre-placeholders3 binary, section 7 old-fail),
+# ASTER_OLD_TDR (pre-synthesis binary, section 7 TDR
+# old-fail),
 # ASTER_OLD_HOLDER (pre-holder-fix binary, section 8),
 # P7_DEMO_OUT.
 set -eu
@@ -110,7 +118,7 @@ fi
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-echo "== 79/79 program placeholder=2 =="
+echo "== 79/79 program placeholder=1 =="
 find stdlib-t -name '*.t' | sort > "$WORK/files79.txt"
 [ "$(wc -l < "$WORK/files79.txt")" -eq 79 ] \
     || fail "stdlib-t file count != 79"
@@ -129,23 +137,22 @@ m = re.search(r"code-placeholder-external=(\d+).*?"
               r"code-synthetic-degraded=(\d+)/250", text)
 assert m, "79 summary mismatch"
 placeholder, degraded, block, synthetic = map(int, m.groups())
-assert placeholder == 2, placeholder
-assert degraded >= 1961 and block >= 848 and synthetic == 250, m.groups()
+assert placeholder == 1, placeholder
+assert degraded >= 1961 and block == 849 and synthetic == 250, m.groups()
 assert "code-leaf-categories upstream-missing=1\n" in text
-assert "code-block-categories upstream-missing=1\n" in text
+assert "code-block-categories\n" in text
 fails = [l for l in err.splitlines() if "p7 leaf fail" in l]
-assert len(fails) == 2, fails
+assert len(fails) == 1, fails
 joined = "\n".join(fails)
-for name in ("取消项目操作", "发送调试信息"):
-    assert name in joined, (name, fails)
+assert "取消项目操作" in joined, fails
 for gone in ("runnable", "manager", "list.add", "ViewContainer",
-             "trim", "write-back", "插入字符代码"):
+             "trim", "write-back", "插入字符代码", "发送调试信息"):
     assert gone not in joined, (gone, fails)
-print("79/79 placeholder 2, retained named:", len(fails))
+print("79/79 placeholder 1, retained named:", len(fails))
 PYEOF
-pass "79/79 placeholder=2 (was 17, then 3), retained 2 upstream-missing named"
+pass "79/79 placeholder=1 (was 17, then 3, then 2), retained 1 upstream-missing named"
 
-echo "== 77-file placeholder=4 =="
+echo "== 77-file placeholder=3 =="
 PROGRAM62=$(sed -n 's/^PROGRAM62="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 [ -n "$PROGRAM62" ] && [ -n "$AN15" ] || fail "program list extraction"
@@ -154,9 +161,9 @@ AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
     > "$WORK/program77.out" 2>&1 \
     || { cat "$WORK/program77.out" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.out"
-grep -q "files=77 .*code-placeholder-external=4 " \
+grep -q "files=77 .*code-placeholder-external=3 " \
     "$WORK/program77.out" || fail "77 placeholder line"
-pass "77-file placeholder=4 (was 13, then 5)"
+pass "77-file placeholder=3 (was 13, then 5, then 4)"
 
 echo "== placeholder demo dual-carrier APKs =="
 for carrier in activity native; do
@@ -555,7 +562,7 @@ if [ -n "${ASTER_OLD:-}" ]; then
     pass "old-fail placeholder=17, new=2"
 fi
 
-echo "== placeholders3: insert true impl, cancel/TDR named fail-closed =="
+echo "== placeholders3: insert/TDR true impl, cancel named fail-closed =="
 # Fixtures replicate the three basic-library leaf shapes
 # verbatim (same code lines), so the degrade-layer handling
 # is exercised exactly as with an upstream rope-package copy.
@@ -722,25 +729,93 @@ grep -q "placeholder trap code-placeholder" \
     "$WORK/ph3-cancel-ph.log" \
     || fail "cancel placeholder trap logged"
 pass "取消项目操作 explicit placeholder trap still available"
-# TDR reachable: named fail-closed naming the member.
-if "$ASTER" build-t-apk --carrier activity \
-    --runtime-dir "$REPO/src/runtime" \
-    --package com.example.ph3tdr --label tdr \
-    --so-name tpl "stdlib-t/工具类/结绳_调试工具.t" \
-    "$WORK/ph3-tdr-call.t" -o "$WORK/ph3-tdr-call.apk" \
-    >"$WORK/ph3-tdr-call.log" 2>&1; then
-    fail "发送调试信息 reachable must fail closed"
-fi
-grep -q "调试操作.发送调试信息 is reachable" \
-    "$WORK/ph3-tdr-call.log" \
-    && grep -q "tdr.util.TDRSender not found" \
-        "$WORK/ph3-tdr-call.log" \
-    && grep -q "missing upstream" "$WORK/ph3-tdr-call.log" \
-    && grep -q "调试操作.调试输出" "$WORK/ph3-tdr-call.log" \
-    || { cat "$WORK/ph3-tdr-call.log" >&2; \
-         fail "TDR error names member + missing class + alternative"; }
-pass "发送调试信息 reachable: named upstream-missing fail-closed"
-# TDR unreachable (调试输出 only): builds, note not error.
+# TDR reachable: synthesised true implementation, both
+# carriers build + verify; independent DEX parse asserts the
+# TDRSender class definition, both sender method refs, and
+# the host wire protocol strings (actions/extras/host
+# package/TieApp tag, from the host APK receiver dexdump).
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier "$carrier" \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.ph3tdr --label tdr \
+        --so-name tpl "stdlib-t/工具类/结绳_调试工具.t" \
+        "$WORK/ph3-tdr-call.t" \
+        -o "$WORK/ph3-tdr-call-$carrier.apk" \
+        >"$WORK/ph3-tdr-call-$carrier.log" 2>&1 \
+        || { cat "$WORK/ph3-tdr-call-$carrier.log" >&2; \
+             fail "发送调试信息 reachable $carrier build"; }
+    grep -q "tdr.util.TDRSender synthesised" \
+        "$WORK/ph3-tdr-call-$carrier.log" \
+        || fail "TDR synthesis log missing ($carrier)"
+    if grep -q "placeholder trap java-import tdr.util.TDRSender" \
+            "$WORK/ph3-tdr-call-$carrier.log"; then
+        fail "TDR must not register a placeholder trap ($carrier)"
+    fi
+    "$ASTER" verify-t-apk "$WORK/ph3-tdr-call-$carrier.apk" \
+        >"$WORK/ph3-tdr-call-$carrier.verify" 2>&1 \
+        || { cat "$WORK/ph3-tdr-call-$carrier.verify" >&2; \
+             fail "发送调试信息 reachable $carrier verify"; }
+done
+python3 - "$WORK/ph3-tdr-call-activity.apk" \
+    "$WORK/ph3-tdr-call-native.apk" <<'PYEOF3' || fail "TDR DEX shape"
+import struct, sys, zipfile
+for path in sys.argv[1:]:
+    data = zipfile.ZipFile(path).read("classes.dex")
+    def u32(o):
+        return struct.unpack_from("<I", data, o)[0]
+    def uleb(o):
+        r = sh = 0
+        while True:
+            b = data[o]; o += 1
+            r |= (b & 0x7f) << sh
+            if not b & 0x80:
+                return r, o
+            sh += 7
+    strings = []
+    for i in range(u32(56)):
+        _, start = uleb(u32(u32(60) + 4 * i))
+        end = data.index(b"\0", start)
+        strings.append(data[start:end].decode("utf-8", "replace"))
+    types = [strings[u32(u32(68) + 4 * i)] for i in range(u32(64))]
+    def proto(idx):
+        off = u32(76) + 12 * idx
+        ret = types[u32(off + 4)]
+        poff = u32(off + 8)
+        params = ""
+        if poff:
+            for i in range(u32(poff)):
+                params += types[struct.unpack_from(
+                    "<H", data, poff + 4 + 2 * i)[0]]
+        return "(" + params + ")" + ret
+    refs = set()
+    for i in range(u32(88)):
+        cls, pr, name = struct.unpack_from(
+            "<HHI", data, u32(92) + 8 * i)
+        refs.add((types[cls], strings[name], proto(pr)))
+    defined = {types[u32(u32(100) + 32 * i)]
+               for i in range(u32(96))}
+    assert "Ltdr/util/TDRSender;" in defined, \
+        (path, "TDRSender class not defined")
+    for want in (("Ltdr/util/TDRSender;", "sendLogcatLine",
+                  "(Ljava/lang/String;)V"),
+                 ("Ltdr/util/TDRSender;", "sendCrash",
+                  "(Ljava/lang/Exception;)V"),
+                 ("Landroid/util/Log;", "i",
+                  "(Ljava/lang/String;Ljava/lang/String;)I"),
+                 ("Landroid/content/Context;", "sendBroadcast",
+                  "(Landroid/content/Intent;)V")):
+        assert want in refs, (path, want)
+    for needle in ("debug.intent.action.SEND_LOG_LINE",
+                   "debug.intent.action.SEND_STACKTRACE",
+                   "log_line", "crash", "com.tiecode.develop",
+                   "TieApp"):
+        assert needle in strings, (path, needle)
+    print(path.rsplit("/", 1)[-1],
+          "TDRSender defined, sender refs + host protocol")
+PYEOF3
+pass "发送调试信息 reachable: synthesised sender, dual-carrier build+verify+DEX protocol"
+# TDR unreachable (调试输出 only): builds and the synthesised
+# class is dex-gc pruned (no volume for non-senders).
 "$ASTER" build-t-apk --carrier activity \
     --runtime-dir "$REPO/src/runtime" \
     --package com.example.ph3log --label log \
@@ -749,11 +824,33 @@ pass "发送调试信息 reachable: named upstream-missing fail-closed"
     >"$WORK/ph3-tdr-log.log" 2>&1 \
     || { cat "$WORK/ph3-tdr-log.log" >&2; \
          fail "调试输出-only build (TDR unreachable)"; }
-grep -q "发送调试信息 is unreachable; not failing" \
-    "$WORK/ph3-tdr-log.log" \
-    || fail "TDR unreachable note missing"
-pass "发送调试信息 unreachable: 调试输出-only builds, no false report"
-# TDR with explicit placeholder switch: trap log unchanged.
+python3 - "$WORK/ph3-tdr-log.apk" <<'PYEOF4' || fail "TDR prune"
+import struct, sys, zipfile
+data = zipfile.ZipFile(sys.argv[1]).read("classes.dex")
+def u32(o):
+    return struct.unpack_from("<I", data, o)[0]
+def uleb(o):
+    r = sh = 0
+    while True:
+        b = data[o]; o += 1
+        r |= (b & 0x7f) << sh
+        if not b & 0x80:
+            return r, o
+        sh += 7
+strings = []
+for i in range(u32(56)):
+    _, start = uleb(u32(u32(60) + 4 * i))
+    end = data.index(b"\0", start)
+    strings.append(data[start:end].decode("utf-8", "replace"))
+types = [strings[u32(u32(68) + 4 * i)] for i in range(u32(64))]
+defined = {types[u32(u32(100) + 32 * i)] for i in range(u32(96))}
+assert "Ltdr/util/TDRSender;" not in defined, \
+    "unreachable TDRSender must be pruned"
+print("unreachable TDRSender pruned from DEX")
+PYEOF4
+pass "发送调试信息 unreachable: 调试输出-only builds, sender pruned"
+# TDR with explicit placeholder switch: true implementation
+# still wins, no trap registered.
 "$ASTER" build-t-apk --carrier activity \
     --placeholder-externals \
     --runtime-dir "$REPO/src/runtime" \
@@ -762,11 +859,30 @@ pass "发送调试信息 unreachable: 调试输出-only builds, no false report"
     "$WORK/ph3-tdr-call.t" -o "$WORK/ph3-tdr-ph.apk" \
     >"$WORK/ph3-tdr-ph.log" 2>&1 \
     || { cat "$WORK/ph3-tdr-ph.log" >&2; \
-         fail "TDR placeholder build"; }
-grep -q "placeholder trap java-import tdr.util.TDRSender" \
-    "$WORK/ph3-tdr-ph.log" \
-    || fail "TDR placeholder trap logged by name"
-pass "发送调试信息 explicit placeholder trap still available"
+         fail "TDR placeholder-switch build"; }
+grep -q "tdr.util.TDRSender synthesised" "$WORK/ph3-tdr-ph.log" \
+    || fail "TDR synthesis log missing (placeholder switch)"
+if grep -q "placeholder trap java-import tdr.util.TDRSender" \
+        "$WORK/ph3-tdr-ph.log"; then
+    fail "TDR placeholder trap must not register"
+fi
+pass "发送调试信息 placeholder switch: synthesised sender, no trap"
+# Old-fail: pre-synthesis binary fails the reachable build
+# naming TDRSender (compile-time named error shape).
+if [ -n "${ASTER_OLD_TDR:-}" ]; then
+    if "$ASTER_OLD_TDR" build-t-apk --carrier activity \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.ph3tdr --label tdr \
+        --so-name tpl "stdlib-t/工具类/结绳_调试工具.t" \
+        "$WORK/ph3-tdr-call.t" -o "$WORK/ph3-tdr-old.apk" \
+        >"$WORK/ph3-tdr-old.log" 2>&1; then
+        fail "old 发送调试信息 reachable unexpectedly builds"
+    fi
+    grep -q "tdr.util.TDRSender" "$WORK/ph3-tdr-old.log" \
+        || { cat "$WORK/ph3-tdr-old.log" >&2; \
+             fail "old TDR error does not name TDRSender"; }
+    pass "old-fail: reachable 发送调试信息 named compile error; new synthesised sender builds"
+fi
 if [ -n "${ASTER_OLD3:-}" ]; then
     echo "== old-fail: a561dde placeholders3 shapes =="
     if "$ASTER_OLD3" build-t-apk --carrier activity \

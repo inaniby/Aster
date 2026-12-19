@@ -97,10 +97,10 @@ assert block_total == 814, block_total
 assert block_degraded >= 807, block_degraded
 assert placeholder <= 5, placeholder
 assert degraded_ext >= 3126, degraded_ext
-cm = re.search(r"^code-block-categories (.*)$", text, re.M)
+cm = re.search(r"^code-block-categories(?: (.*))?$", text, re.M)
 assert cm, "block categories line missing"
 cats = dict((k, int(v)) for k, v in
-            re.findall(r"([\w-]+)=(\d+)", cm.group(1)))
+            re.findall(r"([\w-]+)=(\d+)", cm.group(1) or ""))
 # P7e ceilings: event-body/fragment/mixed-body gone;
 # unresolved-type/write-back-multi are measured counts of the
 # expanded synthetic inventory (see header note).
@@ -109,7 +109,7 @@ ceilings = {
     "fragment": 0, "hash-ref": 0, "mixed-body": 0,
     "signature": 0, "unresolved-field": 0, "t-field": 0,
     "unresolved-method": 0, "unresolved-name": 0,
-    "upstream-missing": 1,  # placeholders3: TDRSender named
+    "upstream-missing": 0,  # TDRSender synthesised true implementation
     "unresolved-type": 0, "write-back-multi": 0,
 }
 for k, v in cats.items():
