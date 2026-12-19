@@ -1199,9 +1199,16 @@ struct CacheReader {
     size_t n = 0;
     size_t at = 0;
     bool ok = true;
-    // Mirror of CacheWriter::intern (phase 3).
+    // Mirror of CacheWriter::intern (phase 3). The table
+    // holds views into the payload (2026-12-19
+    // perf-energy4-archive): the payload outlives every
+    // reader (all call sites deserialise synchronously
+    // from a live payload string), so a first-seen string
+    // no longer pays a second allocation + copy just to
+    // sit in the table -- the archive-shell chunks carry
+    // tens of thousands of distinct long names.
     bool intern = false;
-    std::vector<std::string> interned;
+    std::vector<std::string_view> interned;
     // Preloaded intern table (bootstrap segmented snapshot):
     // the whole table is known up front as views into the
     // payload, so a single item can be deserialised out of
@@ -1272,15 +1279,19 @@ struct CacheReader {
                 ok = false;
                 return {};
             }
-            return interned[static_cast<size_t>(id)];
+            return std::string(
+                interned[static_cast<size_t>(id)]);
         }
         if ((tag & 3) == 3) { ok = false; return {}; }
         uint64_t len = tag >> 2;
         if (len > n - at) { ok = false; return {}; }
         std::string s(reinterpret_cast<const char*>(p + at),
                       static_cast<size_t>(len));
+        if ((tag & 1) && !internViews)
+            interned.push_back(std::string_view(
+                reinterpret_cast<const char*>(p + at),
+                static_cast<size_t>(len)));
         at += static_cast<size_t>(len);
-        if ((tag & 1) && !internViews) interned.push_back(s);
         return s;
     }
     std::vector<uint8_t> bytes() {
@@ -3189,8 +3200,8 @@ struct FnCodegenCache {
     // fingerprint excludes them by name and mixes the key
     // in instead: cold and hot fingerprints then agree and
     // codegen entries hit across the two forms.
-    const FlatHashMap<std::string, char>* segmentFnNames =
-        nullptr;
+    const FlatHashMap<std::string_view, char>*
+        segmentFnNames = nullptr;
     std::string segmentKey;
 };
 // Content hash of one Function: fast128 of its cache
@@ -14721,6 +14732,156 @@ struct TApkCache {
     std::shared_ptr<std::map<std::string, ResidentFileStat>>
         hashMemo;
     bool resident = false;
+    // One-shot disk hash memo (2026-12-19
+    // perf-energy4-archive): the resident daemon already
+    // skips re-hashing unchanged inputs through its
+    // stat-validated hashMemo, but a one-shot build
+    // re-read + re-hashed android.jar (27.8 MB), every
+    // dependency archive and the compiler binary itself
+    // on every invocation just to form cache keys. The
+    // same stat identity (size + mtime sec/nsec + inode,
+    // ResidentFileStat::sameStat) is now persisted in
+    // <cache-dir>/hash-memo-v1.bin: a matching entry
+    // supplies the content hash without touching the
+    // file bytes. Any doubt -- missing/corrupt memo,
+    // stat mismatch, small file -- falls back to hashing
+    // the file exactly as before, and the memo is only
+    // a key-forming hint: payload integrity tags are
+    // still verified on every load. Guarded by
+    // fileHashesMutex; flushed with the async store
+    // queue (flushAsync), merged under a flock so
+    // concurrent builds sharing a cache dir do not
+    // clobber each other's entries.
+    std::once_flag diskHashMemoOnce;
+    std::map<std::string, ResidentFileStat> diskHashMemo;
+    bool diskHashMemoDirty = false;
+    std::string diskHashMemoPath() const {
+        return dir + "/hash-memo-v1.bin";
+    }
+    void loadDiskHashMemo() {
+        std::call_once(diskHashMemoOnce, [this] {
+            if (!enabled || resident || dir.empty()) return;
+            std::string bytes;
+            if (!readWholeFile(diskHashMemoPath(), bytes))
+                return;
+            const std::string magic = "ASTER-T-HASH-MEMO-1\n";
+            if (bytes.size() < magic.size() ||
+                bytes.compare(0, magic.size(), magic) != 0)
+                return;
+            CacheReader reader(bytes);
+            reader.at = magic.size();
+            uint32_t count = reader.count();
+            if (!reader.ok || count > 65536) return;
+            std::map<std::string, ResidentFileStat> parsed;
+            for (uint32_t i = 0; i < count && reader.ok; i++) {
+                std::string path = reader.str();
+                ResidentFileStat st;
+                st.size = reader.u64();
+                st.mSec = reader.i64();
+                st.mNsec = reader.i64();
+                st.ino = reader.u64();
+                st.hash = reader.str();
+                if (reader.ok && !path.empty() &&
+                    st.hash.size() == 32)
+                    parsed[std::move(path)] = std::move(st);
+            }
+            if (!reader.done()) return;
+            std::lock_guard<std::mutex> lock(fileHashesMutex);
+            diskHashMemo = std::move(parsed);
+        });
+    }
+    void flushDiskHashMemo() {
+        std::map<std::string, ResidentFileStat> mine;
+        {
+            std::lock_guard<std::mutex> lock(fileHashesMutex);
+            if (!diskHashMemoDirty) return;
+            diskHashMemoDirty = false;
+            mine = diskHashMemo;
+        }
+        if (!enabled || resident || dir.empty()) return;
+        {
+            std::lock_guard<std::mutex> lock(dirMutex);
+            if (!dirReady) {
+                std::error_code ec;
+                std::filesystem::create_directories(dir, ec);
+                if (ec) return;
+                dirReady = true;
+            }
+        }
+        // Merge with whatever a concurrent build wrote
+        // since we loaded, under an flock'ed lock file
+        // (the degrade-pack writer contract). Our entries
+        // win per path: they were validated this build.
+        std::string lockPath = diskHashMemoPath() + ".lock";
+        std::FILE* lockFile = std::fopen(lockPath.c_str(), "ab");
+        if (lockFile)
+            ::flock(::fileno(lockFile), LOCK_EX);
+        std::map<std::string, ResidentFileStat> merged;
+        {
+            std::string bytes;
+            const std::string magic = "ASTER-T-HASH-MEMO-1\n";
+            if (readWholeFile(diskHashMemoPath(), bytes) &&
+                bytes.size() >= magic.size() &&
+                bytes.compare(0, magic.size(), magic) == 0) {
+                CacheReader reader(bytes);
+                reader.at = magic.size();
+                uint32_t count = reader.count();
+                if (reader.ok && count <= 65536) {
+                    for (uint32_t i = 0;
+                         i < count && reader.ok; i++) {
+                        std::string path = reader.str();
+                        ResidentFileStat st;
+                        st.size = reader.u64();
+                        st.mSec = reader.i64();
+                        st.mNsec = reader.i64();
+                        st.ino = reader.u64();
+                        st.hash = reader.str();
+                        if (reader.ok && !path.empty() &&
+                            st.hash.size() == 32)
+                            merged[std::move(path)] =
+                                std::move(st);
+                    }
+                    if (!reader.done()) merged.clear();
+                }
+            }
+        }
+        for (auto& kv : mine)
+            merged[kv.first] = std::move(kv.second);
+        // Bound the memo: drop arbitrary (map-order)
+        // entries past the cap; a dropped entry only
+        // costs one re-hash.
+        while (merged.size() > 4096)
+            merged.erase(merged.begin());
+        CacheWriter writer;
+        writer.buf = "ASTER-T-HASH-MEMO-1\n";
+        writer.u32(static_cast<uint32_t>(merged.size()));
+        for (const auto& kv : merged) {
+            writer.str(kv.first);
+            writer.u64(kv.second.size);
+            writer.i64(kv.second.mSec);
+            writer.i64(kv.second.mNsec);
+            writer.u64(kv.second.ino);
+            writer.str(kv.second.hash);
+        }
+        std::string tmp = diskHashMemoPath() + ".tmp" +
+            std::to_string((long)::getpid());
+        std::FILE* out = std::fopen(tmp.c_str(), "wb");
+        if (out) {
+            bool ok = std::fwrite(writer.buf.data(), 1,
+                                  writer.buf.size(),
+                                  out) == writer.buf.size();
+            if (std::fclose(out) != 0) ok = false;
+            if (ok)
+                std::rename(tmp.c_str(),
+                            diskHashMemoPath().c_str());
+            else
+                std::remove(tmp.c_str());
+        }
+        if (lockFile) {
+            ::flock(::fileno(lockFile), LOCK_UN);
+            std::fclose(lockFile);
+        }
+    }
     // store() creates the cache dir once per cache object, not
     // once per entry (369 degrade fragments per cold build).
     std::mutex dirMutex;
@@ -15161,6 +15322,7 @@ struct TApkCache {
             });
         }
         flushPack();
+        flushDiskHashMemo();
     }
     void asyncWorkerLoop() {
         for (;;) {
@@ -15235,6 +15397,44 @@ struct TApkCache {
         if (!hash.empty()) return hash;
         return std::string("version:") + kVersion;
     }
+    // selfHash through the disk memo: hashing the
+    // multi-MB compiler binary on every one-shot build
+    // was pure key-forming overhead. The memo key is
+    // the resolved executable path and the stat identity
+    // must match exactly, so a rebuilt/replaced binary
+    // (new inode or mtime) re-hashes and invalidates
+    // every cache entry exactly as before.
+    std::string selfHashMemoised() {
+        if (!enabled || resident) return selfHash();
+        char buf[4096];
+        ssize_t len = ::readlink("/proc/self/exe", buf,
+                                 sizeof(buf) - 1);
+        if (len <= 0) return selfHash();
+        std::string exe(buf, static_cast<size_t>(len));
+        ResidentFileStat statNow;
+        if (!residentStatFile(exe, statNow) ||
+            statNow.size < 65536)
+            return selfHash();
+        loadDiskHashMemo();
+        {
+            std::lock_guard<std::mutex> lock(fileHashesMutex);
+            auto it = diskHashMemo.find(exe);
+            if (it != diskHashMemo.end() &&
+                it->second.sameStat(statNow) &&
+                !it->second.hash.empty())
+                return it->second.hash;
+        }
+        std::string hash = hashFile("/proc/self/exe");
+        if (hash.empty())
+            return std::string("version:") + kVersion;
+        statNow.hash = hash;
+        {
+            std::lock_guard<std::mutex> lock(fileHashesMutex);
+            diskHashMemo[exe] = statNow;
+            diskHashMemoDirty = true;
+        }
+        return hash;
+    }
     // Content hash of a file (memoised); "" when unreadable, which
     // callers treat as "do not cache this unit".
     std::string fileHash(const std::string& path) {
@@ -15263,7 +15463,35 @@ struct TApkCache {
                 return it->second.hash;
             }
         }
+        // One-shot: the persisted disk memo (same stat
+        // identity) skips re-reading + re-hashing the
+        // large inputs -- android.jar and the dependency
+        // archives. Small files hash faster than a memo
+        // round-trip is worth, so only files >= 64 KiB
+        // consult or record it.
+        bool diskMemo = enabled && !resident;
+        ResidentFileStat diskStat;
+        bool haveDiskStat = false;
+        if (diskMemo && residentStatFile(path, diskStat) &&
+            diskStat.size >= 65536) {
+            haveDiskStat = true;
+            loadDiskHashMemo();
+            std::lock_guard<std::mutex> lock(fileHashesMutex);
+            auto it = diskHashMemo.find(path);
+            if (it != diskHashMemo.end() &&
+                it->second.sameStat(diskStat) &&
+                !it->second.hash.empty()) {
+                fileHashes.emplace(path, it->second.hash);
+                return it->second.hash;
+            }
+        }
         std::string hash = hashFile(path);
+        if (haveDiskStat && !hash.empty()) {
+            diskStat.hash = hash;
+            std::lock_guard<std::mutex> lock(fileHashesMutex);
+            diskHashMemo[path] = diskStat;
+            diskHashMemoDirty = true;
+        }
         {
             std::lock_guard<std::mutex> lock(fileHashesMutex);
             fileHashes.emplace(path, hash);
@@ -28665,7 +28893,7 @@ static int runBuildTApk(int argc,char**argv){
     }
     tapkCache.dir=cacheDir;
     if(tapkCache.enabled)
-        tapkCache.compilerHash=TApkCache::selfHash();
+        tapkCache.compilerHash=tapkCache.selfHashMemoised();
     // Resident daemon: attach the parent store's memory layers
     // and record what this build used for the parent refresh.
     if(g_resident&&tapkCache.enabled){
@@ -30023,7 +30251,9 @@ static int runBuildTApk(int argc,char**argv){
     };
 
     aster::binding::BindingTable table;
-    std::vector<aster::binding::Archive> archives;
+    // Dependency archive shells live in table.archives()
+    // [0, dependencies.size()) after insertion (platform
+    // last); no second copied vector (see archive stage).
     std::vector<std::string> archiveKeys;
     std::string jarPath;
     std::string platformKey;
@@ -30145,18 +30375,16 @@ static int runBuildTApk(int argc,char**argv){
                 lazyArchiveBodies.push_back(std::move(slot.lazy));
             }
             archiveKeys.push_back(slot.key);
-            // Metadata shell for the manifest/service-provider
-            // passes; the classes themselves move into the table
-            // (phase 2: no deep copy per archive).
-            aster::binding::Archive shell;
-            shell.path=slot.archive.path;
-            shell.packaged=slot.archive.packaged;
-            shell.rEntries=slot.archive.rEntries;
-            shell.manifestBytes=slot.archive.manifestBytes;
-            shell.entryNames=slot.archive.entryNames;
-            shell.serviceProviders=slot.archive.serviceProviders;
-            shell.payloadEntries=slot.archive.payloadEntries;
-            archives.push_back(std::move(shell));
+            // No metadata-shell copy (2026-12-19
+            // perf-energy4-archive): addArchive already
+            // keeps the shell (R entries, manifest, entry
+            // names, service providers, payload entries)
+            // in table.archives(); the manifest / AAR /
+            // service-provider passes below read the
+            // dependency prefix of that vector. The old
+            // form deep-copied every dependency shell --
+            // payload bytes included -- into a second
+            // vector on every build.
         }
         ArchiveSlot& platformSlot=slots.back();
         if(platformSlot.hit){
@@ -30178,17 +30406,25 @@ static int runBuildTApk(int argc,char**argv){
                      <<(slots.size()-shellHits)
                      <<" miss (chunked shell, lazy body)\n";
         }
+        // Binding-table insertion in the original serial
+        // order (dependencies, then platform), so
+        // duplicate-class resolution is unchanged. The
+        // dependency shells land in table.archives()
+        // [0, dependencies.size()) in the same order the
+        // old copied vector held them.
+        for(size_t i=0;i<dependencies.size();i++)
+            table.addArchive(std::move(slots[i].archive));
+        table.addArchive(std::move(platformSlot.archive));
         // AAR resource collect prefetch: collect() is pure
-        // over the archive shells (payload entries, R
-        // entries), which are final now; the manifest stage
-        // that consumes the set sits behind the binding-table
-        // insertion below plus extra-java+validate. Start it
-        // before the insertion so both overlap it, join at
-        // the collect site, and rethrow a failure there so
-        // error precedence is unchanged. The shells are not
-        // mutated between here and the join (insertion moves
-        // the slot classes, extra-java replaces binding-table
-        // classes, validation only reads the table).
+        // over the dependency archive shells (payload
+        // entries, R entries), which are final now; the
+        // manifest stage that consumes the set sits behind
+        // extra-java+validate. Join at the collect site
+        // and rethrow a failure there so error precedence
+        // is unchanged. The shells are not mutated between
+        // here and the join (extra-java replaces
+        // binding-table classes, validation only reads the
+        // table, and nothing appends to table.archives()).
         if(tapkJobs()>1){
             try{
                 aarPrefetch.worker=std::thread([&]{
@@ -30197,7 +30433,8 @@ static int runBuildTApk(int argc,char**argv){
                         std::chrono::steady_clock::now();
                     try{
                         prefetchedAarSet=aster::resources::
-                            collect(archives);
+                            collect(table.archives().data(),
+                                    dependencies.size());
                     }catch(...){
                         aarPrefetch.error=
                             std::current_exception();
@@ -30214,12 +30451,6 @@ static int runBuildTApk(int argc,char**argv){
                 // at the manifest stage.
             }
         }
-        // Binding-table insertion in the original serial
-        // order (dependencies, then platform), so
-        // duplicate-class resolution is unchanged.
-        for(size_t i=0;i<dependencies.size();i++)
-            table.addArchive(std::move(slots[i].archive));
-        table.addArchive(std::move(platformSlot.archive));
     }
     tapkTimer.mark("archive-read");
     d8PrefetchArchiveKeys=archiveKeys;
@@ -30377,12 +30608,25 @@ static int runBuildTApk(int argc,char**argv){
     // "android.content.pm.ActivityInfo.WindowLayout")) but stored
     // with $ in the jar; try progressively $-joining trailing
     // segments before declaring the target missing.
+    // Memoised per dotted name (2026-12-19
+    // perf-energy4-archive): the basic library repeats
+    // the same @指代类/@导入Java targets across classes,
+    // and each unmemoised resolution allocated the binary
+    // form and probed the binding table once per
+    // $-join candidate. The table does not change during
+    // validation, so the first answer is final; error
+    // sites still name the occurrence that failed.
+    FlatHashMap<std::string,char> findBinaryMemo;
+    findBinaryMemo.reserve(1024);
     auto findBinaryClass=[&](const std::string& dotted){
+        if(const char* memo=findBinaryMemo.find(dotted))
+            return *memo!=0;
         std::string binary=dotted;
         for(auto& c:binary)if(c=='.')c='/';
         std::string candidate=binary;
+        bool found=false;
         while(true){
-            if(table.findClass(candidate))return true;
+            if(table.findClass(candidate)){found=true;break;}
             size_t slash=candidate.rfind('/');
             if(slash==std::string::npos)break;
             // Only $-join segments after the package: keep at
@@ -30390,7 +30634,9 @@ static int runBuildTApk(int argc,char**argv){
             if(candidate.find('/')==slash)break;
             candidate[slash]='$';
         }
-        return false;
+        findBinaryMemo.emplaceView(dotted,
+                                   static_cast<char>(found));
+        return found;
     };
     for(const auto& kv:consumption.proxyTargets){
         if(findBinaryClass(kv.second))continue;
@@ -30678,7 +30924,8 @@ static int runBuildTApk(int argc,char**argv){
                 std::rethrow_exception(aarPrefetch.error);
             aarResSet=std::move(prefetchedAarSet);
         }else{
-            aarResSet=aster::resources::collect(archives);
+            aarResSet=aster::resources::collect(
+                table.archives().data(),dependencies.size());
         }
         aarExtraEntries=aarResSet.extraEntries;
         for(size_t i=0;i<aarResSet.notes.size()&&i<20;++i)
@@ -30763,10 +31010,13 @@ static int runBuildTApk(int argc,char**argv){
         }
     }
     std::vector<aster::manifest::AarManifest> aarManifests;
-    for(const auto& archive:archives)
+    for(size_t archiveAt=0;archiveAt<dependencies.size();
+        archiveAt++){
+        const auto& archive=table.archives()[archiveAt];
         if(archive.packaged&&!archive.manifestBytes.empty())
             aarManifests.push_back(aster::manifest::parseAarManifest(
                 archive.manifestBytes,archive.path));
+    }
     if(!aarManifests.empty())aster::manifest::mergeAarManifests(decl,aarManifests);
     const bool includeReceiver=!aster::manifest::staticReceiverNames(decl).empty();
 
@@ -31397,7 +31647,7 @@ static int runBuildTApk(int argc,char**argv){
                 converted=aster::binding::convertClassesToDex(
                     table.classes(),d8Options);
                 converted.stats.inputArchives=
-                    static_cast<uint32_t>(archives.size());
+                    static_cast<uint32_t>(dependencies.size());
                 if(!d8Key.empty()){
                     std::string payload=cacheSerChunkedItems(
                         converted.classes.data(),
@@ -31950,7 +32200,11 @@ static int runBuildTApk(int argc,char**argv){
             // reachability + DEX closure in the link fixpoint,
             // extra_java only through the closure, P7Runnable
             // only when the submit path survives native pruning.
-            for (const auto& archive : archives) {
+            for (size_t archiveAt = 0;
+                 archiveAt < dependencies.size();
+                 archiveAt++) {
+                const auto& archive =
+                    table.archives()[archiveAt];
                 if (!archive.packaged) continue;
                 for (const std::string& provider :
                      archive.serviceProviders) {
@@ -34304,7 +34558,16 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     size_t bootstrapFnEnd=bootstrapFnBefore;
     size_t bootstrapGlBefore=result.globals.size();
     size_t bootstrapGlEnd=bootstrapGlBefore;
-    FlatHashMap<std::string, char> bootstrapFnNames;
+    // Name views, not copies (2026-12-19
+    // perf-energy4-archive): on a snapshot hit the views
+    // point into the snapshot payload, whose ownership
+    // moves into bootstrapFnNameBytes below so they
+    // outlive the snapshot block; on a cold build the
+    // names are concatenated into the same holder. The
+    // old form allocated + copied every bootstrap
+    // function name (~35k) on every build.
+    FlatHashMap<std::string_view, char> bootstrapFnNames;
+    std::string bootstrapFnNameBytes;
     if(tapkCache.enabled){
         CacheWriter kw;
         kw.startHash();
@@ -34415,8 +34678,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         if(snap){
             bootstrapFnNames.reserve(snap->fnCount);
             for(size_t i=0;i<snap->fnCount;i++)
-                bootstrapFnNames.insert(
-                    std::string(snap->items[i].name));
+                bootstrapFnNames.insert(snap->items[i].name);
             std::vector<char> live(snap->items.size(),0);
             const bool materialiseAll=
                 noGcSections||noDexGc||noMemberGc||
@@ -35773,6 +36035,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     <<"/"<<snap->glCount
                     <<" globals materialised)\n";
             }
+            // Keep the payload bytes the name views point
+            // into (string move keeps the buffer, so the
+            // views stay valid past this block).
+            if(snap==&diskSnap)
+                bootstrapFnNameBytes=
+                    std::move(diskSnap.payload);
         }
     }
     if(bootstrapLoaded){
@@ -35958,9 +36226,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     if(bootstrapFnNames.empty()){
         bootstrapFnNames.reserve(
             bootstrapFnEnd-bootstrapFnBefore+1);
+        size_t nameBytes=0;
         for(size_t i=bootstrapFnBefore;i<bootstrapFnEnd;i++)
-            bootstrapFnNames.insert(
-                result.functions[i].name);
+            nameBytes+=result.functions[i].name.size();
+        bootstrapFnNameBytes.reserve(nameBytes);
+        for(size_t i=bootstrapFnBefore;i<bootstrapFnEnd;i++){
+            size_t at=bootstrapFnNameBytes.size();
+            bootstrapFnNameBytes+=result.functions[i].name;
+            bootstrapFnNames.insert(std::string_view(
+                bootstrapFnNameBytes.data()+at,
+                result.functions[i].name.size()));
+        }
     }
     if(fnHashes.size()>bootstrapFnBefore&&
        fnHashes.size()<bootstrapFnEnd)

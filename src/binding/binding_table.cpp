@@ -229,10 +229,94 @@ Consumption consumeRecords(const std::vector<Record>& records,
 
 // --- BindingTable -----------------------------------------------------------
 
+namespace {
+// FNV-1a over the name bytes with a final avalanche; the
+// table is rebuilt per build, so hash quality only needs
+// to spread binary names (long shared package prefixes)
+// across the power-of-two slots.
+size_t nameHash(std::string_view name) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : name) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    h ^= h >> 29;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 32;
+    return static_cast<size_t>(h);
+}
+}  // namespace
+
+const size_t* BindingTable::findNameSlot(
+    std::string_view name) const {
+    if (byName_.empty()) return nullptr;
+    size_t mask = byName_.size() - 1;
+    size_t at = nameHash(name) & mask;
+    while (true) {
+        const NameSlot& slot = byName_[at];
+        if (slot.index == ~size_t(0)) return nullptr;
+        if (slot.name == name) return &slot.index;
+        at = (at + 1) & mask;
+    }
+}
+
+void BindingTable::growNameTable(size_t wantCount) {
+    size_t cap = byName_.size();
+    if (cap && wantCount * 10 <= cap * 7) return;
+    size_t next = cap ? cap : 1024;
+    while (wantCount * 10 > next * 7) next *= 2;
+    std::vector<NameSlot> fresh(next);
+    size_t mask = next - 1;
+    for (const NameSlot& slot : byName_) {
+        if (slot.index == ~size_t(0)) continue;
+        size_t at = nameHash(slot.name) & mask;
+        while (fresh[at].index != ~size_t(0))
+            at = (at + 1) & mask;
+        fresh[at] = slot;
+    }
+    byName_ = std::move(fresh);
+}
+
+void BindingTable::refreshNameViews() {
+    for (NameSlot& slot : byName_)
+        if (slot.index != ~size_t(0))
+            slot.name = classes_[slot.index].binaryName;
+}
+
+void BindingTable::refreshNameView(size_t index) {
+    std::string_view name = classes_[index].binaryName;
+    size_t mask = byName_.size() - 1;
+    size_t at = nameHash(name) & mask;
+    while (byName_[at].index != index)
+        at = (at + 1) & mask;
+    byName_[at].name = name;
+}
+
+void BindingTable::insertNameView(size_t index) {
+    growNameTable(byNameCount_ + 1);
+    std::string_view name = classes_[index].binaryName;
+    size_t mask = byName_.size() - 1;
+    size_t at = nameHash(name) & mask;
+    while (byName_[at].index != ~size_t(0))
+        at = (at + 1) & mask;
+    byName_[at].name = name;
+    byName_[at].index = index;
+    byNameCount_++;
+}
+
+void BindingTable::ensureClassCapacity() {
+    if (classes_.size() < classes_.capacity()) return;
+    size_t want = classes_.capacity() ? classes_.capacity() * 2
+                                      : 1024;
+    const ClassFile* before = classes_.data();
+    classes_.reserve(want);
+    if (classes_.data() != before) refreshNameViews();
+}
+
 void BindingTable::addClass(ClassFile cls) {
-    auto it = byName_.find(cls.binaryName);
-    if (it != byName_.end()) {
-        ClassFile& existing = classes_[it->second];
+    if (const size_t* found = findNameSlot(cls.binaryName)) {
+        size_t existingIndex = *found;
+        ClassFile& existing = classes_[existingIndex];
         if (!existing.sha256.empty() && !cls.sha256.empty() &&
             existing.sha256 != cls.sha256)
             throw Error("binding: duplicate class " + cls.binaryName +
@@ -247,30 +331,39 @@ void BindingTable::addClass(ClassFile cls) {
             bool packaged = existing.packaged || cls.packaged;
             existing = std::move(cls);
             existing.packaged = packaged;
+            // The name view pointed into the replaced
+            // class's string buffer; re-point it.
+            refreshNameView(existingIndex);
             return;
         }
         if (cls.packaged) existing.packaged = true;
         return;
     }
-    byName_[cls.binaryName] = classes_.size();
+    ensureClassCapacity();
     classes_.push_back(std::move(cls));
+    insertNameView(classes_.size() - 1);
 }
 
 std::string BindingTable::replaceClass(ClassFile cls) {
-    auto it = byName_.find(cls.binaryName);
-    if (it == byName_.end()) {
-        byName_[cls.binaryName] = classes_.size();
+    const size_t* found = findNameSlot(cls.binaryName);
+    if (!found) {
+        ensureClassCapacity();
         classes_.push_back(std::move(cls));
+        insertNameView(classes_.size() - 1);
         return "";
     }
-    std::string replacedOrigin = classes_[it->second].origin;
-    classes_[it->second] = std::move(cls);
+    size_t index = *found;
+    std::string replacedOrigin = classes_[index].origin;
+    classes_[index] = std::move(cls);
+    refreshNameView(index);
     return replacedOrigin;
 }
 
 void BindingTable::addArchive(Archive&& archive) {
+    const ClassFile* before = classes_.data();
     classes_.reserve(classes_.size() + archive.classes.size());
-    byName_.reserve(classes_.size() + archive.classes.size());
+    if (classes_.data() != before) refreshNameViews();
+    growNameTable(byNameCount_ + archive.classes.size());
     for (ClassFile& cls : archive.classes) addClass(std::move(cls));
     archive.classes.clear();
     archive.classes.shrink_to_fit();
@@ -279,14 +372,14 @@ void BindingTable::addArchive(Archive&& archive) {
 
 const ClassFile* BindingTable::findClass(
     const std::string& binaryName) const {
-    auto it = byName_.find(binaryName);
-    return it == byName_.end() ? nullptr : &classes_[it->second];
+    const size_t* found = findNameSlot(binaryName);
+    return found ? &classes_[*found] : nullptr;
 }
 
 ClassFile* BindingTable::findClassMutable(
     const std::string& binaryName) {
-    auto it = byName_.find(binaryName);
-    return it == byName_.end() ? nullptr : &classes_[it->second];
+    const size_t* found = findNameSlot(binaryName);
+    return found ? &classes_[*found] : nullptr;
 }
 
 const ClassMethod* BindingTable::findMethod(

@@ -69,6 +69,10 @@ struct Set {
 // archives contribute nothing). Malformed values XML in a
 // packaged AAR is an error naming the archive and file.
 Set collect(const std::vector<binding::Archive>& archives);
+// Span form: the build-t-apk archive stage collects over
+// the dependency prefix of the binding table's archive
+// shells without copying them into a second vector.
+Set collect(const binding::Archive* archives, size_t count);
 
 // Resource keys ("type/name") an entry references: symbolic
 // references in its XML/values, style parent and item attrs,
