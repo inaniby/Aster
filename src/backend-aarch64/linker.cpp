@@ -623,7 +623,18 @@ ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::
         // pre-existing moves. The section's declared alignment is the maximum
         // of all requests, and the zero padding that reaches it is emitted
         // into .rodata itself.
-        const uint64_t a=g.isString?(g.fromEmbed?g.align:1):std::max<uint64_t>(g.align<4?4:g.align,tySize(g.ty));
+        // A non-array struct global's folded image is the
+        // authoritative size: bootstrap-TU struct globals
+        // (the carrier nr address table) carry a sid from
+        // the bootstrap parser's type tables, which no longer
+        // index g_structs by layout time, so tySize would
+        // read an unrelated lowering struct. For a lowering
+        // struct global rawData.size() == tySize, unchanged.
+        const bool structImage=tyIsStruct(g.ty)&&!g.isArray&&
+                               !g.rawData.empty();
+        const uint64_t a=g.isString?(g.fromEmbed?g.align:1)
+            :structImage?std::max<uint64_t>(g.align<4?4:g.align,8)
+            :std::max<uint64_t>(g.align<4?4:g.align,tySize(g.ty));
         if(g.readOnlyData){
             if(g.isArray && g.rawData.size()!=uint64_t(g.count)*tySize(g.ty))
                 throw Error("internal compiler error: read-only array initializer size mismatch: "+g.name);
@@ -635,7 +646,8 @@ ObjectLayout layoutObject(const std::vector<CompiledFunction>& funcs,const std::
             continue;
         }
         if(g.isString){if(a>L.rodataAlign)L.rodataAlign=a;L.rodata.resize((size_t)alignUp(L.rodata.size(),a),0);uint64_t off=L.rodata.size();L.globals.push_back({g.name,3,off,g.rawData.size()});L.rodata.insert(L.rodata.end(),g.rawData.begin(),g.rawData.end());continue;}
-        const uint64_t esz=tySize(g.ty);                       // bytes per element
+        const uint64_t esz=structImage?g.rawData.size()
+                                       :tySize(g.ty);  // bytes per element
         const uint64_t sz=g.isArray?uint64_t(g.count)*esz:esz;
         // Every global object is laid out as a 4-byte-sized slot so the object
         // linker's `s.size%4==0` and `s.value%4==0` invariants hold. i32/i64

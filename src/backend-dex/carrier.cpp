@@ -395,10 +395,17 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
                                           std::move(b)));
     }
     if (!nativeWindow) {
-        // 安卓窗口 onCreate: loadLibrary -> super -> native.
+        // 安卓窗口 onCreate: loadLibrary -> nr -> super ->
+        // native. nr is the single Java_ export; it binds
+        // every other carrier native (n0..nj) with
+        // RegisterNatives before super/onInit/n0 can reach
+        // one (size-20261219d: nineteen long Java_ export
+        // names in .dynstr/.dynsym collapse to one).
         // v0 scratch, v1 this, v2 savedInstanceState. Dev
         // hot-patch builds call hpLoad (patch .so if pushed,
-        // packaged library otherwise) at the same point.
+        // packaged library otherwise) at the same point, so
+        // nr binds the patch library's handlers when a patch
+        // is loaded and the packaged ones otherwise.
         Body b;
         if (options.devHotpatch) {
             b.invoke(kInvokeStatic, activityDesc, "hpLoad",
@@ -408,6 +415,7 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
             b.invoke(kInvokeStatic, "Ljava/lang/System;",
                      "loadLibrary", "(Ljava/lang/String;)V", {0});
         }
+        b.invoke(kInvokeStatic, activityDesc, "nr", "()V", {});
         b.invoke(kInvokeSuper, superDesc, "onCreate",
                  "(Landroid/os/Bundle;)V", {1, 2});
         // 结绳 窗口.onCreate order: super -> onInit ->
@@ -442,6 +450,12 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         b.constStringJumbo(1, options.soName);
         b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
                  "(Ljava/lang/String;)V", {1});
+        // nr binds n0..nj (see the 安卓窗口 onCreate); the
+        // framework already loaded the library for
+        // ANativeActivity_onCreate, this loadLibrary is the
+        // JNI_OnLoad point and nr the registration point,
+        // both before onInit/n0.
+        b.invoke(kInvokeStatic, activityDesc, "nr", "()V", {});
         b.invoke(kInvokeVirtual, activityDesc, "onInit", "()V",
                  {2});
         b.invoke(kInvokeStatic, activityDesc, "n0",
@@ -647,9 +661,13 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
     // nb Resume, nc Pause, nd Stop, ne Restart,
     // nf BackPressed, ng ConfigurationChanged,
     // nh CreateOptionsMenu, ni OptionsItemSelected,
-    // nj Init (onInit). The Java
+    // nj Init (onInit), nr RegisterNatives bootstrap (the
+    // only Java_ export; onCreate calls it right after
+    // loadLibrary and it binds n0..nj, so no other carrier
+    // native needs a platform lookup name). The Java
     // lifecycle overrides (onCreate/onResume/...) keep their
     // platform names; only the private native half shrank.
+    activity.methods.push_back(nativeMethod("nr", "()V"));
     activity.methods.push_back(
         nativeMethod("n0", "(Landroid/app/Activity;)V"));
     activity.methods.push_back(nativeMethod("n1", "(J)V"));

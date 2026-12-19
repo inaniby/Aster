@@ -33120,9 +33120,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         bootstrap+="fn "+jniPrefix+method+"("+params+") : "+ret+" {\n"+body+"}\n";
     };
     if(useRuntime){
-        // Symbol-lookup fallbacks forwarding to the runtime; when
-        // td_activity_init's RegisterNatives probe hits, ART binds
-        // the runtime functions directly and these are not called.
+        // Carrier native wrappers, bound by nr's
+        // RegisterNatives table below (n2..n7/n9 bind the
+        // td_on_* handlers directly in the runtime shape, so
+        // those wrappers prune; n0/n1/na bind these bodies).
         if(carrier=="native"){
             // HAL native init already claimed td_input_init +
             // td_activity_init in ANativeActivity_onCreate; do not
@@ -33159,13 +33160,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    td_on_activity_result(env, clazz, handle, request, result, data);\n");
         jniFn("n7","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
               "    td_on_task_event(env, clazz, handle, kind, task);\n");
-        // No TieDirectReceiver class in the package: nothing can
-        // instantiate a receiver or call this fallback, so it is
-        // a log stub and td_on_broadcast is weak-pruned (above).
-        jniFn("n8","env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr","void",
-              receiverDefined
-                  ? "    td_on_broadcast(env, clazz, handle, action, intent);\n"
-                  : "    p4_log(\"p4 broadcast (no receiver class)\");\n");
+        // No n8 wrapper: n8 is declared on TieDirectReceiver,
+        // never on the carrier, and binds through the runtime
+        // receiver register group (td_on_broadcast directly);
+        // the old Java_<pkg>_TieDirectActivity_n8 export could
+        // never be resolved by ART for any declared method.
         jniFn("n9","env: ptr, clazz: ptr","void",
               "    td_on_ui_resume();\n");
         // Slim R5: with no HAL surface live (same proof that
@@ -33209,8 +33208,6 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    p4_log(\"p4 activity result\");\n");
         jniFn("n7","env: ptr, clazz: ptr, handle: i64, kind: i32, task: i64","void",
               "    p4_log(\"p4 task event\");\n");
-        jniFn("n8","env: ptr, clazz: ptr, handle: i64, context: ptr, intent: ptr","void",
-              "    p4_log(\"p4 broadcast\");\n");
         jniFn("n9","env: ptr, clazz: ptr","void",
               "    p4_log(\"p4 ui resume (no runtime)\");\n");
         jniFn("na","env: ptr, clazz: ptr, frame_time: i64","void",
@@ -33220,8 +33217,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // lifecycle/back/config/menu callbacks dispatch to the
     // entry window handler when defined; unhandled keeps the
     // platform default in the carrier DEX body (super). These
-    // natives are deliberately not in the runtime
-    // RegisterNatives table, so ART binds these fallbacks.
+    // natives bind through nr's RegisterNatives table
+    // below, like every other carrier native.
     {
         auto life=[&](const char* nativeName,int kind){
             jniFn(nativeName,"env: ptr, clazz: ptr, handle: i64",
@@ -33331,6 +33328,120 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    if (g_p4_oninit_done != 0) { "
               "let again: i32 = p4_window_event_hook(16, 0, "
               "g_p4_window_self); }\n");
+    }
+
+    // Carrier nr registration (size-20261219d): nr is the only
+    // Java_ export. The carrier onCreate calls it right after
+    // loadLibrary (hpLoad in dev hot-patch builds), before
+    // super/onInit/n0, and it binds every other carrier native
+    // with one RegisterNatives call. The nineteen
+    // Java_<pkg>_TieDirectActivity_n* names that used to ride
+    // .dynstr/.dynsym for ART name lookup collapse to the
+    // name/signature blob + address table below (the peer
+    // register shape: entries point into the static literal,
+    // a null address slot skips). Runtime shape binds
+    // n2..n7/n9 straight to the td_on_* handlers, exactly the
+    // targets the runtime activity table registered before;
+    // the forwarding wrappers for those names then have no
+    // reference and prune. The remaining names bind the
+    // bootstrap wrappers above (window-hook dispatch, HAL
+    // frame, onCreate). Default-event surface is unchanged:
+    // nf (back), n5 (permission), n9 (uiResume) and the
+    // lifecycle/menu natives all register here, earlier than
+    // the td_activity_init registration they replace.
+    // RegisterNatives offset 1720 = index 215 (jni.h).
+    {
+        struct CarrierNative {
+            const char* name;
+            const char* sig;
+            std::string fn;
+        };
+        auto wrap=[&](const char* m){ return jniPrefix+m; };
+        std::vector<CarrierNative> natives={
+            {"n0","(Landroid/app/Activity;)V",wrap("n0")},
+            {"n1","(J)V",wrap("n1")},
+            {"n2","(Landroid/app/Activity;)V",
+             useRuntime?"td_activity_destroy":wrap("n2")},
+            {"n3","(JLandroid/view/MotionEvent;)Z",
+             useRuntime?"td_on_touch_event":wrap("n3")},
+            {"n4","(JLandroid/view/KeyEvent;)Z",
+             useRuntime?"td_on_key_event":wrap("n4")},
+            {"n5","(JI[Ljava/lang/String;[I)V",
+             useRuntime?"td_on_permission_result":wrap("n5")},
+            {"n6","(JIILandroid/content/Intent;)V",
+             useRuntime?"td_on_activity_result":wrap("n6")},
+            {"n7","(JIJ)V",
+             useRuntime?"td_on_task_event":wrap("n7")},
+            {"n9","()V",useRuntime?"td_on_ui_resume":wrap("n9")},
+            {"na","(J)V",wrap("na")},
+            {"nb","(J)V",wrap("nb")},
+            {"nc","(J)V",wrap("nc")},
+            {"nd","(J)V",wrap("nd")},
+            {"ne","(J)V",wrap("ne")},
+            {"nf","(J)Z",wrap("nf")},
+            {"ng","(JLandroid/content/res/Configuration;)V",
+             wrap("ng")},
+            {"nh","(JLandroid/view/Menu;)Z",wrap("nh")},
+            {"ni","(JLandroid/view/MenuItem;)Z",wrap("ni")},
+            {"nj","(J)V",wrap("nj")},
+        };
+        std::string blob,addrFields,addrInit;
+        for(size_t i=0;i<natives.size();++i){
+            blob+=natives[i].name;
+            blob+='\0';
+            blob+=natives[i].sig;
+            blob+='\0';
+            if(i){ addrFields+=", "; addrInit+=", "; }
+            addrFields+="a"+std::to_string(i)+": ptr";
+            addrInit+=natives[i].fn;
+        }
+        bootstrap+="struct P4CarrierAddrs { "+addrFields+" }\n";
+        bootstrap+="let g_p4_carrier_addrs: P4CarrierAddrs = "
+                   "P4CarrierAddrs { "+addrInit+" };\n";
+        bootstrap+="let g_p4_carrier_table: u8["+
+                   std::to_string(natives.size()*24)+"] = 0;\n";
+        bootstrap+=
+            "fn p4_fill_carrier_natives(table: ptr, blob: ptr, "
+            "addrs: ptr, count: i32) : i32 {\n"
+            "    let tn: i32 = 0;\n"
+            "    let pos: i64 = 0;\n"
+            "    let i: i32 = 0;\n"
+            "    while (i < count) {\n"
+            "        let name: ptr = blob + i32(pos);\n"
+            "        while (load_u8(blob + i32(pos)) != 0) "
+            "{ pos = pos + 1; }\n"
+            "        pos = pos + 1;\n"
+            "        let sig: ptr = blob + i32(pos);\n"
+            "        while (load_u8(blob + i32(pos)) != 0) "
+            "{ pos = pos + 1; }\n"
+            "        pos = pos + 1;\n"
+            "        let fn_ptr: ptr = load_ptr(addrs + i * 8);\n"
+            "        let z: ptr = 0;\n"
+            "        if (fn_ptr != z) {\n"
+            "            let e: ptr = table + tn * 24;\n"
+            "            *(e + 0) = name;\n"
+            "            *(e + 8) = sig;\n"
+            "            *(e + 16) = fn_ptr;\n"
+            "            tn = tn + 1;\n"
+            "        }\n"
+            "        i = i + 1;\n"
+            "    }\n"
+            "    return tn;\n"
+            "}\n";
+        bootstrap+="fn "+jniPrefix+"nr(env: ptr, clazz: ptr) : void {\n";
+        bootstrap+="    let tn: i32 = p4_fill_carrier_natives("
+                   "g_p4_carrier_table, \""+
+                   p4EscapeAstString(blob)+
+                   "\", ptr(&g_p4_carrier_addrs), "+
+                   std::to_string(natives.size())+");\n";
+        bootstrap+=
+            "    let reg: fn(ptr, ptr, ptr, i32) : i32 = "
+            "p4_fn(env, 1720);\n"
+            "    let rc: i32 = reg(env, clazz, "
+            "g_p4_carrier_table, tn);\n"
+            "    if (rc != 0) { "
+            "p4_log(\"p4 nr RegisterNatives failed\"); }\n"
+            "}\n";
     }
 
     // The classic Parser resets the process-global type tables; the
@@ -33651,13 +33762,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                      "__aster_tls_block","p4_on_create",
                      "p4_window_event_hook","p4_window_object_hook"})
                     rootName(name);
-                // JNI fallback methods (keep in sync with
-                // kJniMethods at the gcKeepBase site below).
-                for(const char* m:
-                    {"n0","n1","n2","n3","n4","n5","n6","n7",
-                     "n8","n9","na","nb","nc","nd","ne","nf",
-                     "ng","nh","ni","nj"})
-                    rootName(jniPrefix+m);
+                // Carrier nr bootstrap (keep in sync with
+                // kJniMethods at the gcKeepBase site below):
+                // nr's address table edges reach every wrapper
+                // it registers.
+                rootName(jniPrefix+"nr");
                 // gcWeak / trap / derive names are not
                 // roots: weak symbols materialise as
                 // leaves (below) so weak sites can patch
@@ -35672,20 +35781,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         tapkTimer.mark("register-tu");
         // GC roots beyond the linker's defaults (ANativeActivity_
         // onCreate/main/JNI_OnLoad + every __aster_init): the
-        // Java_<pkg>_TieDirectActivity_nativeOn* JNI fallbacks, which
-        // ART resolves by name when RegisterNatives does not bind.
+        // carrier nr bootstrap, the one Java_ name ART resolves
+        // by lookup; nr RegisterNatives-binds n0..nj, whose
+        // wrappers/handlers stay through its address table.
         // jniPrefix already carries the JNI escaping (_ -> _1 etc).
-        static const char* const kJniMethods[]={
-            "n0","n1","n2",
-            "n3","n4",
-            "n5","n6",
-            "n7","n8","n9",
-            "na","nb","nc","nd",
-            "ne","nf",
-            "ng",
-            "nh",
-            "ni",
-            "nj"};
+        static const char* const kJniMethods[]={"nr"};
         std::vector<std::string> gcKeepBase;
         for(const char* m:kJniMethods)gcKeepBase.push_back(jniPrefix+m);
         // Driver-filled symbolic style-id globals: packaging assigns

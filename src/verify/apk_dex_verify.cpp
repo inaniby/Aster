@@ -4798,9 +4798,14 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
     // GC entry roots (gc-sections): a .t carrier .so must export the
     // names the platform resolves by lookup — ANativeActivity_
     // onCreate, JNI_OnLoad when the runtime/HAL is linked
-    // (td_hal_targets present), and the Java_<pkg>_
-    // TieDirectActivity_nativeOn* fallbacks ART binds by name when
-    // RegisterNatives does not. Names are derived here from the
+    // (td_hal_targets present), and Java_<pkg>_TieDirectActivity_nr,
+    // the carrier nr registration bootstrap ART binds by name;
+    // nr RegisterNatives-binds every other carrier native
+    // (n0..nj), so their Java_ names are dead exports and must
+    // be absent in the export-restricted shape (the native
+    // method binding evidence check below derives the declared
+    // natives from the DEX and finds their name/signature
+    // pairs in the .so). Names are derived here from the
     // manifest package with the JNI escaping rules (JNI spec,
     // "Resolving Native Method Names": '_' -> "_1", ';' -> "_2",
     // '[' -> "_3", '.'/'/' -> '_', other non-alphanumerics ->
@@ -4832,19 +4837,7 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         };
         std::set<std::string> definedSet(defined.begin(),
                                          defined.end());
-        static const char* const kMethods[] = {
-            "n0", "n1",
-            "n2", "n3",
-            "n4", "n5",
-            "n6", "n7",
-            "n8", "n9",
-            "na", "nb", "nc",
-            "nd", "ne",
-            "nf",
-            "ng",
-            "nh",
-            "ni",
-            "nj"};
+        static const char* const kMethods[] = {"nr"};
         // Volume3: ANativeActivity_onCreate is a platform
         // lookup only when the manifest declares
         // android.app.NativeActivity (AndroidManifest.xml
@@ -4879,29 +4872,53 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         const bool deadNativeEntry =
             !manifestNativeActivity && exportRestricted &&
             definedSet.count("ANativeActivity_onCreate");
+        // Carrier natives n0..nj bind through nr's
+        // RegisterNatives table; a Java_ export for one of
+        // them in the export-restricted shape is dead weight
+        // (and the pre-nr package shape, which also lacks nr).
+        std::string deadCarrierExports;
+        if (exportRestricted && !packageName.empty()) {
+            const std::string prefix = "Java_" +
+                jniEscape(packageName) + "_TieDirectActivity_n";
+            for (const auto& d : defined)
+                if (d.size() == prefix.size() + 1 &&
+                    d.rfind(prefix, 0) == 0 &&
+                    d.back() != 'r')
+                    deadCarrierExports +=
+                        (deadCarrierExports.empty() ? "" : ", ") + d;
+        }
         if (!symOk)
             ck.fail(name + " gc entry roots",
                     "dynsym unreadable; entry roots cannot be checked");
         else if (present == 0 && !manifestNativeActivity &&
-                 !deadNativeEntry)
+                 !deadNativeEntry && deadCarrierExports.empty())
             ck.pass(name + " gc entry roots",
                     "no carrier entry exports (plain library, "
                     "reported)");
         else
             ck.check(name + " gc entry roots",
-                     missing.empty() && !deadNativeEntry,
+                     missing.empty() && !deadNativeEntry &&
+                         deadCarrierExports.empty(),
                      deadNativeEntry
                          ? "ANativeActivity_onCreate exported but "
                            "the manifest declares no "
                            "android.app.NativeActivity (dead "
                            "entry stub shipped)"
-                         : missing.empty()
-                               ? num(roots.size()) +
-                                     " entry root(s) defined in "
-                                     "dynsym"
-                               : "missing from dynsym: " + missing +
-                                     " (platform name lookup "
-                                     "would fail)");
+                         : !deadCarrierExports.empty()
+                               ? "dead carrier native exports " +
+                                     deadCarrierExports +
+                                     " (carrier nr registration "
+                                     "binds n0..nj; only nr is a "
+                                     "platform lookup name)"
+                               : missing.empty()
+                                     ? num(roots.size()) +
+                                           " entry root(s) defined "
+                                           "in dynsym (carrier nr "
+                                           "registration)"
+                                     : "missing from dynsym: " +
+                                           missing +
+                                           " (platform name lookup "
+                                           "would fail)");
         // Compact ELF shape (size-next): the export-restricted
         // carrier .so ships APS2-packed relocations and the
         // full section table (the two-entry table was

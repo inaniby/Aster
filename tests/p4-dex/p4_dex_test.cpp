@@ -188,6 +188,7 @@ static void checkCarrier(bool nativeWindow) {
         {"dispatchKeyEvent", "(Landroid/view/KeyEvent;)Z"},
         {"onRequestPermissionsResult", "(I[Ljava/lang/String;[I)V"},
         {"onActivityResult", "(IILandroid/content/Intent;)V"},
+        {"nr", "()V"},
         {"n0", "(Landroid/app/Activity;)V"},
         {"n1", "(J)V"},
         {"n2", "(Landroid/app/Activity;)V"},
@@ -222,7 +223,21 @@ static void checkCarrier(bool nativeWindow) {
         {"onInit", "()V"},
         {"nj", "(J)V"},
     };
-    CHECK(activity.methods.size() == 38, "activity method count");
+    CHECK(activity.methods.size() == 39, "activity method count");
+    // nr (RegisterNatives bootstrap) runs in onCreate after
+    // loadLibrary and before n0, on either carrier.
+    const DexMethod* onCreate =
+        findMethod(activity, "onCreate", "(Landroid/os/Bundle;)V");
+    CHECK(onCreate != nullptr, "onCreate present");
+    if (onCreate) {
+        std::vector<std::string> names = fixupNames(*onCreate);
+        size_t nrAt = names.size(), n0At = names.size();
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (names[i] == "nr") nrAt = i;
+            if (names[i] == "n0") n0At = i;
+        }
+        CHECK(nrAt < n0At, "onCreate calls nr before n0");
+    }
     // P5c HAL: Runnable (Handler.post wake-up) + Choreographer
     // frame callback (安卓窗口 presentation), in that order.
     CHECK(activity.interfaces.size() == 2 &&
