@@ -168,7 +168,7 @@ void sha256Compress(uint32_t h[8], const uint8_t* data,
         compressScalar(h, data + block * 64);
 }
 
-std::string sha256Hex(const uint8_t* data, size_t size) {
+std::string sha256Raw(const uint8_t* data, size_t size) {
     uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     // No whole-message copy (2026-12-15 cache phase 2): full
@@ -185,13 +185,25 @@ std::string sha256Hex(const uint8_t* data, size_t size) {
     sha256Compress(h, data, size / 64);
     for (size_t at = 0; at < tailTotal; at += 64)
         compressScalar(h, tail + at);
+    std::string out;
+    out.resize(32);
+    for (int i = 0; i < 8; ++i)
+        for (int j = 0; j < 4; ++j)
+            out[size_t(i * 4 + j)] =
+                char((h[i] >> (24 - 8 * j)) & 0xFF);
+    return out;
+}
+
+std::string sha256Hex(const uint8_t* data, size_t size) {
+    std::string raw = sha256Raw(data, size);
     static const char* hex = "0123456789abcdef";
     std::string out;
     out.resize(64);
-    for (int i = 0; i < 8; ++i)
-        for (int j = 0; j < 8; ++j)
-            out[size_t(i * 8 + j)] =
-                hex[(h[i] >> (28 - 4 * j)) & 0xF];
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char b = static_cast<unsigned char>(raw[i]);
+        out[2 * i] = hex[b >> 4];
+        out[2 * i + 1] = hex[b & 0xF];
+    }
     return out;
 }
 

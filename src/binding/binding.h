@@ -78,7 +78,13 @@ struct ClassFile {
     std::vector<BootstrapMethod> bootstrapMethods;
     // EnclosingMethod attribute, when present (anonymous/local classes).
     std::string enclosingClass, enclosingMethodName, enclosingMethodDescriptor;
-    std::string sha256;       // hex digest of the raw .class bytes
+    // Raw 32-byte SHA-256 digest of the .class bytes
+    // (2026-12-20 perf-energy6-archive: was 64-char hex;
+    // every consumer only compares digests for equality
+    // -- duplicate-class and body-materialise checks --
+    // so the hex form doubled the shell bytes and the
+    // per-class allocation for ~8k classes a build).
+    std::string sha256;
     std::string origin;       // archive!entry, for diagnostics
     bool packaged = true;     // false = compile-only (仅编译/不打包/platform)
     std::string archivePath;

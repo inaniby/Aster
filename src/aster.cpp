@@ -1208,6 +1208,11 @@ struct CacheReader {
     // sit in the table -- the archive-shell chunks carry
     // tens of thousands of distinct long names.
     bool intern = false;
+    // Mirror of CacheWriter::shellClassBodies: archive
+    // shell chunks omit every field only the D8
+    // conversion consumes (see cacheSer ClassFile);
+    // those fields ride the lazy archive-body entry.
+    bool shellClassBodies = false;
     std::vector<std::string_view> interned;
     // Preloaded intern table (bootstrap segmented snapshot):
     // the whole table is known up front as views into the
@@ -1592,7 +1597,8 @@ template <typename T, typename Deser>
 static bool cacheDeserChunkedItems(const std::string& payload,
                                    size_t& at, bool intern,
                                    std::vector<T>& items,
-                                   Deser deser) {
+                                   Deser deser,
+                                   bool shellClassBodies = false) {
     CacheReader header(payload);
     header.at = at;
     uint32_t chunks = header.u32();
@@ -1638,6 +1644,7 @@ static bool cacheDeserChunkedItems(const std::string& payload,
         reader.at = spans[c].first;
         reader.n = spans[c].second;
         if (intern) reader.enableIntern();
+        reader.shellClassBodies = shellClassBodies;
         uint32_t count = reader.count();
         if (!reader.ok ||
             count != begins[c + 1] - begins[c])
@@ -15904,6 +15911,7 @@ static void cacheDeser(CacheReader& r, aster::dex::DexAnnotation& a) {
     a.type = r.str();
     uint32_t c = r.count();
     a.elements.clear();
+    if (r.ok) a.elements.reserve(c);
     for (uint32_t i = 0; i < c && r.ok; i++) {
         std::string name = r.str();
         aster::dex::DexValue v;
@@ -16241,29 +16249,40 @@ static void cacheSer(CacheWriter& w,
                      const aster::binding::ClassField& f) {
     w.str(f.name);
     w.str(f.descriptor);
-    w.str(f.signature);
+    // Shell mode: signature/annotations are D8-only
+    // (addSignatureAnnotation / DexField annotations in
+    // d8_convert); they ride the archive-body entry.
+    if (!w.shellClassBodies) w.str(f.signature);
     w.u32(f.accessFlags);
     cacheSer(w, f.constantValue);
-    cacheSer(w, f.annotations);
+    if (!w.shellClassBodies) cacheSer(w, f.annotations);
 }
 static void cacheDeser(CacheReader& r, aster::binding::ClassField& f) {
     f.name = r.str();
     f.descriptor = r.str();
-    f.signature = r.str();
+    if (!r.shellClassBodies) f.signature = r.str();
     f.accessFlags = static_cast<uint16_t>(r.u32());
     cacheDeser(r, f.constantValue);
-    cacheDeser(r, f.annotations);
+    if (!r.shellClassBodies) cacheDeser(r, f.annotations);
 }
 static void cacheSer(CacheWriter& w,
                      const aster::binding::ClassMethod& m) {
     w.str(m.name);
     w.str(m.descriptor);
-    w.str(m.signature);
+    // Shell mode: signature / throws / annotations /
+    // parameter annotations / annotation default are
+    // D8-only (d8_convert copies them onto the DexMethod;
+    // no shell consumer reads them); body entry carries
+    // them. Name/descriptor/access stay: reach, peer
+    // derivation and extra-java resolve against them.
+    if (!w.shellClassBodies) w.str(m.signature);
     w.u32(m.accessFlags);
-    cacheSer(w, m.exceptions);
-    cacheSer(w, m.annotations);
-    cacheSer(w, m.parameterAnnotations);
-    cacheSer(w, m.annotationDefault);
+    if (!w.shellClassBodies) {
+        cacheSer(w, m.exceptions);
+        cacheSer(w, m.annotations);
+        cacheSer(w, m.parameterAnnotations);
+        cacheSer(w, m.annotationDefault);
+    }
     // Shell mode (archive lazy bodies): code lives in the
     // payload's body section, not the shell.
     if (w.shellClassBodies)
@@ -16275,12 +16294,14 @@ static void cacheDeser(CacheReader& r,
                        aster::binding::ClassMethod& m) {
     m.name = r.str();
     m.descriptor = r.str();
-    m.signature = r.str();
+    if (!r.shellClassBodies) m.signature = r.str();
     m.accessFlags = static_cast<uint16_t>(r.u32());
-    cacheDeser(r, m.exceptions);
-    cacheDeser(r, m.annotations);
-    cacheDeser(r, m.parameterAnnotations);
-    cacheDeser(r, m.annotationDefault);
+    if (!r.shellClassBodies) {
+        cacheDeser(r, m.exceptions);
+        cacheDeser(r, m.annotations);
+        cacheDeser(r, m.parameterAnnotations);
+        cacheDeser(r, m.annotationDefault);
+    }
     cacheDeser(r, m.code);
 }
 static void cacheSer(CacheWriter& w,
@@ -16314,53 +16335,78 @@ static void cacheSer(CacheWriter& w,
                      const aster::binding::ClassFile& c) {
     w.str(c.binaryName);
     w.str(c.superName);
-    w.str(c.sourceFile);
-    w.str(c.signature);
+    // Shell mode (2026-12-20 perf-energy6-archive): the
+    // shell keeps only what shell consumers read --
+    // binary/super/interfaces/access, field+method
+    // name/descriptor/access (+ field constants),
+    // sha/origin/packaged/archivePath. sourceFile,
+    // signature, major/minor, annotations, innerClasses,
+    // enclosing* and bootstrapMethods are consumed only
+    // by d8_convert, which runs after the lazy bodies
+    // materialise, so they moved to the archive-body
+    // entry next to the constant pool and code. A hot
+    // build (D8 hit) never deserialises them: android.jar
+    // alone carried ~6k classes' worth of annotation /
+    // signature / inner-class vectors per build.
+    if (!w.shellClassBodies) {
+        w.str(c.sourceFile);
+        w.str(c.signature);
+    }
     cacheSer(w, c.interfaces);
     w.u32(c.accessFlags);
-    w.u32(c.major);
-    w.u32(c.minor);
+    if (!w.shellClassBodies) {
+        w.u32(c.major);
+        w.u32(c.minor);
+    }
     if (w.shellClassBodies)
         w.u32(0);
     else
         cacheSer(w, c.constants);
     cacheSer(w, c.fields);
     cacheSer(w, c.methods);
-    cacheSer(w, c.annotations);
-    cacheSer(w, c.innerClasses);
-    w.str(c.enclosingClass);
-    w.str(c.enclosingMethodName);
-    w.str(c.enclosingMethodDescriptor);
+    if (!w.shellClassBodies) {
+        cacheSer(w, c.annotations);
+        cacheSer(w, c.innerClasses);
+        w.str(c.enclosingClass);
+        w.str(c.enclosingMethodName);
+        w.str(c.enclosingMethodDescriptor);
+    }
     w.strRaw(c.sha256);
     w.strRaw(c.origin);
     w.boolean(c.packaged);
     w.str(c.archivePath);
-    // Appended for the invokedynamic desugar; old payloads fail
-    // the reader's done() check and fall back to a cold re-read.
-    cacheSer(w, c.bootstrapMethods);
+    if (!w.shellClassBodies)
+        cacheSer(w, c.bootstrapMethods);
 }
 static void cacheDeser(CacheReader& r, aster::binding::ClassFile& c) {
     c.binaryName = r.str();
     c.superName = r.str();
-    c.sourceFile = r.str();
-    c.signature = r.str();
+    if (!r.shellClassBodies) {
+        c.sourceFile = r.str();
+        c.signature = r.str();
+    }
     cacheDeser(r, c.interfaces);
     c.accessFlags = static_cast<uint16_t>(r.u32());
-    c.major = static_cast<uint16_t>(r.u32());
-    c.minor = static_cast<uint16_t>(r.u32());
+    if (!r.shellClassBodies) {
+        c.major = static_cast<uint16_t>(r.u32());
+        c.minor = static_cast<uint16_t>(r.u32());
+    }
     cacheDeser(r, c.constants);
     cacheDeser(r, c.fields);
     cacheDeser(r, c.methods);
-    cacheDeser(r, c.annotations);
-    cacheDeser(r, c.innerClasses);
-    c.enclosingClass = r.str();
-    c.enclosingMethodName = r.str();
-    c.enclosingMethodDescriptor = r.str();
+    if (!r.shellClassBodies) {
+        cacheDeser(r, c.annotations);
+        cacheDeser(r, c.innerClasses);
+        c.enclosingClass = r.str();
+        c.enclosingMethodName = r.str();
+        c.enclosingMethodDescriptor = r.str();
+    }
     c.sha256 = r.str();
     c.origin = r.str();
     c.packaged = r.boolean();
     c.archivePath = r.str();
-    cacheDeser(r, c.bootstrapMethods);
+    if (!r.shellClassBodies)
+        cacheDeser(r, c.bootstrapMethods);
 }
 static void cacheSer(CacheWriter& w, const aster::binding::REntry& e) {
     w.str(e.kind);
@@ -16395,9 +16441,34 @@ static void cacheSerArchiveBodyClass(
     writer.str(cls.binaryName);
     writer.strRaw(cls.sha256);
     cacheSer(writer, cls.constants);
+    // D8-only shell fields (perf-energy6-archive, see
+    // cacheSer ClassFile): restored onto the shell class
+    // when the body materialises, before d8_convert
+    // reads them.
+    writer.str(cls.sourceFile);
+    writer.str(cls.signature);
+    writer.u32(cls.major);
+    writer.u32(cls.minor);
+    cacheSer(writer, cls.annotations);
+    cacheSer(writer, cls.innerClasses);
+    writer.str(cls.enclosingClass);
+    writer.str(cls.enclosingMethodName);
+    writer.str(cls.enclosingMethodDescriptor);
+    cacheSer(writer, cls.bootstrapMethods);
+    writer.u32(static_cast<uint32_t>(cls.fields.size()));
+    for (const auto& field : cls.fields) {
+        writer.str(field.signature);
+        cacheSer(writer, field.annotations);
+    }
     writer.u32(static_cast<uint32_t>(cls.methods.size()));
-    for (const auto& method : cls.methods)
+    for (const auto& method : cls.methods) {
+        writer.str(method.signature);
+        cacheSer(writer, method.exceptions);
+        cacheSer(writer, method.annotations);
+        cacheSer(writer, method.parameterAnnotations);
+        cacheSer(writer, method.annotationDefault);
         cacheSer(writer, method.code);
+    }
 }
 // Shell + body parts in one chunked pass (2026-12-16
 // cold-archive2): the two payloads used to serialise in
@@ -16489,7 +16560,8 @@ static bool cacheDeserArchiveShell(const std::string& payload,
             payload, at, true, a.classes,
             [](CacheReader& r, aster::binding::ClassFile& cls) {
                 cacheDeser(r, cls);
-            }))
+            },
+            /*shellClassBodies=*/true))
         return false;
     return at == payload.size();
 }
@@ -16501,7 +16573,33 @@ struct ArchiveBodyEntry {
     std::string name;
     std::string sha256;
     std::vector<aster::binding::Constant> constants;
-    std::vector<std::optional<aster::binding::MethodCode>> codes;
+    // D8-only fields moved out of the shell
+    // (perf-energy6-archive); applied with the constants
+    // and code in materialiseArchiveBodies.
+    std::string sourceFile;
+    std::string signature;
+    uint16_t major = 0, minor = 0;
+    std::vector<aster::dex::DexAnnotation> annotations;
+    std::vector<aster::binding::InnerClass> innerClasses;
+    std::string enclosingClass, enclosingMethodName,
+        enclosingMethodDescriptor;
+    std::vector<aster::binding::BootstrapMethod>
+        bootstrapMethods;
+    struct FieldBody {
+        std::string signature;
+        std::vector<aster::dex::DexAnnotation> annotations;
+    };
+    std::vector<FieldBody> fields;
+    struct MethodBody {
+        std::string signature;
+        std::vector<std::string> exceptions;
+        std::vector<aster::dex::DexAnnotation> annotations;
+        std::vector<std::vector<aster::dex::DexAnnotation>>
+            parameterAnnotations;
+        std::optional<aster::dex::DexValue> annotationDefault;
+        std::optional<aster::binding::MethodCode> code;
+    };
+    std::vector<MethodBody> methods;
 };
 static bool cacheDeserArchiveBodies(
         const std::string& payload,
@@ -16513,12 +16611,39 @@ static bool cacheDeserArchiveBodies(
                 body.name = reader.str();
                 body.sha256 = reader.str();
                 cacheDeser(reader, body.constants);
+                body.sourceFile = reader.str();
+                body.signature = reader.str();
+                body.major =
+                    static_cast<uint16_t>(reader.u32());
+                body.minor =
+                    static_cast<uint16_t>(reader.u32());
+                cacheDeser(reader, body.annotations);
+                cacheDeser(reader, body.innerClasses);
+                body.enclosingClass = reader.str();
+                body.enclosingMethodName = reader.str();
+                body.enclosingMethodDescriptor = reader.str();
+                cacheDeser(reader, body.bootstrapMethods);
+                uint32_t fields = reader.count();
+                if (reader.ok) body.fields.resize(fields);
+                for (uint32_t j = 0; j < fields && reader.ok;
+                     j++) {
+                    body.fields[j].signature = reader.str();
+                    cacheDeser(reader,
+                               body.fields[j].annotations);
+                }
                 uint32_t methods = reader.count();
-                if (reader.ok) body.codes.reserve(methods);
-                for (uint32_t j = 0; j < methods && reader.ok; j++) {
-                    std::optional<aster::binding::MethodCode> code;
-                    cacheDeser(reader, code);
-                    body.codes.push_back(std::move(code));
+                if (reader.ok) body.methods.resize(methods);
+                for (uint32_t j = 0; j < methods && reader.ok;
+                     j++) {
+                    auto& method = body.methods[j];
+                    method.signature = reader.str();
+                    cacheDeser(reader, method.exceptions);
+                    cacheDeser(reader, method.annotations);
+                    cacheDeser(reader,
+                               method.parameterAnnotations);
+                    cacheDeser(reader,
+                               method.annotationDefault);
+                    cacheDeser(reader, method.code);
                 }
             }))
         return false;
@@ -19592,12 +19717,20 @@ static ReachFront computeReachFront(
     std::sort(sortedSymbols.begin(), sortedSymbols.end());
     if (timer) timer->lap("reach-edges");
     // Placeholder symbol -> code leaf record index.
-    std::unordered_map<std::string, std::vector<size_t>>
+    // View keys into the lowering result (outlives the
+    // fixpoint) in flat tables: the unordered_map<string>
+    // forms allocated a node + key copy per leaf.
+    FlatHashMap<std::string_view, std::vector<size_t>>
         leafBySymbol;
+    leafBySymbol.reserve(result.codeLeaves.size());
     std::unordered_map<std::string, std::vector<std::string>>
         leafSymbolsOfMember;
+    leafSymbolsOfMember.reserve(result.codeLeaves.size());
     for (size_t i = 0; i < result.codeLeaves.size(); i++) {
-        leafBySymbol[result.codeLeaves[i].symbol].push_back(i);
+        leafBySymbol
+            .emplace(result.codeLeaves[i].symbol,
+                     std::vector<size_t>())
+            .first->push_back(i);
         std::string owner = result.codeLeaves[i].owner;
         size_t lt = owner.find('<');
         if (lt != std::string::npos)
@@ -19608,17 +19741,29 @@ static ReachFront computeReachFront(
         leafSymbolsOfMember[ReachFront::memberKey(owner, member)]
             .push_back(result.codeLeaves[i].symbol);
     }
-    std::unordered_map<std::string, std::vector<std::string>>
+    FlatHashMap<std::string_view,
+                std::vector<std::string_view>>
         subclasses;
+    subclasses.reserve(program.classes.size());
     for (const auto& cls : program.classes)
         if (cls.hasBase && byName.count(cls.base.name))
-            subclasses[cls.base.name].push_back(cls.name);
+            subclasses
+                .emplace(cls.base.name,
+                         std::vector<std::string_view>())
+                .first->push_back(cls.name);
 
     std::vector<char> nodeLive(nodeCount, 0);
     std::vector<char> memberLive(members.size(), 0);
-    std::set<std::string> dispatchedSlots;
+    // Slot suffixes are views into AST item names.
+    FlatHashMap<std::string_view, char> dispatchedSlots;
+    dispatchedSlots.reserve(1024);
     std::vector<uint32_t> nodeWork;
-    std::vector<std::string> classWork;
+    // Views into reach.liveClasses elements (set nodes
+    // are stable): classWork copies and liveClasses
+    // tree probes per fixpoint step were string churn.
+    std::vector<std::string_view> classWork;
+    FlatHashMap<std::string_view, char> liveClassViews;
+    liveClassViews.reserve(program.classes.size());
     std::vector<size_t> memberWork;
     std::function<void(uint32_t)> rootNode =
         [&](uint32_t id) {
@@ -19639,16 +19784,18 @@ static ReachFront computeReachFront(
             memberWork.push_back(i);
         }
     };
-    std::function<void(const std::string&)> rootClass =
-        [&](const std::string& name) {
-            std::string base = name;
-            size_t lt = base.find('<');
-            if (lt != std::string::npos)
-                base = base.substr(0, lt);
-            if (byName.count(base) &&
-                reach.liveClasses.insert(base).second)
-                classWork.push_back(base);
-        };
+    auto rootClass = [&](std::string_view name) {
+        std::string_view base = name;
+        size_t lt = base.find('<');
+        if (lt != std::string_view::npos)
+            base = base.substr(0, lt);
+        if (!byName.count(base)) return;
+        auto inserted = reach.liveClasses.emplace(base);
+        if (inserted.second) {
+            liveClassViews.insert(*inserted.first);
+            classWork.push_back(*inserted.first);
+        }
+    };
     // Candidate symbols built in one reused buffer
     // (2026-12-19): 22 heap-allocated strings per live
     // member before, each only hashed for a bySymbol probe.
@@ -19684,7 +19831,10 @@ static ReachFront computeReachFront(
     for (const auto& handler : result.eventHandlers)
         if (handler.ownerClass == eventOwner)
             rootSymbol(handler.symbol);
-    std::set<std::string> wholeSurface;
+    FlatHashMap<std::string_view, char> wholeSurface;
+    wholeSurface.reserve(peerClassNames.size() +
+                         fragmentOwners.size() + 1);
+    std::string applicationSimple;
     for (const auto& name : peerClassNames) {
         rootClass(name);
         wholeSurface.insert(name);
@@ -19694,12 +19844,13 @@ static ReachFront computeReachFront(
         wholeSurface.insert(name);
     }
     if (!applicationBinary.empty()) {
-        std::string simple = applicationBinary;
-        size_t slash = simple.rfind('/');
+        applicationSimple = applicationBinary;
+        size_t slash = applicationSimple.rfind('/');
         if (slash != std::string::npos)
-            simple = simple.substr(slash + 1);
-        rootClass(simple);
-        wholeSurface.insert(simple);
+            applicationSimple =
+                applicationSimple.substr(slash + 1);
+        rootClass(applicationSimple);
+        wholeSurface.insert(applicationSimple);
     }
     // Classes named by extra_java / manifest references: match
     // peer binary names (package/p/P<hex>) back to .t classes.
@@ -19721,42 +19872,49 @@ static ReachFront computeReachFront(
     for (const auto& layout : result.layouts)
         rootClass(layout.ownerClass);
 
-    std::unordered_map<std::string, std::vector<std::string>>
+    FlatHashMap<std::string_view,
+                std::vector<std::string_view>>
         kinMemo;
+    kinMemo.reserve(program.classes.size());
+    // Reused per-node buffers: a fresh refNames vector
+    // (plus a string copy per dispatched slot) per live
+    // node was fixpoint allocator churn.
+    std::vector<std::string_view> refNames;
+    std::vector<std::string_view> slots;
     // Fixpoint over nodes / classes / members.
     while (!nodeWork.empty() || !classWork.empty() ||
            !memberWork.empty()) {
         while (!nodeWork.empty()) {
             uint32_t id = nodeWork.back();
             nodeWork.pop_back();
-            std::vector<std::string_view> refNames;
+            refNames.clear();
             if (id < fnCount)
                 bootstrapCollectFnRefs(result.functions[id],
                                        refNames);
             else
                 bootstrapCollectGlRefs(
                     result.globals[id - fnCount], refNames);
-            std::vector<std::string> slots;
+            slots.clear();
             for (std::string_view name : refNames) {
                 if (name.rfind("p7_peer_", 0) == 0) continue;
                 if (name.rfind("__aster_cn_slot_", 0) == 0) {
-                    slots.push_back(
-                        std::string(name.substr(16)));
+                    slots.push_back(name.substr(16));
                     continue;
                 }
                 forEachSymbolId(name, [&](uint32_t edge) {
                     rootNode(edge);
                 });
             }
-            for (const auto& slot : slots)
-                if (dispatchedSlots.insert(slot).second) {
+            for (std::string_view slot : slots)
+                if (dispatchedSlots.emplace(slot, char(0))
+                        .second) {
                     // A dispatched vtable slot keeps the
                     // same-name member of every live class
                     // (classes that go live later are checked
                     // against dispatchedSlots in class work).
                     membersByMangledName.forEach(
                         slot, [&](size_t mi) {
-                            if (reach.liveClasses.count(
+                            if (liveClassViews.count(
                                     members[mi].owner))
                                 rootMember(mi);
                         });
@@ -19779,9 +19937,10 @@ static ReachFront computeReachFront(
                     symbol.substr(0, us),
                     [&](size_t mi) { rootMember(mi); });
             }
-            auto lit = leafBySymbol.find(symbol);
-            if (lit != leafBySymbol.end())
-                for (size_t li : lit->second) {
+            const std::vector<size_t>* leafIds =
+                leafBySymbol.find(symbol);
+            if (leafIds)
+                for (size_t li : *leafIds) {
                     const auto& record = result.codeLeaves[li];
                     std::string owner = record.owner;
                     size_t lt = owner.find('<');
@@ -19815,13 +19974,14 @@ static ReachFront computeReachFront(
             }
         }
         while (!classWork.empty()) {
-            std::string name = classWork.back();
+            std::string_view name = classWork.back();
             classWork.pop_back();
             const aster::TClassDecl& cls =
                 *byName.find(name)->second;
             if (cls.hasBase) rootClass(cls.base.name);
             std::string mangledName =
-                aster::cnMangleSymbolPart(name);
+                aster::cnMangleSymbolPart(
+                    std::string(name));
             rootSymbol("__aster_cn_new_class_" + mangledName);
             rootSymbol("__aster_cn_init_class_" + mangledName);
             std::string staticPrefix =
@@ -19860,36 +20020,42 @@ static ReachFront computeReachFront(
             // subclasses of a live member is live (virtual
             // dispatch / event subscription). The kin list
             // is per owner class; memoise it.
-            auto kinIt = kinMemo.find(info.owner);
-            if (kinIt == kinMemo.end()) {
-                std::vector<std::string> kin;
+            const std::vector<std::string_view>* kinPtr =
+                kinMemo.find(info.owner);
+            if (!kinPtr) {
+                std::vector<std::string_view> kin;
                 const aster::TClassDecl* cur =
                     byName.find(info.owner)->second;
-                std::set<std::string> seen;
+                FlatHashMap<std::string_view, char> seen;
                 while (cur && cur->hasBase &&
                        byName.count(cur->base.name) &&
-                       seen.insert(cur->name).second) {
+                       seen.emplace(cur->name, char(0))
+                           .second) {
                     kin.push_back(cur->base.name);
                     cur = byName.find(cur->base.name)->second;
                 }
-                std::vector<std::string> stack = {info.owner};
+                std::vector<std::string_view> stack = {
+                    info.owner};
                 while (!stack.empty()) {
-                    std::string at = stack.back();
+                    std::string_view at = stack.back();
                     stack.pop_back();
-                    auto subIt = subclasses.find(at);
-                    if (subIt == subclasses.end()) continue;
-                    for (const auto& sub : subIt->second) {
+                    const auto* subs = subclasses.find(at);
+                    if (!subs) continue;
+                    for (std::string_view sub : *subs) {
                         kin.push_back(sub);
                         stack.push_back(sub);
                     }
                 }
-                kinIt = kinMemo.emplace(info.owner,
-                                        std::move(kin))
-                            .first;
+                kinPtr = kinMemo
+                             .emplace(info.owner,
+                                      std::move(kin))
+                             .first;
             }
-            const std::vector<std::string>& kin = kinIt->second;
-            for (const std::string& clsName : kin) {
-                if (!reach.liveClasses.count(clsName)) continue;
+            const std::vector<std::string_view>& kin =
+                *kinPtr;
+            for (std::string_view clsName : kin) {
+                if (!liveClassViews.count(clsName))
+                    continue;
                 membersOfClass.forEach(
                     clsName, [&](size_t ki) {
                         if (members[ki].name == info.name)
@@ -19934,7 +20100,7 @@ static ReachFront computeReachFront(
                             rootClass(token);
                         membersByName.forEach(
                             token, [&](size_t ni) {
-                                if (reach.liveClasses.count(
+                                if (liveClassViews.count(
                                         members[ni].owner))
                                     rootMember(ni);
                             });
@@ -29292,9 +29458,45 @@ static int runBuildTApk(int argc,char**argv){
                     body.name=cls.binaryName;
                     body.sha256=cls.sha256;
                     body.constants=std::move(cls.constants);
-                    for(auto& method:cls.methods)
-                        body.codes.push_back(
-                            std::move(method.code));
+                    body.sourceFile=std::move(cls.sourceFile);
+                    body.signature=std::move(cls.signature);
+                    body.major=cls.major;
+                    body.minor=cls.minor;
+                    body.annotations=
+                        std::move(cls.annotations);
+                    body.innerClasses=
+                        std::move(cls.innerClasses);
+                    body.enclosingClass=
+                        std::move(cls.enclosingClass);
+                    body.enclosingMethodName=
+                        std::move(cls.enclosingMethodName);
+                    body.enclosingMethodDescriptor=std::move(
+                        cls.enclosingMethodDescriptor);
+                    body.bootstrapMethods=
+                        std::move(cls.bootstrapMethods);
+                    body.fields.resize(cls.fields.size());
+                    for(size_t i=0;i<cls.fields.size();i++){
+                        body.fields[i].signature=std::move(
+                            cls.fields[i].signature);
+                        body.fields[i].annotations=std::move(
+                            cls.fields[i].annotations);
+                    }
+                    body.methods.resize(cls.methods.size());
+                    for(size_t i=0;i<cls.methods.size();i++){
+                        auto& from=cls.methods[i];
+                        auto& to=body.methods[i];
+                        to.signature=
+                            std::move(from.signature);
+                        to.exceptions=
+                            std::move(from.exceptions);
+                        to.annotations=
+                            std::move(from.annotations);
+                        to.parameterAnnotations=std::move(
+                            from.parameterAnnotations);
+                        to.annotationDefault=std::move(
+                            from.annotationDefault);
+                        to.code=std::move(from.code);
+                    }
                     bodies.push_back(std::move(body));
                 }
             }
@@ -29304,12 +29506,44 @@ static int runBuildTApk(int argc,char**argv){
                 if(!cls||cls->sha256!=body.sha256||
                    !cls->constants.empty())
                     continue;
-                if(cls->methods.size()!=body.codes.size())
+                if(cls->methods.size()!=body.methods.size()||
+                   cls->fields.size()!=body.fields.size())
                     continue;
                 cls->constants=std::move(body.constants);
-                for(size_t i=0;i<body.codes.size();i++)
-                    cls->methods[i].code=
-                        std::move(body.codes[i]);
+                cls->sourceFile=std::move(body.sourceFile);
+                cls->signature=std::move(body.signature);
+                cls->major=body.major;
+                cls->minor=body.minor;
+                cls->annotations=std::move(body.annotations);
+                cls->innerClasses=
+                    std::move(body.innerClasses);
+                cls->enclosingClass=
+                    std::move(body.enclosingClass);
+                cls->enclosingMethodName=
+                    std::move(body.enclosingMethodName);
+                cls->enclosingMethodDescriptor=std::move(
+                    body.enclosingMethodDescriptor);
+                cls->bootstrapMethods=
+                    std::move(body.bootstrapMethods);
+                for(size_t i=0;i<body.fields.size();i++){
+                    cls->fields[i].signature=std::move(
+                        body.fields[i].signature);
+                    cls->fields[i].annotations=std::move(
+                        body.fields[i].annotations);
+                }
+                for(size_t i=0;i<body.methods.size();i++){
+                    auto& from=body.methods[i];
+                    auto& to=cls->methods[i];
+                    to.signature=std::move(from.signature);
+                    to.exceptions=std::move(from.exceptions);
+                    to.annotations=
+                        std::move(from.annotations);
+                    to.parameterAnnotations=std::move(
+                        from.parameterAnnotations);
+                    to.annotationDefault=
+                        std::move(from.annotationDefault);
+                    to.code=std::move(from.code);
+                }
             }
         }
         lazyArchiveBodies.clear();
