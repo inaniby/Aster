@@ -160,6 +160,7 @@ OLD_NO_DEFAULTEVENTS2=0
 OLD_NO_ATTACHBASE=0
 OLD_NO_SIZENEXT=0
 OLD_NO_SQUEEZE=0
+OLD_NO_SQUEEZE_B=0
 if [ -n "${ASTER_OLD:-}" ]; then
     if ! "$ASTER_OLD" build-t-apk --help 2>&1 | grep -q -- "--no-gc-sections"; then
         OLD_NO_NATIVE_GC=1
@@ -333,6 +334,13 @@ if [ -n "${ASTER_OLD:-}" ]; then
     # diagnostic string is the capability probe.
     if ! grep -aq "relocation sections truthful" "$ASTER_OLD"; then
         OLD_NO_SQUEEZE=1
+    fi
+    # Size squeeze round 2 (section 39, 2026-12-19): linker
+    # pair fusion (stp/ldrsw) + redundant MOV Wd,Wd removal +
+    # deflate Pareto-candidate DP; the parse-cache format
+    # string is the capability probe.
+    if ! grep -aq "pkg-deflate-v3" "$ASTER_OLD"; then
+        OLD_NO_SQUEEZE_B=1
     fi
 fi
 
@@ -1098,7 +1106,11 @@ for w in words:
     run = run + 1 if (w & 0xffc003ff) == 0x390003ff else 0
     best = max(best, run)
 print("strb_wzr_run", best)
-print("str_xzr_sp", sum(1 for w in words if (w & 0xffc003ff) == 0xf90003ff))
+# Wide zero stores to frame slots: str xzr,[sp,#k] counts one,
+# stp xzr,xzr,[sp,#k] (size-20261219b pair fusion) counts two.
+print("str_xzr_sp",
+      sum(1 for w in words if (w & 0xffc003ff) == 0xf90003ff) +
+      2 * sum(1 for w in words if (w & 0xffc07fff) == 0xa9007fff))
 print("nop", sum(1 for w in words if w == 0xd503201f))
 PYEOF
 python3 "$WORK/rtgcprobe.py" "$WORK/rtgc.so" > "$WORK/rtgc.probe"
@@ -5212,6 +5224,139 @@ if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SQUEEZE" -eq 1 ]; then
     [ "$new_size" -lt "$old_size" ] \
         || fail "size-squeeze package not smaller ($new_size >= $old_size)"
     pass "old binary: larger package ($old_size -> $new_size), new verifier rejects relocation sections truthful (old-fail)"
+fi
+
+# --- 39. size squeeze round 2: pair fusion + deflate Pareto DP --
+# (2026-12-19) Linker peephole in the NOP-compaction framework:
+# adjacent frame-slot stores fuse to stp, ldr w + sxtw fuses to
+# ldrsw, and MOV Wd,Wd right after a 32-bit write to Wd removes
+# (every W write zero-extends; ARM ARM register semantics).
+# Deflate DP gains nearest / longest-within-256 /
+# longest-within-4096 candidates beside the overall longest.
+# The probe below decodes .text from the package bytes (ELF
+# section headers + AArch64 encodings, not emitter tables) and
+# counts the three fusable/removable shapes with the same
+# entry-point guard the linker applies (a branch target on the
+# second instruction keeps the pair); the new package must
+# hold none. Old-fail: a pre-round binary's package still
+# holds the shapes and is larger. Measured and rejected this
+# round, not in the tree: ADRP+ADD -> ADR (+159/+238 B),
+# ldr pair -> ldp (+30/+37 B), cmp #0 + b.eq/ne -> cbz/cbnz
+# (flag liveness unprovable at the linker layer).
+cat > "$WORK/squeezebprobe.py" <<'SQUEEZEB_EOF'
+import struct, sys, zipfile
+path = sys.argv[1]
+z = zipfile.ZipFile(path)
+info = [i for i in z.infolist() if i.filename.endswith(".so")][0]
+b = z.read(info.filename)
+shoff, = struct.unpack_from("<Q", b, 0x28)
+shentsize, shnum, shstrndx = struct.unpack_from("<HHH", b, 0x3a)
+secs = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + i * shentsize)
+        for i in range(shnum)]
+shstr = secs[shstrndx]
+def sname(s):
+    o = shstr[4] + s[0]
+    return b[o:b.index(b"\0", o)].decode()
+text = None
+for s in secs:
+    if sname(s) == ".text":
+        text = b[s[4]:s[4] + s[5]]
+assert text is not None and len(text) % 4 == 0
+words = list(struct.unpack("<%dI" % (len(text) // 4), text))
+def se(v, bits):
+    return v - (1 << bits) if v & (1 << (bits - 1)) else v
+targets = set()
+for i, w in enumerate(words):
+    off = i * 4
+    if (w >> 26) in (0x05, 0x25):
+        targets.add(off + se(w & 0x3ffffff, 26) * 4)
+    elif (w >> 24) == 0x54 and not w & 0x10:
+        targets.add(off + se((w >> 5) & 0x7ffff, 19) * 4)
+    elif ((w >> 24) & 0x7e) == 0x34:
+        targets.add(off + se((w >> 5) & 0x7ffff, 19) * 4)
+    elif ((w >> 24) & 0x7e) == 0x36:
+        targets.add(off + se((w >> 5) & 0x3fff, 14) * 4)
+def writes_w(p, rd):
+    if p >> 31 or (p & 31) != rd or rd == 31:
+        return False
+    if (p & 0x1f800000) in (0x11000000, 0x12000000, 0x12800000,
+                            0x13000000, 0x13800000):
+        return True
+    if (p & 0x1f200000) == 0x0b000000 or \
+       (p & 0x1fe00000) == 0x0b200000 or \
+       (p & 0x1f000000) == 0x0a000000 or \
+       (p & 0x1fe00c00) == 0x1a800000 or \
+       (p & 0x1f000000) == 0x1b000000 or \
+       (p & 0x1fe00000) == 0x1ac00000:
+        return True
+    if (p & 0x3b000000) == 0x39000000:
+        size, opc = p >> 30, (p >> 22) & 3
+        return (opc == 1 and size < 3) or (opc == 3 and size < 2)
+    return (p & 0x3b000000) == 0x18000000 and (p >> 30) == 0
+stp = ldrsw = movw = 0
+for i in range(len(words) - 1):
+    a, c = words[i], words[i + 1]
+    if (i + 1) * 4 in targets:
+        continue
+    for size, scale, cap in ((3, 8, 4088), (2, 4, 2044)):
+        def is_str_sp(x):
+            return (x & 0x3b000000) == 0x39000000 and \
+                (x >> 30) == size and ((x >> 22) & 3) == 0 and \
+                ((x >> 5) & 31) == 31
+        if is_str_sp(a) and is_str_sp(c):
+            oa = ((a >> 10) & 0xfff) * scale
+            ob = ((c >> 10) & 0xfff) * scale
+            if abs(ob - oa) == scale and min(oa, ob) <= cap:
+                stp += 1
+    if (a & 0x3b000000) == 0x39000000 and (a >> 30) == 2 and \
+       ((a >> 22) & 3) == 1 and (a & 31) != 31 and \
+       c == (0x93407c00 | ((a & 31) << 5) | (a & 31)):
+        ldrsw += 1
+for i in range(1, len(words)):
+    w = words[i]
+    if i * 4 in targets:
+        continue
+    if (w & 0xffe0ffe0) == 0x2a0003e0 and \
+       ((w >> 16) & 31) == (w & 31) and \
+       writes_w(words[i - 1], w & 31):
+        movw += 1
+print("squeezeb shapes stp", stp, "ldrsw", ldrsw, "movw", movw,
+      "text", len(text))
+if len(sys.argv) > 2 and sys.argv[2] == "expect-none":
+    # A handful of stp pairs stay: the linker also guards
+    # hidden-function starts and addend-relocation ranges,
+    # which package bytes alone cannot show (1-3 on the
+    # template, at function heads). ldrsw/movw residuals
+    # are zero.
+    assert stp <= 8 and ldrsw == 0 and movw == 0, \
+        (stp, ldrsw, movw)
+else:
+    assert stp + ldrsw + movw > 100, (stp, ldrsw, movw)
+SQUEEZEB_EOF
+for carrier in activity native; do
+    python3 "$WORK/squeezebprobe.py" \
+        "$WORK/default2probe-$carrier.apk" expect-none \
+        || fail "size-squeeze-b $carrier probe"
+done
+pass "size-squeeze-b: fusable shapes fused/removed in either carrier (guarded residuals only)"
+if [ -n "${ASTER_OLD:-}" ] && [ "$OLD_NO_SQUEEZE_B" -eq 1 ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir "$REPO/src/runtime" \
+        --package com.example.default2probe --label default2probe \
+        --so-name default2probe $STDLIB79 \
+        "$WORK/default2probe.t" \
+        -o "$WORK/default2probe-squeezeb-old.apk" \
+        > "$WORK/default2probe-squeezeb-old.out" 2>&1 \
+        || { cat "$WORK/default2probe-squeezeb-old.out"; \
+             fail "old size-squeeze-b probe build"; }
+    python3 "$WORK/squeezebprobe.py" \
+        "$WORK/default2probe-squeezeb-old.apk" \
+        || fail "old package lacks the pre-round shapes (old-fail)"
+    new_size=$(wc -c < "$WORK/default2probe-activity.apk")
+    old_size=$(wc -c < "$WORK/default2probe-squeezeb-old.apk")
+    [ "$new_size" -lt "$old_size" ] \
+        || fail "size-squeeze-b package not smaller ($new_size >= $old_size)"
+    pass "old binary: shapes present, larger package ($old_size -> $new_size) (old-fail)"
 fi
 
 echo "ALL PASS: check-gc-sections"
