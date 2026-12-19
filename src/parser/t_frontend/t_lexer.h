@@ -38,6 +38,8 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace aster {
@@ -81,15 +83,95 @@ enum class TTokenKind {
 
 struct TToken {
     TTokenKind kind = TTokenKind::Eof;
-    // Raw source text of the token (for strings: including quotes).
-    std::string text;
-    // Decoded value for literals (string/char content, unescaped).
-    // For other tokens this is empty.
-    std::string value;
+    // Raw source text of the token (for strings: including
+    // quotes) as a view into the source being lexed
+    // (2026-12-19 energy4): the owned-string form allocated
+    // for every identifier/literal longer than SSO and
+    // copied on every token-vector move; a sampling profile
+    // put ~35% of parse CPU in malloc/free. The view is a
+    // source slice, except full-width-normalised punctuation
+    // and synthetic `>` pushback tokens, whose text views a
+    // static literal. Callers must keep the source alive
+    // while tokens are in use (all lexTSource callers do:
+    // the parsers copy what they keep into the AST).
+    std::string_view text;
+    // Decoded value for literals (string/char content,
+    // unescaped); empty for other tokens. A source slice
+    // when the literal has no escapes, else a view into
+    // ownedValue below.
+    std::string_view value;
+    // Decoded literal storage, only when escapes were
+    // present (value then views this string).
+    std::string ownedValue;
     TSourcePos pos;
     std::size_t byteLength = 0;
     unsigned line() const { return pos.line; }
     unsigned column() const { return pos.column; }
+
+    TToken() = default;
+    TToken(const TToken& other)
+        : kind(other.kind), text(other.text), value(other.value),
+          ownedValue(other.ownedValue), pos(other.pos),
+          byteLength(other.byteLength) {
+        repointValue(valueOffsetInOwned(other));
+    }
+    // The value offset is computed before ownedValue moves
+    // (the moved-from string no longer owns the buffer
+    // value may point into).
+    TToken(TToken&& other) noexcept
+        : TToken(std::move(other), valueOffsetInOwned(other)) {}
+    TToken& operator=(const TToken& other) {
+        if (this != &other) {
+            std::ptrdiff_t off = valueOffsetInOwned(other);
+            kind = other.kind;
+            text = other.text;
+            value = other.value;
+            ownedValue = other.ownedValue;
+            pos = other.pos;
+            byteLength = other.byteLength;
+            repointValue(off);
+        }
+        return *this;
+    }
+    TToken& operator=(TToken&& other) noexcept {
+        if (this != &other) {
+            std::ptrdiff_t off = valueOffsetInOwned(other);
+            kind = other.kind;
+            text = other.text;
+            value = other.value;
+            ownedValue = std::move(other.ownedValue);
+            pos = other.pos;
+            byteLength = other.byteLength;
+            repointValue(off);
+        }
+        return *this;
+    }
+
+private:
+    TToken(TToken&& other, std::ptrdiff_t off) noexcept
+        : kind(other.kind), text(other.text), value(other.value),
+          ownedValue(std::move(other.ownedValue)), pos(other.pos),
+          byteLength(other.byteLength) {
+        repointValue(off);
+    }
+    // Offset of value inside other's ownedValue, or -1 when
+    // value does not view it (source slice / empty).
+    static std::ptrdiff_t valueOffsetInOwned(const TToken& other) {
+        if (!other.ownedValue.empty() && !other.value.empty() &&
+            other.value.data() >= other.ownedValue.data() &&
+            other.value.data() <
+                other.ownedValue.data() + other.ownedValue.size())
+            return other.value.data() - other.ownedValue.data();
+        return -1;
+    }
+    // After copying/moving ownedValue, a value view that
+    // pointed into the source token's ownedValue must point
+    // into this token's (SSO storage moves with the string).
+    void repointValue(std::ptrdiff_t off) {
+        if (off >= 0)
+            value = std::string_view(ownedValue.data() + off,
+                                     value.size());
+    }
 };
 
 // Thrown by the lexer and the parsers. `code` is a TD-F diagnostic code;

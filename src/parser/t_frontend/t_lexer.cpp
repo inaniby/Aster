@@ -28,7 +28,7 @@ namespace {
 // Length-bucketed (2026-12-19 energy): every identifier token
 // probed all 32 keywords; most identifiers are longer than any
 // keyword and now reject on size alone.
-bool isKeywordText(const std::string& text) {
+bool isKeywordText(std::string_view text) {
     switch (text.size()) {
     case 3:  // 类 为 是 则 且 或 真 假 空
         return text == "类" || text == "为" || text == "是" ||
@@ -202,12 +202,16 @@ public:
 
     std::vector<TToken> run() {
         std::vector<TToken> out;
-        out.reserve(src_.size() / 6 + 16);
+        // ~5 source bytes per token in the basic library;
+        // /6 under-reserved and the growth moves of the
+        // 96-byte tokens were a top parse cost (energy4).
+        out.reserve(src_.size() / 4 + 16);
         while (true) {
             skipWhitespaceAndComments();
             TSourcePos begin{line_, column_, pos_};
             if (pos_ >= src_.size()) {
-                out.push_back(make(TTokenKind::Eof, "", "", begin, 0));
+                fill(out.emplace_back(), TTokenKind::Eof, "", "",
+                     begin, 0);
                 return out;
             }
             // ASCII fast dispatch (2026-12-19 energy2): most
@@ -219,66 +223,66 @@ public:
                 static_cast<unsigned char>(src_[pos_]);
             if (lead < 0x80) {
                 if (lead == '"') {
-                    out.push_back(lexString(begin));
+                    lexString(begin, out.emplace_back());
                     continue;
                 }
                 if (lead == '\'') {
-                    out.push_back(lexChar(begin));
+                    lexChar(begin, out.emplace_back());
                     continue;
                 }
                 if (lead == '[' && pos_ + 1 < src_.size() &&
                     src_[pos_ + 1] == '[') {
-                    out.push_back(lexLongString(begin));
+                    lexLongString(begin, out.emplace_back());
                     continue;
                 }
                 if (lead >= '0' && lead <= '9') {
-                    out.push_back(lexNumber(begin));
+                    lexNumber(begin, out.emplace_back());
                     continue;
                 }
                 if (lead == '.' && pos_ + 1 < src_.size() &&
                     src_[pos_ + 1] >= '0' &&
                     src_[pos_ + 1] <= '9') {
-                    out.push_back(lexNumber(begin));
+                    lexNumber(begin, out.emplace_back());
                     continue;
                 }
                 if (lead == '_' || (lead >= 'A' && lead <= 'Z') ||
                     (lead >= 'a' && lead <= 'z')) {
-                    out.push_back(lexIdentOrKeyword(begin));
+                    lexIdentOrKeyword(begin, out.emplace_back());
                     continue;
                 }
                 if (lead == '$') {
                     advanceCp();
-                    out.push_back(
-                        make(TTokenKind::Dollar, "$", "", begin, 1));
+                    fill(out.emplace_back(), TTokenKind::Dollar,
+                         slice(begin.byteOffset, 1), "", begin, 1);
                     continue;
                 }
-                out.push_back(lexPunctOrOperator(begin));
+                lexPunctOrOperator(begin, out.emplace_back());
                 continue;
             }
             char32_t cp = peekCp();
             if (cp == '"') {
-                out.push_back(lexString(begin));
+                lexString(begin, out.emplace_back());
                 continue;
             }
             if (cp == '\'') {
-                out.push_back(lexChar(begin));
+                lexChar(begin, out.emplace_back());
                 continue;
             }
             if (cp == '[' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '[') {
-                out.push_back(lexLongString(begin));
+                lexLongString(begin, out.emplace_back());
                 continue;
             }
             if (isDigit(cp)) {
-                out.push_back(lexNumber(begin));
+                lexNumber(begin, out.emplace_back());
                 continue;
             }
             if (cp == '.' && pos_ + 1 < src_.size() &&
                 src_[pos_ + 1] >= '0' && src_[pos_ + 1] <= '9') {
-                out.push_back(lexNumber(begin));
+                lexNumber(begin, out.emplace_back());
                 continue;
             }
             if (isIdentStart(cp)) {
-                out.push_back(lexIdentOrKeyword(begin));
+                lexIdentOrKeyword(begin, out.emplace_back());
                 continue;
             }
             if (cp == '$') {
@@ -286,14 +290,15 @@ public:
                 // `$属性` key marker in @组件配置 tables). `$` inside an
                 // identifier is consumed by lexIdentOrKeyword instead.
                 advanceCp();
-                out.push_back(make(TTokenKind::Dollar, "$", "", begin, 1));
+                fill(out.emplace_back(), TTokenKind::Dollar,
+                     slice(begin.byteOffset, 1), "", begin, 1);
                 continue;
             }
             if (char norm = normalizeFullwidthPunct(cp)) {
                 // Full-width punctuation in punct position: normalise and
                 // re-lex the ASCII equivalent as a single-char token.
                 advanceCp();
-                out.push_back(lexSingleAscii(norm, begin));
+                lexSingleAscii(norm, begin, out.emplace_back());
                 continue;
             }
             if (isFullwidthAlnum(cp)) {
@@ -303,7 +308,7 @@ public:
                      begin);
             }
             if (cp < 0x80) {
-                out.push_back(lexPunctOrOperator(begin));
+                lexPunctOrOperator(begin, out.emplace_back());
                 continue;
             }
             fail("TD-F-101", "不支持的源码字符 " + hex4(cp), begin);
@@ -317,15 +322,21 @@ private:
     unsigned line_ = 1;
     unsigned column_ = 1;
 
-    TToken make(TTokenKind kind, std::string text, std::string value,
-                TSourcePos pos, std::size_t byteLen) {
-        TToken t;
+    // Fill a token slot in place (2026-12-19 energy4):
+    // text/value are views (source slices or static
+    // literals), so lexing a token allocates nothing unless
+    // a literal's escapes need decoding into ownedValue.
+    void fill(TToken& t, TTokenKind kind, std::string_view text,
+              std::string_view value, TSourcePos pos,
+              std::size_t byteLen) {
         t.kind = kind;
-        t.text = std::move(text);
-        t.value = std::move(value);
+        t.text = text;
+        t.value = value;
         t.pos = pos;
         t.byteLength = byteLen;
-        return t;
+    }
+    std::string_view slice(std::size_t start, std::size_t len) const {
+        return std::string_view(src_.data() + start, len);
     }
 
     [[noreturn]] void fail(const std::string& code, const std::string& msg,
@@ -444,48 +455,56 @@ private:
         }
     }
 
-    TToken lexSingleAscii(char c, TSourcePos begin) {
+    void lexSingleAscii(char c, TSourcePos begin, TToken& tok) {
         // Single ASCII punctuation char (possibly from full-width
         // normalisation) -> its token. `"`/`'` never reach here.
-        std::size_t start = begin.byteOffset;
-        std::string text(1, c);
+        // The text views a static ASCII table: for a
+        // full-width source char the slice would be the
+        // 3-byte original, not the normalised char.
+        static const std::string kAscii = [] {
+            std::string all;
+            for (int i = 0; i < 128; ++i)
+                all += static_cast<char>(i);
+            return all;
+        }();
+        std::string_view text(&kAscii[static_cast<unsigned char>(c)],
+                              1);
         switch (c) {
-        case '(': return make(TTokenKind::LParen, text, "", begin, 1);
-        case ')': return make(TTokenKind::RParen, text, "", begin, 1);
-        case '{': return make(TTokenKind::LBrace, text, "", begin, 1);
-        case '}': return make(TTokenKind::RBrace, text, "", begin, 1);
-        case '[': return make(TTokenKind::LBracket, text, "", begin, 1);
-        case ']': return make(TTokenKind::RBracket, text, "", begin, 1);
-        case ';': return make(TTokenKind::Semicolon, text, "", begin, 1);
-        case ',': return make(TTokenKind::Comma, text, "", begin, 1);
-        case '.': return make(TTokenKind::Dot, text, "", begin, 1);
-        case ':': return make(TTokenKind::Colon, text, "", begin, 1);
-        case '?': return make(TTokenKind::Question, text, "", begin, 1);
-        case '@': return make(TTokenKind::At, text, "", begin, 1);
-        case '#': return make(TTokenKind::Hash, text, "", begin, 1);
-        case '$': return make(TTokenKind::Dollar, text, "", begin, 1);
-        case '!': return make(TTokenKind::Bang, text, "", begin, 1);
-        case '~': return make(TTokenKind::Tilde, text, "", begin, 1);
-        case '+': return make(TTokenKind::Plus, text, "", begin, 1);
-        case '-': return make(TTokenKind::Minus, text, "", begin, 1);
-        case '*': return make(TTokenKind::Star, text, "", begin, 1);
-        case '/': return make(TTokenKind::Slash, text, "", begin, 1);
-        case '%': return make(TTokenKind::Percent, text, "", begin, 1);
-        case '&': return make(TTokenKind::Amp, text, "", begin, 1);
-        case '|': return make(TTokenKind::Pipe, text, "", begin, 1);
-        case '^': return make(TTokenKind::Caret, text, "", begin, 1);
-        case '=': return make(TTokenKind::Assign, text, "", begin, 1);
-        case '<': return make(TTokenKind::Less, text, "", begin, 1);
-        case '>': return make(TTokenKind::Greater, text, "", begin, 1);
+        case '(': fill(tok, TTokenKind::LParen, text, "", begin, 1); return;
+        case ')': fill(tok, TTokenKind::RParen, text, "", begin, 1); return;
+        case '{': fill(tok, TTokenKind::LBrace, text, "", begin, 1); return;
+        case '}': fill(tok, TTokenKind::RBrace, text, "", begin, 1); return;
+        case '[': fill(tok, TTokenKind::LBracket, text, "", begin, 1); return;
+        case ']': fill(tok, TTokenKind::RBracket, text, "", begin, 1); return;
+        case ';': fill(tok, TTokenKind::Semicolon, text, "", begin, 1); return;
+        case ',': fill(tok, TTokenKind::Comma, text, "", begin, 1); return;
+        case '.': fill(tok, TTokenKind::Dot, text, "", begin, 1); return;
+        case ':': fill(tok, TTokenKind::Colon, text, "", begin, 1); return;
+        case '?': fill(tok, TTokenKind::Question, text, "", begin, 1); return;
+        case '@': fill(tok, TTokenKind::At, text, "", begin, 1); return;
+        case '#': fill(tok, TTokenKind::Hash, text, "", begin, 1); return;
+        case '$': fill(tok, TTokenKind::Dollar, text, "", begin, 1); return;
+        case '!': fill(tok, TTokenKind::Bang, text, "", begin, 1); return;
+        case '~': fill(tok, TTokenKind::Tilde, text, "", begin, 1); return;
+        case '+': fill(tok, TTokenKind::Plus, text, "", begin, 1); return;
+        case '-': fill(tok, TTokenKind::Minus, text, "", begin, 1); return;
+        case '*': fill(tok, TTokenKind::Star, text, "", begin, 1); return;
+        case '/': fill(tok, TTokenKind::Slash, text, "", begin, 1); return;
+        case '%': fill(tok, TTokenKind::Percent, text, "", begin, 1); return;
+        case '&': fill(tok, TTokenKind::Amp, text, "", begin, 1); return;
+        case '|': fill(tok, TTokenKind::Pipe, text, "", begin, 1); return;
+        case '^': fill(tok, TTokenKind::Caret, text, "", begin, 1); return;
+        case '=': fill(tok, TTokenKind::Assign, text, "", begin, 1); return;
+        case '<': fill(tok, TTokenKind::Less, text, "", begin, 1); return;
+        case '>': fill(tok, TTokenKind::Greater, text, "", begin, 1); return;
         default:
-            (void)start;
             fail("TD-F-101",
                  std::string("不支持的源码字符 '") + c + "'", begin);
         }
     }
 
     // Operators / punctuation starting at an ASCII char. Longest match.
-    TToken lexPunctOrOperator(TSourcePos begin) {
+    void lexPunctOrOperator(TSourcePos begin, TToken& tok) {
         std::size_t start = pos_;
         char c = src_[pos_];
         auto take = [&](std::size_t n) {
@@ -496,81 +515,82 @@ private:
         };
         auto mk = [&](TTokenKind kind, std::size_t n) {
             take(n);
-            return make(kind, src_.substr(start, pos_ - start), "", begin,
-                        pos_ - start);
+            fill(tok, kind, slice(start, pos_ - start), "", begin,
+                 pos_ - start);
         };
         switch (c) {
         case '.':
-            if (has(1, '.') && has(2, '.')) return mk(TTokenKind::Ellipsis, 3);
-            return mk(TTokenKind::Dot, 1);
+            if (has(1, '.') && has(2, '.')) { mk(TTokenKind::Ellipsis, 3); return; }
+            { mk(TTokenKind::Dot, 1); return; }
         case ':':
-            if (has(1, ':')) return mk(TTokenKind::ColonColon, 2);
-            return mk(TTokenKind::Colon, 1);
+            if (has(1, ':')) { mk(TTokenKind::ColonColon, 2); return; }
+            { mk(TTokenKind::Colon, 1); return; }
         case '-':
-            if (has(1, '>')) return mk(TTokenKind::Arrow, 2);
-            if (has(1, '-')) return mk(TTokenKind::MinusMinus, 2);
-            if (has(1, '=')) return mk(TTokenKind::MinusAssign, 2);
-            return mk(TTokenKind::Minus, 1);
+            if (has(1, '>')) { mk(TTokenKind::Arrow, 2); return; }
+            if (has(1, '-')) { mk(TTokenKind::MinusMinus, 2); return; }
+            if (has(1, '=')) { mk(TTokenKind::MinusAssign, 2); return; }
+            { mk(TTokenKind::Minus, 1); return; }
         case '+':
-            if (has(1, '+')) return mk(TTokenKind::PlusPlus, 2);
-            if (has(1, '=')) return mk(TTokenKind::PlusAssign, 2);
-            return mk(TTokenKind::Plus, 1);
+            if (has(1, '+')) { mk(TTokenKind::PlusPlus, 2); return; }
+            if (has(1, '=')) { mk(TTokenKind::PlusAssign, 2); return; }
+            { mk(TTokenKind::Plus, 1); return; }
         case '=':
-            if (has(1, '=')) return mk(TTokenKind::Eq, 2);
-            return mk(TTokenKind::Assign, 1);
+            if (has(1, '=')) { mk(TTokenKind::Eq, 2); return; }
+            { mk(TTokenKind::Assign, 1); return; }
         case '!':
-            if (has(1, '=')) return mk(TTokenKind::NotEq, 2);
-            return mk(TTokenKind::Bang, 1);
+            if (has(1, '=')) { mk(TTokenKind::NotEq, 2); return; }
+            { mk(TTokenKind::Bang, 1); return; }
         case '<':
             if (has(1, '<')) {
-                if (has(2, '=')) return mk(TTokenKind::ShiftLeftAssign, 3);
-                return mk(TTokenKind::ShiftLeft, 2);
+                if (has(2, '=')) { mk(TTokenKind::ShiftLeftAssign, 3); return; }
+                { mk(TTokenKind::ShiftLeft, 2); return; }
             }
             if (has(1, '=') && has(2, '>'))
-                return mk(TTokenKind::Swap, 3);
-            if (has(1, '=')) return mk(TTokenKind::LessEq, 2);
-            return mk(TTokenKind::Less, 1);
+                { mk(TTokenKind::Swap, 3); return; }
+            if (has(1, '=')) { mk(TTokenKind::LessEq, 2); return; }
+            { mk(TTokenKind::Less, 1); return; }
         case '>':
             if (has(1, '>')) {
                 if (has(2, '>')) {
-                    if (has(3, '=')) return mk(TTokenKind::ShiftRightUnsignedAssign, 4);
-                    return mk(TTokenKind::ShiftRightUnsigned, 3);
+                    if (has(3, '=')) { mk(TTokenKind::ShiftRightUnsignedAssign, 4); return; }
+                    { mk(TTokenKind::ShiftRightUnsigned, 3); return; }
                 }
-                if (has(2, '=')) return mk(TTokenKind::ShiftRightAssign, 3);
-                return mk(TTokenKind::ShiftRight, 2);
+                if (has(2, '=')) { mk(TTokenKind::ShiftRightAssign, 3); return; }
+                { mk(TTokenKind::ShiftRight, 2); return; }
             }
-            if (has(1, '=')) return mk(TTokenKind::GreaterEq, 2);
-            return mk(TTokenKind::Greater, 1);
+            if (has(1, '=')) { mk(TTokenKind::GreaterEq, 2); return; }
+            { mk(TTokenKind::Greater, 1); return; }
         case '&':
-            if (has(1, '&')) return mk(TTokenKind::AmpAmp, 2);
-            if (has(1, '=')) return mk(TTokenKind::AmpAssign, 2);
-            return mk(TTokenKind::Amp, 1);
+            if (has(1, '&')) { mk(TTokenKind::AmpAmp, 2); return; }
+            if (has(1, '=')) { mk(TTokenKind::AmpAssign, 2); return; }
+            { mk(TTokenKind::Amp, 1); return; }
         case '|':
-            if (has(1, '|')) return mk(TTokenKind::PipePipe, 2);
-            if (has(1, '=')) return mk(TTokenKind::PipeAssign, 2);
-            return mk(TTokenKind::Pipe, 1);
+            if (has(1, '|')) { mk(TTokenKind::PipePipe, 2); return; }
+            if (has(1, '=')) { mk(TTokenKind::PipeAssign, 2); return; }
+            { mk(TTokenKind::Pipe, 1); return; }
         case '^':
-            if (has(1, '=')) return mk(TTokenKind::CaretAssign, 2);
-            return mk(TTokenKind::Caret, 1);
+            if (has(1, '=')) { mk(TTokenKind::CaretAssign, 2); return; }
+            { mk(TTokenKind::Caret, 1); return; }
         case '*':
-            if (has(1, '=')) return mk(TTokenKind::StarAssign, 2);
-            return mk(TTokenKind::Star, 1);
+            if (has(1, '=')) { mk(TTokenKind::StarAssign, 2); return; }
+            { mk(TTokenKind::Star, 1); return; }
         case '/':
-            if (has(1, '=')) return mk(TTokenKind::SlashAssign, 2);
-            return mk(TTokenKind::Slash, 1);
+            if (has(1, '=')) { mk(TTokenKind::SlashAssign, 2); return; }
+            { mk(TTokenKind::Slash, 1); return; }
         case '%':
-            if (has(1, '=')) return mk(TTokenKind::PercentAssign, 2);
-            return mk(TTokenKind::Percent, 1);
+            if (has(1, '=')) { mk(TTokenKind::PercentAssign, 2); return; }
+            { mk(TTokenKind::Percent, 1); return; }
         default:
             // Single-char punctuation: lexSingleAscii only builds the
             // token; the cursor advance is this caller's job (the
             // full-width path already advanced before calling it).
             advanceCp();
-            return lexSingleAscii(c, begin);
+            lexSingleAscii(c, begin, tok);
+            return;
         }
     }
 
-    TToken lexIdentOrKeyword(TSourcePos begin) {
+    void lexIdentOrKeyword(TSourcePos begin, TToken& tok) {
         std::size_t start = pos_;
         // Single decode per code point (2026-12-19 energy2):
         // peekCp + advanceCp decoded every identifier char
@@ -606,13 +626,13 @@ private:
             }
             break;
         }
-        std::string text = src_.substr(start, pos_ - start);
+        std::string_view text = slice(start, pos_ - start);
         TTokenKind kind =
             isKeywordText(text) ? TTokenKind::Keyword : TTokenKind::Ident;
-        return make(kind, text, "", begin, pos_ - start);
+        fill(tok, kind, text, "", begin, pos_ - start);
     }
 
-    TToken lexNumber(TSourcePos begin) {
+    void lexNumber(TSourcePos begin, TToken& tok) {
         std::size_t start = pos_;
         bool isFloat = false;
         bool isHex = false;
@@ -710,23 +730,27 @@ private:
         } else if (isFloat) {
             kind = TTokenKind::DoubleLit;
         }
-        return make(kind, src_.substr(start, pos_ - start), "", begin,
-                    pos_ - start);
+        fill(tok, kind, slice(start, pos_ - start), "", begin,
+             pos_ - start);
     }
 
-    TToken lexString(TSourcePos begin) {
+    void lexString(TSourcePos begin, TToken& tok) {
         std::size_t start = pos_;
         ++pos_; // opening "
         ++column_;
         std::string decoded;
         bool closed = false;
-        // Slice append (2026-12-19 energy2): raw runs between
-        // escapes are copied once from the source instead of
-        // decode + re-encode per code point. Non-ASCII still
-        // validates (TD-F-101) and counts columns.
+        bool sawEscape = false;
+        // No-escape strings keep value as a source slice
+        // (2026-12-19 energy4); the decoded copy is built
+        // only from the first escape on. Raw runs between
+        // escapes are copied once from the source (energy2).
+        // Non-ASCII still validates (TD-F-101) and counts
+        // columns.
+        std::size_t contentStart = pos_;
         std::size_t sliceStart = pos_;
         auto flushSlice = [&] {
-            if (pos_ > sliceStart)
+            if (sawEscape && pos_ > sliceStart)
                 decoded.append(src_.data() + sliceStart,
                                pos_ - sliceStart);
         };
@@ -742,7 +766,13 @@ private:
             if (c == '\n')
                 fail("TD-F-201", "字符串字面量未闭合，缺少 \"", begin);
             if (c == '\\') {
-                flushSlice();
+                if (!sawEscape) {
+                    sawEscape = true;
+                    decoded.assign(src_.data() + contentStart,
+                                   pos_ - contentStart);
+                } else {
+                    flushSlice();
+                }
                 char32_t cp = decodeEscapeAt(pos_);
                 appendUtf8(decoded, cp);
                 sliceStart = pos_;
@@ -757,8 +787,18 @@ private:
         }
         if (!closed)
             fail("TD-F-201", "字符串字面量未闭合，缺少 \"", begin);
-        return make(TTokenKind::StringLit, src_.substr(start, pos_ - start),
-                    decoded, begin, pos_ - start);
+        if (sawEscape) {
+            tok.ownedValue = std::move(decoded);
+            fill(tok, TTokenKind::StringLit,
+                 slice(start, pos_ - start),
+                 std::string_view(tok.ownedValue), begin,
+                 pos_ - start);
+        } else {
+            fill(tok, TTokenKind::StringLit,
+                 slice(start, pos_ - start),
+                 slice(contentStart, pos_ - 1 - contentStart),
+                 begin, pos_ - start);
+        }
     }
 
     // Decode an escape at src_[pos_] == '\\'; pos_ points at the backslash.
@@ -821,27 +861,37 @@ private:
         return result;
     }
 
-    TToken lexChar(TSourcePos begin) {
+    void lexChar(TSourcePos begin, TToken& tok) {
         std::size_t start = pos_;
         advanceCp(); // opening '
         std::string decoded;
+        bool sawEscape = false;
         if (pos_ >= src_.size() || src_[pos_] == '\n')
             fail("TD-F-201", "字符字面量未闭合，缺少 '", begin);
         if (src_[pos_] == '\\') {
+            sawEscape = true;
             char32_t cp = decodeEscapeAt(pos_);
             appendUtf8(decoded, cp);
         } else {
-            char32_t cp = advanceCp();
-            appendUtf8(decoded, cp);
+            advanceCp();
         }
         if (pos_ >= src_.size() || src_[pos_] != '\'')
             fail("TD-F-201", "字符字面量须为单个字符", begin);
+        std::size_t contentEnd = pos_;
         advanceCp(); // closing '
-        return make(TTokenKind::CharLit, src_.substr(start, pos_ - start),
-                    decoded, begin, pos_ - start);
+        if (sawEscape) {
+            tok.ownedValue = std::move(decoded);
+            fill(tok, TTokenKind::CharLit, slice(start, pos_ - start),
+                 std::string_view(tok.ownedValue), begin,
+                 pos_ - start);
+        } else {
+            fill(tok, TTokenKind::CharLit, slice(start, pos_ - start),
+                 slice(start + 1, contentEnd - start - 1), begin,
+                 pos_ - start);
+        }
     }
 
-    TToken lexLongString(TSourcePos begin) {
+    void lexLongString(TSourcePos begin, TToken& tok) {
         std::size_t start = pos_;
         pos_ += 2; // [[
         column_ += 2;
@@ -867,14 +917,15 @@ private:
                 consumeNonAscii();
             }
         }
-        std::string content = src_.substr(contentStart, pos_ - contentStart);
+        std::size_t contentEnd = pos_;
         if (!closed)
             fail("TD-F-201", "长文本未闭合，缺少 ]]", begin);
         pos_ += 2; // ]]
         column_ += 2;
-        return make(TTokenKind::LongStringLit,
-                    src_.substr(start, pos_ - start), content, begin,
-                    pos_ - start);
+        fill(tok, TTokenKind::LongStringLit,
+             slice(start, pos_ - start),
+             slice(contentStart, contentEnd - contentStart), begin,
+             pos_ - start);
     }
 };
 

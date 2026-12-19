@@ -77,6 +77,7 @@ public:
 
     TProgram parseProgram() {
         TProgram prog;
+        prog.classes.reserve(8);
         prog.sourceFile = sourceFile_;
         bool sawPackage = false;
         while (true) {
@@ -121,7 +122,7 @@ public:
 
     std::string parsePackageDecl() {
         advance(); // 包名
-        std::string name = expectName("包名").text;
+        std::string name(expectName("包名").text);
         while (check(TTokenKind::Dot)) {
             advance();
             name += ".";
@@ -160,7 +161,10 @@ public:
             cls.hasBase = true;
             cls.base = parseTypeRef();
         }
-        // Members until `结束 类`.
+        // Members until `结束 类`. TMember is fat (all decl
+        // variants inline, ~1.4 KB), so vector growth moves
+        // were a visible parse cost; most classes fit.
+        cls.members.reserve(32);
         while (true) {
             AnnotationResult mAnn = parseAnnotations();
             if (atEnd())
@@ -493,7 +497,7 @@ public:
             }
             param.pos.endLine = prev().line();
             param.pos.endColumn = prev().column();
-            params.push_back(param);
+            params.push_back(std::move(param));
             if (!check(TTokenKind::Comma)) break;
             advance();
         }
@@ -664,7 +668,7 @@ public:
                 // events are subscribed. Only the single-target
                 // form occurs in the library; a multi-target
                 // separator is unobserved and not invented here.
-                stmt->subscribeTargets.push_back(
+                stmt->subscribeTargets.emplace_back(
                     expectName("订阅事件目标变量").text);
                 if (check(TTokenKind::Comma))
                     failAtCurrent(
@@ -779,7 +783,7 @@ public:
             branch.cond = cond;
             branch.pos = cond->pos;
             branch.stmts = parseIfBody();
-            stmt->elseIfs.push_back(branch);
+            stmt->elseIfs.push_back(std::move(branch));
         }
         if (isKw("否则")) {
             advance();
@@ -849,7 +853,7 @@ public:
                 mc.stmts = parseMatchBody();
                 mc.pos.endLine = prev().line();
                 mc.pos.endColumn = prev().column();
-                stmt->cases.push_back(mc);
+                stmt->cases.push_back(std::move(mc));
                 continue;
             }
             failAtCurrent("TD-F-201",
@@ -908,7 +912,7 @@ public:
                 advance(); // ->
                 form.kind = TLoopKind::ForEach;
                 form.iterable = first;
-                std::string firstVar = expectName("循环变量名").text;
+                std::string firstVar(expectName("循环变量名").text);
                 if (check(TTokenKind::Comma)) {
                     advance();
                     form.keyVar = firstVar;
@@ -1059,173 +1063,93 @@ public:
     TExprPtr parseExpression() { return parseAssign(); }
 
     TExprPtr parseAssign() {
-        TExprPtr lhs = parseOr();
+        TExprPtr lhs = parseBinary(1);
         if (check(TTokenKind::Assign) || check(TTokenKind::Swap)) {
-            TToken op = advance();
+            TTokenKind opKind = current().kind;
+            std::string_view opText = current().text;
+            advance();
             auto e = std::make_shared<TExpr>();
-            e->kind = op.kind == TTokenKind::Swap ? TExprKind::Swap
-                                                  : TExprKind::Assign;
-            e->object = lhs;
+            e->kind = opKind == TTokenKind::Swap ? TExprKind::Swap
+                                                 : TExprKind::Assign;
+            TNodePos lhsPos = lhs->pos;
+            e->object = std::move(lhs);
             e->rhs = parseAssign(); // right-associative
-            e->op = op.text;
-            e->pos = mergePos(lhs->pos, e->rhs->pos);
+            e->op = opText;
+            e->pos = mergePos(lhsPos, e->rhs->pos);
             return e;
         }
         return lhs;
     }
 
-    TExprPtr parseOr() {
-        TExprPtr lhs = parseAnd();
-        while (isKw("或") || check(TTokenKind::PipePipe)) {
-            TToken op = advance();
-            auto e = std::make_shared<TExpr>();
-            e->kind = TExprKind::Binary;
-            e->object = lhs;
-            e->op = op.text;
-            e->rhs = parseAnd();
-            e->pos = mergePos(lhs->pos, e->rhs->pos);
-            lhs = e;
-        }
-        return lhs;
-    }
-
-    TExprPtr parseAnd() {
-        TExprPtr lhs = parseBitOr();
-        while (isKw("且") || check(TTokenKind::AmpAmp)) {
-            TToken op = advance();
-            auto e = std::make_shared<TExpr>();
-            e->kind = TExprKind::Binary;
-            e->object = lhs;
-            e->op = op.text;
-            e->rhs = parseBitOr();
-            e->pos = mergePos(lhs->pos, e->rhs->pos);
-            lhs = e;
-        }
-        return lhs;
-    }
-
-    TExprPtr parseBitOr() {
-        TExprPtr lhs = parseBitXor();
-        while (check(TTokenKind::Pipe)) {
-            TToken op = advance();
-            auto e = std::make_shared<TExpr>();
-            e->kind = TExprKind::Binary;
-            e->object = lhs;
-            e->op = op.text;
-            e->rhs = parseBitXor();
-            e->pos = mergePos(lhs->pos, e->rhs->pos);
-            lhs = e;
-        }
-        return lhs;
-    }
-
-    TExprPtr parseBitXor() {
-        TExprPtr lhs = parseBitAnd();
-        while (check(TTokenKind::Caret)) {
-            TToken op = advance();
-            auto e = std::make_shared<TExpr>();
-            e->kind = TExprKind::Binary;
-            e->object = lhs;
-            e->op = op.text;
-            e->rhs = parseBitAnd();
-            e->pos = mergePos(lhs->pos, e->rhs->pos);
-            lhs = e;
-        }
-        return lhs;
-    }
-
-    TExprPtr parseBitAnd() {
-        TExprPtr lhs = parseEquality();
-        while (check(TTokenKind::Amp)) {
-            TToken op = advance();
-            auto e = std::make_shared<TExpr>();
-            e->kind = TExprKind::Binary;
-            e->object = lhs;
-            e->op = op.text;
-            e->rhs = parseEquality();
-            e->pos = mergePos(lhs->pos, e->rhs->pos);
-            lhs = e;
-        }
-        return lhs;
-    }
-
-    TExprPtr parseEquality() {
-        TExprPtr lhs = parseRelational();
-        while (check(TTokenKind::Eq) || check(TTokenKind::NotEq)) {
-            TToken op = advance();
-            auto e = std::make_shared<TExpr>();
-            e->kind = TExprKind::Binary;
-            e->object = lhs;
-            e->op = op.text;
-            e->rhs = parseRelational();
-            e->pos = mergePos(lhs->pos, e->rhs->pos);
-            lhs = e;
-        }
-        return lhs;
-    }
-
-    TExprPtr parseRelational() {
-        TExprPtr lhs = parseAdditive();
-        while (check(TTokenKind::Less) || check(TTokenKind::Greater) ||
-               check(TTokenKind::LessEq) || check(TTokenKind::GreaterEq) ||
-               check(TTokenKind::Question)) {
-            TToken op = advance();
-            auto e = std::make_shared<TExpr>();
-            e->kind = TExprKind::Binary;
-            e->object = lhs;
-            e->op = op.text;
-            e->rhs = parseAdditive();
-            e->pos = mergePos(lhs->pos, e->rhs->pos);
-            lhs = e;
-        }
-        return lhs;
-    }
-
-    TExprPtr parseAdditive() {
-        TExprPtr lhs = parseMultiplicative();
-        while (check(TTokenKind::Plus) || check(TTokenKind::Minus)) {
-            TToken op = advance();
-            auto e = std::make_shared<TExpr>();
-            e->kind = TExprKind::Binary;
-            e->object = lhs;
-            e->op = op.text;
-            e->rhs = parseMultiplicative();
-            e->pos = mergePos(lhs->pos, e->rhs->pos);
-            lhs = e;
-        }
-        return lhs;
-    }
-
-    TExprPtr parseMultiplicative() {
-        TExprPtr lhs = parseCast();
-        while (check(TTokenKind::Star) || check(TTokenKind::Slash) ||
-               check(TTokenKind::Percent)) {
-            TToken op = advance();
-            auto e = std::make_shared<TExpr>();
-            e->kind = TExprKind::Binary;
-            e->object = lhs;
-            e->op = op.text;
-            e->rhs = parseCast();
-            e->pos = mergePos(lhs->pos, e->rhs->pos);
-            lhs = e;
-        }
-        return lhs;
-    }
-
-    TExprPtr parseCast() {
+    // Binary operators by precedence climbing (2026-12-19
+    // energy4): the old chain of ten recursive-descent
+    // levels (parseOr -> parseAnd -> ... -> parseCast ->
+    // parseUnary) descended all ten for every primary
+    // expression. Levels, low to high: 1 或/||, 2 且/&&,
+    // 3 |, 4 ^, 5 &, 6 ==/!=, 7 </>/<=/>=/?, 8 +/-,
+    // 9 */%, 10 :/属于 cast (type RHS). All left-associative,
+    // exactly the old loops; a cast's type operand and the
+    // node shapes/positions are unchanged.
+    TExprPtr parseBinary(int minPrec) {
         TExprPtr lhs = parseUnary();
-        while (check(TTokenKind::Colon) || isKw("属于")) {
-            TToken op = advance();
+        while (true) {
+            if (atEnd()) return lhs;
+            const TToken& cur = current();
+            int prec = 0;
+            bool isCast = false;
+            bool isBelongs = false;
+            switch (cur.kind) {
+            case TTokenKind::PipePipe: prec = 1; break;
+            case TTokenKind::AmpAmp: prec = 2; break;
+            case TTokenKind::Pipe: prec = 3; break;
+            case TTokenKind::Caret: prec = 4; break;
+            case TTokenKind::Amp: prec = 5; break;
+            case TTokenKind::Eq:
+            case TTokenKind::NotEq: prec = 6; break;
+            case TTokenKind::Less:
+            case TTokenKind::Greater:
+            case TTokenKind::LessEq:
+            case TTokenKind::GreaterEq:
+            case TTokenKind::Question: prec = 7; break;
+            case TTokenKind::Plus:
+            case TTokenKind::Minus: prec = 8; break;
+            case TTokenKind::Star:
+            case TTokenKind::Slash:
+            case TTokenKind::Percent: prec = 9; break;
+            case TTokenKind::Colon:
+                prec = 10;
+                isCast = true;
+                break;
+            case TTokenKind::Keyword:
+                if (cur.text == "或") prec = 1;
+                else if (cur.text == "且") prec = 2;
+                else if (cur.text == "属于") {
+                    prec = 10;
+                    isCast = true;
+                    isBelongs = true;
+                }
+                break;
+            default: break;
+            }
+            if (prec < minPrec) return lhs;
+            std::string_view opText = cur.text;
+            advance();
             auto e = std::make_shared<TExpr>();
-            e->kind = isTKeyword(op, "属于") ? TExprKind::Belongs
-                                             : TExprKind::Cast;
-            e->object = lhs;
-            e->op = op.text;
-            e->type = parseTypeRef();
-            e->pos = mergePos(lhs->pos, e->type.pos);
-            lhs = e;
+            TNodePos lhsPos = lhs->pos;
+            e->object = std::move(lhs);
+            e->op = opText;
+            if (isCast) {
+                e->kind = isBelongs ? TExprKind::Belongs
+                                    : TExprKind::Cast;
+                e->type = parseTypeRef();
+                e->pos = mergePos(lhsPos, e->type.pos);
+            } else {
+                e->kind = TExprKind::Binary;
+                e->rhs = parseBinary(prec + 1);
+                e->pos = mergePos(lhsPos, e->rhs->pos);
+            }
+            lhs = std::move(e);
         }
-        return lhs;
     }
 
     TExprPtr parseUnary() {
@@ -1323,28 +1247,28 @@ public:
                 TToken name = expectName("成员名");
                 auto field = std::make_shared<TExpr>();
                 field->kind = TExprKind::Field;
-                field->object = expr;
                 field->name = name.text;
                 field->pos = mergePos(expr->pos, posOf(name));
-                expr = field;
+                field->object = std::move(expr);
+                expr = std::move(field);
                 if (check(TTokenKind::LParen) &&
                     current().line() == prev().line())
-                    expr = parseCallArgs(expr);
+                    expr = parseCallArgs(std::move(expr));
                 continue;
             }
             if (check(TTokenKind::LBracket)) {
                 advance();
                 auto idx = std::make_shared<TExpr>();
                 idx->kind = TExprKind::Index;
-                idx->object = expr;
                 idx->index = parseExpression();
                 expect(TTokenKind::RBracket, "]");
                 idx->pos = mergePos(expr->pos, posOf(prev()));
-                expr = idx;
+                idx->object = std::move(expr);
+                expr = std::move(idx);
                 continue;
             }
             if (check(TTokenKind::LParen)) {
-                expr = parseCallArgs(expr);
+                expr = parseCallArgs(std::move(expr));
                 continue;
             }
             break;
@@ -1352,11 +1276,12 @@ public:
         return expr;
     }
 
-    TExprPtr parseCallArgs(const TExprPtr& callee) {
+    TExprPtr parseCallArgs(TExprPtr&& callee) {
         expect(TTokenKind::LParen, "(");
         auto call = std::make_shared<TExpr>();
         call->kind = TExprKind::Call;
-        call->object = callee;
+        TNodePos calleePos = callee->pos;
+        call->object = std::move(callee);
         if (!check(TTokenKind::RParen)) {
             while (true) {
                 call->args.push_back(parseCallArg());
@@ -1365,7 +1290,7 @@ public:
             }
         }
         expect(TTokenKind::RParen, ")");
-        call->pos = mergePos(callee->pos, posOf(prev()));
+        call->pos = mergePos(calleePos, posOf(prev()));
         return call;
     }
 
@@ -1457,7 +1382,7 @@ public:
             }
             auto tuple = std::make_shared<TExpr>();
             tuple->kind = TExprKind::Tuple;
-            tuple->elements.push_back(first);
+            tuple->elements.push_back(std::move(first));
             while (check(TTokenKind::Comma)) {
                 advance();
                 if (check(TTokenKind::RParen)) break; // trailing comma
@@ -1693,7 +1618,7 @@ public:
 
     std::string describeCurrent() const {
         if (atEnd()) return "输入结束";
-        return current().text;
+        return std::string(current().text);
     }
 
     [[noreturn]] void failAt(const TToken& t, const char* code,
