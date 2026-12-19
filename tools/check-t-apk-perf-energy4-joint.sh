@@ -51,7 +51,7 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ASTER=${ASTER:-$REPO/build/aster}
 mkdir -p "$REPO/build"
-WORK=$(mktemp -d "$REPO/build/check-t-apk-perf-energy4.XXXXXX")
+WORK=$(mktemp -d "$REPO/build/check-t-apk-perf-energy4-joint.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 if [ ! -x "$ASTER" ]; then
     echo "FAIL: $ASTER missing (build the aster target first)" >&2
