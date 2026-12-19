@@ -516,6 +516,70 @@ struct TClassMap {
 // during replay).
 struct TLowerRecorder;
 
+// Small string map/set for Frame state (2026-12-20
+// energy6): locals/javaSpills were std::map/std::set --
+// a heap node (plus a key copy) per local per method
+// lowering, and a pointer-chasing tree walk per name
+// lookup. A frame holds a handful of entries, so a flat
+// vector with linear search and one reserve on first
+// insert replaces ~one allocation per entry with one
+// per frame. Iteration order becomes insertion order;
+// the one iteration over locals feeds a std::set, so
+// nothing observable changes. References into entries
+// are used only across calls that never insert into the
+// same map (defaultValue/resolveTy register classes and
+// queue instantiations; they do not touch frame locals).
+template <typename Value, std::size_t Reserve = 16>
+struct TSmallStrMap {
+    std::vector<std::pair<std::string, Value>> entries;
+    using iterator =
+        typename std::vector<std::pair<std::string, Value>>::iterator;
+    using const_iterator = typename std::vector<
+        std::pair<std::string, Value>>::const_iterator;
+    iterator begin() { return entries.begin(); }
+    iterator end() { return entries.end(); }
+    const_iterator begin() const { return entries.begin(); }
+    const_iterator end() const { return entries.end(); }
+    bool empty() const { return entries.empty(); }
+    std::size_t size() const { return entries.size(); }
+    void clear() { entries.clear(); }
+    iterator find(std::string_view key) {
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+            if (it->first == key) return it;
+        return entries.end();
+    }
+    const_iterator find(std::string_view key) const {
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+            if (it->first == key) return it;
+        return entries.end();
+    }
+    std::size_t count(std::string_view key) const {
+        return find(key) != entries.end() ? 1 : 0;
+    }
+    Value& operator[](std::string_view key) {
+        if (auto it = find(key); it != entries.end())
+            return it->second;
+        if (entries.empty()) entries.reserve(Reserve);
+        entries.emplace_back(std::string(key), Value{});
+        return entries.back().second;
+    }
+};
+struct TSmallStrSet {
+    std::vector<std::string> entries;
+    bool empty() const { return entries.empty(); }
+    void clear() { entries.clear(); }
+    std::size_t count(std::string_view key) const {
+        for (const auto& e : entries)
+            if (e == key) return 1;
+        return 0;
+    }
+    void insert(std::string_view key) {
+        if (count(key)) return;
+        if (entries.empty()) entries.reserve(8);
+        entries.emplace_back(key);
+    }
+};
+
 struct TLoweringContext {
     const TProgram* program = nullptr;
     TLoweringOptions options;
@@ -611,10 +675,10 @@ struct TLoweringContext {
         std::string sourceFile;
         std::string eventReceiverName;
         std::string eventReceiverType;
-        std::map<std::string, std::string, std::less<>> locals;
-        std::set<std::string> arrayLocals;
+        TSmallStrMap<std::string> locals;
+        TSmallStrSet arrayLocals;
         // name -> (element type name, element count)
-        std::map<std::string, std::pair<std::string, uint32_t>>
+        TSmallStrMap<std::pair<std::string, uint32_t>, 4>
             arrayLocalInfo;
         int loopDepth = 0;
         int tryDepth = 0;  // P7e nested 容错/俘获 transform depth
@@ -629,9 +693,9 @@ struct TLoweringContext {
         // later fragment of the same body (manager/runnable/
         // list) spills through a native temp + synthetic-leaf
         // capture. name -> Java type text, declaration order.
-        std::map<std::string, std::string> javaSpills;
+        TSmallStrMap<std::string, 8> javaSpills;
         std::vector<std::string> javaSpillOrder;
-        std::set<std::string> javaSpillDeclared;
+        TSmallStrSet javaSpillDeclared;
     };
     Frame frame;
     bool inFrame = false;
@@ -3696,7 +3760,7 @@ E expandCallArg(TLoweringContext& ctx, const TMethodInfo& method,
         // default naming a class constant (内置格式 = ARGB)
         // resolves against that class.
         std::string savedClass = ctx.frame.className;
-        auto savedLocals = ctx.frame.locals;
+        auto savedLocals = std::move(ctx.frame.locals);
         ctx.frame.className = method.owner;
         ctx.frame.locals.clear();
         std::string argType =
@@ -3704,7 +3768,7 @@ E expandCallArg(TLoweringContext& ctx, const TMethodInfo& method,
         E value = lowerExpr(ctx, method.decl->params[i].defaultExpr,
                             plan.paramType);
         ctx.frame.className = savedClass;
-        ctx.frame.locals = savedLocals;
+        ctx.frame.locals = std::move(savedLocals);
         return convertValue(ctx, std::move(value), argType,
                             plan.paramType, pos);
     }
@@ -7347,7 +7411,14 @@ std::vector<Stmt> lowerSubmitSequence(TLoweringContext& ctx,
     }
     addParam(fn, "__aster_cn_pack", Ty::Ptr);
     {
-        TLoweringContext::Frame saved = ctx.frame;
+        // Move, not copy (2026-12-20 energy6): the copy
+        // form deep-copied the locals/spills maps (a node
+        // allocation per local) twice per nested lowering
+        // -- once into saved, once back -- although the
+        // live frame is reset to empty right after and
+        // discarded at restore. saved still reads exactly
+        // as before between the two moves.
+        TLoweringContext::Frame saved = std::move(ctx.frame);
         ctx.frame = TLoweringContext::Frame{};
         ctx.frame.className = saved.className;
         ctx.frame.methodName = saved.methodName;
@@ -7376,7 +7447,7 @@ std::vector<Stmt> lowerSubmitSequence(TLoweringContext& ctx,
         auto body = lowerStmts(ctx, segments[0].stmts);
         for (auto& stmt : body) fn.body.push_back(std::move(stmt));
         fn.body.push_back(mkStmt(Stmt::Return, pos));
-        ctx.frame = saved;
+        ctx.frame = std::move(saved);
     }
     ctx.functionNames.insert(symbol);
     ctx.result.functions.push_back(std::move(fn));
@@ -7575,7 +7646,7 @@ std::vector<Stmt> lowerNetworkSequence(
     {
         Function fn = makeSynthetic(callbackSymbol,
                                     ctx.frame.methodName + " 网络回调");
-        TLoweringContext::Frame saved = ctx.frame;
+        TLoweringContext::Frame saved = std::move(ctx.frame);
         ctx.frame = TLoweringContext::Frame{};
         ctx.frame.className = saved.className;
         ctx.frame.methodName = saved.methodName;
@@ -7596,7 +7667,7 @@ std::vector<Stmt> lowerNetworkSequence(
         auto body = lowerStmts(ctx, segments[0].stmts);
         for (auto& stmt : body) fn.body.push_back(std::move(stmt));
         fn.body.push_back(mkStmt(Stmt::Return, pos));
-        ctx.frame = saved;
+        ctx.frame = std::move(saved);
         ctx.functionNames.insert(callbackSymbol);
         ctx.result.functions.push_back(std::move(fn));
     }
@@ -7636,7 +7707,7 @@ std::vector<Stmt> lowerNetworkSequence(
     {
         Function fn = makeSynthetic(workerSymbol,
                                     ctx.frame.methodName + " 网络请求");
-        TLoweringContext::Frame saved = ctx.frame;
+        TLoweringContext::Frame saved = std::move(ctx.frame);
         ctx.frame = TLoweringContext::Frame{};
         ctx.frame.className = saved.className;
         ctx.frame.methodName = saved.methodName;
@@ -7691,7 +7762,7 @@ std::vector<Stmt> lowerNetworkSequence(
             pos);
         fn.body.push_back(mkExprStmt(std::move(submit), pos));
         fn.body.push_back(mkStmt(Stmt::Return, pos));
-        ctx.frame = saved;
+        ctx.frame = std::move(saved);
         ctx.functionNames.insert(workerSymbol);
         ctx.result.functions.push_back(std::move(fn));
     }
@@ -8738,7 +8809,7 @@ struct AsyncTransform {
         fn.retType = Ty::Void;
         addParam(fn, "__aster_cn_frame", Ty::Ptr);
         {
-            TLoweringContext::Frame saved = ctx.frame;
+            TLoweringContext::Frame saved = std::move(ctx.frame);
             ctx.frame = TLoweringContext::Frame{};
             ctx.frame.className = cls.name;
             ctx.frame.methodName = method.name;
@@ -8903,7 +8974,7 @@ struct AsyncTransform {
             complete->args.push_back(mkVar("__aster_cn_task", pos));
             fn.body.push_back(mkExprStmt(std::move(complete), pos));
             fn.body.push_back(mkStmt(Stmt::Return, pos));
-            ctx.frame = saved;
+            ctx.frame = std::move(saved);
         }
         ctx.functionNames.insert(symbol);
         ctx.result.functions.push_back(std::move(fn));
@@ -9466,7 +9537,7 @@ void lowerAsyncMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
     for (size_t i = 0; i < decl.params.size(); ++i)
         params.push_back({decl.params[i].name, method.paramTypeNames[i]});
 
-    TLoweringContext::Frame saved = ctx.frame;
+    TLoweringContext::Frame saved = std::move(ctx.frame);
     bool savedInFrame = ctx.inFrame;
     ctx.frame = TLoweringContext::Frame{};
     ctx.frame.className = cls.name;
@@ -9665,7 +9736,7 @@ void lowerAsyncMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
         ret.expr = mkVar("__aster_cn_task", decl.pos);
         starter.body.push_back(std::move(ret));
     }
-    ctx.frame = saved;
+    ctx.frame = std::move(saved);
     ctx.inFrame = savedInFrame;
     ctx.result.functions.push_back(std::move(starter));
     ++ctx.result.methodCount;
@@ -9691,7 +9762,7 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
     Function fn = makeFunction(ctx, method.symbol, sourceName, cls.name,
                                method.isStatic, params,
                                method.returnTypeName, decl.pos);
-    TLoweringContext::Frame saved = ctx.frame;
+    TLoweringContext::Frame saved = std::move(ctx.frame);
     bool savedInFrame = ctx.inFrame;
     ctx.frame = TLoweringContext::Frame{};
     ctx.frame.className = cls.name;
@@ -9714,7 +9785,7 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
     if (inlineOnly) {
         appendFallthroughReturn(ctx, fn, method.returnTypeName,
                                 decl.pos);
-        ctx.frame = saved;
+        ctx.frame = std::move(saved);
         ctx.inFrame = savedInFrame;
         ctx.result.functions.push_back(std::move(fn));
         ++ctx.result.methodCount;
@@ -9764,7 +9835,7 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
                            "' has a placeholder body (= ...), which is "
                            "prohibited output");
     }
-    ctx.frame = saved;
+    ctx.frame = std::move(saved);
     ctx.inFrame = savedInFrame;
     ctx.result.functions.push_back(std::move(fn));
     ++ctx.result.methodCount;
@@ -9791,7 +9862,7 @@ void lowerPropBody(TLoweringContext& ctx, const TClassInfo& cls,
     Function fn = makeFunction(ctx, prop.symbol, prop.name, cls.name, false,
                                params, prop.isRead ? prop.typeName : "",
                                pos);
-    TLoweringContext::Frame saved = ctx.frame;
+    TLoweringContext::Frame saved = std::move(ctx.frame);
     bool savedInFrame = ctx.inFrame;
     ctx.frame = TLoweringContext::Frame{};
     ctx.frame.className = cls.name;
@@ -9803,7 +9874,7 @@ void lowerPropBody(TLoweringContext& ctx, const TClassInfo& cls,
     scanJavaSpills(ctx, *body);
     fn.body = lowerStmts(ctx, *body);
     appendFallthroughReturn(ctx, fn, prop.isRead ? prop.typeName : "", pos);
-    ctx.frame = saved;
+    ctx.frame = std::move(saved);
     ctx.inFrame = savedInFrame;
     ctx.result.functions.push_back(std::move(fn));
     ++ctx.result.methodCount;
@@ -9966,7 +10037,10 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
         !block.target || block.target->kind == TExprKind::This ||
         (block.target->kind == TExprKind::Name &&
          ctx.classes.count(block.target->name));
-    TLoweringContext::Frame savedFrameEarly = ctx.frame;
+    // Only the class name is read below; copying the
+    // whole Frame deep-copied its locals map per event
+    // block (energy6).
+    std::string savedClassEarly = ctx.frame.className;
     Function fn;
     fn.name = symbol;
     fn.sourceName = "事件 " + block.eventName;
@@ -9988,7 +10062,7 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
     } else {
         // P7e: handler self is the subscriber instance (owner
         // class), typed so field access in the body resolves.
-        std::string selfClass = owner ? ownerName : savedFrameEarly.className;
+        std::string selfClass = owner ? ownerName : savedClassEarly;
         auto selfInfo = ctx.classes.find(selfClass);
         Ty receiver = (selfInfo != ctx.classes.end() &&
                        selfInfo->second.sid >= 0)
@@ -9998,7 +10072,7 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
     }
     for (const auto& param : params)
         addParam(fn, param.first, resolveTy(ctx, param.second, block.pos));
-    TLoweringContext::Frame saved = ctx.frame;
+    TLoweringContext::Frame saved = std::move(ctx.frame);
     bool savedInFrame = ctx.inFrame;
     ctx.frame = TLoweringContext::Frame{};
     ctx.frame.className = owner ? ownerName : saved.className;
@@ -10024,7 +10098,7 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
     scanJavaSpills(ctx, block.body);
     fn.body = lowerStmts(ctx, block.body);
     appendFallthroughReturn(ctx, fn, returnTypeName, block.pos);
-    ctx.frame = saved;
+    ctx.frame = std::move(saved);
     ctx.inFrame = savedInFrame;
     ctx.result.functions.push_back(std::move(fn));
     ++ctx.result.methodCount;
@@ -10238,7 +10312,7 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
             propertyEntries.push_back(entry);
         }
     }
-    TLoweringContext::Frame saved = ctx.frame;
+    TLoweringContext::Frame saved = std::move(ctx.frame);
     ctx.frame = TLoweringContext::Frame{};
     ctx.frame.className = owner;
     ctx.frame.methodName = "布局初始化";
@@ -10392,7 +10466,7 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
         record.valueText = "真";
         ctx.result.layouts.push_back(record);
     }
-    ctx.frame = saved;
+    ctx.frame = std::move(saved);
     return out;
 }
 
@@ -10449,11 +10523,11 @@ void lowerStaticGlobals(TLoweringContext& ctx, const TClassInfo& cls) {
         global.isConst = field.isConst;
         std::string typeName = field.typeName;
         if (typeName.empty() && field.decl && field.decl->hasInit) {
-            TLoweringContext::Frame saved = ctx.frame;
+            TLoweringContext::Frame saved = std::move(ctx.frame);
             ctx.frame = TLoweringContext::Frame{};
             ctx.frame.className = cls.name;
             typeName = typeOfExpr(ctx, field.decl->init);
-            ctx.frame = saved;
+            ctx.frame = std::move(saved);
         }
         global.ty = resolveTy(ctx, typeName,
                               field.decl ? field.decl->pos : field.pos);
@@ -10482,7 +10556,7 @@ void lowerStaticGlobals(TLoweringContext& ctx, const TClassInfo& cls) {
                 }
             }
             if (!folded) {
-                TLoweringContext::Frame saved = ctx.frame;
+                TLoweringContext::Frame saved = std::move(ctx.frame);
                 ctx.frame = TLoweringContext::Frame{};
                 ctx.frame.className = cls.name;
                 ctx.frame.isStatic = true;
@@ -10493,7 +10567,7 @@ void lowerStaticGlobals(TLoweringContext& ctx, const TClassInfo& cls) {
                     ctx, std::move(value), srcType, typeName,
                     field.decl ? field.decl->pos : field.pos);
                 global.runtimeInit = true;
-                ctx.frame = saved;
+                ctx.frame = std::move(saved);
             }
         } else if (isStringTypeName(baseTypeNameView(typeName))) {
             E value = mkExpr(Expr::String,
@@ -12168,7 +12242,7 @@ void lowerConstructorInternal(TLoweringContext& ctx,
     init.col = cls.decl->pos.column;
     init.retType = Ty::Void;
     addParam(init, "__aster_cn_init_object", Ty::ptrTo(cls.sid));
-    TLoweringContext::Frame saved = ctx.frame;
+    TLoweringContext::Frame saved = std::move(ctx.frame);
     ctx.frame = TLoweringContext::Frame{};
     ctx.frame.className = owner;
     ctx.frame.methodName = "初始化";
@@ -12257,7 +12331,7 @@ void lowerConstructorInternal(TLoweringContext& ctx,
         for (auto& stmt : layout->second)
             init.body.push_back(std::move(stmt));
     init.body.push_back(mkStmt(Stmt::Return, cls.decl->pos));
-    ctx.frame = saved;
+    ctx.frame = std::move(saved);
     ctx.functionNames.insert(init.name);
     ctx.result.functions.push_back(std::move(init));
     // Constructor: allocate, initialize, return (T-02).

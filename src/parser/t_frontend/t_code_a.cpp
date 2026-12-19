@@ -5,7 +5,6 @@
 // instead of failing TD-F-504.
 #include "parser/t_frontend/t_code_a.h"
 
-#include <deque>
 #include <utility>
 
 namespace aster {
@@ -69,6 +68,42 @@ TNodePos rangeFromPos(const TSourcePos& first, const TToken& last) {
                   static_cast<unsigned>(utf8CodePointLength(last.text));
     return p;
 }
+
+// Pushback queue for synthetic `>` tokens from `>>`
+// splits (2026-12-20 energy6): std::deque allocated its
+// map on first push and on every speculative-cursor copy
+// (saveCursor runs per declaration lookahead, usually
+// with an empty queue). A vector plus a head index is
+// allocation-free while empty and copies nothing then;
+// depth is a handful of `>` at most.
+struct PushbackTokens {
+    std::vector<TToken> buf;
+    std::size_t head = 0;
+    bool empty() const { return head >= buf.size(); }
+    std::size_t size() const { return buf.size() - head; }
+    const TToken& front() const { return buf[head]; }
+    TToken& front() { return buf[head]; }
+    const TToken& operator[](std::size_t k) const {
+        return buf[head + k];
+    }
+    void push_back(TToken&& tok) {
+        if (head == buf.size() && head > 0) {
+            buf.clear();
+            head = 0;
+        }
+        buf.push_back(std::move(tok));
+    }
+    void pop_front() {
+        if (++head >= buf.size()) {
+            buf.clear();
+            head = 0;
+        }
+    }
+    void clear() {
+        buf.clear();
+        head = 0;
+    }
+};
 
 class CodeAParser {
 public:
@@ -154,12 +189,14 @@ public:
             stmt->fragmentKind = "catch-close";
             advance(); // catch
             expect(TTokenKind::LParen, "(");
-            TJCatch c;
+            stmt->catches.emplace_back();
+            TJCatch& c = stmt->catches.back();
             c.pos = posOf(current());
-            c.type = parseType();
+            parseType(c.type);
             while (check(TTokenKind::Pipe)) {
                 advance(); // |
-                c.extraTypes.push_back(parseType());
+                c.extraTypes.emplace_back();
+                parseType(c.extraTypes.back());
             }
             c.name = expectIdent("catch 参数名").text;
             expect(TTokenKind::RParen, ")");
@@ -168,12 +205,10 @@ public:
             if (check(TTokenKind::LBrace) &&
                 pos_ + 1 >= tokCount_ && pushed_.empty()) {
                 advance(); // {
-                stmt->catches.push_back(std::move(c));
                 stmt->pos = rangeFrom(begin, prev());
                 return stmt;
             }
             c.body = parseBlock();
-            stmt->catches.push_back(std::move(c));
         }
         if (isCurIdent("finally")) {
             advance(); // finally
@@ -289,7 +324,7 @@ private:
     const std::string& source_;
     TNodePos whole_;
     std::size_t pos_ = 0;
-    std::deque<TToken> pushed_; // pushback (synthetic `>` from `>>` splits)
+    PushbackTokens pushed_; // pushback (synthetic `>` from `>>` splits)
     TToken lastConsumed_;
     std::size_t lastIdx_ = 0;
     bool hasLast_ = false;
@@ -439,7 +474,7 @@ private:
     TJStmtPtr parseMemberStmt() {
         auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::Member;
-        stmt->member = parseMemberDecl();
+        parseMemberDecl(stmt->member);
         stmt->annotations = stmt->member.annotations;
         stmt->pos = stmt->member.pos;
         return stmt;
@@ -667,7 +702,7 @@ private:
         // (parseFor) saves and restores the cursor around this call.
         try {
             if (isCurIdent("final")) advance();
-            (void)parseType();
+            { TJTypeRef scratch; parseType(scratch); }
             if (atEnd() || !isIdentTok(current())) return false;
             advance(); // var name
             return check(TTokenKind::Colon);
@@ -683,7 +718,7 @@ private:
         stmt->kind = TJStmtKind::For;
         // Speculative enhanced-for check (restores the cursor on failure).
         std::size_t savePos = pos_;
-        std::deque<TToken> savePushed = pushed_;
+        PushbackTokens savePushed = pushed_;
         bool enhanced = false;
         try {
             enhanced = looksLikeEnhancedFor();
@@ -810,17 +845,18 @@ private:
         while (isCurIdent("catch")) {
             advance(); // catch
             expect(TTokenKind::LParen, "(");
-            TJCatch c;
+            stmt->catches.emplace_back();
+            TJCatch& c = stmt->catches.back();
             c.pos = posOf(current());
-            c.type = parseType();
+            parseType(c.type);
             while (check(TTokenKind::Pipe)) {
                 advance(); // |
-                c.extraTypes.push_back(parseType());
+                c.extraTypes.emplace_back();
+                parseType(c.extraTypes.back());
             }
             c.name = expectIdent("catch 参数名").text;
             expect(TTokenKind::RParen, ")");
             c.body = parseBlock();
-            stmt->catches.push_back(std::move(c));
         }
         if (isCurIdent("finally")) {
             advance(); // finally
@@ -884,7 +920,7 @@ private:
     // -- declaration lookahead (speculative; cursor restored on failure) --
     struct CursorSave {
         std::size_t pos;
-        std::deque<TToken> pushed;
+        PushbackTokens pushed;
         TToken lastConsumed;
         bool hasLast;
     };
@@ -925,7 +961,7 @@ private:
             pos_ = j;
             pushed_.clear();
             try {
-                (void)parseType();
+                { TJTypeRef scratch; parseType(scratch); }
                 // P6 batch 2: constructor fragment with a hash type
                 // and no return type: `public #cls<提示框>(...) {`
                 // (组件/安卓_提示框.t) is a member fragment (504),
@@ -1015,7 +1051,7 @@ private:
         pos_ = j;
         pushed_.clear();
         try {
-            (void)parseType();
+            { TJTypeRef scratch; parseType(scratch); }
             if (pos_ >= tokCount_ || !isIdentTok(toks_[pos_])) {
                 restoreCursor(save);
                 return false;
@@ -1044,7 +1080,7 @@ private:
         CursorSave save = saveCursor();
         try {
             if (isCurIdent("final")) advance();
-            (void)parseType();
+            { TJTypeRef scratch; parseType(scratch); }
             if (atEnd() || !isIdentTok(current())) {
                 restoreCursor(save);
                 return false;
@@ -1231,7 +1267,8 @@ private:
                 result = atMemberLevel || hasModifier(mods, "static");
             } else {
                 if (check(TTokenKind::Less)) (void)skipGenericParams();
-                TJTypeRef type = parseType();
+                TJTypeRef type;
+                parseType(type);
                 static const char* kNotType[] = {
                     "new", "return", "if", "else", "for", "while",
                     "do", "try", "catch", "finally", "throw", "switch",
@@ -1280,19 +1317,20 @@ private:
         return result;
     }
 
-    std::vector<TJParam> parseJavaParams() {
-        std::vector<TJParam> params;
+    void parseJavaParams(std::vector<TJParam>& params) {
         expect(TTokenKind::LParen, "(");
         if (!check(TTokenKind::RParen)) {
+            params.reserve(4);
             while (true) {
-                TJParam param;
+                params.emplace_back();
+                TJParam& param = params.back();
                 param.pos = posOf(current());
                 (void)parseJavaAnnotations();
                 if (isCurIdent("final")) {
                     advance();
                     param.isFinal = true;
                 }
-                param.type = parseType();
+                parseType(param.type);
                 if (check(TTokenKind::Ellipsis)) {
                     advance();
                     param.isVarArgs = true;
@@ -1305,17 +1343,14 @@ private:
                     advance();
                     ++param.type.arrayDims;
                 }
-                params.push_back(std::move(param));
                 if (!check(TTokenKind::Comma)) break;
                 advance();
             }
         }
         expect(TTokenKind::RParen, ")");
-        return params;
     }
 
-    TJMemberDecl parseMemberDecl() {
-        TJMemberDecl member;
+    void parseMemberDecl(TJMemberDecl& member) {
         TToken begin = current();
         member.pos = posOf(begin);
         member.annotations = parseJavaAnnotations();
@@ -1338,21 +1373,21 @@ private:
                     skipGenericParams(&member.genericBounds);
             if (member.nestedKind == "record" &&
                 check(TTokenKind::LParen))
-                member.params = parseJavaParams();
+                parseJavaParams(member.params);
             if (isCurIdent("extends")) {
                 advance();
-                member.extendsType = parseType().name;
+                member.extendsType = parseTypeNameOnly();
                 while (check(TTokenKind::Comma)) {
                     advance();
-                    member.implementsTypes.push_back(parseType().name);
+                    member.implementsTypes.push_back(parseTypeNameOnly());
                 }
             }
             if (isCurIdent("implements") || isCurIdent("permits")) {
                 advance();
-                member.implementsTypes.push_back(parseType().name);
+                member.implementsTypes.push_back(parseTypeNameOnly());
                 while (check(TTokenKind::Comma)) {
                     advance();
-                    member.implementsTypes.push_back(parseType().name);
+                    member.implementsTypes.push_back(parseTypeNameOnly());
                 }
             }
             expect(TTokenKind::LBrace, "{");
@@ -1401,7 +1436,10 @@ private:
                                 continue;
                             }
                             member.enumConstantBodies.back()
-                                .push_back(parseMemberDecl());
+                                .emplace_back();
+                            parseMemberDecl(
+                                member.enumConstantBodies.back()
+                                    .back());
                         }
                         expect(TTokenKind::RBrace, "}");
                     }
@@ -1418,14 +1456,15 @@ private:
                 if (!looksLikeMemberDecl(true))
                     failAtCurrent("TD-F-201",
                                   "嵌套类体内期望成员声明");
-                member.nestedMembers.push_back(parseMemberDecl());
+                member.nestedMembers.emplace_back();
+                parseMemberDecl(member.nestedMembers.back());
             }
             if (atEnd())
                 fail("TD-F-201", "嵌套类体未闭合，缺少 }", posOf(begin));
             advance(); // }
             member.hasBody = true;
             member.pos = rangeFrom(begin, prev());
-            return member;
+            return;
         }
         // Initializer block.
         if (check(TTokenKind::LBrace)) {
@@ -1438,28 +1477,27 @@ private:
             member.body = parseBlock();
             member.hasBody = true;
             member.pos = rangeFrom(begin, prev());
-            return member;
+            return;
         }
         if (check(TTokenKind::Less))
             member.genericParams =
                     skipGenericParams(&member.genericBounds);
-        TJTypeRef type = parseType();
+        parseType(member.type);
         member.hasType = true;
-        member.type = type;
         if (check(TTokenKind::LParen)) {
             // Constructor: the "type" is the class name (or the
             // `#cls<...>` hash form).
             member.kind = TJMemberKind::Constructor;
-            member.name = type.name;
+            member.name = member.type.name;
             member.hasType = false;
-            member.params = parseJavaParams();
+            parseJavaParams(member.params);
             parseThrowsAndBody(member, begin);
-            return member;
+            return;
         }
         member.name = expectIdent("成员名").text;
         if (check(TTokenKind::LParen)) {
             member.kind = TJMemberKind::Method;
-            member.params = parseJavaParams();
+            parseJavaParams(member.params);
             while (check(TTokenKind::LBracket) &&
                    peekAt(1).kind == TTokenKind::RBracket) {
                 advance();
@@ -1467,13 +1505,14 @@ private:
                 ++member.type.arrayDims;
             }
             parseThrowsAndBody(member, begin);
-            return member;
+            return;
         }
         // Field declaration: declarators after the type.
         member.kind = TJMemberKind::Field;
         std::string firstName = member.name;
         while (true) {
-            TJVarDeclarator decl;
+            member.declarators.emplace_back();
+            TJVarDeclarator& decl = member.declarators.back();
             decl.pos = posOf(prev());
             decl.name = firstName;
             while (check(TTokenKind::LBracket)) {
@@ -1486,23 +1525,21 @@ private:
                 decl.hasInit = true;
                 decl.init = parseExpression();
             }
-            member.declarators.push_back(std::move(decl));
             if (!check(TTokenKind::Comma)) break;
             advance(); // ,
             firstName = expectIdent("字段名").text;
         }
         expectStmtEnd();
         member.pos = rangeFrom(begin, prev());
-        return member;
     }
 
     void parseThrowsAndBody(TJMemberDecl& member, const TToken& begin) {
         if (isCurIdent("throws")) {
             advance();
-            member.throwsTypes.push_back(parseType().name);
+            member.throwsTypes.push_back(parseTypeNameOnly());
             while (check(TTokenKind::Comma)) {
                 advance();
-                member.throwsTypes.push_back(parseType().name);
+                member.throwsTypes.push_back(parseTypeNameOnly());
             }
         }
         if (check(TTokenKind::Semicolon)) {
@@ -1530,7 +1567,8 @@ private:
             isFinal = true;
         }
         TToken typeBegin = current();
-        TJTypeRef type = parseType();
+        TJTypeRef type;
+        parseType(type);
         bool isVar = typeBegin.kind == TTokenKind::Ident &&
                      typeBegin.text == "var" && type.name == "var" &&
                      type.genericArgs.empty() && type.arrayDims == 0;
@@ -1592,7 +1630,7 @@ private:
             synthetic.value = "";
             synthetic.pos = t.pos;
             synthetic.byteLength = 1;
-            pushed_.push_back(synthetic);
+            pushed_.push_back(std::move(synthetic));
             return;
         }
         if (check(TTokenKind::ShiftRightUnsigned)) {
@@ -1603,7 +1641,7 @@ private:
             synthetic.value = "";
             synthetic.pos = t.pos;
             synthetic.byteLength = 2;
-            pushed_.push_back(synthetic);
+            pushed_.push_back(std::move(synthetic));
             return;
         }
         failAtCurrent("TD-F-201", "期望 >");
@@ -1663,7 +1701,7 @@ private:
             synthetic.text = ">";
             synthetic.pos = toks_[j].pos;
             synthetic.byteLength = 1;
-            pushed_.push_back(synthetic);
+            pushed_.push_back(std::move(synthetic));
         }
         return "#" + name + "<" + inner + ">";
     }
@@ -1672,24 +1710,28 @@ private:
     // / `? super T` (P6 batch 2: Stream<? extends ZipEntry>,
     // Class<?>). The bound rides in genericArgs[0]; erasure/binding
     // is P7, the @code block lowers as a placeholder either way.
-    TJTypeRef parseGenericArg() {
-        if (!check(TTokenKind::Question)) return parseType();
+    void parseGenericArg(TJTypeRef& type) {
+        if (!check(TTokenKind::Question)) {
+            parseType(type);
+            return;
+        }
         TToken q = advance(); // ?
-        TJTypeRef type;
         type.name = "?";
         type.pos = posOf(q);
         if (isCurIdent("extends") || isCurIdent("super")) {
             type.wildcardBound = advance().text;
-            type.genericArgs.push_back(parseType());
+            type.genericArgs.emplace_back();
+            parseType(type.genericArgs.back());
         }
         type.pos.endLine = prev().line();
         type.pos.endColumn = prev().column();
-        return type;
     }
 
-    TJTypeRef parseType(bool withDims = true) {
+    // TJTypeRef (112 B) parses in place (energy6), like
+    // the .t decl structs: assignment sites no longer
+    // construct a second type and move-assign it.
+    void parseType(TJTypeRef& type, bool withDims = true) {
         TToken begin = current();
-        TJTypeRef type;
         type.pos = posOf(begin);
         if (check(TTokenKind::Hash)) {
             type.name = parseHashTypeName();
@@ -1717,7 +1759,8 @@ private:
                     advance();
                 } else {
                     while (true) {
-                        type.genericArgs.push_back(parseGenericArg());
+                        type.genericArgs.emplace_back();
+                        parseGenericArg(type.genericArgs.back());
                         if (check(TTokenKind::Comma)) {
                             advance();
                             continue;
@@ -1735,7 +1778,14 @@ private:
         }
         type.pos.endLine = prev().line();
         type.pos.endColumn = prev().column();
-        return type;
+    }
+
+    // Parse a type and keep only its name (extends /
+    // implements / throws lists).
+    std::string parseTypeNameOnly() {
+        TJTypeRef type;
+        parseType(type);
+        return std::move(type.name);
     }
 
     // -- expressions ---------------------------------------------------------
@@ -1845,14 +1895,13 @@ private:
             if (isInstanceof) {
                 // RHS is a type, not an expression: `x instanceof
                 // byte[]`, `x instanceof String s` (pattern).
-                TJTypeRef type = parseType();
                 rhs = makeTNode<TJExpr>();
+                parseType(rhs->type);
                 rhs->kind = TJExprKind::Ident;
-                rhs->name = type.name;
-                for (int i = 0; i < type.arrayDims; ++i)
+                rhs->name = rhs->type.name;
+                for (int i = 0; i < rhs->type.arrayDims; ++i)
                     rhs->name += "[]";
-                rhs->pos = type.pos;
-                rhs->type = std::move(type);
+                rhs->pos = rhs->type.pos;
                 if (!atEnd() && isIdentTok(current()) &&
                     current().line() == prev().line())
                     advance(); // pattern variable name
@@ -1888,12 +1937,11 @@ private:
         // Cast: `(Type) expr` — speculative; `(expr)` otherwise.
         if (check(TTokenKind::LParen) && looksLikeCast()) {
             advance(); // (
-            TJTypeRef type = parseType();
+            auto expr = makeTNode<TJExpr>();
+            parseType(expr->type);
             expect(TTokenKind::RParen, ")");
             TJExprPtr operand = parseUnary();
-            auto expr = makeTNode<TJExpr>();
             expr->kind = TJExprKind::Cast;
-            expr->type = type;
             expr->object = operand;
             expr->pos = rangeFrom(begin, prev());
             return expr;
@@ -1906,7 +1954,7 @@ private:
         CursorSave save = saveCursor();
         try {
             advance(); // (
-            (void)parseType();
+            { TJTypeRef scratch; parseType(scratch); }
             if (!check(TTokenKind::RParen)) {
                 restoreCursor(save);
                 return false;
@@ -2092,7 +2140,8 @@ private:
                     CursorSave save = saveCursor();
                     bool typed = false;
                     try {
-                        TJTypeRef t = parseType();
+                        TJTypeRef t;
+                        parseType(t);
                         if (!atEnd() && isIdentTok(current())) {
                             type = t.name;
                             name = advance().text;
@@ -2269,13 +2318,12 @@ private:
 
     TJExprPtr parseNew() {
         TToken begin = advance(); // new
-        TJTypeRef type = parseType(/*withDims=*/false);
         auto expr = makeTNode<TJExpr>();
+        parseType(expr->type, /*withDims=*/false);
         expr->pos = posOf(begin);
         if (check(TTokenKind::LBracket)) {
             // Array creation: new T[e][e]... [{...}]
             expr->kind = TJExprKind::NewArray;
-            expr->type = type;
             bool sawSize = false;
             bool sawEmptyDim = false;
             while (check(TTokenKind::LBracket)) {
@@ -2313,7 +2361,6 @@ private:
         }
         // Instance creation: new T<...>(args) [ { anon class } ]
         expr->kind = TJExprKind::New;
-        expr->type = type;
         expect(TTokenKind::LParen, "(");
         if (!check(TTokenKind::RParen)) {
             while (true) {
@@ -2343,24 +2390,25 @@ private:
             }
             if (!looksLikeMemberDecl(true))
                 failAtCurrent("TD-F-201", "匿名类体内期望成员声明");
-            TJMemberDecl member = parseMemberDecl();
+            TJMemberDecl member;
+            parseMemberDecl(member);
             if (member.kind == TJMemberKind::Method) {
                 TJAnonMethod method;
-                method.annotations = member.annotations;
-                method.modifiers = member.modifiers;
+                method.annotations = std::move(member.annotations);
+                method.modifiers = std::move(member.modifiers);
                 method.hasReturnType = member.hasType;
-                method.returnType = member.type;
-                method.name = member.name;
-                method.params = member.params;
-                method.body = member.body;
+                method.returnType = std::move(member.type);
+                method.name = std::move(member.name);
+                method.params = std::move(member.params);
+                method.body = std::move(member.body);
                 method.pos = member.pos;
                 expr->anonMethods.push_back(std::move(method));
             } else {
                 auto stmt = makeTNode<TJStmt>();
                 stmt->kind = TJStmtKind::Member;
-                stmt->member = member;
                 stmt->annotations = member.annotations;
                 stmt->pos = member.pos;
+                stmt->member = std::move(member);
                 expr->anonMembers.push_back(std::move(stmt));
             }
         }
@@ -2385,11 +2433,10 @@ private:
         {
             CursorSave save = saveCursor();
             try {
-                TJTypeRef rt = parseType();
+                parseType(m.returnType);
                 if (atEnd() || !isIdentTok(current()))
                     throw TParseError("TD-F-201", "", 0, 0);
                 m.hasReturnType = true;
-                m.returnType = rt;
             } catch (const TParseError&) {
                 restoreCursor(save);
                 failAtCurrent("TD-F-201", "匿名类方法须声明返回类型");
@@ -2399,19 +2446,19 @@ private:
         expect(TTokenKind::LParen, "(");
         if (!check(TTokenKind::RParen)) {
             while (true) {
-                TJParam p;
+                m.params.emplace_back();
+                TJParam& p = m.params.back();
                 p.pos = posOf(current());
                 if (isCurIdent("final")) {
                     advance();
                     p.isFinal = true;
                 }
-                p.type = parseType();
+                parseType(p.type);
                 if (check(TTokenKind::Ellipsis)) {
                     advance();
                     p.isVarArgs = true;
                 }
                 p.name = expectIdent("参数名").text;
-                m.params.push_back(std::move(p));
                 if (!check(TTokenKind::Comma)) break;
                 advance();
             }

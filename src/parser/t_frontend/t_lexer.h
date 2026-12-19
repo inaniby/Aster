@@ -36,6 +36,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -101,32 +102,62 @@ struct TToken {
     // ownedValue below.
     std::string_view value;
     // Decoded literal storage, only when escapes were
-    // present (value then views this string).
-    std::string ownedValue;
+    // present (value then views this string). Boxed
+    // (2026-12-20 energy6): the inline std::string cost
+    // 32 B in every token (96 B total) although only
+    // escaped literals use it; the pointer form is 72 B,
+    // so token-vector construction, growth moves and
+    // parser token copies all move a quarter less, and
+    // the common token constructs no string at all.
+    // Moving a token moves the pointer, so a value view
+    // into the boxed string stays valid with no repoint;
+    // copying clones the box and repoints by offset.
+    std::unique_ptr<std::string> ownedValue;
     TSourcePos pos;
     std::size_t byteLength = 0;
     unsigned line() const { return pos.line; }
     unsigned column() const { return pos.column; }
 
+    // Store a decoded literal value; value views it.
+    void setOwnedValue(std::string&& decoded) {
+        ownedValue =
+            std::make_unique<std::string>(std::move(decoded));
+        value = *ownedValue;
+    }
+
     TToken() = default;
+    // Lexer-only uninitialised slot (energy6): the lexer
+    // fills every field through fill()/setOwnedValue()
+    // before the token is read, so value-initialising
+    // 72 B per token (the top diagnose-t leaf was token
+    // emplace_back) is pure waste. Only ownedValue is
+    // initialised, so destruction after a lex error
+    // mid-token is still well-defined.
+    struct Uninit {};
+    explicit TToken(Uninit) : ownedValue(nullptr) {}
     TToken(const TToken& other)
         : kind(other.kind), text(other.text), value(other.value),
-          ownedValue(other.ownedValue), pos(other.pos),
-          byteLength(other.byteLength) {
+          ownedValue(other.ownedValue
+                         ? std::make_unique<std::string>(
+                               *other.ownedValue)
+                         : nullptr),
+          pos(other.pos), byteLength(other.byteLength) {
         repointValue(valueOffsetInOwned(other));
     }
-    // The value offset is computed before ownedValue moves
-    // (the moved-from string no longer owns the buffer
-    // value may point into).
     TToken(TToken&& other) noexcept
-        : TToken(std::move(other), valueOffsetInOwned(other)) {}
+        : kind(other.kind), text(other.text), value(other.value),
+          ownedValue(std::move(other.ownedValue)),
+          pos(other.pos), byteLength(other.byteLength) {}
     TToken& operator=(const TToken& other) {
         if (this != &other) {
             std::ptrdiff_t off = valueOffsetInOwned(other);
             kind = other.kind;
             text = other.text;
             value = other.value;
-            ownedValue = other.ownedValue;
+            ownedValue = other.ownedValue
+                             ? std::make_unique<std::string>(
+                                   *other.ownedValue)
+                             : nullptr;
             pos = other.pos;
             byteLength = other.byteLength;
             repointValue(off);
@@ -135,41 +166,36 @@ struct TToken {
     }
     TToken& operator=(TToken&& other) noexcept {
         if (this != &other) {
-            std::ptrdiff_t off = valueOffsetInOwned(other);
             kind = other.kind;
             text = other.text;
             value = other.value;
             ownedValue = std::move(other.ownedValue);
             pos = other.pos;
             byteLength = other.byteLength;
-            repointValue(off);
         }
         return *this;
     }
 
 private:
-    TToken(TToken&& other, std::ptrdiff_t off) noexcept
-        : kind(other.kind), text(other.text), value(other.value),
-          ownedValue(std::move(other.ownedValue)), pos(other.pos),
-          byteLength(other.byteLength) {
-        repointValue(off);
-    }
     // Offset of value inside other's ownedValue, or -1 when
     // value does not view it (source slice / empty).
     static std::ptrdiff_t valueOffsetInOwned(const TToken& other) {
-        if (!other.ownedValue.empty() && !other.value.empty() &&
-            other.value.data() >= other.ownedValue.data() &&
+        if (other.ownedValue && !other.ownedValue->empty() &&
+            !other.value.empty() &&
+            other.value.data() >= other.ownedValue->data() &&
             other.value.data() <
-                other.ownedValue.data() + other.ownedValue.size())
-            return other.value.data() - other.ownedValue.data();
+                other.ownedValue->data() +
+                    other.ownedValue->size())
+            return other.value.data() -
+                   other.ownedValue->data();
         return -1;
     }
-    // After copying/moving ownedValue, a value view that
-    // pointed into the source token's ownedValue must point
-    // into this token's (SSO storage moves with the string).
+    // After cloning ownedValue, a value view that pointed
+    // into the source token's box must point into this
+    // token's clone (SSO storage lives in the box).
     void repointValue(std::ptrdiff_t off) {
         if (off >= 0)
-            value = std::string_view(ownedValue.data() + off,
+            value = std::string_view(ownedValue->data() + off,
                                      value.size());
     }
 };

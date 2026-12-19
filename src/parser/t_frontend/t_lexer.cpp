@@ -210,7 +210,7 @@ public:
             skipWhitespaceAndComments();
             TSourcePos begin{line_, column_, pos_};
             if (pos_ >= src_.size()) {
-                fill(out.emplace_back(), TTokenKind::Eof, "", "",
+                fill(out.emplace_back(TToken::Uninit{}), TTokenKind::Eof, "", "",
                      begin, 0);
                 return out;
             }
@@ -223,66 +223,66 @@ public:
                 static_cast<unsigned char>(src_[pos_]);
             if (lead < 0x80) {
                 if (lead == '"') {
-                    lexString(begin, out.emplace_back());
+                    lexString(begin, out.emplace_back(TToken::Uninit{}));
                     continue;
                 }
                 if (lead == '\'') {
-                    lexChar(begin, out.emplace_back());
+                    lexChar(begin, out.emplace_back(TToken::Uninit{}));
                     continue;
                 }
                 if (lead == '[' && pos_ + 1 < src_.size() &&
                     src_[pos_ + 1] == '[') {
-                    lexLongString(begin, out.emplace_back());
+                    lexLongString(begin, out.emplace_back(TToken::Uninit{}));
                     continue;
                 }
                 if (lead >= '0' && lead <= '9') {
-                    lexNumber(begin, out.emplace_back());
+                    lexNumber(begin, out.emplace_back(TToken::Uninit{}));
                     continue;
                 }
                 if (lead == '.' && pos_ + 1 < src_.size() &&
                     src_[pos_ + 1] >= '0' &&
                     src_[pos_ + 1] <= '9') {
-                    lexNumber(begin, out.emplace_back());
+                    lexNumber(begin, out.emplace_back(TToken::Uninit{}));
                     continue;
                 }
                 if (lead == '_' || (lead >= 'A' && lead <= 'Z') ||
                     (lead >= 'a' && lead <= 'z')) {
-                    lexIdentOrKeyword(begin, out.emplace_back());
+                    lexIdentOrKeyword(begin, out.emplace_back(TToken::Uninit{}));
                     continue;
                 }
                 if (lead == '$') {
                     advanceCp();
-                    fill(out.emplace_back(), TTokenKind::Dollar,
+                    fill(out.emplace_back(TToken::Uninit{}), TTokenKind::Dollar,
                          slice(begin.byteOffset, 1), "", begin, 1);
                     continue;
                 }
-                lexPunctOrOperator(begin, out.emplace_back());
+                lexPunctOrOperator(begin, out.emplace_back(TToken::Uninit{}));
                 continue;
             }
             char32_t cp = peekCp();
             if (cp == '"') {
-                lexString(begin, out.emplace_back());
+                lexString(begin, out.emplace_back(TToken::Uninit{}));
                 continue;
             }
             if (cp == '\'') {
-                lexChar(begin, out.emplace_back());
+                lexChar(begin, out.emplace_back(TToken::Uninit{}));
                 continue;
             }
             if (cp == '[' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '[') {
-                lexLongString(begin, out.emplace_back());
+                lexLongString(begin, out.emplace_back(TToken::Uninit{}));
                 continue;
             }
             if (isDigit(cp)) {
-                lexNumber(begin, out.emplace_back());
+                lexNumber(begin, out.emplace_back(TToken::Uninit{}));
                 continue;
             }
             if (cp == '.' && pos_ + 1 < src_.size() &&
                 src_[pos_ + 1] >= '0' && src_[pos_ + 1] <= '9') {
-                lexNumber(begin, out.emplace_back());
+                lexNumber(begin, out.emplace_back(TToken::Uninit{}));
                 continue;
             }
             if (isIdentStart(cp)) {
-                lexIdentOrKeyword(begin, out.emplace_back());
+                lexIdentOrKeyword(begin, out.emplace_back(TToken::Uninit{}));
                 continue;
             }
             if (cp == '$') {
@@ -290,7 +290,7 @@ public:
                 // `$属性` key marker in @组件配置 tables). `$` inside an
                 // identifier is consumed by lexIdentOrKeyword instead.
                 advanceCp();
-                fill(out.emplace_back(), TTokenKind::Dollar,
+                fill(out.emplace_back(TToken::Uninit{}), TTokenKind::Dollar,
                      slice(begin.byteOffset, 1), "", begin, 1);
                 continue;
             }
@@ -298,7 +298,7 @@ public:
                 // Full-width punctuation in punct position: normalise and
                 // re-lex the ASCII equivalent as a single-char token.
                 advanceCp();
-                lexSingleAscii(norm, begin, out.emplace_back());
+                lexSingleAscii(norm, begin, out.emplace_back(TToken::Uninit{}));
                 continue;
             }
             if (isFullwidthAlnum(cp)) {
@@ -308,7 +308,7 @@ public:
                      begin);
             }
             if (cp < 0x80) {
-                lexPunctOrOperator(begin, out.emplace_back());
+                lexPunctOrOperator(begin, out.emplace_back(TToken::Uninit{}));
                 continue;
             }
             fail("TD-F-101", "不支持的源码字符 " + hex4(cp), begin);
@@ -829,10 +829,9 @@ private:
         if (!closed)
             fail("TD-F-201", "字符串字面量未闭合，缺少 \"", begin);
         if (sawEscape) {
-            tok.ownedValue = std::move(decoded);
+            tok.setOwnedValue(std::move(decoded));
             fill(tok, TTokenKind::StringLit,
-                 slice(start, pos_ - start),
-                 std::string_view(tok.ownedValue), begin,
+                 slice(start, pos_ - start), tok.value, begin,
                  pos_ - start);
         } else {
             fill(tok, TTokenKind::StringLit,
@@ -921,9 +920,9 @@ private:
         std::size_t contentEnd = pos_;
         advanceCp(); // closing '
         if (sawEscape) {
-            tok.ownedValue = std::move(decoded);
+            tok.setOwnedValue(std::move(decoded));
             fill(tok, TTokenKind::CharLit, slice(start, pos_ - start),
-                 std::string_view(tok.ownedValue), begin,
+                 tok.value, begin,
                  pos_ - start);
         } else {
             fill(tok, TTokenKind::CharLit, slice(start, pos_ - start),

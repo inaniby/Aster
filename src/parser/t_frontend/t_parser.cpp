@@ -105,7 +105,8 @@ public:
                 continue;
             }
             if (isKw("类")) {
-                prog.classes.push_back(parseClassDecl(std::move(ann)));
+                prog.classes.emplace_back();
+                parseClassDecl(std::move(ann), prog.classes.back());
                 continue;
             }
             if (isKw("结束")) {
@@ -132,8 +133,13 @@ public:
         return name;
     }
 
-    TClassDecl parseClassDecl(AnnotationResult&& ann) {
-        TClassDecl cls;
+    // Fat decl structs parse in place into their vector
+    // slot (2026-12-20 energy6): the by-value forms
+    // constructed a second TMember (1,360 B) / TClassDecl /
+    // TMethodDecl / TTypeRef and move-assigned it into
+    // place per declaration (TMember move ctor alone was
+    // ~1.5% of diagnose-t).
+    void parseClassDecl(AnnotationResult&& ann, TClassDecl& cls) {
         cls.annotations = std::move(ann.annotations);
         TToken begin = current();
         advance(); // 类
@@ -142,14 +148,14 @@ public:
         if (check(TTokenKind::Less)) {
             advance();
             while (true) {
-                TGenericParam gp;
+                cls.genericParams.emplace_back();
+                TGenericParam& gp = cls.genericParams.back();
                 gp.name = expectName("泛型参数名").text;
                 if (check(TTokenKind::Assign)) {
                     advance();
                     gp.hasDefault = true;
-                    gp.defaultType = parseTypeRef();
+                    parseTypeRef(gp.defaultType);
                 }
-                cls.genericParams.push_back(std::move(gp));
                 if (!check(TTokenKind::Comma)) break;
                 advance();
             }
@@ -159,7 +165,7 @@ public:
         if (check(TTokenKind::Colon)) {
             advance();
             cls.hasBase = true;
-            cls.base = parseTypeRef();
+            parseTypeRef(cls.base);
         }
         // Members until `结束 类`. TMember is fat (all decl
         // variants inline, ~1.4 KB), so vector growth moves
@@ -179,10 +185,10 @@ public:
                 advance(); // 类
                 break;
             }
-            cls.members.push_back(parseMember(std::move(mAnn)));
+            cls.members.emplace_back();
+            parseMember(std::move(mAnn), cls.members.back());
         }
         cls.pos = rangeFrom(begin, prev());
-        return cls;
     }
 
     // -- annotations --------------------------------------------------------
@@ -209,13 +215,13 @@ public:
                 // `@end` with no preceding @code: stray marker.
                 failAt(at, "TD-F-201", "@end 没有对应的 @code");
             }
-            result.annotations.push_back(parseOneAnnotation(at));
+            result.annotations.emplace_back();
+            parseOneAnnotation(at, result.annotations.back());
         }
         return result;
     }
 
-    TAnnotation parseOneAnnotation(const TToken& at) {
-        TAnnotation ann;
+    void parseOneAnnotation(const TToken& at, TAnnotation& ann) {
         ann.pos = posOf(at);
         // Dotted name: `@安卓资源.图片`.
         ann.name = expectName("注解名").text;
@@ -228,7 +234,8 @@ public:
             advance();
             if (!check(TTokenKind::RParen)) {
                 while (true) {
-                    ann.args.push_back(parseAnnotationArg());
+                    ann.args.emplace_back();
+                    parseAnnotationArg(ann.args.back());
                     if (!check(TTokenKind::Comma)) break;
                     advance();
                 }
@@ -245,7 +252,8 @@ public:
                 advance();
                 if (!check(TTokenKind::RParen)) {
                     while (true) {
-                        chain.args.push_back(parseAnnotationArg());
+                        chain.args.emplace_back();
+                        parseAnnotationArg(chain.args.back());
                         if (!check(TTokenKind::Comma)) break;
                         advance();
                     }
@@ -256,11 +264,9 @@ public:
         }
         ann.pos.endLine = prev().line();
         ann.pos.endColumn = prev().column();
-        return ann;
     }
 
-    TAnnotationArg parseAnnotationArg() {
-        TAnnotationArg arg;
+    void parseAnnotationArg(TAnnotationArg& arg) {
         arg.pos = posOf(current());
         // Named arg: `name = expr` (name may be `$name` for a
         // parent-layout property inside a table).
@@ -276,12 +282,11 @@ public:
             arg.value = parseAnnotationArgValue();
             arg.pos.endLine = prev().line();
             arg.pos.endColumn = prev().column();
-            return arg;
+            return;
         }
         arg.value = parseAnnotationArgValue();
         arg.pos.endLine = prev().line();
         arg.pos.endColumn = prev().column();
-        return arg;
     }
 
     // An annotation argument value: a table `{k=v, $k=v}`, an array
@@ -295,13 +300,12 @@ public:
         if (isIdentTok(current()) && peek(1).kind == TTokenKind::Less) {
             std::size_t save = pos_;
             try {
-                TTypeRef ty = parseTypeRef();
+                auto e = makeTNode<TExpr>();
+                parseTypeRef(e->type);
                 if (check(TTokenKind::Comma) ||
                     check(TTokenKind::RParen)) {
-                    auto e = makeTNode<TExpr>();
                     e->kind = TExprKind::TypeName;
-                    e->type = ty;
-                    e->pos = ty.pos;
+                    e->pos = e->type.pos;
                     return e;
                 }
             } catch (const TParseError&) {
@@ -314,8 +318,7 @@ public:
 
     // -- members ------------------------------------------------------------
 
-    TMember parseMember(AnnotationResult&& ann) {
-        TMember member;
+    void parseMember(AnnotationResult&& ann, TMember& member) {
         if (ann.hasCode) {
             if (!ann.annotations.empty())
                 failAt(ann.codeToken, "TD-F-201",
@@ -329,7 +332,7 @@ public:
             member.javaRawText = std::move(collected.rawText);
             member.annotations = std::move(ann.annotations);
             member.pos = collected.pos;
-            return member;
+            return;
         }
         if (isTName(current(), "code")) {
             TToken codeTok = advance(); // code
@@ -340,37 +343,40 @@ public:
             member.javaRawText = std::move(collected.rawText);
             member.annotations = std::move(ann.annotations);
             member.pos = collected.pos;
-            return member;
+            return;
         }
         if (isKw("变量") || isKw("常量")) {
             member.kind = TMemberKind::Field;
-            member.field = parseFieldDecl(std::move(ann.annotations));
+            parseFieldDecl(std::move(ann.annotations), member.field);
             member.pos = member.field.pos;
-            return member;
+            return;
         }
         if (isKw("方法")) {
             member.kind = TMemberKind::Method;
-            member.method = parseMethodDecl(std::move(ann.annotations));
+            parseMethodDecl(std::move(ann.annotations), member.method);
             member.pos = member.method.pos;
-            return member;
+            return;
         }
         if (isKw("属性读") || isKw("属性写")) {
             member.kind = TMemberKind::Property;
-            member.property = parsePropertyDecl(std::move(ann.annotations));
+            parsePropertyDecl(std::move(ann.annotations),
+                              member.property);
             member.pos = member.property.pos;
-            return member;
+            return;
         }
         if (isKw("定义事件")) {
             member.kind = TMemberKind::EventDecl;
-            member.eventDecl = parseEventDecl(std::move(ann.annotations));
+            parseEventDecl(std::move(ann.annotations),
+                           member.eventDecl);
             member.pos = member.eventDecl.pos;
-            return member;
+            return;
         }
         if (isKw("事件")) {
             member.kind = TMemberKind::EventBlock;
-            member.eventBlock = parseEventBlock(std::move(ann.annotations));
+            parseEventBlock(std::move(ann.annotations),
+                            member.eventBlock);
             member.pos = member.eventBlock.pos;
-            return member;
+            return;
         }
         if (isTName(current(), "接口")) {
             failAtCurrent("TD-F-201",
@@ -382,9 +388,8 @@ public:
                       "定义事件 / 事件块 / @code）");
     }
 
-    TFieldDecl parseFieldDecl(
-        std::vector<TAnnotation>&& annotations) {
-        TFieldDecl field;
+    void parseFieldDecl(std::vector<TAnnotation>&& annotations,
+                        TFieldDecl& field) {
         field.annotations = std::move(annotations);
         TToken begin = advance(); // 变量 / 常量
         field.isConst = (begin.text == "常量");
@@ -392,7 +397,7 @@ public:
         if (check(TTokenKind::Colon)) {
             advance();
             field.hasType = true;
-            field.type = parseTypeRef();
+            parseTypeRef(field.type);
         }
         if (check(TTokenKind::Assign)) {
             advance();
@@ -401,12 +406,10 @@ public:
         }
         match(TTokenKind::Semicolon);
         field.pos = rangeFrom(begin, prev());
-        return field;
     }
 
-    TMethodDecl parseMethodDecl(
-        std::vector<TAnnotation>&& annotations) {
-        TMethodDecl method;
+    void parseMethodDecl(std::vector<TAnnotation>&& annotations,
+                         TMethodDecl& method) {
         method.annotations = std::move(annotations);
         TToken begin = advance(); // 方法
         // Operator name: `方法 =(...)`, `方法 + (...)`, `方法 [](...)`,
@@ -428,14 +431,14 @@ public:
             method.name = expectName("方法名").text;
         }
         expect(TTokenKind::LParen, "(");
-        method.params = parseParamList();
+        parseParamList(method.params);
         expect(TTokenKind::RParen, ")");
         // Optional return type — only when `:` is on the same line as `)`.
         if (check(TTokenKind::Colon) &&
             current().line() == prev().line()) {
             advance();
             method.hasReturnType = true;
-            method.returnType = parseTypeRef();
+            parseTypeRef(method.returnType);
         }
         // Body: single-line `= ...` or a block ending in `结束 方法`.
         if (check(TTokenKind::Assign)) {
@@ -475,20 +478,20 @@ public:
             method.body = parseStatementsUntilEnd("方法");
         }
         method.pos = rangeFrom(begin, prev());
-        return method;
     }
 
-    std::vector<TParam> parseParamList() {
-        std::vector<TParam> params;
-        if (check(TTokenKind::RParen)) return params;
+    void parseParamList(std::vector<TParam>& params) {
+        if (check(TTokenKind::RParen)) return;
+        params.reserve(4);
         while (true) {
-            TParam param;
+            params.emplace_back();
+            TParam& param = params.back();
             param.pos = posOf(current());
             param.name = expectName("参数名").text;
             if (check(TTokenKind::Colon)) {
                 advance();
                 param.hasType = true;
-                param.type = parseTypeRef();
+                parseTypeRef(param.type);
             }
             if (check(TTokenKind::Assign)) {
                 advance();
@@ -497,59 +500,52 @@ public:
             }
             param.pos.endLine = prev().line();
             param.pos.endColumn = prev().column();
-            params.push_back(std::move(param));
             if (!check(TTokenKind::Comma)) break;
             advance();
         }
-        return params;
     }
 
-    TPropertyDecl parsePropertyDecl(
-        std::vector<TAnnotation>&& annotations) {
-        TPropertyDecl prop;
+    void parsePropertyDecl(std::vector<TAnnotation>&& annotations,
+                           TPropertyDecl& prop) {
         prop.annotations = std::move(annotations);
         TToken begin = advance(); // 属性读 / 属性写
         prop.kind = (begin.text == "属性读") ? TPropertyKind::Read
                                             : TPropertyKind::Write;
         prop.name = expectName("属性名").text;
         expect(TTokenKind::LParen, "(");
-        prop.params = parseParamList();
+        parseParamList(prop.params);
         expect(TTokenKind::RParen, ")");
         if (prop.kind == TPropertyKind::Read) {
             expect(TTokenKind::Colon, ":");
             prop.hasReturnType = true;
-            prop.returnType = parseTypeRef();
+            parseTypeRef(prop.returnType);
         } else if (check(TTokenKind::Colon)) {
             failAtCurrent("TD-F-201", "属性写不能有返回类型");
         }
         prop.body = parseStatementsUntilEnd("属性");
         prop.pos = rangeFrom(begin, prev());
-        return prop;
     }
 
-    TEventDecl parseEventDecl(
-        std::vector<TAnnotation>&& annotations) {
-        TEventDecl event;
+    void parseEventDecl(std::vector<TAnnotation>&& annotations,
+                        TEventDecl& event) {
         event.annotations = std::move(annotations);
         TToken begin = advance(); // 定义事件
         event.name = expectName("事件名").text;
         expect(TTokenKind::LParen, "(");
-        event.params = parseParamList();
+        parseParamList(event.params);
         expect(TTokenKind::RParen, ")");
         if (check(TTokenKind::Colon) &&
             current().line() == prev().line()) {
             advance();
             event.hasReturnType = true;
-            event.returnType = parseTypeRef();
+            parseTypeRef(event.returnType);
         }
         match(TTokenKind::Semicolon);
         event.pos = rangeFrom(begin, prev());
-        return event;
     }
 
-    TEventBlock parseEventBlock(
-        std::vector<TAnnotation>&& annotations) {
-        TEventBlock block;
+    void parseEventBlock(std::vector<TAnnotation>&& annotations,
+                         TEventBlock& block) {
         block.annotations = std::move(annotations);
         TToken begin = advance(); // 事件
         // Target: a postfix expression only (no binary operators, no
@@ -558,17 +554,16 @@ public:
         expect(TTokenKind::Colon, ":");
         block.eventName = expectName("事件名").text;
         expect(TTokenKind::LParen, "(");
-        block.params = parseParamList();
+        parseParamList(block.params);
         expect(TTokenKind::RParen, ")");
         if (check(TTokenKind::Colon) &&
             current().line() == prev().line()) {
             advance();
             block.hasReturnType = true;
-            block.returnType = parseTypeRef();
+            parseTypeRef(block.returnType);
         }
         block.body = parseStatementsUntilEnd("事件");
         block.pos = rangeFrom(begin, prev());
-        return block;
     }
 
     // -- statements ---------------------------------------------------------
@@ -600,7 +595,7 @@ public:
         if (isKw("变量") || isKw("常量")) {
             auto stmt = makeTNode<TStmt>();
             stmt->kind = TStmtKind::VarDecl;
-            stmt->field = parseFieldDecl({});
+            parseFieldDecl({}, stmt->field);
             stmt->pos = stmt->field.pos;
             return stmt;
         }
@@ -685,8 +680,8 @@ public:
         if (isKw("事件")) {
             auto stmt = makeTNode<TStmt>();
             stmt->kind = TStmtKind::EventBlock;
-            stmt->eventBlock =
-                makeTNode<TEventBlock>(parseEventBlock({}));
+            stmt->eventBlock = makeTNode<TEventBlock>();
+            parseEventBlock({}, *stmt->eventBlock);
             stmt->pos = stmt->eventBlock->pos;
             return stmt;
         }
@@ -1018,8 +1013,7 @@ public:
 
     // -- types --------------------------------------------------------------
 
-    TTypeRef parseTypeRef() {
-        TTypeRef type;
+    void parseTypeRef(TTypeRef& type) {
         TToken begin = current();
         type.pos = posOf(begin);
         // Dotted name; parts may be keywords (`逻辑型` is a keyword).
@@ -1033,7 +1027,8 @@ public:
         if (check(TTokenKind::Less)) {
             advance();
             while (true) {
-                type.genericArgs.push_back(parseTypeRef());
+                type.genericArgs.emplace_back();
+                parseTypeRef(type.genericArgs.back());
                 if (!check(TTokenKind::Comma)) break;
                 advance();
             }
@@ -1057,7 +1052,6 @@ public:
         }
         type.pos.endLine = prev().line();
         type.pos.endColumn = prev().column();
-        return type;
     }
 
     // -- expressions ---------------------------------------------------------
@@ -1143,7 +1137,7 @@ public:
             if (isCast) {
                 e->kind = isBelongs ? TExprKind::Belongs
                                     : TExprKind::Cast;
-                e->type = parseTypeRef();
+                parseTypeRef(e->type);
                 e->pos = mergePos(lhsPos, e->type.pos);
             } else {
                 e->kind = TExprKind::Binary;
@@ -1177,7 +1171,7 @@ public:
             TToken begin = advance(); // 创建
             auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Create;
-            e->type = parseTypeRef();
+            parseTypeRef(e->type);
             if (check(TTokenKind::LParen)) {
                 advance();
                 if (!check(TTokenKind::RParen)) {
