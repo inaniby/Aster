@@ -3215,42 +3215,82 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     // The greedy parse keeps the shallow chain (its stream is
     // only a candidate and the pricing seed; large entries keep
     // the bounded streaming shape).
+    // Size-20261219b: the candidate set widens to a small
+    // Pareto frontier -- nearest, longest within distance 256,
+    // longest within distance 4096, beside the overall longest
+    // (cand[0..2] below) -- because the distance code's extra
+    // bits step at those ranges and the single nearest match
+    // is often a 3-byte stub while a slightly farther one runs
+    // long. The quick reject threshold drops to the bucket
+    // best for near candidates (the byte past the overall
+    // best would hide exactly the shorter-but-nearer matches
+    // the frontier exists for), so the frontier is exact and
+    // the overall-longest result is unchanged.
+    // libdeflate-12 still beat this encoder by 122/212 B on
+    // the template .so entries before the widening.
     auto findMatch = [&](size_t i, int& bestLen, int& bestDist,
-                         int* altLen = nullptr,
-                         int* altDist = nullptr,
+                         int (*cand)[2] = nullptr,
                          int chainLimit = 128) {
         bestLen = 0;
         bestDist = 0;
-        if (altLen) *altLen = 0;
-        if (altDist) *altDist = 0;
+        if (cand)
+            for (int k = 0; k < 3; k++) cand[k][0] = cand[k][1] = 0;
         if (i + 2 >= n) return;
         int maxLen = int(std::min<size_t>(258, n - i));
         if (maxLen < 3) return;
         int chain = chainLimit;
-        int32_t cand = head[size_t(hash3(i))];
+        int32_t at = head[size_t(hash3(i))];
         size_t limit = i > 32768 ? i - 32768 : 0;
-        while (cand >= 0 && size_t(cand) >= limit && chain-- > 0) {
-            // Quick reject on the byte past the current best.
-            if (bestLen == 0 ||
-                p[size_t(cand) + size_t(bestLen)] ==
-                    p[i + size_t(bestLen)]) {
+        while (at >= 0 && size_t(at) >= limit && chain-- > 0) {
+            const int dist = int(i - size_t(at));
+            // Quick reject on the byte past the length this
+            // candidate would have to beat: the overall best,
+            // and for frontier candidates also their distance
+            // bucket's best (2 while the nearest slot is empty,
+            // since any len >= 3 fills it). A mismatch there
+            // proves len <= threshold, so the candidate can
+            // refresh nothing; measuring every near candidate
+            // in full tripled match-search time for the same
+            // frontier.
+            int thresh = bestLen;
+            if (cand) {
+                if (dist <= 256)
+                    thresh = std::min(thresh, cand[1][0]);
+                else if (dist <= 4096)
+                    thresh = std::min(thresh, cand[2][0]);
+                if (cand[0][0] == 0) thresh = std::min(thresh, 2);
+            }
+            if (thresh == 0 ||
+                (thresh < maxLen &&
+                 p[size_t(at) + size_t(thresh)] ==
+                     p[i + size_t(thresh)])) {
                 int len = 0;
                 while (len < maxLen &&
-                       p[size_t(cand) + size_t(len)] == p[i + size_t(len)])
+                       p[size_t(at) + size_t(len)] == p[i + size_t(len)])
                     len++;
-                if (len >= 3 && altLen && *altLen == 0) {
-                    *altLen = len;
-                    *altDist = int(i - size_t(cand));
+                if (len >= 3 && cand) {
+                    if (cand[0][0] == 0) {
+                        cand[0][0] = len;
+                        cand[0][1] = dist;
+                    }
+                    if (dist <= 256 && len > cand[1][0]) {
+                        cand[1][0] = len;
+                        cand[1][1] = dist;
+                    }
+                    if (dist <= 4096 && len > cand[2][0]) {
+                        cand[2][0] = len;
+                        cand[2][1] = dist;
+                    }
                 }
                 if (len >= 3 && len > bestLen) {
                     bestLen = len;
-                    bestDist = int(i - size_t(cand));
+                    bestDist = dist;
                     if (len >= maxLen) break;
                     if (len >= 32 && chainLimit <= 128)
                         chain = std::min(chain, 16);
                 }
             }
-            cand = prev[size_t(cand)];
+            at = prev[size_t(at)];
         }
     };
     // Data packing (2026-12-16): entries up to 256 KiB (every
@@ -3268,11 +3308,12 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     const bool parseCache = cache && cache->enabled() && optimal &&
                             n >= 8192;
     std::string parseCachePath;
-    std::vector<int> cachedMLen, cachedMDist, cachedALen, cachedADist;
+    std::vector<int> cachedMLen, cachedMDist, cachedALen, cachedADist,
+        cachedBLen, cachedBDist, cachedCLen, cachedCDist;
     size_t matchReuse = 0;
     if (reuseOut) *reuseOut = 0;
     if (parseCache) {
-        const std::string material = "pkg-deflate-v2|" + cache->salt +
+        const std::string material = "pkg-deflate-v3|" + cache->salt +
             "|" + std::string(kVersion) + "|" + what;
         parseCachePath = cache->dir + "/pkg-deflate-" +
             pkgHex(pkgSha256(material)) + ".bin";
@@ -3281,7 +3322,9 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
             // Payload: u64 rawSize, raw, u64 symCount,
             // symCount x (lit,dist,lenExtra,distExtra u16,
             // endOffset u32), u64 matchCount,
-            // matchCount x (mLen,mDist,aLen,aDist i32). All LE.
+            // matchCount x (mLen,mDist,aLen,aDist,bLen,bDist,
+            // cLen,cDist i32): longest, nearest, longest within
+            // 256, longest within 4096 (size-20261219b). All LE.
             auto rd64 = [&](size_t at) -> uint64_t {
                 uint64_t v = 0;
                 for (int k = 0; k < 8; ++k)
@@ -3341,32 +3384,39 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
             if (ok) {
                 matchCount = rd64(at); at += 8;
                 ok = matchCount == oldSize &&
-                     payload.size() == at + matchCount * 16;
+                     payload.size() == at + matchCount * 32;
             }
             if (ok) {
                 cachedMLen.assign((size_t)matchCount, 0);
                 cachedMDist.assign((size_t)matchCount, 0);
                 cachedALen.assign((size_t)matchCount, 0);
                 cachedADist.assign((size_t)matchCount, 0);
+                cachedBLen.assign((size_t)matchCount, 0);
+                cachedBDist.assign((size_t)matchCount, 0);
+                cachedCLen.assign((size_t)matchCount, 0);
+                cachedCDist.assign((size_t)matchCount, 0);
                 for (uint64_t k = 0; k < matchCount && ok; ++k) {
-                    int32_t ml = 0, md = 0, al = 0, ad = 0;
-                    for (int j = 0; j < 4; ++j) {
-                        ml |= (int32_t)payload[at + j] << (8 * j);
-                        md |= (int32_t)payload[at + 4 + j] << (8 * j);
-                        al |= (int32_t)payload[at + 8 + j] << (8 * j);
-                        ad |= (int32_t)payload[at + 12 + j] << (8 * j);
-                    }
-                    at += 16;
-                    ok = (ml == 0 || (ml >= 3 && ml <= 258)) &&
-                         md >= 0 && md <= 32768 &&
-                         (ml < 3 || md >= 1) &&
-                         (al == 0 || (al >= 3 && al <= 258)) &&
-                         ad >= 0 && ad <= 32768 &&
-                         (al < 3 || ad >= 1);
-                    cachedMLen[(size_t)k] = ml;
-                    cachedMDist[(size_t)k] = md;
-                    cachedALen[(size_t)k] = al;
-                    cachedADist[(size_t)k] = ad;
+                    int32_t v[8] = {};
+                    for (int f = 0; f < 8; ++f)
+                        for (int j = 0; j < 4; ++j)
+                            v[f] |= (int32_t)payload[at + f * 4 + j]
+                                    << (8 * j);
+                    at += 32;
+                    ok = true;
+                    for (int f = 0; f < 8; f += 2)
+                        ok = ok &&
+                             (v[f] == 0 ||
+                              (v[f] >= 3 && v[f] <= 258)) &&
+                             v[f + 1] >= 0 && v[f + 1] <= 32768 &&
+                             (v[f] < 3 || v[f + 1] >= 1);
+                    cachedMLen[(size_t)k] = v[0];
+                    cachedMDist[(size_t)k] = v[1];
+                    cachedALen[(size_t)k] = v[2];
+                    cachedADist[(size_t)k] = v[3];
+                    cachedBLen[(size_t)k] = v[4];
+                    cachedBDist[(size_t)k] = v[5];
+                    cachedCLen[(size_t)k] = v[6];
+                    cachedCDist[(size_t)k] = v[7];
                 }
             }
             if (ok) {
@@ -3396,6 +3446,10 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 cachedMDist.clear();
                 cachedALen.clear();
                 cachedADist.clear();
+                cachedBLen.clear();
+                cachedBDist.clear();
+                cachedCLen.clear();
+                cachedCDist.clear();
             }
         }
     }
@@ -3545,14 +3599,16 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     if (!greedySpawned) best = emitAll(syms);
     // Optimal parse: longest match per position (fresh hash
     // chains), then DP over literal vs match-of-any-length
-    // priced with the greedy parse's Huffman lengths; one
-    // reprice iteration with the DP parse's own lengths. A
+    // priced with the greedy parse's Huffman lengths; two
+    // reprice iterations with the DP parse's own lengths
+    // (the second measured -1 B per .so entry this round). A
     // match truncated to a shorter length at the same distance
     // is always a legal candidate, so the DP explores every
     // length the longest match admits. Only a strictly smaller
     // emitted stream replaces the greedy one (fail-closed: the
     // caller also round-trips through inflate before signing).
-    std::vector<int> mLen, mDist, aLen, aDist;
+    std::vector<int> mLen, mDist, aLen, aDist, bLen, bDist,
+        cLen, cDist;
     {
         std::fill(head.begin(), head.end(), -1);
         std::fill(prev.begin(), prev.end(), -1);
@@ -3560,15 +3616,29 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         mDist.assign(n, 0);
         aLen.assign(n, 0);
         aDist.assign(n, 0);
+        bLen.assign(n, 0);
+        bDist.assign(n, 0);
+        cLen.assign(n, 0);
+        cDist.assign(n, 0);
         for (size_t pos = 0; pos < n; pos++) {
             if (pos < matchReuse) {
                 mLen[pos] = cachedMLen[pos];
                 mDist[pos] = cachedMDist[pos];
                 aLen[pos] = cachedALen[pos];
                 aDist[pos] = cachedADist[pos];
+                bLen[pos] = cachedBLen[pos];
+                bDist[pos] = cachedBDist[pos];
+                cLen[pos] = cachedCLen[pos];
+                cDist[pos] = cachedCDist[pos];
             } else {
-                findMatch(pos, mLen[pos], mDist[pos],
-                          &aLen[pos], &aDist[pos], 1024);
+                int cand[3][2];
+                findMatch(pos, mLen[pos], mDist[pos], cand, 1024);
+                aLen[pos] = cand[0][0];
+                aDist[pos] = cand[0][1];
+                bLen[pos] = cand[1][0];
+                bDist[pos] = cand[1][1];
+                cLen[pos] = cand[2][0];
+                cDist[pos] = cand[2][1];
             }
             insert(pos);
         }
@@ -3599,7 +3669,7 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 if (!distLen[k]) distLen[k] = 5;
         };
         std::vector<Symbol> cur = syms;
-        for (int iter = 0; iter < 2; iter++) {
+        for (int iter = 0; iter < 3; iter++) {
             uint8_t litLen[288], distLen[30];
             lengthsOf(cur, litLen, distLen);
             // Match cost by length, priced once per iteration
@@ -3616,10 +3686,20 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
             for (size_t pos = n; pos-- > 0;) {
                 int bestCost = litLen[p[pos]] + cost[pos + 1];
                 int bestLen = 0, bestDist = 0;
-                for (int cand = 0; cand < 2; cand++) {
-                    int maxL = cand ? aLen[pos] : mLen[pos];
-                    int dist = cand ? aDist[pos] : mDist[pos];
-                    if (maxL < 3 || dist == bestDist) continue;
+                const int candLen[4] = {mLen[pos], aLen[pos],
+                                        bLen[pos], cLen[pos]};
+                const int candDist[4] = {mDist[pos], aDist[pos],
+                                         bDist[pos], cDist[pos]};
+                for (int cand = 0; cand < 4; cand++) {
+                    int maxL = candLen[cand];
+                    int dist = candDist[cand];
+                    if (maxL < 3) continue;
+                    bool dup = false;
+                    for (int k = 0; k < cand; k++)
+                        if (candDist[k] == dist &&
+                            candLen[k] >= maxL)
+                            dup = true;
+                    if (dup) continue;
                     int dev;
                     int dc = distCode(dist, dev);
                     int distCost = distLen[dc] + kDistExtra[dc];
@@ -3707,6 +3787,10 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
             put32((uint32_t)mDist[pos]);
             put32((uint32_t)aLen[pos]);
             put32((uint32_t)aDist[pos]);
+            put32((uint32_t)bLen[pos]);
+            put32((uint32_t)bDist[pos]);
+            put32((uint32_t)cLen[pos]);
+            put32((uint32_t)cDist[pos]);
         }
         pkgCacheStore(cache->dir, parseCachePath, payload);
     }
