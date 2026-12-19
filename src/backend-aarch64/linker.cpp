@@ -4289,6 +4289,12 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         std::set<uint64_t> patchSites;
         for(const auto& r:pending)patchSites.insert(r.patch);
         std::set<uint64_t> removed;
+        // Pair-fusion rewrites (size-20261219b): offset -> the
+        // fused instruction word that replaces the pair's first
+        // instruction; the second joins `removed`. Applied at
+        // rebuild below; fused words are never PC-relative and
+        // never patch sites, so no fixup reads them.
+        std::map<uint64_t,uint32_t> rewritten;
         std::set<uint64_t> relaxAdrps; // old ADRP offsets whose LDR goes
         for(const auto& r:pending){
             if(r.type!=275)continue;
@@ -4695,6 +4701,158 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                     slotReg.clear(); // unmodelled: barrier
                 }
             }
+            // ---- Pair fusion + redundant widening (size-20261219b) --
+            // Measured on the template .text (activity 56,832 B /
+            // native 89,668 B, zlib-9 proxy for the pair): the
+            // three transforms together remove 653/1,115
+            // instructions for about -92/-170 B deflated.
+            // (1) Store-pair fusion: str Xt,[sp,#k] beside
+            // str Xu,[sp,#k+8] (either order, W form likewise at
+            // scale 4) becomes one stp. The stack-slot codegen
+            // spills argument/register runs slot by slot, so
+            // adjacent pairs are the common case (519/913 sites).
+            // Same values to the same frame-private addresses;
+            // only the second instruction must not be an entry
+            // point (a branch landing on it would lose its
+            // store). The load mirror (ldp) measured negative
+            // (+30/+37 B: the rarer encoding costs more than
+            // the removed reload saves) and is not done.
+            // (2) ldr Wt,[rn,#imm] ; sxtw Xt,Wt becomes ldrsw
+            // (27/56 sites): identical addressing and result.
+            // (3) MOV Wd,Wd (the UXTW zero-extension) right
+            // after an instruction that already writes Wd in
+            // 32-bit form: every W write zero-extends into Xd
+            // (ARM ARM, register write semantics), so the
+            // widening rewrites a value already there
+            // (107/146 sites, mostly mov Wd,#imm ; mov Wd,Wd
+            // on the i32 return path). The predecessor must be
+            // the immediately preceding kept instruction, decode
+            // by the whitelist below as a W write to the same
+            // register, and the MOV must not be an entry point
+            // (a branch landing on it arrives with the upper
+            // half unproven). ADRP+ADD -> ADR was measured and
+            // rejected in this round (+159/+238 B: the repeated
+            // pair compresses better than a unique imm21), as
+            // was cmp #0 + b.eq/ne -> cbz/cbnz (flag liveness
+            // past the branch is not provable at this layer).
+            {
+                auto writesW=[&](uint32_t p,uint32_t rd)->bool{
+                    if(p>>31)return false; // sf=1 writes X, not W
+                    if((p&31u)!=rd||rd==31)return false;
+                    // DP immediate (add/sub, logical, mov wide,
+                    // bitfield, extr; ADR/ADRP excluded -- sf
+                    // distinguishes, and its rd write is X-wide
+                    // even in the sf=0 ADR form).
+                    if((p&0x1f800000u)==0x11000000u||
+                       (p&0x1f800000u)==0x12000000u||
+                       (p&0x1f800000u)==0x12800000u||
+                       (p&0x1f800000u)==0x13000000u||
+                       (p&0x1f800000u)==0x13800000u)return true;
+                    // DP register (add/sub shifted+extended,
+                    // logical shifted, csel family, madd/msub,
+                    // 2-source). cmp/tst carry rd=31, excluded
+                    // above.
+                    if((p&0x1f200000u)==0x0b000000u||
+                       (p&0x1fe00000u)==0x0b200000u||
+                       (p&0x1f000000u)==0x0a000000u||
+                       (p&0x1fe00c00u)==0x1a800000u||
+                       (p&0x1f000000u)==0x1b000000u||
+                       (p&0x1fe00000u)==0x1ac00000u)return true;
+                    // Unsigned-immediate loads, zero-extending
+                    // forms only (size<3, opc=01: ldrb/h/w).
+                    if((p&0x3b000000u)==0x39000000u){
+                        const uint32_t size=p>>30,opc=(p>>22)&3u;
+                        if(opc==1&&size<3)return true;
+                        // Sign-extending W forms: ldrsb/ldrsh
+                        // into W (opc=11, size 0/1).
+                        if(opc==3&&size<2)return true;
+                        return false;
+                    }
+                    // LDR literal W form (opc=00).
+                    if((p&0x3b000000u)==0x18000000u&&(p>>30)==0)
+                        return true;
+                    return false;
+                };
+                uint32_t prevWord=0;
+                bool havePrev=false;
+                for(uint64_t off=0;off+4<=text.size();off+=4){
+                    if(patchSites.count(off)||removed.count(off)){
+                        havePrev=false;
+                        continue;
+                    }
+                    const uint32_t w=wordAt(off);
+                    bool fused=false;
+                    if(off+8<=text.size()&&
+                       !patchSites.count(off+4)&&
+                       !removed.count(off+4)&&
+                       !entryPoint(off+4)&&
+                       !inAddendRange(off,off+8)){
+                        const uint32_t b=wordAt(off+4);
+                        // (1) stp fusion, X (scale 8) and W
+                        // (scale 4) unsigned-immediate stores
+                        // to adjacent frame slots.
+                        for(int form=0;form<2&&!fused;form++){
+                            const uint32_t size=form?2u:3u;
+                            const uint32_t scale=form?4u:8u;
+                            const uint32_t base=form?0x29000000u
+                                                    :0xa9000000u;
+                            auto isStrSp=[&](uint32_t x){
+                                return (x&0x3b000000u)==0x39000000u&&
+                                    (x>>30)==size&&
+                                    ((x>>22)&3u)==0&&
+                                    ((x>>5)&31u)==31u;
+                            };
+                            if(!isStrSp(w)||!isStrSp(b))continue;
+                            const uint32_t offA=((w>>10)&0xfffu)*scale;
+                            const uint32_t offB=((b>>10)&0xfffu)*scale;
+                            const uint32_t lo=std::min(offA,offB);
+                            if((offA>offB?offA-offB:offB-offA)!=scale)
+                                continue;
+                            if(lo>(form?2044u:4088u))continue;
+                            const uint32_t rt1=offB>offA?(w&31u)
+                                                        :(b&31u);
+                            const uint32_t rt2=offB>offA?(b&31u)
+                                                        :(w&31u);
+                            rewritten[off]=base|
+                                (((lo/scale)&0x7fu)<<15)|
+                                (rt2<<10)|(31u<<5)|rt1;
+                            removed.insert(off+4);
+                            fused=true;
+                        }
+                        // (2) ldrsw fusion.
+                        if(!fused&&
+                           (w&0x3b000000u)==0x39000000u&&
+                           (w>>30)==2&&((w>>22)&3u)==1){
+                            const uint32_t rt=w&31u;
+                            if(rt!=31&&
+                               b==(0x93407c00u|(rt<<5)|rt)){
+                                rewritten[off]=(w&~(3u<<22))|
+                                    (2u<<22);
+                                removed.insert(off+4);
+                                fused=true;
+                            }
+                        }
+                    }
+                    if(fused){
+                        prevWord=rewritten[off];
+                        havePrev=true;
+                        off+=4; // second instruction consumed
+                        continue;
+                    }
+                    // (3) Redundant MOV Wd,Wd.
+                    if(havePrev&&!entryPoint(off)&&
+                       !inAddendRange(off,off+4)&&
+                       (w&0xffe0ffe0u)==0x2a0003e0u&&
+                       ((w>>16)&31u)==(w&31u)&&
+                       writesW(prevWord,w&31u)){
+                        removed.insert(off);
+                        havePrev=false;
+                        continue;
+                    }
+                    prevWord=w;
+                    havePrev=true;
+                }
+            }
         }
         for(uint64_t off:spec.removableNops){
             if(off%4||off+4>text.size()||wordAt(off)!=0xd503201fu)
@@ -4754,6 +4912,8 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
             for(uint64_t off=0;off<text.size();off+=4){
                 if(removed.count(off))continue;
                 uint32_t w=wordAt(off);
+                auto rw=rewritten.find(off);
+                if(rw!=rewritten.end())w=rw->second;
                 if(!patchSites.count(off)){
                     // Decode every PC-relative form (AArch64
                     // encoding, ARM ARM C4): the immediate is
