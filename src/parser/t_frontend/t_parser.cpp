@@ -931,41 +931,45 @@ public:
 
     // -- @code collection ---------------------------------------------------
 
-    // Raw source span covered by a token slice (byte offsets).
-    std::string rawSpanText(const std::vector<TToken>& slice) const {
-        if (slice.empty()) return "";
-        std::size_t begin = slice.front().pos.byteOffset;
-        std::size_t end =
-            slice.back().pos.byteOffset + slice.back().byteLength;
-        if (begin <= end && end <= source_.size())
-            return source_.substr(begin, end - begin);
+    // Raw source span covered by a token range (byte offsets).
+    std::string rawSpanText(std::size_t begin,
+                            std::size_t end) const {
+        if (begin >= end) return "";
+        std::size_t from = toks_[begin].pos.byteOffset;
+        std::size_t to = toks_[end - 1].pos.byteOffset +
+                         toks_[end - 1].byteLength;
+        if (from <= to && to <= source_.size())
+            return source_.substr(from, to - from);
         return "";
     }
 
     // Collect a `@code ... @end` block starting right after the `@code`
-    // marker (the marker token itself is `codeTok`).
+    // marker (the marker token itself is `codeTok`). The slice
+    // is the token range [begin, pos_) in toks_ -- a view, not
+    // the per-token copy this used to build (2026-12-19
+    // energy3); toks_ is not mutated while it is parsed.
     CodeCollect collectCodeBlock(const TToken& codeTok,
                                  bool memberContext = false) {
         CodeCollect collected;
         collected.pos = posOf(codeTok);
-        std::vector<TToken> slice;
+        const std::size_t begin = pos_;
         while (true) {
             if (atEnd())
                 failAt(codeTok, "TD-F-201", "@code 块未闭合，缺少 @end");
             if (check(TTokenKind::At) && isTName(peek(1), "end")) {
-                advance(); // @
-                advance(); // end
                 break;
             }
-            slice.push_back(current());
             advance();
         }
+        const std::size_t end = pos_;
+        advance(); // @
+        advance(); // end
         collected.pos.endLine = prev().line();
         collected.pos.endColumn = prev().column();
-        collected.rawText = rawSpanText(slice);
-        collected.stmts =
-            parseCodeBlock(slice, source_, collected.pos,
-                           memberContext);
+        collected.rawText = rawSpanText(begin, end);
+        collected.stmts = parseCodeBlock(
+            toks_.data() + begin, end - begin, source_,
+            collected.pos, memberContext);
         return collected;
     }
 
@@ -975,16 +979,16 @@ public:
                                 bool memberContext = false) {
         CodeCollect collected;
         collected.pos = posOf(codeTok);
-        std::vector<TToken> slice;
+        const std::size_t begin = pos_;
         while (!atEnd() && current().line() == codeTok.line()) {
-            slice.push_back(current());
             advance();
         }
         collected.pos.endLine = prev().line();
         collected.pos.endColumn = prev().column();
-        collected.rawText = rawSpanText(slice);
-        collected.stmts =
-            parseCodeLine(slice, source_, collected.pos, memberContext);
+        collected.rawText = rawSpanText(begin, pos_);
+        collected.stmts = parseCodeLine(
+            toks_.data() + begin, pos_ - begin, source_,
+            collected.pos, memberContext);
         return collected;
     }
 
@@ -993,17 +997,17 @@ public:
     // `rawOut` receives the raw source span (without the trailing `;`).
     TJExprPtr parseInlineCodeExpr(const TToken& codeTok,
                                   std::string* rawOut) {
-        std::vector<TToken> slice;
+        const std::size_t begin = pos_;
         while (!atEnd() && current().line() == codeTok.line()) {
-            slice.push_back(current());
             advance();
             if (prev().kind == TTokenKind::Semicolon) break;
         }
-        if (rawOut) *rawOut = rawSpanText(slice);
-        TNodePos whole = slice.empty()
+        if (rawOut) *rawOut = rawSpanText(begin, pos_);
+        TNodePos whole = begin >= pos_
                              ? posOf(codeTok)
-                             : rangeFrom(codeTok, slice.back());
-        return parseCodeExpr(slice, source_, whole);
+                             : rangeFrom(codeTok, toks_[pos_ - 1]);
+        return parseCodeExpr(toks_.data() + begin, pos_ - begin,
+                             source_, whole);
     }
 
     // -- types --------------------------------------------------------------

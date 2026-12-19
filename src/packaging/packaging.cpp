@@ -31,6 +31,15 @@
 #include <unistd.h>
 #include <fcntl.h>
 
+// SHA-256 block compression from the binding module
+// (SHA-NI dispatch, scalar fallback, identical digests).
+// Declared here instead of including binding_internal.h:
+// packaging needs only this one entry point.
+namespace aster::binding::detail {
+void sha256Compress(uint32_t h[8], const uint8_t* data,
+                    size_t blocks);
+}  // namespace aster::binding::detail
+
 namespace aster {
 
 const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
@@ -206,8 +215,6 @@ const char* kUsage="Aster bootstrap compiler v" ASTER_VERSION_STRING "\n"
 // Modules: CRC32, SHA-256, bignum mod-exp (Knuth Algo D), RSA PKCS#1 v1.5,
 //          DER + PKCS#7 SignedData, store-method ZIP, binary AXML manifest.
 
-static inline uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
-
 static std::string b64(const std::vector<uint8_t>& d) {
     static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string o;
@@ -234,13 +241,38 @@ static std::vector<uint8_t> concat(const std::vector<uint8_t>& a, const std::vec
 
 // ---------------------------------------------------------------- CRC32
 static uint32_t crc32(const uint8_t* p, size_t n) {
-    static uint32_t tab[256]; static bool init = false;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; ++i) { uint32_t c = i; for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1); tab[i] = c; }
-        init = true;
-    }
+    // Slicing-by-8 (2026-12-19 energy3; same construction as
+    // the binding zip reader): the byte-at-a-time loop ran
+    // over every packaged entry on cold/change builds.
+    static const std::array<std::array<uint32_t, 256>, 8> tab = [] {
+        std::array<std::array<uint32_t, 256>, 8> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            t[0][i] = c;
+        }
+        for (int k = 1; k < 8; ++k)
+            for (uint32_t i = 0; i < 256; ++i)
+                t[size_t(k)][i] = (t[size_t(k - 1)][i] >> 8) ^
+                                  t[0][t[size_t(k - 1)][i] & 0xFF];
+        return t;
+    }();
+    auto rd32 = [](const uint8_t* q) {
+        return uint32_t(q[0]) | (uint32_t(q[1]) << 8) |
+               (uint32_t(q[2]) << 16) | (uint32_t(q[3]) << 24);
+    };
     uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) c = tab[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint32_t lo = c ^ rd32(p + i);
+        uint32_t hi = rd32(p + i + 4);
+        c = tab[7][lo & 0xFF] ^ tab[6][(lo >> 8) & 0xFF] ^
+            tab[5][(lo >> 16) & 0xFF] ^ tab[4][lo >> 24] ^
+            tab[3][hi & 0xFF] ^ tab[2][(hi >> 8) & 0xFF] ^
+            tab[1][(hi >> 16) & 0xFF] ^ tab[0][hi >> 24];
+    }
+    for (; i < n; ++i) c = tab[0][(c ^ p[i]) & 0xFF] ^ (c >> 8);
     return c ^ 0xFFFFFFFFu;
 }
 
@@ -248,27 +280,14 @@ static uint32_t crc32(const uint8_t* p, size_t n) {
 struct SHA256 {
     uint32_t h[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
     uint64_t len = 0; uint8_t buf[64]; int blen = 0;
+    // Block compression is the binding module's (2026-12-19
+    // energy3): SHA-NI where available instead of this
+    // struct's former scalar rounds, which hashed every
+    // package-cache payload and entry digest at ~150 MB/s
+    // on cold/change builds. Digests are identical;
+    // ASTER_SHA256_SCALAR=1 still forces the scalar path.
     void block(const uint8_t* src) {
-        static const uint32_t K[64] = {
-            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-            0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-            0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-            0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-            0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-            0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
-        uint32_t w[64];
-        auto rd = [&](int i) -> uint32_t { return ((uint32_t)src[i*4]<<24)|((uint32_t)src[i*4+1]<<16)|((uint32_t)src[i*4+2]<<8)|src[i*4+3]; };
-        for (int i = 0; i < 16; ++i) w[i] = rd(i);
-        for (int i = 16; i < 64; ++i) { uint32_t s0=rotr(w[i-15],7)^rotr(w[i-15],18)^(w[i-15]>>3); uint32_t s1=rotr(w[i-2],17)^rotr(w[i-2],19)^(w[i-2]>>10); w[i]=w[i-16]+s0+w[i-7]+s1; }
-        uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
-        for (int i = 0; i < 64; ++i) {
-            uint32_t S1=rotr(e,6)^rotr(e,11)^rotr(e,25); uint32_t ch=(e&f)^((~e)&g); uint32_t t1=hh+S1+ch+K[i]+w[i];
-            uint32_t S0=rotr(a,2)^rotr(a,13)^rotr(a,22); uint32_t maj=(a&b)^(a&c)^(b&c); uint32_t t2=S0+maj;
-            hh=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;
-        }
-        h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;
+        binding::detail::sha256Compress(h, src, 1);
     }
     void upd(const uint8_t* p, size_t n) {
         // Block-at-a-time (2026-12-15 cache phase 2): the cache
@@ -282,7 +301,11 @@ struct SHA256 {
             blen += (int)take; p += take; n -= take;
             if (blen == 64) { block(buf); blen = 0; }
         }
-        while (n >= 64) { block(p); p += 64; n -= 64; }
+        if (n >= 64) {
+            size_t blocks = n / 64;
+            binding::detail::sha256Compress(h, p, blocks);
+            p += blocks * 64; n -= blocks * 64;
+        }
         if (n) { std::memcpy(buf, p, n); blen = (int)n; }
     }
     std::vector<uint8_t> fin() {
@@ -3264,10 +3287,35 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 (thresh < maxLen &&
                  p[size_t(at) + size_t(thresh)] ==
                      p[i + size_t(thresh)])) {
+                // Match length, a word at a time while a
+                // whole word fits inside maxLen (both reads
+                // then stay inside the entry: at < i, so
+                // at+len+8 <= at+maxLen < i+maxLen <= n).
+                // The measured length is exactly the byte
+                // loop's; only the comparison width changes
+                // (2026-12-19 energy3).
                 int len = 0;
-                while (len < maxLen &&
-                       p[size_t(at) + size_t(len)] == p[i + size_t(len)])
-                    len++;
+                while (len + 8 <= maxLen) {
+                    uint64_t a, b;
+                    std::memcpy(&a, p + size_t(at) + size_t(len), 8);
+                    std::memcpy(&b, p + i + size_t(len), 8);
+                    uint64_t x = a ^ b;
+                    if (x) {
+#if defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                        len += __builtin_clzll(x) / 8;
+#else
+                        len += __builtin_ctzll(x) / 8;
+#endif
+                        break;
+                    }
+                    len += 8;
+                }
+                if (len + 8 > maxLen)
+                    while (len < maxLen &&
+                           p[size_t(at) + size_t(len)] ==
+                               p[i + size_t(len)])
+                        len++;
                 if (len >= 3 && cand) {
                     if (cand[0][0] == 0) {
                         cand[0][0] = len;

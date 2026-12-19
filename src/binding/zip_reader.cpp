@@ -392,27 +392,61 @@ void inflate(const uint8_t* data, size_t size,
                     if (size_t(length) > expectedSize - outPos)
                         fail(origin,
                              "inflated entry larger than declared size");
-                    // Match copy: memcpy when non-overlapping;
-                    // overlapping matches extend the last
-                    // `distance` bytes periodically, chunk by
-                    // chunk (each chunk is then in place for
-                    // the next).
-                    if (distance >= length) {
-                        std::memcpy(&out[outPos],
-                                    &out[outPos - size_t(distance)],
-                                    size_t(length));
-                        outPos += size_t(length);
-                    } else {
-                        int remaining = length;
-                        while (remaining > 0) {
-                            int chunk = std::min(remaining, distance);
-                            std::memmove(&out[outPos],
-                                         &out[outPos - size_t(distance)],
-                                         size_t(chunk));
-                            outPos += size_t(chunk);
-                            remaining -= chunk;
+                    // Match copy (2026-12-19 energy3): the
+                    // old form called memmove once per
+                    // `distance` bytes -- a distance-1 run of
+                    // 258 was 258 one-byte memmoves, and short
+                    // overlapping matches paid a call per few
+                    // bytes. Distance 1 is a memset; short
+                    // matches copy inline; longer overlapping
+                    // matches store a word at a time (for
+                    // distance >= 8 each load reads only
+                    // bytes already final; for distance < 8
+                    // the period pattern is pre-expanded into
+                    // one word per phase). The bytes produced
+                    // are exactly the periodic extension
+                    // either way.
+                    uint8_t* dst = &out[outPos];
+                    const uint8_t* src =
+                        &out[outPos - size_t(distance)];
+                    if (distance == 1) {
+                        std::memset(dst, src[0], size_t(length));
+                    } else if (distance >= length) {
+                        std::memcpy(dst, src, size_t(length));
+                    } else if (length <= 32) {
+                        for (int k = 0; k < length; ++k)
+                            dst[k] = src[k];
+                    } else if (distance >= 8) {
+                        int k = 0;
+                        for (; k + 8 <= length; k += 8) {
+                            uint64_t w;
+                            std::memcpy(&w, src + k, 8);
+                            std::memcpy(dst + k, &w, 8);
                         }
+                        if (k < length) {
+                            uint64_t w;
+                            std::memcpy(&w, src + length - 8, 8);
+                            std::memcpy(dst + length - 8, &w, 8);
+                        }
+                    } else {
+                        uint64_t pat[7];
+                        for (int phase = 0; phase < distance;
+                             ++phase) {
+                            uint8_t bytes[8];
+                            for (int j = 0; j < 8; ++j)
+                                bytes[j] = src[(phase + j) %
+                                               distance];
+                            std::memcpy(&pat[phase], bytes, 8);
+                        }
+                        int k = 0;
+                        for (; k + 8 <= length; k += 8) {
+                            uint64_t w = pat[k % distance];
+                            std::memcpy(dst + k, &w, 8);
+                        }
+                        for (; k < length; ++k)
+                            dst[k] = src[k % distance];
                     }
+                    outPos += size_t(length);
                 }
             }
         }

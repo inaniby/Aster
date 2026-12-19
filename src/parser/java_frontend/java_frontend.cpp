@@ -133,17 +133,19 @@ JavaUnit parseJavaSource(const std::string& source,
         (isStatic ? unit.staticImports : unit.imports).push_back(name);
     }
 
-    std::vector<TToken> rest(tokens.begin() + static_cast<long>(at),
-                             tokens.end());
+    // View into tokens, not a copy of the rest of the unit
+    // (2026-12-19 energy3).
+    const std::size_t restCount = tokens.size() - at;
     TNodePos range;
-    if (!rest.empty()) {
-        range.line = rest.front().line();
-        range.column = rest.front().column();
-        range.endLine = rest.back().line();
-        range.endColumn = rest.back().column();
+    if (restCount > 0) {
+        range.line = tokens[at].line();
+        range.column = tokens[at].column();
+        range.endLine = tokens.back().line();
+        range.endColumn = tokens.back().column();
     }
     std::vector<TJStmtPtr> stmts = tfrontend::parseCodeBlock(
-        rest, source, range, /*memberContext=*/true);
+        tokens.data() + at, restCount, source, range,
+        /*memberContext=*/true);
     for (const TJStmtPtr& stmt : stmts) {
         if (!stmt) continue;
         if (stmt->kind == TJStmtKind::Empty) continue;

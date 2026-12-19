@@ -51,8 +51,15 @@ std::string decodeModifiedUtf8(const uint8_t* p, size_t n,
     // ASCII, where modified UTF-8 is byte-identical (a raw
     // NUL byte decodes to itself either way).
     bool ascii = true;
-    for (size_t i = 0; i < n; ++i)
-        if (p[i] >= 0x80) { ascii = false; break; }
+    size_t scan = 0;
+    for (; scan + 8 <= n; scan += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + scan, 8);
+        if (w & 0x8080808080808080ull) { ascii = false; break; }
+    }
+    if (ascii)
+        for (; scan < n; ++scan)
+            if (p[scan] >= 0x80) { ascii = false; break; }
     if (ascii)
         return std::string(reinterpret_cast<const char*>(p), n);
     std::string out;
@@ -201,6 +208,7 @@ struct Parser {
                 uint16_t count = r.u2();
                 dex::DexValue v;
                 v.kind = dex::DexValue::Kind::Array;
+                v.array.reserve(count);
                 for (uint16_t i = 0; i < count; ++i)
                     v.array.push_back(elementValue(depth + 1));
                 return v;
@@ -298,6 +306,7 @@ struct Parser {
                         r.bytes + r.pos + codeLength);
         r.skip(codeLength);
         uint16_t exCount = r.u2();
+        mc.exceptions.reserve(exCount);
         for (uint16_t i = 0; i < exCount; ++i) {
             CodeException ex;
             ex.startPc = r.u2();
@@ -309,6 +318,7 @@ struct Parser {
         attributes([&](const std::string& name, uint32_t length) {
             if (name == "LineNumberTable") {
                 uint16_t count = r.u2();
+                mc.lineNumbers.reserve(count);
                 for (uint16_t i = 0; i < count; ++i) {
                     uint16_t pc = r.u2();
                     uint16_t line = r.u2();
@@ -330,7 +340,11 @@ struct Parser {
                    std::to_string(cls.major) + "." +
                    std::to_string(cls.minor));
         uint16_t cpCount = r.u2();
-        cls.constants.assign(cpCount, Constant{});
+        // resize, not assign(cpCount, Constant{}): assign
+        // copy-assigns a Constant (string included) into
+        // every pool slot of every class (2026-12-19
+        // energy3).
+        cls.constants.resize(cpCount);
         for (uint16_t i = 1; i < cpCount; ++i) {
             uint8_t tag = r.u1();
             Constant c;
@@ -425,6 +439,7 @@ struct Parser {
                     method.code = code();
                 } else if (name == "Exceptions") {
                     uint16_t count = r.u2();
+                    method.exceptions.reserve(count);
                     for (uint16_t j = 0; j < count; ++j)
                         method.exceptions.push_back(
                             className(r.u2(), "throws type"));

@@ -62,10 +62,11 @@ TNodePos rangeFrom(const TToken& first, const TToken& last) {
 
 class CodeAParser {
 public:
-    CodeAParser(const std::vector<TToken>& tokens, const std::string& source,
-                const TNodePos& whole, bool memberContext = false)
-        : toks_(tokens), source_(source), whole_(whole),
-          memberContext_(memberContext) {}
+    CodeAParser(const TToken* tokens, std::size_t count,
+                const std::string& source, const TNodePos& whole,
+                bool memberContext = false)
+        : toks_(tokens), tokCount_(count), source_(source),
+          whole_(whole), memberContext_(memberContext) {}
 
     std::vector<TJStmtPtr> parseStatementList() {
         std::vector<TJStmtPtr> out;
@@ -105,7 +106,7 @@ public:
                 frag->fragmentKind = "split-open";
                 frag->pos = whole_;
                 out.push_back(frag);
-                pos_ = toks_.size();
+                pos_ = tokCount_;
                 pushed_.clear();
             }
         }
@@ -118,9 +119,9 @@ public:
     bool looksLikeSplitOpen(const TParseError& e) {
         if (e.code() != "TD-F-201") return false;
         int braces = 0;
-        for (const TToken& t : toks_) {
-            if (t.kind == TTokenKind::LBrace) ++braces;
-            else if (t.kind == TTokenKind::RBrace) --braces;
+        for (std::size_t ti = 0; ti < tokCount_; ++ti) {
+            if (toks_[ti].kind == TTokenKind::LBrace) ++braces;
+            else if (toks_[ti].kind == TTokenKind::RBrace) --braces;
         }
         if (braces > 0) return true;
         return atEnd() &&
@@ -155,7 +156,7 @@ public:
             // `} catch (...) {` at slice end: the body is .t code and
             // a later @code slice carries the closing `}`.
             if (check(TTokenKind::LBrace) &&
-                pos_ + 1 >= toks_.size() && pushed_.empty()) {
+                pos_ + 1 >= tokCount_ && pushed_.empty()) {
                 advance(); // {
                 stmt->catches.push_back(c);
                 stmt->pos = rangeFrom(begin, prev());
@@ -169,7 +170,7 @@ public:
             stmt->hasFinally = true;
             if (!any) stmt->fragmentKind = "finally-close";
             if (check(TTokenKind::LBrace) &&
-                pos_ + 1 >= toks_.size() && pushed_.empty()) {
+                pos_ + 1 >= tokCount_ && pushed_.empty()) {
                 advance(); // {
                 stmt->pos = rangeFrom(begin, prev());
                 return stmt;
@@ -192,7 +193,7 @@ public:
                 expect(TTokenKind::RParen, ")");
             }
             if (check(TTokenKind::LBrace) &&
-                pos_ + 1 >= toks_.size() && pushed_.empty()) {
+                pos_ + 1 >= tokCount_ && pushed_.empty()) {
                 advance(); // { — body is .t code, closed later
             } else {
                 stmt->elseBranch = parseBlockOrSingle();
@@ -272,7 +273,8 @@ public:
     }
 
 private:
-    const std::vector<TToken>& toks_;
+    const TToken* toks_;  // view; caller owns the tokens
+    std::size_t tokCount_;
     const std::string& source_;
     TNodePos whole_;
     std::size_t pos_ = 0;
@@ -287,7 +289,7 @@ private:
 
     // -- cursor ------------------------------------------------------------
     bool atEnd() const {
-        return pushed_.empty() && pos_ >= toks_.size();
+        return pushed_.empty() && pos_ >= tokCount_;
     }
     const TToken& current() {
         if (!pushed_.empty()) return pushed_.front();
@@ -296,7 +298,7 @@ private:
     const TToken& peekAt(std::size_t k) {
         if (k < pushed_.size()) return pushed_[k];
         std::size_t idx = pos_ + (k - pushed_.size());
-        if (idx >= toks_.size()) return toks_.back();
+        if (idx >= tokCount_) return toks_[tokCount_ - 1];
         return toks_[idx];
     }
     // Reference into lastConsumed_ (2026-12-19 energy2): the
@@ -308,7 +310,7 @@ private:
         if (!pushed_.empty()) {
             lastConsumed_ = std::move(pushed_.front());
             pushed_.pop_front();
-            lastIdx_ = toks_.size(); // sentinel: in lastConsumed_
+            lastIdx_ = tokCount_; // sentinel: in lastConsumed_
             return lastConsumed_;
         }
         lastIdx_ = pos_++;
@@ -325,9 +327,9 @@ private:
     }
     const TToken& prev() {
         if (hasLast_)
-            return lastIdx_ < toks_.size() ? toks_[lastIdx_]
+            return lastIdx_ < tokCount_ ? toks_[lastIdx_]
                                            : lastConsumed_;
-        return toks_.front();
+        return toks_[0];
     }
 
     // -- diagnostics -------------------------------------------------------
@@ -370,8 +372,8 @@ private:
     // Slice raw source text covered by tokens [first, last] (inclusive
     // token indices into toks_).
     std::string sliceText(std::size_t first, std::size_t last) const {
-        if (first > last || first >= toks_.size()) return "";
-        if (last >= toks_.size()) last = toks_.size() - 1;
+        if (first > last || first >= tokCount_) return "";
+        if (last >= tokCount_) last = tokCount_ - 1;
         std::size_t begin = toks_[first].pos.byteOffset;
         std::size_t end = toks_[last].pos.byteOffset + toks_[last].byteLength;
         if (begin > source_.size() || end > source_.size() || end < begin)
@@ -890,7 +892,7 @@ private:
     // lookahead runs before any `>>` split is consumed). Returns npos.
     std::size_t findMatchingParen(std::size_t open) {
         int depth = 0;
-        for (std::size_t i = open; i < toks_.size(); ++i) {
+        for (std::size_t i = open; i < tokCount_; ++i) {
             if (toks_[i].kind == TTokenKind::LParen) ++depth;
             if (toks_[i].kind == TTokenKind::RParen) {
                 --depth;
@@ -903,7 +905,7 @@ private:
     bool looksLikeMethodDecl() {
         // Method / constructor declaration at statement position.
         std::size_t j = pos_;
-        while (j < toks_.size() && isIdentTok(toks_[j]) &&
+        while (j < tokCount_ && isIdentTok(toks_[j]) &&
                isJavaModifier(toks_[j].text))
             ++j;
         // With a return type: Type Ident (
@@ -917,35 +919,35 @@ private:
                 // and no return type: `public #cls<提示框>(...) {`
                 // (组件/安卓_提示框.t) is a member fragment (504),
                 // not a statement error.
-                if (j > save.pos && pos_ < toks_.size() &&
+                if (j > save.pos && pos_ < tokCount_ &&
                     toks_[pos_].kind == TTokenKind::LParen) {
                     std::size_t close = findMatchingParen(pos_);
                     if (close != static_cast<std::size_t>(-1) &&
-                        close + 1 < toks_.size() &&
+                        close + 1 < tokCount_ &&
                         toks_[close + 1].kind == TTokenKind::LBrace) {
                         restoreCursor(save);
                         return true;
                     }
                 }
-                if (pos_ < toks_.size() && isIdentTok(toks_[pos_])) {
+                if (pos_ < tokCount_ && isIdentTok(toks_[pos_])) {
                     ++pos_;
-                    if (pos_ < toks_.size() &&
+                    if (pos_ < tokCount_ &&
                         toks_[pos_].kind == TTokenKind::LParen) {
                         std::size_t close = findMatchingParen(pos_);
                         if (close != static_cast<std::size_t>(-1)) {
                             std::size_t after = close + 1;
-                            if (after < toks_.size() &&
+                            if (after < tokCount_ &&
                                 isIdentText(toks_[after], "throws")) {
                                 // skip `throws` list up to `{` or `;`
                                 ++after;
-                                while (after < toks_.size() &&
+                                while (after < tokCount_ &&
                                        toks_[after].kind !=
                                            TTokenKind::LBrace &&
                                        toks_[after].kind !=
                                            TTokenKind::Semicolon)
                                     ++after;
                             }
-                            if (after < toks_.size() &&
+                            if (after < tokCount_ &&
                                 (toks_[after].kind == TTokenKind::LBrace ||
                                  toks_[after].kind == TTokenKind::Semicolon)) {
                                 restoreCursor(save);
@@ -961,21 +963,21 @@ private:
         }
         // Without a return type: Ident ( — only `{` after `)` counts
         // (a call `foo();` ends with `;` and must not match).
-        if (j < toks_.size() && isIdentTok(toks_[j])) {
+        if (j < tokCount_ && isIdentTok(toks_[j])) {
             ++j;
-            if (j < toks_.size() && toks_[j].kind == TTokenKind::LParen) {
+            if (j < tokCount_ && toks_[j].kind == TTokenKind::LParen) {
                 std::size_t close = findMatchingParen(j);
                 if (close != static_cast<std::size_t>(-1)) {
                     std::size_t after = close + 1;
-                    if (after < toks_.size() &&
+                    if (after < tokCount_ &&
                         isIdentText(toks_[after], "throws")) {
                         ++after;
-                        while (after < toks_.size() &&
+                        while (after < tokCount_ &&
                                toks_[after].kind != TTokenKind::LBrace &&
                                toks_[after].kind != TTokenKind::Semicolon)
                             ++after;
                     }
-                    if (after < toks_.size() &&
+                    if (after < tokCount_ &&
                         toks_[after].kind == TTokenKind::LBrace) {
                         return true;
                     }
@@ -989,30 +991,30 @@ private:
         std::size_t j = pos_;
         bool sawModifier = false;
         bool onlyFinal = true;
-        while (j < toks_.size() && isIdentTok(toks_[j]) &&
+        while (j < tokCount_ && isIdentTok(toks_[j]) &&
                isJavaModifier(toks_[j].text)) {
             sawModifier = true;
             if (toks_[j].text != "final") onlyFinal = false;
             ++j;
         }
         if (!sawModifier || onlyFinal) return false;
-        if (j < toks_.size() && toks_[j].kind == TTokenKind::LBrace)
+        if (j < tokCount_ && toks_[j].kind == TTokenKind::LBrace)
             return true; // static { ... }
         CursorSave save = saveCursor();
         pos_ = j;
         pushed_.clear();
         try {
             (void)parseType();
-            if (pos_ >= toks_.size() || !isIdentTok(toks_[pos_])) {
+            if (pos_ >= tokCount_ || !isIdentTok(toks_[pos_])) {
                 restoreCursor(save);
                 return false;
             }
             ++pos_; // field name
-            while (pos_ + 1 < toks_.size() &&
+            while (pos_ + 1 < tokCount_ &&
                    toks_[pos_].kind == TTokenKind::LBracket &&
                    toks_[pos_ + 1].kind == TTokenKind::RBracket)
                 pos_ += 2;
-            if (pos_ >= toks_.size()) {
+            if (pos_ >= tokCount_) {
                 restoreCursor(save);
                 return false;
             }
@@ -1623,7 +1625,7 @@ private:
         int depth = 0;
         bool found = false;
         int excess = 0;
-        for (; j < toks_.size(); ++j) {
+        for (; j < tokCount_; ++j) {
             TTokenKind k = toks_[j].kind;
             if (k == TTokenKind::Less) ++depth;
             else if (k == TTokenKind::Greater) {
@@ -2040,7 +2042,7 @@ private:
         if (!check(TTokenKind::LParen)) return false;
         std::size_t close = findMatchingParen(pos_);
         if (close == static_cast<std::size_t>(-1)) return false;
-        return close + 1 < toks_.size() &&
+        return close + 1 < tokCount_ &&
                toks_[close + 1].kind == TTokenKind::Arrow;
     }
 
@@ -2427,7 +2429,7 @@ private:
             std::size_t j = pos_;
             int depth = 0;
             bool found = false;
-            for (; j < toks_.size(); ++j) {
+            for (; j < tokCount_; ++j) {
                 TTokenKind k = toks_[j].kind;
                 if (k == TTokenKind::Less) ++depth;
                 else if (k == TTokenKind::Greater) {
@@ -2460,22 +2462,22 @@ private:
                 expr->refText = innerText;
                 // Parse the inner slice as a Java expression (nested
                 // parser over the same source).
-                std::vector<TToken> inner(toks_.begin() +
-                                               static_cast<long>(innerFirst),
-                                           toks_.begin() +
-                                               static_cast<long>(j));
-                if (inner.empty())
+                const std::size_t innerCount = j - innerFirst;
+                if (innerCount == 0)
                     fail("TD-F-402", "#" + name + "<…> 内缺少表达式",
                          posOf(hash));
-                CodeAParser innerParser(inner, source_, whole_);
+                CodeAParser innerParser(toks_ + innerFirst,
+                                        innerCount, source_, whole_);
                 expr->refInner = innerParser.parseSingleExpr();
                 if (name == "expr") {
                     // A complex #expr must be wrapped in parens (tiecc).
                     bool wrapped =
-                        inner.size() >= 2 &&
-                        inner.front().kind == TTokenKind::LParen;
+                        innerCount >= 2 &&
+                        toks_[innerFirst].kind == TTokenKind::LParen;
                     if (!wrapped) {
-                        for (const TToken& t : inner) {
+                        for (std::size_t ti = innerFirst; ti < j;
+                             ++ti) {
+                            const TToken& t = toks_[ti];
                             TTokenKind k = t.kind;
                             if (k == TTokenKind::Plus ||
                                 k == TTokenKind::Minus ||
@@ -2502,15 +2504,17 @@ private:
                                               : TJRefKind::Set;
                 expr->refText = innerText;
                 // Inside: only a name or a field access `a.b.c`.
-                std::vector<TToken> inner(toks_.begin() +
-                                               static_cast<long>(innerFirst),
-                                           toks_.begin() +
-                                               static_cast<long>(j));
-                bool ok = !inner.empty() &&
-                          inner[0].kind == TTokenKind::Ident;
-                for (std::size_t k = 1; ok && k < inner.size(); ++k) {
-                    if (k % 2 == 1) ok = inner[k].kind == TTokenKind::Dot;
-                    else ok = inner[k].kind == TTokenKind::Ident;
+                const std::size_t innerCount = j - innerFirst;
+                bool ok = innerCount > 0 &&
+                          toks_[innerFirst].kind ==
+                              TTokenKind::Ident;
+                for (std::size_t k = 1; ok && k < innerCount; ++k) {
+                    if (k % 2 == 1)
+                        ok = toks_[innerFirst + k].kind ==
+                             TTokenKind::Dot;
+                    else
+                        ok = toks_[innerFirst + k].kind ==
+                             TTokenKind::Ident;
                 }
                 if (!ok)
                     fail("TD-F-402",
@@ -2542,36 +2546,61 @@ private:
 
 } // namespace
 
-std::vector<TJStmtPtr> parseCodeBlock(const std::vector<TToken>& tokens,
+std::vector<TJStmtPtr> parseCodeBlock(const TToken* tokens,
+                                      std::size_t count,
                                       const std::string& source,
                                       const TNodePos& wholeRange,
                                       bool memberContext) {
-    if (tokens.empty())
+    if (count == 0)
         throw TParseError("TD-F-201", "@code 块为空", wholeRange.line,
                           wholeRange.column);
-    CodeAParser parser(tokens, source, wholeRange, memberContext);
+    CodeAParser parser(tokens, count, source, wholeRange,
+                       memberContext);
     return parser.parseStatementList();
 }
 
-std::vector<TJStmtPtr> parseCodeLine(const std::vector<TToken>& tokens,
+std::vector<TJStmtPtr> parseCodeBlock(
+    const std::vector<TToken>& tokens, const std::string& source,
+    const TNodePos& wholeRange, bool memberContext) {
+    return parseCodeBlock(tokens.data(), tokens.size(), source,
+                          wholeRange, memberContext);
+}
+
+std::vector<TJStmtPtr> parseCodeLine(const TToken* tokens,
+                                     std::size_t count,
                                      const std::string& source,
                                      const TNodePos& wholeRange,
                                      bool memberContext) {
-    if (tokens.empty())
+    if (count == 0)
         throw TParseError("TD-F-201", "行内 code 后无内容", wholeRange.line,
                           wholeRange.column);
-    CodeAParser parser(tokens, source, wholeRange, memberContext);
+    CodeAParser parser(tokens, count, source, wholeRange,
+                       memberContext);
     return parser.parseStatementList();
+}
+
+std::vector<TJStmtPtr> parseCodeLine(
+    const std::vector<TToken>& tokens, const std::string& source,
+    const TNodePos& wholeRange, bool memberContext) {
+    return parseCodeLine(tokens.data(), tokens.size(), source,
+                         wholeRange, memberContext);
+}
+
+TJExprPtr parseCodeExpr(const TToken* tokens, std::size_t count,
+                        const std::string& source,
+                        const TNodePos& wholeRange) {
+    if (count == 0)
+        throw TParseError("TD-F-201", "行内 code 后无内容", wholeRange.line,
+                          wholeRange.column);
+    CodeAParser parser(tokens, count, source, wholeRange);
+    return parser.parseSingleExpr();
 }
 
 TJExprPtr parseCodeExpr(const std::vector<TToken>& tokens,
                         const std::string& source,
                         const TNodePos& wholeRange) {
-    if (tokens.empty())
-        throw TParseError("TD-F-201", "行内 code 后无内容", wholeRange.line,
-                          wholeRange.column);
-    CodeAParser parser(tokens, source, wholeRange);
-    return parser.parseSingleExpr();
+    return parseCodeExpr(tokens.data(), tokens.size(), source,
+                         wholeRange);
 }
 
 } // namespace tfrontend

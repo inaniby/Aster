@@ -16,6 +16,13 @@ namespace aster::binding::detail {
 
 // SHA-256 hex digest (self-written; no external crypto dependency).
 std::string sha256Hex(const uint8_t* data, size_t size);
+// Compress `blocks` whole 64-byte blocks into state h[8]
+// (SHA-NI when available, scalar otherwise; identical
+// digests). Exported for the packaging SHA-256, whose
+// scalar copy hashed every package-cache payload and entry
+// digest on cold/change builds (2026-12-19 energy3).
+void sha256Compress(uint32_t h[8], const uint8_t* data,
+                    size_t blocks);
 inline std::string sha256Hex(const std::vector<uint8_t>& bytes) {
     return sha256Hex(bytes.data(), bytes.size());
 }
