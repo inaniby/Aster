@@ -36,7 +36,7 @@ std::string parseDottedName(const std::vector<TToken>& tokens,
          tokens[at].kind != TTokenKind::Keyword))
         failAt(tokens[at < tokens.size() ? at : tokens.size() - 1],
                std::string("Java ") + what + " 期望标识符");
-    std::string name = tokens[at++].text;
+    std::string name(tokens[at++].text);
     while (at + 1 < tokens.size() &&
            tokens[at].kind == TTokenKind::Dot) {
         if (allowWildcard && tokens[at + 1].kind == TTokenKind::Star) {
@@ -49,7 +49,8 @@ std::string parseDottedName(const std::vector<TToken>& tokens,
             tokens[at + 1].kind != TTokenKind::Keyword)
             failAt(tokens[at + 1],
                    std::string("Java ") + what + " 中 . 后期望标识符");
-        name += "." + tokens[at + 1].text;
+        name += ".";
+        name += tokens[at + 1].text;
         at += 2;
     }
     return name;

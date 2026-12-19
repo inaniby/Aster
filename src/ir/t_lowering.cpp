@@ -25,6 +25,9 @@
 #include <unordered_set>
 #include <chrono>
 #include <cstdio>
+#include <deque>
+#include <memory>
+#include <string_view>
 #include <utility>
 
 #include "ir/ir.h" // cnMangleSymbolPart (bilingual symbol shapes, U-01-1)
@@ -40,13 +43,17 @@ namespace {
     throw Error(loc(pos.line, pos.column, msg));
 }
 
-bool hasAnn(const std::vector<TAnnotation>& anns, const std::string& name) {
+// string_view name (2026-12-19 energy4): the const
+// std::string& form built a temporary string from every
+// string-literal argument at every call site.
+bool hasAnn(const std::vector<TAnnotation>& anns,
+            std::string_view name) {
     for (const auto& a : anns)
         if (a.name == name) return true;
     return false;
 }
 const TAnnotation* findAnn(const std::vector<TAnnotation>& anns,
-                           const std::string& name) {
+                           std::string_view name) {
     for (const auto& a : anns)
         if (a.name == name) return &a;
     return nullptr;
@@ -129,18 +136,34 @@ std::string fieldInitTextOf(const TFieldDecl& field) {
 }
 
 // Split "a.b.c" into parts (dotted names in Name expressions /
-// annotation arguments).
-std::vector<std::string> splitDots(const std::string& s) {
-    std::vector<std::string> parts;
-    size_t start = 0;
-    while (start <= s.size()) {
-        size_t dot = s.find('.', start);
-        if (dot == std::string::npos) {
-            parts.push_back(s.substr(start));
-            break;
-        }
-        parts.push_back(s.substr(start, dot - start));
-        start = dot + 1;
+// annotation arguments). View form (2026-12-19 energy4):
+// callers only ever test size()==1 / size()==2 and use the
+// first two parts, so no vector or substring copies.
+struct DotParts {
+    std::string_view first;
+    std::string_view second;
+    int count = 1;
+    std::size_t size() const { return static_cast<std::size_t>(count); }
+    std::string_view operator[](int i) const {
+        return i == 0 ? first : second;
+    }
+};
+DotParts splitDots(std::string_view s) {
+    DotParts parts;
+    std::size_t dot = s.find('.');
+    if (dot == std::string_view::npos) {
+        parts.first = s;
+        return parts;
+    }
+    parts.first = s.substr(0, dot);
+    std::string_view rest = s.substr(dot + 1);
+    std::size_t dot2 = rest.find('.');
+    if (dot2 == std::string_view::npos) {
+        parts.second = rest;
+        parts.count = 2;
+    } else {
+        parts.second = rest.substr(0, dot2);
+        parts.count = 3;
     }
     return parts;
 }
@@ -168,7 +191,7 @@ std::string opSuffix(const std::string& op) {
     return "op_" + hexPart(op);
 }
 
-bool isBuiltinScalar(const std::string& name, Ty& ty) {
+bool isBuiltinScalar(std::string_view name, Ty& ty) {
     if (name == "整数" || name == "整型" || name == "int") ty = Ty::I32;
     else if (name == "长整数" || name == "长整型" || name == "long") ty = Ty::I64;
     else if (name == "短整数" || name == "short") ty = Ty::I16;
@@ -184,12 +207,12 @@ bool isBuiltinScalar(const std::string& name, Ty& ty) {
     else return false;
     return true;
 }
-bool isNumericTypeName(const std::string& name) {
+bool isNumericTypeName(std::string_view name) {
     Ty ty;
     return isBuiltinScalar(name, ty) &&
            (tyIsInteger(ty) || tyIsFloat(ty) || ty == Ty::Bool);
 }
-bool isStringTypeName(const std::string& name) {
+bool isStringTypeName(std::string_view name) {
     return name == "文本" || name == "字符串" || name == "String";
 }
 
@@ -298,10 +321,10 @@ struct TClassInfo {
     bool noInherit = false;    // @禁止继承
     bool isGenericTemplate = false;
     std::map<std::string, std::string> genericSubst;
-    std::map<std::string, std::vector<TMethodInfo>> methods;
-    std::map<std::string, TFieldInfo> fields; // own fields only
-    std::map<std::string, TPropInfo> props;   // key: name + "/r"|"/w"
-    std::map<std::string, TEventSignature> events;
+    std::map<std::string, std::vector<TMethodInfo>, std::less<>> methods;
+    std::map<std::string, TFieldInfo, std::less<>> fields; // own
+    std::map<std::string, TPropInfo, std::less<>> props; // name+"/r"|"/w"
+    std::map<std::string, TEventSignature, std::less<>> events;
     // (target object text, event, symbol); target is the object of
     // `事件 对象:事件名(...)`, matched by `订阅事件 <变量>`.
     struct EventHandler {
@@ -314,6 +337,174 @@ struct TClassInfo {
     bool bodiesLowered = false;
     bool ctorLowered = false;
     bool ctorNeeded = false;
+};
+
+// Name pools (2026-12-19 energy4): function/global/note
+// name sets and the string-literal table. The unordered_set
+// <string> forms allocated a hash node plus a string copy
+// (heap for long mangled names) per distinct name, and hot
+// replay re-inserts every name on every build. Here names
+// are interned once into 64 KiB arena chunks (stable views,
+// no per-name allocation) and indexed by FlatStrMap.
+struct TNameArena {
+    std::vector<std::unique_ptr<char[]>> chunks;
+    std::size_t used = 0;
+    std::size_t cap = 0;
+    TNameArena() = default;
+    TNameArena(const TNameArena&) = delete;
+    TNameArena& operator=(const TNameArena&) = delete;
+    TNameArena(TNameArena&&) = default;
+    TNameArena& operator=(TNameArena&&) = default;
+    std::string_view intern(std::string_view s) {
+        if (s.size() > cap - used) {
+            cap = s.size() > 65536 ? s.size() : 65536;
+            chunks.emplace_back(new char[cap]);
+            used = 0;
+        }
+        char* at = chunks.back().get() + used;
+        std::memcpy(at, s.data(), s.size());
+        used += s.size();
+        return std::string_view(at, s.size());
+    }
+};
+struct TNameSet {
+    FlatStrMap<char> map;
+    TNameArena arena;
+    // True when newly inserted (set semantics).
+    bool insert(std::string_view name) {
+        if (map.find(name)) return false;
+        map.insert(arena.intern(name));
+        return true;
+    }
+    std::size_t count(std::string_view name) const {
+        return map.find(name) ? 1 : 0;
+    }
+    std::size_t size() const { return map.size(); }
+    void reserve(std::size_t want) { map.reserve(want); }
+};
+struct TStringGlobals {
+    FlatStrMap<std::string_view> map;
+    TNameArena arena;
+    const std::string_view* find(std::string_view value) const {
+        return map.find(value);
+    }
+    void set(std::string_view value, std::string_view symbol) {
+        std::string_view sym = arena.intern(symbol);
+        if (map.find(value)) {
+            // Duplicate: FlatStrMap keeps the stored key.
+            map.insertOrAssign(value, sym);
+        } else {
+            map.insertOrAssign(arena.intern(value), sym);
+        }
+    }
+    void reserve(std::size_t want) { map.reserve(want); }
+};
+
+// Registry map (2026-12-19 energy4): name -> TClassInfo with
+// string_view lookup. std::unordered_map heterogeneous lookup
+// is C++20 and this tree is C++17, so the old form forced a
+// std::string key construction (hash + possible allocation)
+// at view call sites. Nodes live in a deque (references stay
+// stable across insertion, which registerClass's `self`
+// reference and held iterators rely on); buckets are a flat
+// power-of-two chain table keyed by flatStrHash. Iteration
+// order is not observed (classOrder carries order).
+struct TClassMap {
+    struct Node {
+        std::string first;
+        TClassInfo second;
+        Node* next = nullptr;
+        std::uint64_t hash = 0;
+    };
+    struct iterator {
+        Node* n = nullptr;
+        Node* operator->() const { return n; }
+        Node& operator*() const { return *n; }
+        bool operator==(iterator o) const { return n == o.n; }
+        bool operator!=(iterator o) const { return n != o.n; }
+    };
+    struct const_iterator {
+        const Node* n = nullptr;
+        const Node* operator->() const { return n; }
+        const Node& operator*() const { return *n; }
+        bool operator==(const_iterator o) const { return n == o.n; }
+        bool operator!=(const_iterator o) const { return n != o.n; }
+    };
+    std::deque<Node> nodes;
+    std::vector<Node*> buckets;
+    std::size_t count_ = 0;
+
+    TClassMap() = default;
+    TClassMap(const TClassMap&) = delete;
+    TClassMap& operator=(const TClassMap&) = delete;
+    TClassMap(TClassMap&&) = default;
+    TClassMap& operator=(TClassMap&&) = default;
+
+    iterator end() { return iterator{}; }
+    const_iterator end() const { return const_iterator{}; }
+    std::size_t size() const { return count_; }
+    bool empty() const { return count_ == 0; }
+
+    void reserve(std::size_t want) {
+        std::size_t cap = 64;
+        while (cap < want) cap <<= 1;
+        if (cap > buckets.size()) rehash(cap);
+    }
+    void rehash(std::size_t cap) {
+        std::vector<Node*> next(cap, nullptr);
+        std::size_t mask = cap - 1;
+        for (auto& node : nodes) {
+            std::size_t b = static_cast<std::size_t>(node.hash) & mask;
+            node.next = next[b];
+            next[b] = &node;
+        }
+        buckets = std::move(next);
+    }
+    Node* findNode(std::string_view key) const {
+        if (buckets.empty()) return nullptr;
+        std::uint64_t h = flatStrHash(key);
+        std::size_t b =
+            static_cast<std::size_t>(h) & (buckets.size() - 1);
+        for (Node* n = buckets[b]; n; n = n->next)
+            if (n->hash == h && n->first == key) return n;
+        return nullptr;
+    }
+    iterator find(std::string_view key) {
+        return iterator{findNode(key)};
+    }
+    const_iterator find(std::string_view key) const {
+        return const_iterator{findNode(key)};
+    }
+    std::size_t count(std::string_view key) const {
+        return findNode(key) ? 1 : 0;
+    }
+    Node& insertNode(std::string key, TClassInfo&& value) {
+        if (buckets.empty()) rehash(64);
+        if ((count_ + 1) * 10 > buckets.size() * 7)
+            rehash(buckets.size() * 2);
+        std::uint64_t h = flatStrHash(key);
+        nodes.push_back(Node{});
+        Node& node = nodes.back();
+        node.first = std::move(key);
+        node.second = std::move(value);
+        node.hash = h;
+        std::size_t b =
+            static_cast<std::size_t>(h) & (buckets.size() - 1);
+        node.next = buckets[b];
+        buckets[b] = &node;
+        ++count_;
+        return node;
+    }
+    iterator emplace_hint(iterator, std::string&& key,
+                          TClassInfo&& value) {
+        if (Node* n = findNode(key)) return iterator{n};
+        return iterator{&insertNode(std::move(key),
+                                    std::move(value))};
+    }
+    TClassInfo& operator[](const std::string& key) {
+        if (Node* n = findNode(key)) return n->second;
+        return insertNode(key, TClassInfo{}).second;
+    }
 };
 
 } // namespace
@@ -329,19 +520,20 @@ struct TLoweringContext {
     const TProgram* program = nullptr;
     TLoweringOptions options;
     TLoweringResult result;
-    // Lookup-only (iteration goes through classOrder), so
-    // unordered: type/member resolution finds by name on
-    // nearly every expression.
-    std::unordered_map<std::string, TClassInfo> classes;
+    // Lookup-only (iteration goes through classOrder):
+    // type/member resolution finds by name on nearly every
+    // expression. TClassMap gives string_view lookup with
+    // stable node references (energy4).
+    TClassMap classes;
     std::vector<std::string> classOrder;
     std::vector<std::string> instantiationQueue;
-    std::unordered_map<std::string, std::string> stringGlobals; // value -> symbol
+    TStringGlobals stringGlobals; // value -> symbol
     int nextString = 0;
     int nextCode = 0;
     int nextTemp = 0;
-    std::unordered_set<std::string> functionNames;
-    std::unordered_set<std::string> globalNames;
-    std::unordered_set<std::string> notesSeen;
+    TNameSet functionNames;
+    TNameSet globalNames;
+    TNameSet notesSeen;
     // P6 program-level state: file of the class currently being
     // registered/lowered (for note provenance), every class name the
     // program defines (forward base-class references resolve against
@@ -351,7 +543,16 @@ struct TLoweringContext {
     std::set<std::string> programClassNames;
     std::map<std::string, std::string> constValues;
     // @全局类 members: member name -> owning classes (AN-5).
-    std::map<std::string, std::vector<std::string>> globalMembers;
+    std::map<std::string, std::vector<std::string>, std::less<>>
+        globalMembers;
+    // Lookup without operator[] probe-insertion (energy4):
+    // a miss used to allocate a map node + empty vector and
+    // mutate the registry during a pure lookup.
+    const std::vector<std::string>* globalOwners(
+        std::string_view name) const {
+        auto it = globalMembers.find(name);
+        return it == globalMembers.end() ? nullptr : &it->second;
+    }
     // Layout initializer statements per class, folded into the
     // class initializer by tLowerConstructor (U-06-2).
     std::map<std::string, std::vector<Stmt>> layoutStmts;
@@ -410,7 +611,7 @@ struct TLoweringContext {
         std::string sourceFile;
         std::string eventReceiverName;
         std::string eventReceiverType;
-        std::map<std::string, std::string> locals; // name -> type name
+        std::map<std::string, std::string, std::less<>> locals;
         std::set<std::string> arrayLocals;
         // name -> (element type name, element count)
         std::map<std::string, std::pair<std::string, uint32_t>>
@@ -436,7 +637,7 @@ struct TLoweringContext {
     bool inFrame = false;
 
     void note(const std::string& text) {
-        if (notesSeen.insert(text).second) result.notes.push_back(text);
+        if (notesSeen.insert(text)) result.notes.push_back(text);
     }
     void unresolved(const TNodePos& pos, const std::string& what) {
         std::string text = "TD-F-301 unresolved " + what + " at " +
@@ -513,16 +714,16 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e);
 E convertValue(TLoweringContext& ctx, E value, const std::string& srcType,
                const std::string& targetType, const TNodePos& pos);
 const TMethodInfo* findMethod(TLoweringContext& ctx,
-                              const std::string& className,
-                              const std::string& name, size_t arity,
+                              std::string_view className,
+                              std::string_view name, size_t arity,
                               std::string* ownerOut = nullptr);
 const TFieldInfo* findField(TLoweringContext& ctx,
-                            const std::string& className,
-                            const std::string& name,
+                            std::string_view className,
+                            std::string_view name,
                             std::string* ownerOut = nullptr);
 const TPropInfo* findProp(TLoweringContext& ctx,
-                          const std::string& className,
-                          const std::string& name, bool isRead);
+                          std::string_view className,
+                          std::string_view name, bool isRead);
 void ensureArena(TLoweringContext& ctx, const TNodePos& pos);
 // @code member fragments (P6 third segment), defined with the
 // registration code below.
@@ -1314,14 +1515,27 @@ void checkAnnotations(TLoweringContext& ctx,
                       const std::string& owner, const std::string& member,
                       const TEmbeddedInfo* embedded,
                       const std::string& fieldInitText) {
-    static const std::set<std::string> kDigested = {
+    // Flat view tables (energy4): the std::set/std::map
+    // forms tree-probed with string compares per annotation.
+    static const FlatStrMap<char> kDigested = [] {
+        FlatStrMap<char> m;
+        m.reserve(32);
+        for (const char* n : {
         "静态", "隐藏", "禁止创建对象", "禁止继承", "运算符重载",
         "虚拟方法", "虚拟事件", "布局属性", "属性读", "属性写",
         // @布局配置 is the webpage spelling of @组件配置 (long-text
         // table form); tLowerLayout consumes both (template-fix).
         "组件配置", "布局配置", "编译条件", "异步方法", "隐式操作",
-        "全局类", "废弃使用", "调试"};
-    static const std::map<std::string, std::string> kBinding = {
+             "全局类", "废弃使用", "调试"})
+            m.insert(n);
+        return m;
+    }();
+    static const FlatStrMap<const char*> kBinding = [] {
+        FlatStrMap<const char*> m;
+        m.reserve(96);
+        for (const auto& kv :
+             std::initializer_list<
+                 std::pair<const char*, const char*>>{
         {"指代类", "binding"}, {"导入Java", "binding"},
         {"外部依赖库", "binding"}, {"外部Java文件", "binding"},
         {"外部动态库", "binding"}, {"常量类型", "binding"},
@@ -1374,13 +1588,20 @@ void checkAnnotations(TLoweringContext& ctx,
         {"属性需求", "property-requirement"},
         // AN-10 (P3 choice): P3 lowering has no on-demand pruning, so
         // both are recorded no-ops rather than errors.
-        {"强制输出", "output-mark"}, {"禁止输出", "output-mark"},
-    };
-    static const std::map<std::string, std::string> kUndecided = {
-        {"禁用指针", "AN-11"}, {"外部基础类", "U-08-3"},
-    };
+             {"强制输出", "output-mark"},
+             {"禁止输出", "output-mark"}})
+            m.insertOrAssign(kv.first, kv.second);
+        return m;
+    }();
+    static const FlatStrMap<const char*> kUndecided = [] {
+        FlatStrMap<const char*> m;
+        m.reserve(4);
+        m.insertOrAssign("禁用指针", "AN-11");
+        m.insertOrAssign("外部基础类", "U-08-3");
+        return m;
+    }();
     for (const auto& a : anns) {
-        if (kDigested.count(a.name)) continue;
+        if (kDigested.find(a.name)) continue;
         if (a.name == "嵌入式代码") {
             // AN-2 pass-through registration (P6 fifth segment).
             // Only method/property placement is registered; any
@@ -1409,14 +1630,19 @@ void checkAnnotations(TLoweringContext& ctx,
                         a.pos);
             continue;
         }
-        auto undecided = kUndecided.find(a.name);
-        if (undecided != kUndecided.end())
-            fail(a.pos, "未定项 " + undecided->second + ": annotation @" +
+        const char* undecided = nullptr;
+        if (const char* const* hit = kUndecided.find(a.name))
+            undecided = *hit;
+        if (undecided)
+            fail(a.pos, std::string("未定项 ") + undecided +
+                            ": annotation @" +
                             a.name +
                             " has no decided lowering; refusing to "
                             "silently drop it");
-        auto bound = kBinding.find(a.name);
-        if (bound != kBinding.end()) {
+        const char* boundKind = nullptr;
+        if (const char* const* hit = kBinding.find(a.name))
+            boundKind = *hit;
+        if (boundKind) {
             std::string value = annArgText(a);
             // P6 program-level: an annotation argument that is a
             // constant reference (安卓权限.文件权限_读取) resolves to
@@ -1479,7 +1705,8 @@ void checkAnnotations(TLoweringContext& ctx,
                                     "[[Blue]])");
                 value += " [主题名=" + fieldInitText + "]";
             }
-            ctx.binding(bound->second + ":" + a.name, owner, member, value,
+            ctx.binding(std::string(boundKind) + ":" + a.name, owner,
+                        member, value,
                         a.pos);
             continue;
         }
@@ -1491,8 +1718,14 @@ void checkAnnotations(TLoweringContext& ctx,
 
 // --- type resolution ---
 
-std::string substType(const TClassInfo& cls, const std::string& typeName) {
+std::string substType(const std::map<std::string, std::string>& subst,
+                      const std::string& typeName) {
     // Substitute generic parameters, including inside 集合<T> / T[].
+    // Empty substitution (every non-generic class, the
+    // overwhelming majority) is the identity: the old form
+    // rebuilt the string run by run with a substr per word
+    // (2026-12-19 energy4).
+    if (subst.empty()) return typeName;
     std::string out;
     size_t i = 0;
     while (i < typeName.size()) {
@@ -1508,19 +1741,33 @@ std::string substType(const TClassInfo& cls, const std::string& typeName) {
             out += typeName[i++];
             continue;
         }
-        std::string word = typeName.substr(i, j - i);
-        auto it = cls.genericSubst.find(word);
-        out += (it == cls.genericSubst.end() ? word : it->second);
+        std::string_view word(typeName.data() + i, j - i);
+        const std::string* replacement = nullptr;
+        for (const auto& kv : subst)
+            if (kv.first == word) {
+                replacement = &kv.second;
+                break;
+            }
+        if (replacement) out += *replacement;
+        else out += word;
         i = j;
     }
     return out;
 }
+std::string substType(const TClassInfo& cls,
+                      const std::string& typeName) {
+    return substType(cls.genericSubst, typeName);
+}
 
 // Base name of a type name with generic args / array dims stripped:
 // "集合<文本>[]" -> "集合", "整数[]" -> "整数".
+std::string_view baseTypeNameView(std::string_view typeName) {
+    std::size_t cut = typeName.find_first_of("<[?");
+    return cut == std::string_view::npos ? typeName
+                                          : typeName.substr(0, cut);
+}
 std::string baseTypeName(const std::string& typeName) {
-    size_t cut = typeName.find_first_of("<[?");
-    return cut == std::string::npos ? typeName : typeName.substr(0, cut);
+    return std::string(baseTypeNameView(typeName));
 }
 bool isArrayTypeName(const std::string& typeName) {
     return typeName.size() >= 2 &&
@@ -1545,6 +1792,45 @@ std::string concreteClassName(TLoweringContext& ctx,
         it->second.decl)
         return tLowerGenericMonomorphize(ctx, *it->second.decl, {});
     return className;
+}
+
+// Chain-walk start name (2026-12-19 energy4): the registry
+// name to start a member lookup from, as a view. `owned`
+// holds a monomorphised instantiation name when the bare
+// template redirect fired; otherwise the view points into
+// the caller's string or a TClassInfo::baseName (unordered
+// map nodes are stable, and registration never rewrites an
+// existing class's baseName). The old form copied the name
+// into a std::string per chain level and inserted a copy
+// into a std::set<std::string> seen set (a node allocation
+// plus a string copy per level, per lookup).
+struct ChainName {
+    std::deque<std::string> owned;
+    std::string_view view;
+    void setConcrete(TLoweringContext& ctx, std::string_view name) {
+        auto it = ctx.classes.find(name);
+        if (it != ctx.classes.end() &&
+            it->second.isGenericTemplate && it->second.decl) {
+            owned.push_back(
+                tLowerGenericMonomorphize(ctx, *it->second.decl, {}));
+            view = owned.back();
+        } else {
+            view = name;
+        }
+    }
+    // Lookup start: the name itself when registered, else
+    // its base type name, then the template redirect.
+    void setStart(TLoweringContext& ctx, std::string_view className) {
+        setConcrete(ctx, ctx.classes.count(className)
+                             ? className
+                             : baseTypeNameView(className));
+    }
+};
+bool chainSeen(const std::vector<std::string_view>& seen,
+               std::string_view cur) {
+    for (std::string_view s : seen)
+        if (s == cur) return true;
+    return false;
 }
 
 Ty resolveTy(TLoweringContext& ctx, const std::string& typeNameIn,
@@ -1642,15 +1928,18 @@ Ty resolveTy(TLoweringContext& ctx, const std::string& typeNameIn,
     return Ty::Ptr; // opaque placeholder; recorded above, not hidden
 }
 
-bool isClassType(TLoweringContext& ctx, const std::string& typeName) {
-    return ctx.classes.count(baseTypeName(typeName)) != 0;
+bool isClassType(TLoweringContext& ctx, std::string_view typeName) {
+    return ctx.classes.count(baseTypeNameView(typeName)) != 0;
 }
-bool isSubclassOf(TLoweringContext& ctx, const std::string& sub,
-                  const std::string& base) {
-    std::string cur = ctx.classes.count(sub) ? sub : baseTypeName(sub);
-    std::set<std::string> seen;
-    while (!cur.empty() && seen.insert(cur).second) {
-        if (cur == baseTypeName(base)) return true;
+bool isSubclassOf(TLoweringContext& ctx, std::string_view sub,
+                  std::string_view base) {
+    std::string_view cur =
+        ctx.classes.count(sub) ? sub : baseTypeNameView(sub);
+    const std::string_view baseName = baseTypeNameView(base);
+    std::vector<std::string_view> seen;
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
+        if (cur == baseName) return true;
         auto it = ctx.classes.find(cur);
         if (it == ctx.classes.end()) return false;
         cur = it->second.baseName;
@@ -1661,16 +1950,17 @@ bool isSubclassOf(TLoweringContext& ctx, const std::string& sub,
 // --- registry lookups (walk the inheritance chain; OP-5 / U-07-3) ---
 
 const TMethodInfo* findMethod(TLoweringContext& ctx,
-                              const std::string& className,
-                              const std::string& name, size_t arity,
+                              std::string_view className,
+                              std::string_view name, size_t arity,
                               std::string* ownerOut) {
-    std::string cur = concreteClassName(
-        ctx, ctx.classes.count(className) ? className
-                                          : baseTypeName(className));
-    std::set<std::string> seen;
+    ChainName chain;
+    chain.setStart(ctx, className);
+    std::string_view cur = chain.view;
+    std::vector<std::string_view> seen;
     const TMethodInfo* fallback = nullptr;
-    std::string fallbackOwner;
-    while (!cur.empty() && seen.insert(cur).second) {
+    std::string_view fallbackOwner;
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
         auto cls = ctx.classes.find(cur);
         if (cls == ctx.classes.end()) break;
         auto it = cls->second.methods.find(name);
@@ -1697,7 +1987,7 @@ const TMethodInfo* findMethod(TLoweringContext& ctx,
         cur = cls->second.baseName;
     }
     if (!ctx.globalBaseClass.empty() &&
-        baseTypeName(className) != ctx.globalBaseClass) {
+        baseTypeNameView(className) != ctx.globalBaseClass) {
         std::string globalOwner;
         const TMethodInfo* global = findMethod(
             ctx, ctx.globalBaseClass, name, arity, &globalOwner);
@@ -1715,7 +2005,8 @@ const TMethodInfo* findMethod(TLoweringContext& ctx,
             }
             if (!fallback) {
                 fallback = global;
-                fallbackOwner = globalOwner;
+                chain.owned.push_back(std::move(globalOwner));
+                fallbackOwner = chain.owned.back();
             }
         }
     }
@@ -1723,14 +2014,15 @@ const TMethodInfo* findMethod(TLoweringContext& ctx,
     return fallback;
 }
 const TFieldInfo* findField(TLoweringContext& ctx,
-                            const std::string& className,
-                            const std::string& name,
+                            std::string_view className,
+                            std::string_view name,
                             std::string* ownerOut) {
-    std::string cur = concreteClassName(
-        ctx, ctx.classes.count(className) ? className
-                                          : baseTypeName(className));
-    std::set<std::string> seen;
-    while (!cur.empty() && seen.insert(cur).second) {
+    ChainName chain;
+    chain.setStart(ctx, className);
+    std::string_view cur = chain.view;
+    std::vector<std::string_view> seen;
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
         auto cls = ctx.classes.find(cur);
         if (cls == ctx.classes.end()) break;
         auto it = cls->second.fields.find(name);
@@ -1741,19 +2033,21 @@ const TFieldInfo* findField(TLoweringContext& ctx,
         cur = cls->second.baseName;
     }
     if (!ctx.globalBaseClass.empty() &&
-        baseTypeName(className) != ctx.globalBaseClass)
+        baseTypeNameView(className) != ctx.globalBaseClass)
         return findField(ctx, ctx.globalBaseClass, name, ownerOut);
     return nullptr;
 }
 const TPropInfo* findProp(TLoweringContext& ctx,
-                          const std::string& className,
-                          const std::string& name, bool isRead) {
-    std::string cur = concreteClassName(
-        ctx, ctx.classes.count(className) ? className
-                                          : baseTypeName(className));
-    std::set<std::string> seen;
-    const std::string key = name + (isRead ? "/r" : "/w");
-    while (!cur.empty() && seen.insert(cur).second) {
+                          std::string_view className,
+                          std::string_view name, bool isRead) {
+    ChainName chain;
+    chain.setStart(ctx, className);
+    std::string_view cur = chain.view;
+    std::vector<std::string_view> seen;
+    std::string key(name);
+    key += isRead ? "/r" : "/w";
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
         auto cls = ctx.classes.find(cur);
         if (cls == ctx.classes.end()) break;
         auto it = cls->second.props.find(key);
@@ -1761,18 +2055,19 @@ const TPropInfo* findProp(TLoweringContext& ctx,
         cur = cls->second.baseName;
     }
     if (!ctx.globalBaseClass.empty() &&
-        baseTypeName(className) != ctx.globalBaseClass)
+        baseTypeNameView(className) != ctx.globalBaseClass)
         return findProp(ctx, ctx.globalBaseClass, name, isRead);
     return nullptr;
 }
 const TMethodInfo* findOperator(TLoweringContext& ctx,
-                                const std::string& className,
-                                const std::string& op) {
-    std::string cur = concreteClassName(
-        ctx, ctx.classes.count(className) ? className
-                                          : baseTypeName(className));
-    std::set<std::string> seen;
-    while (!cur.empty() && seen.insert(cur).second) {
+                                std::string_view className,
+                                std::string_view op) {
+    ChainName chain;
+    chain.setStart(ctx, className);
+    std::string_view cur = chain.view;
+    std::vector<std::string_view> seen;
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
         auto cls = ctx.classes.find(cur);
         if (cls == ctx.classes.end()) break;
         auto it = cls->second.methods.find(op);
@@ -1784,16 +2079,16 @@ const TMethodInfo* findOperator(TLoweringContext& ctx,
     // Global-base operator fallback only for class receivers:
     // numeric/string/value-typed left operands keep builtin
     // semantics (对象.+ must not capture 整数 + 常量类型).
-    bool builtinReceiver =
-        isNumericTypeName(baseTypeName(className)) ||
-        isStringTypeName(baseTypeName(className));
-    if (auto cls = ctx.classes.find(baseTypeName(className));
+    const std::string_view classBase = baseTypeNameView(className);
+    bool builtinReceiver = isNumericTypeName(classBase) ||
+                           isStringTypeName(classBase);
+    if (auto cls = ctx.classes.find(classBase);
         cls != ctx.classes.end() &&
         !cls->second.valueTypeName.empty() &&
-        isNumericTypeName(baseTypeName(cls->second.valueTypeName)))
+        isNumericTypeName(baseTypeNameView(cls->second.valueTypeName)))
         builtinReceiver = true;
     if (!builtinReceiver && !ctx.globalBaseClass.empty() &&
-        baseTypeName(className) != ctx.globalBaseClass)
+        classBase != ctx.globalBaseClass)
         return findOperator(ctx, ctx.globalBaseClass, op);
     return nullptr;
 }
@@ -1801,7 +2096,7 @@ const TMethodInfo* findOperator(TLoweringContext& ctx,
 void ensureExternal(TLoweringContext& ctx, const std::string& symbol,
                     const std::vector<Ty>& params, Ty ret,
                     const std::string& sourceName) {
-    if (!ctx.functionNames.insert(symbol).second) return;
+    if (!ctx.functionNames.insert(symbol)) return;
     Function fn;
     fn.name = symbol;
     fn.sourceName = sourceName;
@@ -1816,19 +2111,20 @@ void ensureExternal(TLoweringContext& ctx, const std::string& symbol,
 }
 
 std::string internString(TLoweringContext& ctx, const std::string& value) {
-    auto it = ctx.stringGlobals.find(value);
-    if (it != ctx.stringGlobals.end()) return it->second;
+    if (const std::string_view* hit = ctx.stringGlobals.find(value))
+        return std::string(*hit);
     Global global;
     global.name = "__aster_string_" + std::to_string(ctx.nextString++);
     global.isString = true;
     global.align = 1;
     global.rawData.assign(value.begin(), value.end());
     global.rawData.push_back(0); // NUL-terminated, no length header
-    ctx.stringGlobals[value] = global.name;
-    ctx.globalNames.insert(global.name);
+    std::string symbol = global.name;
+    ctx.stringGlobals.set(value, symbol);
+    ctx.globalNames.insert(symbol);
     ctx.result.globals.push_back(std::move(global));
     ++ctx.result.stringLiteralCount;
-    return ctx.stringGlobals[value];
+    return symbol;
 }
 
 E defaultValue(TLoweringContext& ctx, const std::string& typeName,
@@ -1885,11 +2181,12 @@ E defaultValue(TLoweringContext& ctx, const std::string& typeName,
 std::string proxyAutoCreateOwner(TLoweringContext& ctx,
                                  const std::string& typeName) {
     if (isArrayTypeName(typeName)) return "";
-    std::string cur = baseTypeName(typeName);
+    std::string_view cur = baseTypeNameView(typeName);
     Ty builtin;
     if (isBuiltinScalar(cur, builtin)) return "";
-    std::set<std::string> seen;
-    while (!cur.empty() && seen.insert(cur).second) {
+    std::vector<std::string_view> seen;
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
         auto cls = ctx.classes.find(cur);
         if (cls == ctx.classes.end()) return "";
         if (cls->second.noCreate ||
@@ -1903,9 +2200,9 @@ std::string proxyAutoCreateOwner(TLoweringContext& ctx,
                 "float", "double", "void"};
             if (kPrimitiveTargets.count(cls->second.proxyTarget))
                 return "";
-            return cur;
+            return std::string(cur);
         }
-        cur = baseTypeName(cls->second.baseName);
+        cur = baseTypeNameView(cls->second.baseName);
     }
     return "";
 }
@@ -2027,7 +2324,7 @@ E mkBoolLit(bool value, const TNodePos& pos) {
 }
 void addPrimitiveGlobal(TLoweringContext& ctx, const std::string& name,
                         Ty ty, uint32_t count = 1, bool tls = false) {
-    if (!ctx.globalNames.insert(name).second) return;
+    if (!ctx.globalNames.insert(name)) return;
     Global global;
     global.name = name;
     global.ty = ty;
@@ -2625,7 +2922,8 @@ bool constIntValue(TLoweringContext& ctx, const std::string& name,
                    int64_t& out) {
     std::vector<std::string> owners;
     if (!ctx.frame.className.empty()) owners.push_back(ctx.frame.className);
-    for (const auto& entry : ctx.globalMembers[name]) owners.push_back(entry);
+    if (const auto* gm = ctx.globalOwners(name))
+        for (const auto& entry : *gm) owners.push_back(entry);
     for (const auto& owner : owners) {
         const TFieldInfo* field = findField(ctx, owner, name);
         if (field && field->isConst && field->decl && field->decl->hasInit &&
@@ -2720,7 +3018,8 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
             if (const TMethodInfo* m = findMethod(
                     ctx, ctx.frame.className, callee, e->args.size()))
                 return asyncCallType(*m);
-            for (const auto& owner : ctx.globalMembers[callee])
+            if (const auto* gm = ctx.globalOwners(callee))
+                for (const auto& owner : *gm)
                 if (const TMethodInfo* m =
                         findMethod(ctx, owner, callee, e->args.size()))
                     return asyncCallType(*m);
@@ -3258,9 +3557,10 @@ bool planContextFill(TLoweringContext& ctx, TImplicitArgPlan& plan) {
     // a field and disqualifies it.
     std::string fieldName, methodName;
     int fieldCount = 0, methodCount = 0;
-    std::set<std::string> seen;
-    std::string cur = ctx.frame.className;
-    while (!cur.empty() && seen.insert(cur).second) {
+    std::vector<std::string_view> seen;
+    std::string_view cur = ctx.frame.className;
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
         auto cls = ctx.classes.find(cur);
         if (cls == ctx.classes.end()) break;
         for (const auto& entry : cls->second.fields) {
@@ -3355,7 +3655,7 @@ E expandCallArg(TLoweringContext& ctx, const TMethodInfo& method,
         // default naming a class constant (内置格式 = ARGB)
         // resolves against that class.
         std::string savedClass = ctx.frame.className;
-        std::map<std::string, std::string> savedLocals = ctx.frame.locals;
+        auto savedLocals = ctx.frame.locals;
         ctx.frame.className = method.owner;
         ctx.frame.locals.clear();
         std::string argType =
@@ -3614,7 +3914,8 @@ E lowerNameExpr(TLoweringContext& ctx, const TExprPtr& e,
         return call;
     }
     // @全局类 member read without a class prefix (AN-5).
-    for (const auto& owner : ctx.globalMembers[name]) {
+    if (const auto* gm = ctx.globalOwners(name))
+    for (const auto& owner : *gm) {
         if (const TFieldInfo* field = findField(ctx, owner, name)) {
             if (field->isStatic) return mkVar(field->globalName, e->pos);
         }
@@ -3795,18 +4096,22 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
 // tryLowerEmbeddedSequence beside lowerStmts below.
 // ---------------------------------------------------------------------------
 std::vector<std::string> embeddedOwnerChain(TLoweringContext& ctx,
-                                            const std::string& start) {
+                                            std::string_view start) {
     std::vector<std::string> chain;
-    std::set<std::string> seen;
-    std::string cur = ctx.classes.count(start) ? start
-                                               : baseTypeName(start);
-    cur = concreteClassName(ctx, cur);
-    while (!cur.empty() && seen.insert(cur).second) {
-        chain.push_back(cur);
+    std::vector<std::string_view> seen;
+    ChainName name;
+    name.setStart(ctx, start);
+    std::string_view cur = name.view;
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
+        chain.emplace_back(cur);
         auto it = ctx.classes.find(cur);
         if (it == ctx.classes.end()) break;
         cur = it->second.baseName;
-        if (!cur.empty()) cur = concreteClassName(ctx, cur);
+        if (!cur.empty()) {
+            name.setConcrete(ctx, cur);
+            cur = name.view;
+        }
     }
     if (!ctx.globalBaseClass.empty() &&
         std::find(chain.begin(), chain.end(), ctx.globalBaseClass) ==
@@ -3816,7 +4121,7 @@ std::vector<std::string> embeddedOwnerChain(TLoweringContext& ctx,
 }
 const TEmbeddedMethod* findEmbeddedInChain(
     TLoweringContext& ctx, const std::vector<std::string>& chain,
-    const std::string& name, size_t arity) {
+    std::string_view name, size_t arity) {
     const TEmbeddedMethod* fallback = nullptr;
     for (const std::string& owner : chain) {
         for (const auto& method : ctx.embeddedMethods) {
@@ -3850,7 +4155,8 @@ EmbeddedCall identifyEmbeddedCall(TLoweringContext& ctx,
             ctx, embeddedOwnerChain(ctx, ctx.frame.className), name,
             e->args.size());
         if (out.method) return out;
-        for (const std::string& owner : ctx.globalMembers[name]) {
+        if (const auto* gm = ctx.globalOwners(name))
+    for (const std::string& owner : *gm) {
             out.method = findEmbeddedInChain(
                 ctx, embeddedOwnerChain(ctx, owner), name,
                 e->args.size());
@@ -4139,7 +4445,8 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             TMethodInfo copy = *method;
             return callMethod(ctx, copy, nullptr, e->args, e->pos);
         }
-        for (const auto& owner : ctx.globalMembers[name]) {
+        if (const auto* gm = ctx.globalOwners(name))
+    for (const auto& owner : *gm) {
             if (const TMethodInfo* method =
                     findMethod(ctx, owner, name, e->args.size())) {
                 TMethodInfo copy = *method;
@@ -4434,7 +4741,7 @@ E expandValueRuleTheme(TLoweringContext& ctx,
                        const TNodePos& pos) {
     std::string symbol =
         "__aster_cn_style_id_" + hexPart(themeName);
-    if (ctx.globalNames.insert(symbol).second) {
+    if (ctx.globalNames.insert(symbol)) {
         Global global;
         global.name = symbol;
         global.sourceName = "style/" + themeName;
@@ -4959,7 +5266,8 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
             out.push_back(std::move(stmt));
             return out;
         }
-        for (const auto& owner : ctx.globalMembers[name]) {
+        if (const auto* gm = ctx.globalOwners(name))
+    for (const auto& owner : *gm) {
             if (const TFieldInfo* field = findField(ctx, owner, name)) {
                 if (!field->isStatic) continue;
                 if (field->isConst)
@@ -7716,10 +8024,15 @@ namespace {
 // cross-class calls resolve regardless of declaration order.
 // ---------------------------------------------------------------------------
 
-std::string methodSymbol(const std::string& owner, const TMethodDecl& decl) {
+std::string methodSymbol(const std::string& ownerHex,
+                         const TMethodDecl& decl) {
     std::string part = decl.isOperator ? opSuffix(decl.name)
                                        : hexPart(decl.name);
-    return "__aster_cn_method_" + hexPart(owner) + "_" + part;
+    std::string out = "__aster_cn_method_";
+    out += ownerHex;
+    out += '_';
+    out += part;
+    return out;
 }
 
 void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
@@ -7749,9 +8062,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
     if (cls.hasBase) {
         std::string base = renderTypeName(cls.base);
         // Substitute generic parameters in the base name.
-        TClassInfo probe;
-        probe.genericSubst = subst;
-        base = substType(probe, base);
+        base = substType(subst, base);
         auto baseIt = ctx.classes.find(baseTypeName(base));
         Ty builtin;
         if (baseIt != ctx.classes.end()) {
@@ -7776,11 +8087,19 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                                         registryName + "'");
         }
     }
-    // Insert before member registration so self-references resolve.
-    ctx.classes[registryName] = info;
+    // Insert before member registration so self-references
+    // resolve. Move, not copy (energy4): the old form copied
+    // the whole TClassInfo (subst map included) into the
+    // registry, then probed again for the reference.
+    auto inserted = ctx.classes.emplace_hint(
+        ctx.classes.end(), std::string(registryName),
+        std::move(info));
     ctx.classOrder.push_back(registryName);
     segNoteNewClass(ctx, registryName, cls.name, subst);
-    TClassInfo& self = ctx.classes[registryName];
+    TClassInfo& self = inserted->second;
+    // Mangled owner name, computed once per class instead of
+    // per member symbol (energy4).
+    const std::string ownerHex = hexPart(registryName);
     if (!self.isProxy && self.valueTypeName.empty() && !isTemplate) {
         self.sid = static_cast<int>(g_structs.size());
         StructDef placeholder;
@@ -7793,9 +8112,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
         segNoteStructIndex(ctx, registryName, self.sid);
     }
     auto substName = [&](const std::string& typeName) {
-        TClassInfo probe;
-        probe.genericSubst = subst;
-        return substType(probe, typeName);
+        return substType(subst, typeName);
     };
     for (const auto& member : cls.members) {
         switch (member.kind) {
@@ -7816,12 +8133,16 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                                      : (field.hasInit
                                             ? std::string("")
                                             : std::string("整数"));
-            if (fieldInfo.isStatic)
-                fieldInfo.globalName = "__aster_cn_static_field_" +
-                                       hexPart(registryName) + "_" +
-                                       hexPart(field.name);
-            self.fields[field.name] = fieldInfo;
-            if (self.globalClass && fieldInfo.isStatic)
+            if (fieldInfo.isStatic) {
+                fieldInfo.globalName = "__aster_cn_static_field_";
+                fieldInfo.globalName += ownerHex;
+                fieldInfo.globalName += '_';
+                fieldInfo.globalName += hexPart(field.name);
+            }
+            const bool fieldStatic = fieldInfo.isStatic;
+            self.fields.insert_or_assign(field.name,
+                                         std::move(fieldInfo));
+            if (self.globalClass && fieldStatic)
                 ctx.globalMembers[field.name].push_back(registryName);
             break;
         }
@@ -7841,9 +8162,10 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                 prop.owner = registryName;
                 prop.name = method.name;
                 prop.isRead = propRead;
-                prop.symbol = "__aster_cn_method_" + hexPart(registryName) +
-                              (propRead ? "_get_" : "_set_") +
-                              hexPart(method.name);
+                prop.symbol = "__aster_cn_method_";
+                prop.symbol += ownerHex;
+                prop.symbol += propRead ? "_get_" : "_set_";
+                prop.symbol += hexPart(method.name);
                 prop.typeName = propRead
                                     ? substName(renderTypeName(
                                           method.returnType))
@@ -7852,7 +8174,9 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                                            : substName(renderTypeName(
                                                  method.params[0].type)));
                 prop.methodDecl = &method;
-                self.props[method.name + (propRead ? "/r" : "/w")] = prop;
+                self.props.insert_or_assign(
+                    method.name + (propRead ? "/r" : "/w"),
+                    std::move(prop));
                 break;
             }
             TMethodInfo methodInfo;
@@ -7865,11 +8189,13 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                                    hasAnn(method.annotations, "虚拟事件");
             methodInfo.hidden = hasAnn(method.annotations, "隐藏");
             methodInfo.async = hasAnn(method.annotations, "异步方法");
-            methodInfo.symbol = methodSymbol(registryName, method);
+            methodInfo.symbol = methodSymbol(ownerHex, method);
             // Overloads share a name: suffix later ones by arity so
             // symbols stay unique (call lookup picks the MethodInfo).
-            if (self.methods.count(method.name) &&
-                !self.methods[method.name].empty())
+            // One probe (energy4): count + operator[] + operator[]
+            // tree-walked the same key three times per method.
+            auto methodSlot = self.methods.try_emplace(method.name);
+            if (!methodSlot.second && !methodSlot.first->second.empty())
                 methodInfo.symbol +=
                     "_" + std::to_string(method.params.size());
             methodInfo.returnTypeName =
@@ -7897,8 +8223,9 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                 if (method.name == "[]=" && method.params.size() != 2)
                     fail(method.pos, "[]= overload must take two parameters");
             }
-            self.methods[method.name].push_back(methodInfo);
-            if (self.globalClass && methodInfo.isStatic)
+            const bool methodStatic = methodInfo.isStatic;
+            methodSlot.first->second.push_back(std::move(methodInfo));
+            if (self.globalClass && methodStatic)
                 ctx.globalMembers[method.name].push_back(registryName);
             break;
         }
@@ -7918,15 +8245,18 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
             prop.owner = registryName;
             prop.name = property.name;
             prop.isRead = property.kind == TPropertyKind::Read;
-            prop.symbol = "__aster_cn_method_" + hexPart(registryName) +
-                          (prop.isRead ? "_get_" : "_set_") +
-                          hexPart(property.name);
+            prop.symbol = "__aster_cn_method_";
+            prop.symbol += ownerHex;
+            prop.symbol += prop.isRead ? "_get_" : "_set_";
+            prop.symbol += hexPart(property.name);
             prop.typeName =
                 prop.isRead
                     ? substName(renderTypeName(property.returnType))
                     : substName(renderTypeName(property.params[0].type));
             prop.decl = &property;
-            self.props[property.name + (prop.isRead ? "/r" : "/w")] = prop;
+            self.props.insert_or_assign(
+                property.name + (prop.isRead ? "/r" : "/w"),
+                std::move(prop));
             break;
         }
         case TMemberKind::EventDecl:
@@ -7937,9 +8267,10 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
         case TMemberKind::EventBlock: {
             checkAnnotations(ctx, member.eventBlock.annotations,
                              registryName, member.eventBlock.eventName);
-            std::string symbol = "__aster_cn_method_" +
-                                 hexPart(registryName) + "_event_" +
-                                 hexPart(member.eventBlock.eventName);
+            std::string symbol = "__aster_cn_method_";
+            symbol += ownerHex;
+            symbol += "_event_";
+            symbol += hexPart(member.eventBlock.eventName);
             if (ctx.functionNames.count(symbol))
                 symbol += "_" +
                           std::to_string(ctx.pendingEventBlocks[registryName]
@@ -7973,7 +8304,9 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
     // alternative openers sharing a later close (GET/POST异步请求
     // -> 结束网络请求) or genuinely unpaired; note them, never
     // force-pair or drop (P7 pairing).
-    for (const std::string& pair : ctx.embeddedOpenPairs[registryName])
+    if (auto openPairs = ctx.embeddedOpenPairs.find(registryName);
+        openPairs != ctx.embeddedOpenPairs.end())
+    for (const std::string& pair : openPairs->second)
         ctx.note("AN-2 @嵌入式代码 pair " + pair + " in '" +
                  registryName +
                  "' remains open at class end (alternative opener "
@@ -8628,7 +8961,8 @@ struct AsyncTransform {
             m = findMethod(ctx, ctx.frame.className, callee,
                            operand->args.size());
             if (!m)
-                for (const auto& owner : ctx.globalMembers[callee]) {
+                if (const auto* gm = ctx.globalOwners(callee))
+                for (const auto& owner : *gm) {
                     m = findMethod(ctx, owner, callee,
                                    operand->args.size());
                     if (m) break;
@@ -9295,7 +9629,7 @@ void lowerAsyncMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
 void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
                      const TMethodInfo& method) {
     const TMethodDecl& decl = *method.decl;
-    if (!ctx.functionNames.insert(method.symbol).second) return;
+    if (!ctx.functionNames.insert(method.symbol)) return;
     if (method.async) {
         if (method.isVirtual)
             fail(decl.pos, "virtual @异步方法 is not supported by the "
@@ -9393,7 +9727,7 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
 
 void lowerPropBody(TLoweringContext& ctx, const TClassInfo& cls,
                    const TPropInfo& prop) {
-    if (!ctx.functionNames.insert(prop.symbol).second) return;
+    if (!ctx.functionNames.insert(prop.symbol)) return;
     const std::vector<TStmtPtr>* body = nullptr;
     TNodePos pos;
     std::vector<std::pair<std::string, std::string>> params;
@@ -9527,7 +9861,7 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
                  "' lowered per T-LOCAL-EVENT-SPEC.md (library has 0 "
                  "instances, no对照)");
     }
-    if (!ctx.functionNames.insert(symbol).second) return symbol;
+    if (!ctx.functionNames.insert(symbol)) return symbol;
     checkAnnotations(ctx, block.annotations, ownerName, block.eventName);
     // Signature compatibility against 定义事件 when visible (U-04-2:
     // parameter names ignored; types must match or be subclasses;
@@ -10025,10 +10359,11 @@ namespace {
 // mark the same thing explicitly).
 std::vector<std::pair<std::string, TMethodInfo>> effectiveMethods(
     TLoweringContext& ctx, const std::string& className) {
-    std::vector<std::string> chain;
-    std::string cur = className;
-    std::set<std::string> seen;
-    while (!cur.empty() && seen.insert(cur).second) {
+    std::vector<std::string_view> chain;
+    std::string_view cur = className;
+    std::vector<std::string_view> seen;
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
         chain.push_back(cur);
         auto it = ctx.classes.find(cur);
         if (it == ctx.classes.end()) break;
@@ -10062,7 +10397,7 @@ void lowerStaticGlobals(TLoweringContext& ctx, const TClassInfo& cls) {
     for (const auto& entry : cls.fields) {
         const TFieldInfo& field = entry.second;
         if (!field.isStatic) continue;
-        if (!ctx.globalNames.insert(field.globalName).second) continue;
+        if (!ctx.globalNames.insert(field.globalName)) continue;
         Global global;
         global.name = field.globalName;
         global.sourceName = entry.first;
@@ -10314,7 +10649,7 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
             std::string thunkName = "__aster_cn_class_thunk_" +
                                     hexPart(owner) + "_" +
                                     hexPart(slot.first);
-            if (ctx.functionNames.insert(thunkName).second) {
+            if (ctx.functionNames.insert(thunkName)) {
                 Function thunk;
                 thunk.name = thunkName;
                 thunk.sourceFile =
@@ -12992,7 +13327,7 @@ void regApply(TLoweringContext& ctx, TRegisterSnapshot&& snap,
         r.embeddedForms = std::move(snap.embeddedForms);
         for (const auto& g : r.globals)
             if (segIsStringGlobal(g))
-                ctx.stringGlobals[segStringValue(g)] = g.name;
+                ctx.stringGlobals.set(segStringValue(g), g.name);
         for (auto& name : snap.programClassNames)
             ctx.programClassNames.insert(std::move(name));
         ctx.constValues = std::move(snap.constValues);
@@ -13206,7 +13541,7 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
     for (const auto& g : seg.globals) {
         ctx.globalNames.insert(g.name);
         if (segIsStringGlobal(g))
-            ctx.stringGlobals[segStringValue(g)] = g.name;
+            ctx.stringGlobals.set(segStringValue(g), g.name);
     }
     for (const auto& note : seg.notes) ctx.notesSeen.insert(note);
     auto applyT1 = segNow();
@@ -13467,8 +13802,11 @@ void segRunStep(TLoweringContext& ctx, SegDriver* driver,
         // the stored segment under its key remains the authority
         // for the next replay).
         TLowerSegment out;
-        out.step = prev.step;
-        out.owner = prev.owner;
+        // prev is consumed by segApply's moves and never
+        // re-read on this path, so metadata moves too
+        // (energy4) instead of copying four strings/step.
+        out.step = std::move(prev.step);
+        out.owner = std::move(prev.owner);
         out.sliceBegin = prev.sliceBegin;
         out.sliceCount = prev.sliceCount;
         out.embeddedFormDeltas = std::move(prev.embeddedFormDeltas);
@@ -13486,7 +13824,7 @@ void segRunStep(TLoweringContext& ctx, SegDriver* driver,
         out.nextEmbeddedPair = prev.nextEmbeddedPair;
         out.nextSynthetic = prev.nextSynthetic;
         out.flagsAfter = std::move(prev.flagsAfter);
-        out.globalBaseClassAfter = prev.globalBaseClassAfter;
+        out.globalBaseClassAfter = std::move(prev.globalBaseClassAfter);
         out.arrayLitAdds = std::move(prev.arrayLitAdds);
         out.newClasses = std::move(prev.newClasses);
         out.instantiationAdds = std::move(prev.instantiationAdds);
@@ -13495,7 +13833,7 @@ void segRunStep(TLoweringContext& ctx, SegDriver* driver,
         out.embeddedOpenPairs = std::move(prev.embeddedOpenPairs);
         out.embeddedLastPair = std::move(prev.embeddedLastPair);
         out.applyOrder = std::move(prev.applyOrder);
-        out.currentFileAfter = prev.currentFileAfter;
+        out.currentFileAfter = std::move(prev.currentFileAfter);
         out.relowered = false;
         driver->outSet->steps.push_back(std::move(out));
         if (driver->stats) driver->stats->stepsReplayed++;
