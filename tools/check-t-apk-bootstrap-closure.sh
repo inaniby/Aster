@@ -44,7 +44,7 @@ grep -q "closure-peer-fixpoint" src/aster.cpp \
     || fail "closure laps missing (old-fail)"
 grep -q "peerFixupRooted" src/aster.cpp \
     || fail "DEX fixup memoisation missing (old-fail)"
-grep -q "lowerSlots" src/aster.cpp \
+grep -q "lowerSlotSpan" src/aster.cpp \
     || fail "slot suffix recording missing (old-fail)"
 pass "structural: flat name chains, peer ids, memos, laps"
 

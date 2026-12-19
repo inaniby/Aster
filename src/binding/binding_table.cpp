@@ -230,34 +230,35 @@ Consumption consumeRecords(const std::vector<Record>& records,
 // --- BindingTable -----------------------------------------------------------
 
 namespace {
-// FNV-1a over the name bytes with a final avalanche; the
-// table is rebuilt per build, so hash quality only needs
-// to spread binary names (long shared package prefixes)
-// across the power-of-two slots.
+// Word-at-a-time hash (2026-12-20 perf-energy5-archive):
+// the old per-byte FNV chain ran twice per inserted
+// class (find + insert) over long binary names with
+// shared package prefixes, serially in archive-read.
+// flatStrHash is the same hash the driver's flat tables
+// use; the table is rebuilt per build and never
+// iterated, so slot order is unobservable.
 size_t nameHash(std::string_view name) {
-    uint64_t h = 1469598103934665603ull;
-    for (unsigned char c : name) {
-        h ^= c;
-        h *= 1099511628211ull;
-    }
-    h ^= h >> 29;
-    h *= 0xbf58476d1ce4e5b9ull;
-    h ^= h >> 32;
-    return static_cast<size_t>(h);
+    return static_cast<size_t>(flatStrHash(name));
 }
 }  // namespace
 
-const size_t* BindingTable::findNameSlot(
+size_t BindingTable::probeNameSlot(
     std::string_view name) const {
-    if (byName_.empty()) return nullptr;
     size_t mask = byName_.size() - 1;
     size_t at = nameHash(name) & mask;
     while (true) {
         const NameSlot& slot = byName_[at];
-        if (slot.index == ~size_t(0)) return nullptr;
-        if (slot.name == name) return &slot.index;
+        if (slot.index == ~size_t(0) || slot.name == name)
+            return at;
         at = (at + 1) & mask;
     }
+}
+
+const size_t* BindingTable::findNameSlot(
+    std::string_view name) const {
+    if (byName_.empty()) return nullptr;
+    const NameSlot& slot = byName_[probeNameSlot(name)];
+    return slot.index == ~size_t(0) ? nullptr : &slot.index;
 }
 
 void BindingTable::growNameTable(size_t wantCount) {
@@ -283,27 +284,6 @@ void BindingTable::refreshNameViews() {
             slot.name = classes_[slot.index].binaryName;
 }
 
-void BindingTable::refreshNameView(size_t index) {
-    std::string_view name = classes_[index].binaryName;
-    size_t mask = byName_.size() - 1;
-    size_t at = nameHash(name) & mask;
-    while (byName_[at].index != index)
-        at = (at + 1) & mask;
-    byName_[at].name = name;
-}
-
-void BindingTable::insertNameView(size_t index) {
-    growNameTable(byNameCount_ + 1);
-    std::string_view name = classes_[index].binaryName;
-    size_t mask = byName_.size() - 1;
-    size_t at = nameHash(name) & mask;
-    while (byName_[at].index != ~size_t(0))
-        at = (at + 1) & mask;
-    byName_[at].name = name;
-    byName_[at].index = index;
-    byNameCount_++;
-}
-
 void BindingTable::ensureClassCapacity() {
     if (classes_.size() < classes_.capacity()) return;
     size_t want = classes_.capacity() ? classes_.capacity() * 2
@@ -314,8 +294,14 @@ void BindingTable::ensureClassCapacity() {
 }
 
 void BindingTable::addClass(ClassFile cls) {
-    if (const size_t* found = findNameSlot(cls.binaryName)) {
-        size_t existingIndex = *found;
+    // One probe serves the duplicate check and the
+    // insertion (grow first so the probe position stays
+    // valid; ensureClassCapacity only refreshes views).
+    ensureClassCapacity();
+    growNameTable(byNameCount_ + 1);
+    size_t at = probeNameSlot(cls.binaryName);
+    if (byName_[at].index != ~size_t(0)) {
+        size_t existingIndex = byName_[at].index;
         ClassFile& existing = classes_[existingIndex];
         if (!existing.sha256.empty() && !cls.sha256.empty() &&
             existing.sha256 != cls.sha256)
@@ -333,30 +319,43 @@ void BindingTable::addClass(ClassFile cls) {
             existing.packaged = packaged;
             // The name view pointed into the replaced
             // class's string buffer; re-point it.
-            refreshNameView(existingIndex);
+            byName_[at].name = existing.binaryName;
             return;
         }
         if (cls.packaged) existing.packaged = true;
         return;
     }
-    ensureClassCapacity();
     classes_.push_back(std::move(cls));
-    insertNameView(classes_.size() - 1);
+    byName_[at].name = classes_.back().binaryName;
+    byName_[at].index = classes_.size() - 1;
+    byNameCount_++;
 }
 
 std::string BindingTable::replaceClass(ClassFile cls) {
-    const size_t* found = findNameSlot(cls.binaryName);
-    if (!found) {
-        ensureClassCapacity();
+    ensureClassCapacity();
+    growNameTable(byNameCount_ + 1);
+    size_t at = probeNameSlot(cls.binaryName);
+    if (byName_[at].index == ~size_t(0)) {
         classes_.push_back(std::move(cls));
-        insertNameView(classes_.size() - 1);
+        byName_[at].name = classes_.back().binaryName;
+        byName_[at].index = classes_.size() - 1;
+        byNameCount_++;
         return "";
     }
-    size_t index = *found;
+    size_t index = byName_[at].index;
     std::string replacedOrigin = classes_[index].origin;
     classes_[index] = std::move(cls);
-    refreshNameView(index);
+    byName_[at].name = classes_[index].binaryName;
     return replacedOrigin;
+}
+
+void BindingTable::reserve(size_t classCount) {
+    if (classes_.capacity() < classCount) {
+        const ClassFile* before = classes_.data();
+        classes_.reserve(classCount);
+        if (classes_.data() != before) refreshNameViews();
+    }
+    growNameTable(classCount);
 }
 
 void BindingTable::addArchive(Archive&& archive) {
