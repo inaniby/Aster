@@ -95,9 +95,15 @@ std::pair<std::string, std::string> valueEntryKey(
 }  // namespace
 
 Set collect(const std::vector<binding::Archive>& archives) {
+    return collect(archives.data(), archives.size());
+}
+
+Set collect(const binding::Archive* archives, size_t count) {
     Set set;
     std::map<std::string, std::string> extraOwner;
-    for (const binding::Archive& archive : archives) {
+    for (size_t archiveIndex = 0; archiveIndex < count;
+         archiveIndex++) {
+        const binding::Archive& archive = archives[archiveIndex];
         if (!archive.packaged) continue;
         std::string packageBinary;
         if (!archive.manifestBytes.empty()) {

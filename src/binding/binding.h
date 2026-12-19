@@ -9,6 +9,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -213,10 +214,32 @@ class BindingTable {
   private:
     std::vector<ClassFile> classes_;
     std::vector<Archive> archives_;
-    // Lookup only (never iterated): hash map, since inserting
-    // ~7k archive classes into a red-black tree was most of
-    // the archive-read stage on a hot build.
-    std::unordered_map<std::string, size_t> byName_;
+    // Lookup only (never iterated): flat open-addressing
+    // table keyed by views into classes_[i].binaryName
+    // (2026-12-19 perf-energy4-archive). The unordered_map
+    // form allocated a node and copied the binary name for
+    // every one of the ~8k archive classes on every build,
+    // and every findClass chased that node. Views stay
+    // valid because every classes_ growth path refreshes
+    // them after a reallocation (refreshNameViews), and
+    // the two in-place class replacements refresh their
+    // own slot. Slot value ~0 = empty.
+    struct NameSlot {
+        std::string_view name;
+        size_t index = ~size_t(0);
+    };
+    std::vector<NameSlot> byName_;
+    size_t byNameCount_ = 0;
+    const size_t* findNameSlot(std::string_view name) const;
+    void growNameTable(size_t wantCount);
+    void refreshNameViews();
+    // Re-point one slot after its class was replaced in
+    // place (same name, new string buffer).
+    void refreshNameView(size_t index);
+    void insertNameView(size_t index);
+    // Reserve room for one more class, refreshing name
+    // views if classes_ reallocates.
+    void ensureClassCapacity();
 };
 
 // Discover android.jar: explicit path > ASTER_ANDROID_JAR >
