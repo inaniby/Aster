@@ -13401,6 +13401,10 @@ static std::string tExternalClass(const Function& fn){
 // symbol names stay greppable in the output, and without the opt-in
 // flag builds stay fail-closed. Other externals are never trapped.
 static bool p7IsEmbeddedExternal(const std::string& name){
+    // Every embedded name carries this prefix; the gate
+    // keeps the ~20 exact compares off the thousands of
+    // leaf/runtime externals probed per build.
+    if(name.rfind("__aster_cn_t_",0)!=0)return false;
     return name.rfind("__aster_cn_t_submit_",0)==0||
            name=="__aster_cn_t_join_thread"||
            name=="__aster_cn_t_monitor_enter"||
@@ -30924,12 +30928,19 @@ static int runBuildTApk(int argc,char**argv){
         std::string appBinary=packageName;
         for(char& c:appBinary)if(c=='.')c='/';
         for(const auto& cls:dexClasses){
-            size_t at=cls.binaryName.rfind("/R$");
+            // Energy: rfind("/R$") rescanned every class name
+            // end to end; only a name carrying '$' can match
+            // it, and the "/R" suffix form is a tail check.
+            size_t at=cls.binaryName.find('$')==
+                              std::string::npos
+                          ? std::string::npos
+                          : cls.binaryName.rfind("/R$");
             if(at!=std::string::npos)
-                skipPackages.insert(cls.binaryName.substr(0,at));
+                skipPackages.insert(
+                    cls.binaryName.substr(0,at));
             else if(cls.binaryName.size()>2&&
-                    cls.binaryName.compare(
-                        cls.binaryName.size()-2,2,"/R")==0)
+               cls.binaryName.compare(
+                   cls.binaryName.size()-2,2,"/R")==0)
                 skipPackages.insert(cls.binaryName.substr(
                     0,cls.binaryName.size()-2));
         }
@@ -30948,6 +30959,9 @@ static int runBuildTApk(int argc,char**argv){
             std::cerr<<"aster build-t-apk: aar resources: "
                      <<rClasses.size()
                      <<" generated R class(es)\n";
+        // Reserve first: pushing 143 R classes into a full
+        // vector moved the whole ~2.2k class set on realloc.
+        dexClasses.reserve(dexClasses.size()+rClasses.size()+1);
         for(auto& cls:rClasses)
             dexClasses.push_back(std::move(cls));
     }
@@ -31229,24 +31243,22 @@ static int runBuildTApk(int argc,char**argv){
     // allocation and a name copy per defined class (~2.2k),
     // rebuilt every build. Views into dexClasses (alive until
     // the joint fixpoint replaces it, after the last use of
-    // these indexes) in flat tables; the sorted view list
+    // these indexes) in a flat table; the sorted view list
     // preserves the set's iteration order where roots are
-    // appended in defined-name order.
-    FlatHashMap<std::string_view, char> dexDefinedNames;
+    // appended in defined-name order. One table serves both
+    // roles (defined-name probes are by-binary probes); the
+    // first class of a binary name wins, as both tables did.
     std::vector<std::string_view> dexDefinedSorted;
     FlatHashMap<std::string_view, const aster::dex::DexClass*>
         dexByBinary;
     {
-        dexDefinedNames.reserve(dexClasses.size());
         dexByBinary.reserve(dexClasses.size());
         dexDefinedSorted.reserve(dexClasses.size());
-        for (const auto& cls : dexClasses) {
-            if (dexDefinedNames.emplace(cls.binaryName, 1).second)
+        for (const auto& cls : dexClasses)
+            if (dexByBinary.emplace(cls.binaryName, &cls).second)
                 dexDefinedSorted.push_back(cls.binaryName);
-            dexByBinary.emplace(cls.binaryName, &cls);
-        }
         std::sort(dexDefinedSorted.begin(), dexDefinedSorted.end());
-        const auto& defined = dexDefinedNames;
+        const auto& defined = dexByBinary;
         const auto& byBinary = dexByBinary;
         // RegisterNatives targets must exist on the peer class:
         // the native table binds these name/descriptor pairs, and
@@ -31258,17 +31270,17 @@ static int runBuildTApk(int argc,char**argv){
                 throw Error("build-t-apk: peer class " +
                             peer.binaryName + " (" + peer.tName +
                             ") missing from the DEX class set");
-            std::vector<std::pair<std::string_view,
-                                  std::string_view>> members;
-            members.reserve((*found)->methods.size());
-            for (const auto& m : (*found)->methods)
-                members.push_back({m.name, m.descriptor});
-            std::sort(members.begin(), members.end());
+            // Peer classes carry a handful of methods; a
+            // linear probe beats allocating + sorting a
+            // member list per peer.
+            const auto& peerMethods = (*found)->methods;
             auto hasMember = [&](std::string_view name,
                                  std::string_view desc) {
-                return std::binary_search(
-                    members.begin(), members.end(),
-                    std::make_pair(name, desc));
+                for (const auto& m : peerMethods)
+                    if (m.name == name &&
+                        m.descriptor == desc)
+                        return true;
+                return false;
             };
             if (!p7StaticHolder(peer) &&
                 !hasMember("nativeRelease", "(J)V"))
@@ -31420,23 +31432,40 @@ static int runBuildTApk(int argc,char**argv){
             // sources: reflection / class_of / layout inflation
             // resolve these strings with no static edge.
             {
-                // View index (2026-12-19 energy): ~4.4k name
-                // forms, but only the dotted forms own storage
-                // (reserved up front so views stay valid);
-                // tokens are probed as views into the resource
-                // bytes, no per-token or per-resource copy.
+                // Transform query (2026-12-19 energy): the
+                // name-form index materialised ~4.4k entries
+                // (2.2k owned dotted strings) to probe the
+                // handful of tokens in the app resources. A
+                // token now probes the defined set as-is
+                // (binary form) and, when it is dotted with
+                // no slash, transformed to binary form --
+                // equivalent while no defined binary name
+                // contains '.', which DEX internal names
+                // never do; a pathological defined name with
+                // a dot falls back to the materialised index.
+                bool anyDot = false;
+                for (std::string_view binary : dexDefinedSorted)
+                    if (binary.find('.') !=
+                        std::string_view::npos) {
+                        anyDot = true;
+                        break;
+                    }
                 FlatHashMap<std::string_view, std::string_view>
                     nameForms;
-                nameForms.reserve(defined.size() * 2);
                 std::vector<std::string> dottedForms;
-                dottedForms.reserve(defined.size());
-                for (std::string_view binary : dexDefinedSorted) {
-                    nameForms.emplace(binary, binary);
-                    std::string dotted(binary);
-                    for (char& c : dotted)
-                        if (c == '/') c = '.';
-                    dottedForms.push_back(std::move(dotted));
-                    nameForms.emplace(dottedForms.back(), binary);
+                if (anyDot) {
+                    nameForms.reserve(defined.size() * 2);
+                    dottedForms.reserve(defined.size());
+                    for (std::string_view binary :
+                         dexDefinedSorted) {
+                        nameForms.emplace(binary, binary);
+                        std::string dotted(binary);
+                        for (char& c : dotted)
+                            if (c == '/') c = '.';
+                        dottedForms.push_back(std::move(dotted));
+                        nameForms.emplace(dottedForms.back(),
+                                          binary);
+                    }
                 }
                 auto scanText = [&](std::string_view text) {
                     size_t tokenStart = 0;
@@ -31444,11 +31473,31 @@ static int runBuildTApk(int argc,char**argv){
                     auto flush = [&](size_t end) {
                         if (!inToken) return;
                         inToken = false;
-                        const std::string_view* hit = nameForms.find(
-                            text.substr(tokenStart, end - tokenStart));
-                        if (hit)
-                            addRoot(std::string(*hit),
+                        std::string_view token = text.substr(
+                            tokenStart, end - tokenStart);
+                        if (anyDot) {
+                            const std::string_view* hit =
+                                nameForms.find(token);
+                            if (hit)
+                                addRoot(std::string(*hit),
+                                        "named-string");
+                            return;
+                        }
+                        if (defined.count(token)) {
+                            addRoot(std::string(token),
                                     "named-string");
+                            return;
+                        }
+                        if (token.find('.') !=
+                                std::string_view::npos &&
+                            token.find('/') ==
+                                std::string_view::npos) {
+                            std::string binary(token);
+                            for (char& c : binary)
+                                if (c == '.') c = '/';
+                            if (defined.count(binary))
+                                addRoot(binary, "named-string");
+                        }
                     };
                     for (size_t i = 0; i < text.size(); ++i) {
                         char c = text[i];
@@ -31568,15 +31617,27 @@ static int runBuildTApk(int argc,char**argv){
     // map keeps the last __aster_cn_new_class_ symbol per
     // source class (the newSymbol scan did not break).
     FlatHashMap<std::string_view,const Function*> definedFnByName;
-    definedFnByName.reserve(result.functions.size());
-    std::unordered_map<std::string_view,std::string_view>
+    {
+        size_t definedCount=0;
+        for(const auto& fn:result.functions)
+            if(!fn.external)definedCount++;
+        definedFnByName.reserve(definedCount);
+    }
+    // Last __aster_cn_new_class_ symbol per source class
+    // wins (the scan this replaced did not break), so the
+    // value slot is overwritten in place.
+    FlatHashMap<std::string_view,std::string_view>
         newClassBySource;
     for(const auto& fn:result.functions){
         if(fn.external)continue;
         definedFnByName.emplace(
             std::string_view(fn.name),&fn);
-        if(fn.name.rfind("__aster_cn_new_class_",0)==0)
-            newClassBySource[fn.sourceName]=fn.name;
+        if(fn.name.rfind("__aster_cn_new_class_",0)==0){
+            auto slot=newClassBySource.emplace(
+                std::string_view(fn.sourceName),
+                std::string_view(fn.name));
+            *slot.first=fn.name;
+        }
     }
     auto findFn=[&](const std::string& symbol)->const Function*{
         const Function* const* found=
@@ -31694,9 +31755,9 @@ static int runBuildTApk(int argc,char**argv){
             else ++it;
     }
     if(!eventOwner.empty()){
-        auto newIt=newClassBySource.find(eventOwner);
-        if(newIt!=newClassBySource.end())
-            newSymbol=std::string(newIt->second);
+        const std::string_view* newIt=
+            newClassBySource.find(eventOwner);
+        if(newIt)newSymbol=std::string(*newIt);
         if(newSymbol.empty())
             throw Error("build-t-apk: 创建完毕 handler of '"+eventOwner+
                         "' has no constructor symbol; refusing to "
@@ -31718,6 +31779,25 @@ static int runBuildTApk(int argc,char**argv){
     std::vector<std::string> keptFnHashes;
     const bool fnHashesAligned=
         fnHashes.size()==result.functions.size();
+    // Reserve: growth realloc moved the whole kept set
+    // (Function is ~0.5 KB) repeatedly per build.
+    keptFunctions.reserve(result.functions.size());
+    if(fnHashesAligned)
+        keptFnHashes.reserve(result.functions.size());
+    // Flat view probes for the two symbol sets the filter
+    // tests per external (deadLeafSymbols alone is ~3.2k
+    // entries; a std::set probe walks ~12 nodes with long
+    // name compares). Views into the sets, alive here.
+    FlatHashMap<std::string_view,char> deadLeafFlat;
+    if(reach.active){
+        deadLeafFlat.reserve(reach.deadLeafSymbols.size());
+        for(const auto& symbol:reach.deadLeafSymbols)
+            deadLeafFlat.emplace(symbol,1);
+    }
+    FlatHashMap<std::string_view,char> proxyNewFlat;
+    proxyNewFlat.reserve(proxyNewSymbols.size());
+    for(const auto& symbol:proxyNewSymbols)
+        proxyNewFlat.emplace(symbol,1);
     size_t fnIndex=0;
     for(auto& fn:result.functions){
         const size_t thisFnIndex=fnIndex++;
@@ -31749,15 +31829,20 @@ static int runBuildTApk(int argc,char**argv){
             keepFn();
             continue;
         }
-        if(fn.external&&p7IsEmbeddedExternal(fn.name)){
-            // Defined by the generated bootstrap (JNI submit /
-            // monitor / class-of); kept external for the link.
-            keepFn();
-            continue;
-        }
-        if(fn.external&&proxyNewSymbols.count(fn.name)){
-            // Proxy auto-create constructor, defined by the
-            // generated peer bootstrap (see P7ProxyNew).
+        // The keep branches below are equivalent (keepFn);
+        // they are ordered by frequency so the common
+        // dead-leaf external does not walk the embedded /
+        // proxy / runtime probes first. The primitive
+        // extraction above stays first: it is the only
+        // branch that does not keep.
+        if(fn.external&&reach.active&&
+           deadLeafFlat.count(fn.name)){
+            // Reach-front filtered leaf: declaration kept so
+            // leaf-materialised weak bodies still compile; the
+            // placeholder itself is dead code, joint-GC pruned
+            // when unreferenced, and must not trip the
+            // unresolved-external gate (it was never going to
+            // be degraded -- that is the front pass's point).
             keepFn();
             continue;
         }
@@ -31774,14 +31859,15 @@ static int runBuildTApk(int argc,char**argv){
             keepFn();
             continue;
         }
-        if(fn.external&&reach.active&&
-           reach.deadLeafSymbols.count(fn.name)){
-            // Reach-front filtered leaf: declaration kept so
-            // leaf-materialised weak bodies still compile; the
-            // placeholder itself is dead code, joint-GC pruned
-            // when unreferenced, and must not trip the
-            // unresolved-external gate (it was never going to
-            // be degraded -- that is the front pass's point).
+        if(fn.external&&p7IsEmbeddedExternal(fn.name)){
+            // Defined by the generated bootstrap (JNI submit /
+            // monitor / class-of); kept external for the link.
+            keepFn();
+            continue;
+        }
+        if(fn.external&&proxyNewFlat.count(fn.name)){
+            // Proxy auto-create constructor, defined by the
+            // generated peer bootstrap (see P7ProxyNew).
             keepFn();
             continue;
         }
@@ -31866,7 +31952,7 @@ static int runBuildTApk(int argc,char**argv){
         std::string packageBinary=packageName;
         for(auto& c:packageBinary)if(c=='.')c='/';
         auto classDefined=[&](const std::string& simple){
-            return dexDefinedNames.count(packageBinary+"/"+simple)!=0;
+            return dexByBinary.count(packageBinary+"/"+simple)!=0;
         };
         auto methodDefined=[&](const std::string& simple,
                                const std::string& method){
@@ -36493,7 +36579,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             for(const auto& n:reflectionNamesCache)kw.str(n);
             kw.u32(static_cast<uint32_t>(
                 generatedClasses.size()));
-            kw.u32(static_cast<uint32_t>(dexDefinedNames.size()));
+            kw.u32(static_cast<uint32_t>(dexByBinary.size()));
             tapkTimer.mark("joint-seed-fp-head");
             // Name-matching projection shared by code bytes and
             // string contents: the fixpoint reads the linked
@@ -37073,7 +37159,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 size_t classOf=0;
                 for(const auto& kv:degrade.tClassBinary){
                     if(!literals.count(kv.first))continue;
-                    if(!dexDefinedNames.count(kv.second))continue;
+                    if(!dexByBinary.count(kv.second))continue;
                     if(rootSet.insert(kv.second).second){
                         roots.push_back(kv.second);
                         dexRootReasonByBinary[kv.second]=

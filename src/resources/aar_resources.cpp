@@ -1341,23 +1341,56 @@ std::vector<dex::DexClass> buildRClasses(
         uint32_t id = 0;
         std::vector<uint32_t> arrayIds;
     };
+    // Energy (2026-12-19): addField used to dedup by linear
+    // scan over the (package, type) field list -- quadratic
+    // in the largest R$type (the app R$attr/R$id lists run
+    // to ~1k fields, ~0.5M name compares per build, the
+    // single largest pre-bootstrap CPU item). Duplicates
+    // are now dropped at emit time: fields are stable-sorted
+    // by name there anyway, so an adjacent unique keeps the
+    // first-added field of each name, exactly the old
+    // first-wins rule. The last (package, type) list is
+    // cached (adds arrive grouped by package, and the app
+    // pass walks idMap in type order), so the common add
+    // skips both map tree walks; map nodes are stable, so
+    // the cached pointer stays valid across inserts.
     std::map<std::string,
-             std::map<std::string, std::vector<FieldSpec>>>
+             std::map<std::string, std::vector<FieldSpec>,
+                      std::less<>>,
+             std::less<>>
         byPackage;
-    auto addField = [&](const std::string& package,
-                        const std::string& type,
-                        const FieldSpec& fieldIn) {
+    std::string_view lastPackage, lastType;
+    std::vector<FieldSpec>* lastFields = nullptr;
+    auto addField = [&](std::string_view package,
+                        std::string_view type,
+                        FieldSpec&& field) {
         // R field names: aapt turns '.'/'-' in resource
         // names into '_' (style/AlertDialog.AppCompat ->
         // R$style.AlertDialog_AppCompat); a dotted field
         // name is not a legal DEX member name.
-        FieldSpec field = fieldIn;
         for (char& c : field.name)
             if (c == '.' || c == '-') c = '_';
-        auto& fields = byPackage[package][type];
-        for (const FieldSpec& existing : fields)
-            if (existing.name == field.name) return;
-        fields.push_back(field);
+        if (!lastFields || package != lastPackage ||
+            type != lastType) {
+            auto pkgIt = byPackage.find(package);
+            if (pkgIt == byPackage.end())
+                pkgIt = byPackage
+                            .emplace(std::string(package),
+                                     std::map<std::string,
+                                              std::vector<FieldSpec>,
+                                              std::less<>>())
+                            .first;
+            auto typeIt = pkgIt->second.find(type);
+            if (typeIt == pkgIt->second.end())
+                typeIt = pkgIt->second
+                             .emplace(std::string(type),
+                                      std::vector<FieldSpec>())
+                             .first;
+            lastPackage = pkgIt->first;
+            lastType = typeIt->first;
+            lastFields = &typeIt->second;
+        }
+        lastFields->push_back(std::move(field));
     };
     auto styleableAttrs = [&](const std::string& name,
                               std::vector<uint32_t>& attrIds,
@@ -1395,10 +1428,12 @@ std::vector<dex::DexClass> buildRClasses(
     // resource key for the id lookup.
     std::map<std::string, std::string> sanitisedKeys;
     for (const auto& kv : set.entries) {
+        if (kv.first.find_first_of(".-") == std::string::npos)
+            continue;
         std::string alias = kv.first;
         for (char& c : alias)
             if (c == '.' || c == '-') c = '_';
-        if (alias != kv.first) sanitisedKeys[alias] = kv.first;
+        sanitisedKeys[alias] = kv.first;
     }
     for (const auto& pkg : set.rByPackage) {
         if (skipPackages.count(pkg.first)) continue;
@@ -1418,8 +1453,8 @@ std::vector<dex::DexClass> buildRClasses(
                 FieldSpec field;
                 field.name = entry.name;
                 field.isArray = true;
-                field.arrayIds = attrIds;
-                addField(pkg.first, entry.type, field);
+                field.arrayIds = std::move(attrIds);
+                addField(pkg.first, entry.type, std::move(field));
                 for (size_t i = 0; i < attrNames.size(); ++i) {
                     std::string local = attrNames[i];
                     if (startsWith(local, "android:"))
@@ -1427,7 +1462,7 @@ std::vector<dex::DexClass> buildRClasses(
                     FieldSpec index;
                     index.name = entry.name + "_" + local;
                     index.id = static_cast<uint32_t>(i);
-                    addField(pkg.first, entry.type, index);
+                    addField(pkg.first, entry.type, std::move(index));
                 }
                 continue;
             }
@@ -1452,7 +1487,7 @@ std::vector<dex::DexClass> buildRClasses(
             FieldSpec field;
             field.name = entry.name;
             field.id = idIt->second;
-            addField(pkg.first, entry.type, field);
+            addField(pkg.first, entry.type, std::move(field));
         }
     }
     // App package R over every merged/app resource.
@@ -1460,14 +1495,13 @@ std::vector<dex::DexClass> buildRClasses(
         for (const auto& kv : idMap) {
             size_t slash = kv.first.find('/');
             if (slash == std::string::npos) continue;
-            std::string type = kv.first.substr(0, slash);
-            std::string name = kv.first.substr(slash + 1);
+            std::string_view type(kv.first.data(), slash);
             if (type == "android:attr" || type == "styleable")
                 continue;
             FieldSpec field;
-            field.name = name;
+            field.name = kv.first.substr(slash + 1);
             field.id = kv.second;
-            addField(appPackageBinary, type, field);
+            addField(appPackageBinary, type, std::move(field));
         }
         for (const auto& kv : set.entries) {
             if (kv.second.type != "styleable") continue;
@@ -1478,8 +1512,9 @@ std::vector<dex::DexClass> buildRClasses(
             FieldSpec field;
             field.name = kv.second.name;
             field.isArray = true;
-            field.arrayIds = attrIds;
-            addField(appPackageBinary, "styleable", field);
+            field.arrayIds = std::move(attrIds);
+            addField(appPackageBinary, "styleable",
+                         std::move(field));
             for (size_t i = 0; i < attrNames.size(); ++i) {
                 std::string local = attrNames[i];
                 if (startsWith(local, "android:"))
@@ -1487,12 +1522,19 @@ std::vector<dex::DexClass> buildRClasses(
                 FieldSpec index;
                 index.name = kv.second.name + "_" + local;
                 index.id = static_cast<uint32_t>(i);
-                addField(appPackageBinary, "styleable", index);
+                addField(appPackageBinary, "styleable",
+                         std::move(index));
             }
         }
     }
     std::vector<dex::DexClass> classes;
-    for (const auto& pkg : byPackage) {
+    {
+        size_t classCount = 0;
+        for (const auto& pkg : byPackage)
+            classCount += 1 + pkg.second.size();
+        classes.reserve(classCount);
+    }
+    for (auto& pkg : byPackage) {
         // Outer R class (empty) so R$type's outer resolves.
         {
             dex::DexClass outer;
@@ -1515,10 +1557,10 @@ std::vector<dex::DexClass> buildRClasses(
             fix.name = "<init>";
             fix.descriptor = "()V";
             ctor.fixups.push_back(fix);
-            outer.methods.push_back(ctor);
-            classes.push_back(outer);
+            outer.methods.push_back(std::move(ctor));
+            classes.push_back(std::move(outer));
         }
-        for (const auto& type : pkg.second) {
+        for (auto& type : pkg.second) {
             dex::DexClass cls;
             cls.binaryName = pkg.first + "/R$" + type.first;
             cls.superName = "java/lang/Object";
@@ -1539,12 +1581,26 @@ std::vector<dex::DexClass> buildRClasses(
             fix.name = "<init>";
             fix.descriptor = "()V";
             ctor.fixups.push_back(fix);
-            cls.methods.push_back(ctor);
-            std::vector<FieldSpec> fields = type.second;
-            std::sort(fields.begin(), fields.end(),
-                      [](const FieldSpec& a, const FieldSpec& b) {
-                          return a.name < b.name;
-                      });
+            cls.methods.push_back(std::move(ctor));
+            std::vector<FieldSpec> fields =
+                std::move(type.second);
+            // Stable sort + adjacent unique: the first-added
+            // field of a name wins (the old addField rule),
+            // and unique names sort exactly as std::sort
+            // ordered them before.
+            std::stable_sort(
+                fields.begin(), fields.end(),
+                [](const FieldSpec& a, const FieldSpec& b) {
+                    return a.name < b.name;
+                });
+            fields.erase(
+                std::unique(fields.begin(), fields.end(),
+                            [](const FieldSpec& a,
+                               const FieldSpec& b) {
+                                return a.name == b.name;
+                            }),
+                fields.end());
+            cls.fields.reserve(fields.size());
             // Styleable int[] fields initialise in <clinit>
             // (javac shape). An encoded-array static value is
             // legal DEX but dexdump aborts on it
@@ -1602,13 +1658,13 @@ std::vector<dex::DexClass> buildRClasses(
                     value.integer = static_cast<int32_t>(field.id);
                     dexField.constantValue = value;
                 }
-                cls.fields.push_back(dexField);
+                cls.fields.push_back(std::move(dexField));
             }
             if (!clinit.code.empty()) {
                 clinit.code.push_back(0x000E);  // return-void
-                cls.methods.push_back(clinit);
+                cls.methods.push_back(std::move(clinit));
             }
-            classes.push_back(cls);
+            classes.push_back(std::move(cls));
         }
     }
     return classes;
