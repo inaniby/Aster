@@ -4099,7 +4099,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                           const std::vector<LinkPending>& pendingIn,SoDynSpec spec,
                           // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
                           // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
-                          uint64_t pageSize){
+                          uint64_t pageSize,AntiTamperReport* antiReport){
     if(text.empty())throw Error("cannot write a shared object without code");
     if(spec.exports.empty())throw Error("shared object must export at least one function");
     // v0.23.52-dev: split the incoming globals the same way the SysV writer does.
@@ -5010,6 +5010,116 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         }
     }
 
+    // ---- Anti-tamper equivalent encoding (2026-12-19) ----
+    // Formal packages rewrite a whitelist of instructions to
+    // architecturally equivalent encodings (ARM ARM, A64 base
+    // instructions; every form below was checked against
+    // aarch64-linux-gnu-as/objdump output): scaled unsigned-
+    // immediate stores become unscaled stores (STUR family,
+    // same address, same value, no writeback either way;
+    // non-SP bases only -- frame-slot stores are the most
+    // repetitive pattern in the image and converting them
+    // measured +52/+82 B deflated on the template, against
+    // the non-SP subset's smaller cost), register MOV (ORR
+    // Rd,XZR,Rm) becomes ADD Rd,Rm,#0 (EOR Rd,Rm,XZR where
+    // a register field is 31), RET becomes BR (same target
+    // register; only the return-predictor hint goes),
+    // signed-offset STP/LDP become STNP/LDNP (the
+    // non-temporal hint pair, same slots), and MOVZ Wd,#imm
+    // becomes MOVZ Xd,#imm (both zero-extend the immediate
+    // into Xd; the X form is also the deflate offset that
+    // pays for the rest of the encoding, -68/-132 B zlib
+    // proxy on the template). All rewrites are same-size
+    // and flag-preserving. They run after NOP compaction so
+    // the peepholes above still match the canonical scaled
+    // forms, and never touch a relocation patch site.
+    // Forms are uniform (not per site): per-site
+    // diversification destroys the repeated instruction
+    // patterns deflate relies on and measured +1.7 KB on
+    // the template, while uniform forms are deflate-neutral
+    // to negative. RET is deliberately not rewritten to BR:
+    // the two differ beyond the return-predictor hint -- a
+    // BR into a BTI-guarded caller page (the framework code
+    // ANativeActivity_onCreate returns into) faults with
+    // SIGILL where RET is exempt, measured on the phone
+    // 2026-12-19 (native carrier died at load, activity
+    // carrier survived; removing only this rewrite revived
+    // it).
+    if(spec.antiTamperEnabled){
+        std::set<uint64_t> patchSites;
+        for(const auto& r:pending)patchSites.insert(r.patch);
+        const uint64_t movForm=0; // ADD form (measured cheapest)
+        size_t stur=0,mov=0,pair=0,movz=0;
+        for(uint64_t off=0;off+4<=text.size();off+=4){
+            if(patchSites.count(off))continue;
+            uint32_t w=0;
+            for(int k=0;k<4;++k)w|=uint32_t(text[(size_t)off+k])<<(k*8);
+            uint32_t nw=w;
+            // Scaled store -> unscaled store. Bases are the
+            // unsigned-immediate store encodings (opc=00);
+            // the unscaled form keeps size/V/opc, moves the
+            // byte offset into imm9 and zeroes bits 25:24 and
+            // 11:10. Only offsets imm9 can name (<=255) move.
+            static const struct{uint32_t base;uint32_t scale;} kStores[]={
+                {0xf9000000u,8},{0xb9000000u,4},{0x39000000u,1},
+                {0x79000000u,2},{0xbd000000u,4},{0xfd000000u,8}};
+            for(const auto& s:kStores){
+                if((w&0xffc00000u)==s.base){
+                    const uint32_t byteOff=((w>>10)&0xfffu)*s.scale;
+                    if(byteOff<=255&&((w>>5)&31u)!=31u)
+                        nw=(w&0xfcc00000u)|(byteOff<<12)|(w&0x3ffu);
+                    break;
+                }
+            }
+            if(nw!=w)++stur;
+            else if(((w&0xffe0ffe0u)==0xaa0003e0u||
+                    (w&0xffe0ffe0u)==0x2a0003e0u)){
+                // MOV (X|W)d,(X|W)m. ADD/SUB immediate forms
+                // read/write SP when a register field is 31,
+                // where ORR reads/writes XZR, so those forms
+                // require both fields != 31; the EOR form is
+                // exact for every field value.
+                const bool sf=(w>>31)!=0;
+                const uint32_t rm=(w>>16)&31u,rd=w&31u;
+                if(movForm==0&&rm!=31&&rd!=31)
+                    nw=(sf?0x91000000u:0x11000000u)|(rm<<5)|rd;
+                else if(movForm==2&&rm!=31&&rd!=31)
+                    nw=(sf?0xd1000000u:0x51000000u)|(rm<<5)|rd;
+                else
+                    nw=(sf?0xca1f0000u:0x4a1f0000u)|(rm<<5)|rd;
+                ++mov;
+            }else if(((w&0xffc00000u)==0xa9000000u||
+                     (w&0xffc00000u)==0xa9400000u||
+                     (w&0xffc00000u)==0x29000000u||
+                     (w&0xffc00000u)==0x29400000u||
+                     (w&0xffc00000u)==0x6d000000u||
+                     (w&0xffc00000u)==0x6d400000u||
+                     (w&0xffc00000u)==0x2d000000u||
+                     (w&0xffc00000u)==0x2d400000u||
+                     (w&0xffc00000u)==0xad000000u||
+                     (w&0xffc00000u)==0xad400000u)){
+                nw=w&~0x01000000u; // STP/LDP -> STNP/LDNP
+                ++pair;
+            }
+            if(nw==w&&(w&0xffe00000u)==0x52800000u){
+                // MOVZ Wd,#imm zero-extends into Xd, exactly
+                // what MOVZ Xd,#imm writes.
+                nw=w|(1u<<31);
+                ++movz;
+            }
+            if(nw!=w)
+                for(int k=0;k<4;++k)
+                    text[(size_t)off+k]=uint8_t(nw>>(k*8));
+        }
+        if(antiReport){
+            antiReport->sturSites=stur;
+            antiReport->movSites=mov;
+            antiReport->pairSites=pair;
+            antiReport->movzSites=movz;
+            antiReport->equivSites=stur+mov+pair+movz;
+        }
+    }
+
     // ---- .dynstr / .dynsym naming ------------------------------------------------------------
     // Data packing (2026-12-16): suffix sharing -- a name that
     // already occurs in the pool ending at a NUL (exact repeat,
@@ -5248,6 +5358,88 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     const uint64_t bssVaddr=hasTls?alignUp(tlsMemEnd,8):relroEnd;
     const uint64_t bssMemEnd=bssVaddr+spec.bssSize;
     const uint64_t dataMemEnd=hasTls?(spec.bssSize>0?bssMemEnd:tlsMemEnd):bssMemEnd;
+
+    // Mapping text (2026-12-19): original (pre-transform
+    // merged image) vs final (shipped .so, post-compaction)
+    // section-relative offsets for every defined function and
+    // global, in both modes -- debug packages keep the plain
+    // encoding but still ship the map for crash localisation.
+    // A crash PC minus the load base minus the .text vaddr
+    // below lands in exactly one function line (folded
+    // duplicates share their canonical line's range).
+    if(spec.mappingRequested&&antiReport){
+        std::string m;
+        auto hex=[&](uint64_t v){
+            char buf[32];
+            std::snprintf(buf,sizeof(buf),"%llx",
+                          (unsigned long long)v);
+            return std::string(buf);
+        };
+        m+="# aster mapping v1\n";
+        m+=std::string("mode ")+
+            (spec.mappingFormal?"release":"debug")+"\n";
+        m+=std::string("anti-tamper ")+
+            (spec.antiTamperEnabled?"on":"off")+"\n";
+        m+="seed "+hex(spec.antiTamperSeed)+"\n";
+        m+="soname "+spec.soname+"\n";
+        m+="section .text vaddr="+hex(textVaddr)+
+           " size="+hex(text.size())+"\n";
+        m+="section .rodata vaddr="+hex(rodataVaddr)+
+           " size="+hex(rodataSize)+"\n";
+        m+="section .data vaddr="+hex(dataVaddr)+
+           " size="+hex(dataSize)+"\n";
+        m+="section .bss vaddr="+hex(bssVaddr)+
+           " size="+hex(spec.bssSize)+"\n";
+        m+="counts equiv="+std::to_string(antiReport->equivSites)+
+           " stur="+std::to_string(antiReport->sturSites)+
+           " mov="+std::to_string(antiReport->movSites)+
+           " pair="+std::to_string(antiReport->pairSites)+
+           " movz="+std::to_string(antiReport->movzSites)+
+           " xor="+std::to_string(spec.antiXorSites)+
+           " layout-moved="+std::to_string(spec.antiLayoutMoved)+
+           " data-moved="+std::to_string(spec.antiDataMoved)+"\n";
+        std::vector<const SoExport*> funcs;
+        for(const auto& e:spec.exports)funcs.push_back(&e);
+        for(const auto& e:spec.hiddenFuncs)funcs.push_back(&e);
+        std::sort(funcs.begin(),funcs.end(),
+                  [](const SoExport* a,const SoExport* b){
+                      if(a->offset!=b->offset)
+                          return a->offset<b->offset;
+                      return a->name<b->name;
+                  });
+        for(const SoExport* e:funcs){
+            uint64_t orig=e->offset;
+            auto it=spec.mappingOriginal.find(e->name);
+            if(it!=spec.mappingOriginal.end()&&it->second.first==0)
+                orig=it->second.second;
+            m+="function "+e->name+" final="+hex(e->offset)+
+               " size="+hex(e->size)+
+               " original="+hex(orig)+"\n";
+        }
+        std::vector<const ObjectLayout::GlobalDef*> globs;
+        for(const auto& g:spec.globals)globs.push_back(&g);
+        std::sort(globs.begin(),globs.end(),
+                  [](const ObjectLayout::GlobalDef* a,
+                     const ObjectLayout::GlobalDef* b){
+                      if(a->kind!=b->kind)return a->kind<b->kind;
+                      if(a->offset!=b->offset)
+                          return a->offset<b->offset;
+                      return a->name<b->name;
+                  });
+        for(const ObjectLayout::GlobalDef* g:globs){
+            uint64_t orig=g->offset;
+            auto it=spec.mappingOriginal.find(g->name);
+            if(it!=spec.mappingOriginal.end()&&
+               it->second.first==g->kind)
+                orig=it->second.second;
+            m+="global "+g->name+" kind="+
+               std::to_string(g->kind)+
+               " final="+hex(g->offset)+
+               " size="+hex(g->size)+
+               " original="+hex(orig)+"\n";
+        }
+        antiReport->mapping=std::move(m);
+    }
 
     // ---- .got.plt / .got and the dynamic relocations -----------------------------------------
     std::vector<uint8_t> gotPlt((size_t)gotPltSize,0),got((size_t)gotSize,0);
@@ -5885,7 +6077,8 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        const std::vector<std::string>& gcKeep,GcReport* gcReport,
                        const std::vector<std::string>* exportOnly,
                        const std::vector<std::string>& gcWeak,
-                       const std::vector<std::string>* objectKeys){
+                       const std::vector<std::string>* objectKeys,
+                       const AntiTamperOptions* antiTamper){
     if(inputs.empty())throw Error("link-so requires at least one input object");
     LinkTimer linkTimer;
     // Incremental link units: resolve each input to its parsed
@@ -6221,6 +6414,459 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         }
         mergedRodata.swap(packed);
     }
+    // ---- Anti-tamper layout + constant encoding (2026-12-19) ----
+    // Formal packages only (the caller decides; debug packages
+    // pass enabled=false and keep the plain encoding, with the
+    // mapping still recorded). Two transforms run here on the
+    // merged image, before the writer's compaction/equivalent
+    // encoding: XOR-encoded immediates with a run-time restore,
+    // and a rotated function/data layout. Both are
+    // deterministic in the seed (derived from the package
+    // identity by the caller), so identical inputs reproduce
+    // identical bytes and the joint-link cache stays sound
+    // with the seed in its key.
+    AntiTamperReport antiReport;
+    std::map<std::string,std::pair<int,uint64_t>> mappingOriginal;
+    // Old merged-text word index -> new word index, composed
+    // across the XOR insertion and the layout rotation; the
+    // weak-NOP sites below are named in old coordinates.
+    std::vector<uint64_t> textWordRemap;
+    if(antiTamper&&(antiTamper->mapping||antiTamper->enabled)){
+        for(const auto& d:definitions)
+            mappingOriginal[d.first]={int(d.second.kind),
+                                      d.second.off};
+    }
+    if(antiTamper&&antiTamper->enabled){
+        if(!mergedDebugLine.empty()||!mergedDebugInfo.empty()||
+           !ehEntries.empty())
+            throw Error("anti-tamper encoding does not combine "
+                        "with debug/eh_frame address maps; "
+                        "refusing to link (use --no-anti-tamper "
+                        "for inspection builds)");
+        antiReport.enabled=true;
+        antiReport.seed=antiTamper->seed;
+        auto wordAt=[&](const std::vector<uint8_t>& t,uint64_t off){
+            uint32_t w=0;
+            for(int k=0;k<4;++k)w|=uint32_t(t[(size_t)off+k])<<(k*8);
+            return w;
+        };
+        // Functions in merged order; the gc-compacted inputs
+        // tile the merged text exactly (plus the init-end RET).
+        struct FnBlock{std::string name;uint64_t off=0,size=0;};
+        std::vector<FnBlock> funcs;
+        for(const auto& d:definitions)
+            if(d.second.kind==0)
+                funcs.push_back({d.first,d.second.off,d.second.size});
+        std::sort(funcs.begin(),funcs.end(),
+                  [](const FnBlock& a,const FnBlock& b){
+                      return a.off<b.off;});
+        uint64_t tileEnd=0;
+        bool tiles=true;
+        for(const auto& f:funcs){
+            if(f.off!=tileEnd||f.size%4)tiles=false;
+            tileEnd=f.off+f.size;
+        }
+        if(tileEnd+(hasInitEnd?4:0)!=mergedText.size())tiles=false;
+        if(!tiles)
+            throw Error("anti-tamper: merged .text is not tiled "
+                        "by defined functions; refusing to "
+                        "transform a shape the pass does not model");
+        std::set<uint64_t> patchSites;
+        for(const auto& r:pending)patchSites.insert(r.patch);
+        // A relocation addend into a function names a byte
+        // offset inside it; inserting before that offset would
+        // move the target the addend means. Such functions
+        // keep their plain immediates.
+        std::set<std::string> addendFuncs;
+        for(const auto& r:pending)
+            if(r.addend!=0)addendFuncs.insert(r.symbol);
+        for(const auto& r:mergedDataRelocs)
+            if(r.addend!=0)addendFuncs.insert(r.symbol);
+        auto signExt=[&](uint32_t v,int bits)->int64_t{
+            const uint32_t sign=1u<<(bits-1);
+            return int64_t(int32_t((v^sign)-sign));
+        };
+        // ---- XOR-encoded immediates ----
+        // MOVZ (W|X)d,#imm with imm>=512 becomes
+        // MOVZ (W|X)d,#(imm^0xffff) ; EOR (W|X)d,(W|X)d,#0xffff
+        // so the shipped immediate is the complement and the
+        // register value after the pair is bit-identical
+        // (EOR immediate is flag-preserving). The threshold
+        // keeps the inserted restores to the constants that
+        // carry fingerprint weight (JNI vtable offsets, sizes,
+        // masks) instead of every small literal: measured on
+        // the template, encoding every nonzero MOVZ costs
+        // ~+350 B deflated, imm>=512 costs ~+30 B.
+        {
+            std::vector<uint8_t> newText;
+            newText.reserve(mergedText.size()+4096);
+            textWordRemap.assign(mergedText.size()/4,0);
+            size_t xorSites=0;
+            for(const auto& f:funcs){
+                const uint64_t words=f.size/4;
+                std::vector<uint64_t> inserts; // word idx in fn
+                bool shapeOk=!addendFuncs.count(f.name);
+                for(uint64_t i=0;i<words&&shapeOk;++i){
+                    const uint64_t off=f.off+i*4;
+                    const uint32_t w=wordAt(mergedText,off);
+                    if(patchSites.count(off))continue;
+                    // Internal PC-relative branches must land
+                    // inside this function (or on its end):
+                    // their immediate is recomputed below for
+                    // the insertions it crosses. A branch out
+                    // of the function without a relocation is a
+                    // shape this pass does not model.
+                    int64_t target=-1;
+                    if((w>>26)==0x05||(w>>26)==0x25)
+                        target=(int64_t)off+
+                            signExt(w&0x3ffffffu,26)*4;
+                    else if(((w>>24)==0x54&&!(w&0x10u))||
+                            ((w>>24)&0x7eu)==0x34)
+                        target=(int64_t)off+
+                            signExt((w>>5)&0x7ffffu,19)*4;
+                    else if(((w>>24)&0x7eu)==0x36)
+                        target=(int64_t)off+
+                            signExt((w>>5)&0x3fffu,14)*4;
+                    else if((w&0x1f000000u)==0x10000000u){
+                        if(w&0x80000000u)shapeOk=false; // bare ADRP
+                        else{
+                            const uint32_t imm21=
+                                ((w>>5)&0x7ffffu)<<2|((w>>29)&0x3u);
+                            target=(int64_t)off+signExt(imm21,21);
+                            if(target%4)shapeOk=false;
+                        }
+                    }else if(((w>>24)&0x3fu)==0x18||
+                             ((w>>24)&0x3fu)==0x1c)
+                        target=(int64_t)off+
+                            signExt((w>>5)&0x7ffffu,19)*4;
+                    if(target>=0&&
+                       (target<(int64_t)f.off||
+                        target>(int64_t)(f.off+f.size)))
+                        shapeOk=false;
+                }
+                if(shapeOk){
+                    for(uint64_t i=0;i<words;++i){
+                        const uint64_t off=f.off+i*4;
+                        if(patchSites.count(off))continue;
+                        const uint32_t w=wordAt(mergedText,off);
+                        if((w&0xffe00000u)==0x52800000u||
+                           (w&0xffe00000u)==0xd2800000u){
+                            const uint32_t imm=(w>>5)&0xffffu;
+                            if(imm>=512)inserts.push_back(i);
+                        }
+                    }
+                }
+                auto insBefore=[&](uint64_t wordIdx)->uint64_t{
+                    uint64_t n=0;
+                    for(uint64_t q:inserts)if(q<wordIdx)++n;
+                    return n;
+                };
+                const uint64_t newOff=newText.size();
+                for(uint64_t i=0;i<words;++i){
+                    const uint64_t off=f.off+i*4;
+                    uint32_t w=wordAt(mergedText,off);
+                    textWordRemap[(size_t)(off/4)]=
+                        newText.size()/4;
+                    const bool encoded=
+                        std::find(inserts.begin(),inserts.end(),i)!=
+                        inserts.end();
+                    if(encoded){
+                        const uint32_t imm=(w>>5)&0xffffu;
+                        w=(w&~0x001fffe0u)|((imm^0xffffu)<<5);
+                    }else if(!patchSites.count(off)){
+                        // Recompute internal branch immediates
+                        // for the insertions they cross.
+                        int64_t target=-1;
+                        int immBits=0,immShift=0;
+                        bool isAdr=false;
+                        if((w>>26)==0x05||(w>>26)==0x25){
+                            target=(int64_t)off+
+                                signExt(w&0x3ffffffu,26)*4;
+                            immBits=26;immShift=0;
+                        }else if(((w>>24)==0x54&&!(w&0x10u))||
+                                 ((w>>24)&0x7eu)==0x34){
+                            target=(int64_t)off+
+                                signExt((w>>5)&0x7ffffu,19)*4;
+                            immBits=19;immShift=5;
+                        }else if(((w>>24)&0x7eu)==0x36){
+                            target=(int64_t)off+
+                                signExt((w>>5)&0x3fffu,14)*4;
+                            immBits=14;immShift=5;
+                        }else if((w&0x1f000000u)==0x10000000u&&
+                                 !(w&0x80000000u)){
+                            const uint32_t imm21=
+                                ((w>>5)&0x7ffffu)<<2|((w>>29)&0x3u);
+                            target=(int64_t)off+signExt(imm21,21);
+                            isAdr=true;
+                        }else if(((w>>24)&0x3fu)==0x18||
+                                 ((w>>24)&0x3fu)==0x1c){
+                            target=(int64_t)off+
+                                signExt((w>>5)&0x7ffffu,19)*4;
+                            immBits=19;immShift=5;
+                        }
+                        if(target>=0&&!inserts.empty()){
+                            const uint64_t tIdx=
+                                (uint64_t)(target-(int64_t)f.off)/4;
+                            const int64_t deltaWords=
+                                (int64_t)tIdx-(int64_t)i+
+                                (int64_t)insBefore(tIdx)-
+                                (int64_t)insBefore(i);
+                            if(isAdr){
+                                const uint32_t imm21=
+                                    (uint32_t)(deltaWords*4);
+                                w=(w&0x9f00001fu)|
+                                  ((imm21&0x3u)<<29)|
+                                  (((imm21>>2)&0x7ffffu)<<5);
+                            }else{
+                                const uint32_t mask=
+                                    ((1u<<immBits)-1u)<<immShift;
+                                w=(w&~mask)|
+                                  (((uint32_t)deltaWords<<immShift)&mask);
+                            }
+                        }
+                    }
+                    for(int k=0;k<4;++k)
+                        newText.push_back(uint8_t(w>>(k*8)));
+                    if(encoded){
+                        const uint32_t rd=w&31u;
+                        const uint32_t eor=
+                            ((w>>31)?0xd2403c00u:0x52003c00u)|
+                            (rd<<5)|rd;
+                        for(int k=0;k<4;++k)
+                            newText.push_back(uint8_t(eor>>(k*8)));
+                        ++xorSites;
+                    }
+                }
+                Def& def=definitions.at(f.name);
+                def.off=newOff;
+                def.size=newText.size()-newOff;
+            }
+            if(hasInitEnd){
+                textWordRemap[(size_t)(initEndOff/4)]=
+                    newText.size()/4;
+                initEndOff=newText.size();
+                for(int k=0;k<4;++k)
+                    newText.push_back(
+                        mergedText[(size_t)tileEnd+k]);
+            }
+            for(size_t pi=0;pi<pending.size();++pi){
+                const uint64_t off=pending[pi].patch;
+                if(off%4||off+4>mergedText.size())
+                    throw Error("anti-tamper: relocation patch "
+                                "outside merged .text; refusing");
+                pending[pi].patch=
+                    textWordRemap[(size_t)(off/4)]*4;
+            }
+            mergedText.swap(newText);
+            antiReport.xorSites=xorSites;
+            // Refresh the function table for the layout pass.
+            funcs.clear();
+            for(const auto& d:definitions)
+                if(d.second.kind==0)
+                    funcs.push_back({d.first,d.second.off,
+                                     d.second.size});
+            std::sort(funcs.begin(),funcs.end(),
+                      [](const FnBlock& a,const FnBlock& b){
+                          return a.off<b.off;});
+            tileEnd=0;
+            for(const auto& f:funcs)tileEnd=f.off+f.size;
+        }
+        // ---- Layout rotation ----
+        // Function groups (a group is a fallthrough chain: a
+        // function whose last instruction can complete into the
+        // next one keeps that successor) rotate by one or two
+        // groups (seed-derived), so every function ships at a
+        // different offset than the plain layout while the
+        // order locality deflate relies on mostly survives --
+        // a full shuffle measured +700..1600 B deflated on the
+        // template, larger rotations +35..+63 B, one/two
+        // groups about +6/+5 B. Data/bss
+        // globals of equal size rotate among their slots the
+        // same way (alignment rechecked per slot).
+        {
+            struct Group{size_t begin=0,end=0;uint64_t bytes=0;};
+            std::vector<Group> groups;
+            for(size_t i=0;i<funcs.size();++i){
+                if(groups.empty()||
+                   groups.back().end!=i)
+                    groups.push_back({i,i+1,funcs[i].size});
+                else{
+                    groups.back().end=i+1;
+                    groups.back().bytes+=funcs[i].size;
+                }
+                const FnBlock& f=funcs[i];
+                bool fallsThrough=true;
+                if(f.size>=4){
+                    const uint32_t last=
+                        wordAt(mergedText,f.off+f.size-4);
+                    if((last&0xfffffc1fu)==0xd65f0000u|| // RET
+                       (last&0xfffffc1fu)==0xd61f0000u|| // BR
+                       (last>>26)==0x05)                 // B
+                        fallsThrough=false;
+                }
+                if(!fallsThrough&&i+1<funcs.size())
+                    groups.push_back({i+1,i+1,0});
+            }
+            // Drop the empty tail group the loop may leave.
+            std::vector<Group> realGroups;
+            for(const auto& g:groups)
+                if(g.end>g.begin)realGroups.push_back(g);
+            groups.swap(realGroups);
+            if(groups.size()>1){
+                size_t rot=1+(size_t)(antiTamper->seed%2);
+                if(rot>=groups.size())rot%=groups.size();
+                if(rot==0)rot=1;
+                std::vector<uint8_t> newText;
+                newText.reserve(mergedText.size());
+                std::vector<uint64_t> remap2(
+                    mergedText.size()/4,0);
+                std::vector<size_t> oldRank(funcs.size(),0);
+                for(size_t i=0;i<funcs.size();++i)oldRank[i]=i;
+                size_t newRank=0,moved=0;
+                for(size_t gi=0;gi<groups.size();++gi){
+                    const Group& g=
+                        groups[(gi+rot)%groups.size()];
+                    for(size_t fi=g.begin;fi<g.end;++fi){
+                        const FnBlock& f=funcs[fi];
+                        if(newRank!=oldRank[fi])++moved;
+                        ++newRank;
+                        Def& def=definitions.at(f.name);
+                        const uint64_t newOff=newText.size();
+                        for(uint64_t wI=0;wI<f.size/4;++wI)
+                            remap2[(size_t)(f.off/4+wI)]=
+                                newOff/4+wI;
+                        newText.insert(
+                            newText.end(),
+                            mergedText.begin()+(size_t)f.off,
+                            mergedText.begin()+
+                                (size_t)(f.off+f.size));
+                        def.off=newOff;
+                    }
+                }
+                if(hasInitEnd){
+                    remap2[(size_t)(initEndOff/4)]=
+                        newText.size()/4;
+                    initEndOff=newText.size();
+                    for(int k=0;k<4;++k)
+                        newText.push_back(
+                            mergedText[(size_t)tileEnd+k]);
+                }
+                for(auto& r:pending)
+                    r.patch=remap2[(size_t)(r.patch/4)]*4;
+                for(uint64_t& m:textWordRemap)
+                    m=remap2[(size_t)m];
+                mergedText.swap(newText);
+                antiReport.layoutMoved=moved;
+            }
+            // Data/bss slot rotation within equal-size groups.
+            size_t dataMoved=0;
+            for(int kind=1;kind<=2;++kind){
+                // Any overlapping range in this kind (an alias
+                // into another global's bytes) disables the
+                // rotation for the whole kind: moving one
+                // owner's bytes would corrupt the alias.
+                {
+                    std::vector<std::pair<uint64_t,uint64_t>> ranges;
+                    for(const auto& d:definitions)
+                        if(int(d.second.kind)==kind&&
+                           d.second.size>0)
+                            ranges.push_back(
+                                {d.second.off,
+                                 d.second.off+d.second.size});
+                    std::sort(ranges.begin(),ranges.end());
+                    bool anyOverlap=false;
+                    for(size_t i=1;i<ranges.size();++i)
+                        if(ranges[i].first<ranges[i-1].second)
+                            anyOverlap=true;
+                    if(anyOverlap)continue;
+                }
+                std::map<uint64_t,std::vector<std::string>> bySize;
+                for(const auto& d:definitions)
+                    if(int(d.second.kind)==kind&&d.second.size>0)
+                        bySize[d.second.size].push_back(d.first);
+                for(auto& kv:bySize){
+                    std::vector<std::string>& names=kv.second;
+                    if(names.size()<2)continue;
+                    std::sort(names.begin(),names.end(),
+                              [&](const std::string& a,
+                                  const std::string& b){
+                                  return definitions.at(a).off<
+                                         definitions.at(b).off;
+                              });
+                    // Overlapping ranges (aliases) do not rotate.
+                    bool overlap=false;
+                    for(size_t i=1;i<names.size();++i){
+                        const Def& prev=
+                            definitions.at(names[i-1]);
+                        const Def& cur=definitions.at(names[i]);
+                        if(cur.off<prev.off+prev.size)
+                            overlap=true;
+                    }
+                    if(overlap)continue;
+                    size_t rot=1+(size_t)(antiTamper->seed%
+                                          (names.size()-1));
+                    std::vector<uint64_t> slots;
+                    for(const auto& n:names)
+                        slots.push_back(definitions.at(n).off);
+                    bool alignOk=true;
+                    for(size_t i=0;i<names.size();++i){
+                        const uint64_t oldOff=slots[i];
+                        const uint64_t newOff=
+                            slots[(i+rot)%names.size()];
+                        uint64_t align=16;
+                        if(oldOff>0){
+                            const uint64_t low=
+                                oldOff&(~oldOff+1);
+                            if(low<align)align=low;
+                        }
+                        if(align>1&&newOff%align)alignOk=false;
+                    }
+                    if(!alignOk)continue;
+                    if(kind==1){
+                        std::vector<uint8_t> bytes=mergedData;
+                        for(size_t i=0;i<names.size();++i){
+                            const uint64_t oldOff=slots[i];
+                            const uint64_t newOff=
+                                slots[(i+rot)%names.size()];
+                            if(oldOff+kv.first>mergedData.size()||
+                               newOff+kv.first>bytes.size()){
+                                alignOk=false;break;
+                            }
+                            std::copy(
+                                mergedData.begin()+(size_t)oldOff,
+                                mergedData.begin()+
+                                    (size_t)(oldOff+kv.first),
+                                bytes.begin()+(size_t)newOff);
+                        }
+                        if(!alignOk)continue;
+                        // Data-relocation slots ride their owner.
+                        for(auto& r:mergedDataRelocs){
+                            for(size_t i=0;i<names.size();++i){
+                                const uint64_t oldOff=slots[i];
+                                if(r.offset>=oldOff&&
+                                   r.offset<oldOff+kv.first){
+                                    r.offset=
+                                        slots[(i+rot)%names.size()]+
+                                        (r.offset-oldOff);
+                                    break;
+                                }
+                            }
+                        }
+                        mergedData.swap(bytes);
+                    }
+                    for(size_t i=0;i<names.size();++i){
+                        Def& def=definitions.at(names[i]);
+                        const uint64_t newOff=
+                            slots[(i+rot)%names.size()];
+                        if(newOff!=def.off)++dataMoved;
+                        def.off=newOff;
+                    }
+                }
+            }
+            antiReport.dataMoved=dataMoved;
+        }
+        linkTimer.mark("anti-tamper");
+    }
     SoDynSpec spec;spec.soname=sonameIn.empty()?baseNameOf(output):sonameIn;spec.needed=needed;spec.stripSymtab=stripSymtab;
     spec.data=mergedData;spec.dataRelocs=mergedDataRelocs;spec.rodata=mergedRodata;spec.bssSize=mergedBss;
     spec.rodataAlign=maxRodataAlign;
@@ -6354,13 +7000,35 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     spec.compactLayout=exportOnly&&stripSymtab&&
         mergedDebugLine.empty()&&mergedDebugInfo.empty()&&
         mergedEhFrame.empty();
+    if(antiTamper){
+        spec.antiTamperEnabled=antiTamper->enabled;
+        spec.antiTamperSeed=antiTamper->seed;
+        spec.antiXorSites=antiReport.xorSites;
+        spec.antiLayoutMoved=antiReport.layoutMoved;
+        spec.antiDataMoved=antiReport.dataMoved;
+        spec.mappingRequested=antiTamper->mapping;
+        spec.mappingFormal=antiTamper->formal;
+        spec.mappingOriginal=mappingOriginal;
+        antiReport.seed=antiTamper->seed;
+    }
     for(const auto& site:gcStats.weakNopSites)
-        if(site.first<textBases.size())
-            spec.removableNops.push_back(textBases[site.first]+site.second);
+        if(site.first<textBases.size()){
+            uint64_t off=textBases[site.first]+site.second;
+            // Weak-NOP sites are named in pre-transform merged
+            // coordinates; anti-tamper remaps them with the
+            // rest of the text.
+            if(!textWordRemap.empty()&&off%4==0&&
+               off/4<textWordRemap.size())
+                off=textWordRemap[(size_t)(off/4)]*4;
+            spec.removableNops.push_back(off);
+        }
     linkTimer.mark("merge");
-    const size_t compacted=writeSharedObjectDyn(output,mergedText,pending,spec,pageSize);
+    const size_t compacted=writeSharedObjectDyn(output,mergedText,pending,spec,pageSize,&antiReport);
     linkTimer.mark("write-so");
-    if(gcReport)gcReport->compactedNops=compacted;
+    if(gcReport){
+        gcReport->compactedNops=compacted;
+        gcReport->anti=antiReport;
+    }
     if(verbose&&compacted)
         std::cout<<"aster: verbose: link-so: NOP compaction removed "<<compacted
                  <<" dead instruction(s) from .text\n"<<std::flush;

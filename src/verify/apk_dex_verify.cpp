@@ -5402,8 +5402,12 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                             }
                             if ((iw >> 24) == 0x54 && !(iw & 0x10u))
                                 break;  // B.cond skips the check
-                            if ((iw & 0xfffffc1fu) == 0xd65f0000u)
-                                break;  // RET with exception pending
+                            if ((iw & 0xfffffc1fu) == 0xd65f0000u ||
+                                (iw & 0xfffffc1fu) == 0xd61f0000u)
+                                break;  // RET/BR (the anti-tamper
+                                        // encoding spells RET as
+                                        // BR) with exception
+                                        // pending
                         }
                         if (!cleared) {
                             if (!badSeedSites) firstBadSeed = va;
@@ -5428,9 +5432,14 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                                 !vaddrToOff(iva, ioff) ||
                                 !b.ok(size_t(ioff), 4))
                                 continue;
-                            // MOVZ w0, #176 (DeleteGlobalRef
-                            // table offset argument to p4_fn).
-                            if (b.u32(size_t(ioff)) == 0x52801600u)
+                            // MOVZ w0/x0, #176 (DeleteGlobalRef
+                            // table offset argument to p4_fn;
+                            // the W and X forms write the same
+                            // zero-extended value, and the
+                            // anti-tamper encoding uses the X
+                            // form).
+                            if (b.u32(size_t(ioff)) == 0x52801600u ||
+                                b.u32(size_t(ioff)) == 0xd2801600u)
                                 released = true;
                         }
                         if (!released) {

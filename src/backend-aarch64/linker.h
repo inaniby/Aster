@@ -134,6 +134,34 @@ struct EhFrameBlob {
 // Relocation bookkeeping shared by the executable linker and the shared-object writer.
 struct LinkPending { uint64_t patch; std::string symbol; int64_t addend; uint32_t type; size_t inputIndex=0; };
 struct SoExport { std::string name; uint64_t offset=0, size=0; };
+// Anti-tamper encoding (2026-12-19): formal (release) .t
+// packages diversify the native image at link time --
+// equivalent instruction encodings, XOR-encoded immediates
+// restored at run time, and a rotated function/data layout
+// -- while debug packages ship the plain encoding. Every
+// transform is semantics-preserving and same-size except the
+// XOR restore instruction inserted per encoded immediate.
+// `mapping` asks for the side mapping text (original vs
+// final offsets) in either mode, for crash localisation.
+struct AntiTamperOptions {
+    bool enabled=false;
+    uint64_t seed=0;
+    bool mapping=false;
+    bool formal=false;  // mapping mode label (release/debug)
+};
+struct AntiTamperReport {
+    bool enabled=false;
+    uint64_t seed=0;
+    size_t equivSites=0;   // all equivalent-encoding rewrites
+    size_t sturSites=0;    // scaled store -> unscaled store
+    size_t movSites=0;     // MOV reg -> ADD/EOR/SUB reg,#0 form
+    size_t pairSites=0;    // STP/LDP -> STNP/LDNP
+    size_t movzSites=0;    // MOVZ W -> MOVZ X
+    size_t xorSites=0;     // XOR-encoded immediates
+    size_t layoutMoved=0;  // functions whose rank changed
+    size_t dataMoved=0;    // data/bss globals whose slot changed
+    std::string mapping;   // mapping text, when requested
+};
 struct SoDynSpec {
     std::string soname;                            // DT_SONAME string (empty = no DT_SONAME)
     std::vector<std::string> needed;               // DT_NEEDED library names, in order
@@ -234,6 +262,23 @@ struct SoDynSpec {
     // section 37. Every
     // other path keeps the historical layout byte for byte.
     bool compactLayout=false;
+    // Anti-tamper (2026-12-19): linkSharedObjects performs the
+    // layout rotation and XOR-immediate insertion on the merged
+    // image and hands the writer these fields; the writer then
+    // applies the equivalent-encoding rewrites after NOP
+    // compaction (so its peepholes still see the canonical
+    // scaled forms) and builds the mapping text from the final
+    // offsets. mappingOriginal is name -> (kind, offset) in the
+    // pre-transform merged image. All empty/false on every
+    // non-anti-tamper path, keeping those bytes identical.
+    bool antiTamperEnabled=false;
+    uint64_t antiTamperSeed=0;
+    size_t antiXorSites=0;
+    size_t antiLayoutMoved=0;
+    size_t antiDataMoved=0;
+    bool mappingRequested=false;
+    bool mappingFormal=false;
+    std::map<std::string,std::pair<int,uint64_t>> mappingOriginal;
 };
 
 bool exprYieldsPtr(const Expr& e,const FlatStrMap<char>& ptrReturnFns,const FlatStrMap<char>& arrayNames);
@@ -368,7 +413,11 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                           const std::vector<LinkPending>& pendingIn,SoDynSpec spec,
                           // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
                           // for the Android 16 KB reasoning). Default 4096 keeps bytes identical.
-                          uint64_t pageSize=4096);
+                          uint64_t pageSize=4096,
+                          // Anti-tamper report out (equivalent-encoding
+                          // counts + mapping text); null keeps the
+                          // historical call shape.
+                          AntiTamperReport* antiReport=nullptr);
 
 void linkObjects(const std::vector<std::string>& inputs,const std::string& output,uint64_t base=0x400000,uint16_t etype=2,
                   // v0.23.54-dev: page size for the loadable segments (see writeElfBytes
@@ -423,6 +472,10 @@ struct GcReport {
     // parsed form + gc graph were reused from the resident
     // cache vs parsed/rebuilt for this link.
     int linkUnitHits=0, linkUnitMisses=0;
+    // Anti-tamper outcome of this link (counts + mapping
+    // text); rides the joint-link cache with the report so a
+    // cache hit still produces the mapping file.
+    AntiTamperReport anti;
 };
 
 void linkSharedObjects(const std::vector<std::string>& inputs,const std::string& output,
@@ -464,7 +517,12 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // or empty entries parse fresh, exactly
                        // as before; a hit reuses the pristine
                        // unit and cannot change output bytes.
-                       const std::vector<std::string>* objectKeys=nullptr);
+                       const std::vector<std::string>* objectKeys=nullptr,
+                       // Anti-tamper encoding for formal packages
+                       // (2026-12-19); null/disabled keeps the
+                       // historical bytes. The outcome lands in
+                       // gcReport->anti when gcReport is given.
+                       const AntiTamperOptions* antiTamper=nullptr);
 
 std::string baseNameOf(const std::string& p);
 

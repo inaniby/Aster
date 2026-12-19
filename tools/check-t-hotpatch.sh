@@ -153,16 +153,22 @@ grep -q "implies --debuggable" "$WORK/dev.out" \
     || { cat "$WORK/dev.verify"; fail "dev verify"; }
 pass "dev package carries hpLoad + baked patch path, verify PASS"
 
-# Patch .so for the same inputs == packaged library, and after
-# a string edit the patch tracks the edited packaged library
-# (dev and formal alike: the native side is one code path).
+# Patch .so for the same inputs == the dev packaged library
+# (both debug encoding: anti-tamper is formal-only since
+# 2026-12-19, so the patch differs from the formal packaged
+# library and equals the --no-anti-tamper formal one), and
+# after a string edit the patch tracks the edited packaged
+# library.
 build "$WORK/patch.so" "$WORK/patch.out" --patch-so-only
 grep -q "hotpatch patch so" "$WORK/patch.out" \
     || fail "patch build did not log hotpatch patch so"
 [ "$(sha "$WORK/patch.so")" = "$(lib_sha "$WORK/dev.apk")" ] \
     || fail "patch .so differs from dev packaged library"
-[ "$(sha "$WORK/patch.so")" = "$(lib_sha "$WORK/formal.apk")" ] \
-    || fail "patch .so differs from formal packaged library"
+[ "$(sha "$WORK/patch.so")" != "$(lib_sha "$WORK/formal.apk")" ] \
+    || fail "patch .so equals formal packaged library (anti-tamper encoding missing?)"
+build "$WORK/formal-plain.apk" "$WORK/formal-plain.out" --no-anti-tamper
+[ "$(sha "$WORK/patch.so")" = "$(lib_sha "$WORK/formal-plain.apk")" ] \
+    || fail "patch .so differs from --no-anti-tamper formal packaged library"
 sed -i 's/"hi"/"yo"/' "$WORK/probe.t"
 build "$WORK/patch-edit.so" "$WORK/patch-edit.out" --patch-so-only
 build "$WORK/dev-edit.apk" "$WORK/dev-edit.out" --dev-hotpatch

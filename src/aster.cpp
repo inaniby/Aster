@@ -17160,6 +17160,21 @@ static void cacheSer(CacheWriter& w, const aster::GcReport& g) {
     w.u32(static_cast<uint32_t>(g.weakPrunedNames.size()));
     for (const std::string& n : g.weakPrunedNames) w.str(n);
     w.u64(g.compactedNops);
+    // Anti-tamper outcome (2026-12-19): rides the joint-link
+    // cache so a hit still writes the mapping file. Older
+    // payloads without this tail fail the reader's done()
+    // check and miss, as they must.
+    w.boolean(g.anti.enabled);
+    w.u64(g.anti.seed);
+    w.u64(g.anti.equivSites);
+    w.u64(g.anti.sturSites);
+    w.u64(g.anti.movSites);
+    w.u64(g.anti.pairSites);
+    w.u64(g.anti.movzSites);
+    w.u64(g.anti.xorSites);
+    w.u64(g.anti.layoutMoved);
+    w.u64(g.anti.dataMoved);
+    w.str(g.anti.mapping);
 }
 static void cacheDeser(CacheReader& r, aster::GcReport& g) {
     g.ran = r.boolean();
@@ -17189,6 +17204,17 @@ static void cacheDeser(CacheReader& r, aster::GcReport& g) {
     for (uint32_t i = 0; i < c && r.ok; i++)
         g.weakPrunedNames.insert(r.str());
     g.compactedNops = static_cast<size_t>(r.u64());
+    g.anti.enabled = r.boolean();
+    g.anti.seed = r.u64();
+    g.anti.equivSites = static_cast<size_t>(r.u64());
+    g.anti.sturSites = static_cast<size_t>(r.u64());
+    g.anti.movSites = static_cast<size_t>(r.u64());
+    g.anti.pairSites = static_cast<size_t>(r.u64());
+    g.anti.movzSites = static_cast<size_t>(r.u64());
+    g.anti.xorSites = static_cast<size_t>(r.u64());
+    g.anti.layoutMoved = static_cast<size_t>(r.u64());
+    g.anti.dataMoved = static_cast<size_t>(r.u64());
+    g.anti.mapping = r.str();
 }
 static void cacheSer(CacheWriter& w,
                      const aster::dex::PeerFieldSpec& f) {
@@ -27879,9 +27905,18 @@ static int runBuildTApk(int argc,char**argv){
     bool devHotpatch=false,patchSoOnly=false;
     bool noCache=false;
     std::string cacheDir;
+    // Anti-tamper encoding (2026-12-19): on for formal
+    // (release) packages, off for debug packages
+    // (--debuggable/--debug-log/--dev-hotpatch/
+    // --patch-so-only); the mapping side file is written in
+    // both modes unless --no-mapping. The explicit flags are
+    // inspection/testing overrides.
+    int antiTamperOverride=0; // 0 auto, 1 on, -1 off
+    std::string mappingPath;
+    bool noMapping=false;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--anti-tamper|--no-anti-tamper] [--mapping <path>|--no-mapping] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -27923,6 +27958,10 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--debuggable")debuggable=true;
         else if(a=="--dev-hotpatch")devHotpatch=true;
         else if(a=="--patch-so-only")patchSoOnly=true;
+        else if(a=="--anti-tamper")antiTamperOverride=1;
+        else if(a=="--no-anti-tamper")antiTamperOverride=-1;
+        else if(a=="--mapping"){if(!need(mappingPath))return usage();}
+        else if(a=="--no-mapping")noMapping=true;
         else if(a=="--no-cache")noCache=true;
         else if(a=="--cache-dir"){if(!need(cacheDir))return usage();}
         else if(a=="-o"){if(!need(output))return usage();}
@@ -27944,6 +27983,31 @@ static int runBuildTApk(int argc,char**argv){
     }
     if(label.empty())label=packageName;
     const CarrierKind carrierKind=carrier=="native"?CarrierKind::NativeActivity:CarrierKind::Activity;
+    // Formal = the package a user ships: not debuggable, no
+    // debug log, no hot-patch loader/patch artifact. Only
+    // formal packages carry the anti-tamper encoding; debug
+    // packages keep the plain encoding and the mapping.
+    const bool formalPackage=!debuggable&&!debugLog&&
+        !devHotpatch&&!patchSoOnly;
+    aster::AntiTamperOptions antiTamper;
+    antiTamper.enabled=antiTamperOverride>0||
+        (antiTamperOverride==0&&formalPackage);
+    antiTamper.mapping=!noMapping;
+    antiTamper.formal=formalPackage;
+    {
+        // Seed from the package identity: the same app
+        // reproduces the same encoding (cache/reproducibility),
+        // a different app encodes differently.
+        uint64_t h=1469598103934665603ull;
+        const std::string material=
+            packageName+"|"+soName+"|"+carrier;
+        for(unsigned char c:material){
+            h^=c;h*=1099511628211ull;
+        }
+        antiTamper.seed=h;
+    }
+    if(mappingPath.empty()&&!noMapping)
+        mappingPath=output+".mapping";
 
     // Incremental cache (phase 1): content-keyed stage results
     // beside the output APK unless relocated/disabled.
@@ -35068,6 +35132,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     std::string tempRegisterObj=output+".aster-tmp-register.o";
     std::string sizeReportBody;
     std::string tempSo=output+".aster-tmp.so";
+    // Anti-tamper outcome of the final link (mapping text +
+    // counts), captured out of the joint-link scope below.
+    aster::AntiTamperReport antiReportOut;
     std::vector<std::string> linkObjs={tempObj};
     // Phase 4: program-object marker cache. writeObject over
     // 13k functions + 34k globals was the largest hot segment
@@ -35557,6 +35624,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 }
                 if(cacheable){
                     kw.str("ondemand-pack-v1");
+                    // Anti-tamper mode/seed/mapping are part of
+                    // the linked bytes and the report: a formal
+                    // and a debug build sharing a cache dir
+                    // must never cross-serve.
+                    kw.str("anti-tamper-v1");
+                    kw.boolean(antiTamper.enabled);
+                    kw.boolean(antiTamper.mapping);
+                    kw.boolean(antiTamper.formal);
+                    kw.u64(antiTamper.seed);
                     kw.str("lib"+soName+".so");
                     cacheSer(kw,needed);
                     kw.boolean(noGcSections);kw.boolean(noStrip);
@@ -35576,6 +35652,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         out.flush();
                         if(out){
                             gcReport=std::move(rit->second.second);
+                            antiReportOut=gcReport.anti;
                             std::cerr<<
                                 "aster build-t-apk: cache "
                                 "joint-link hit\n";
@@ -35598,6 +35675,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         out.flush();
                         if(out){
                             gcReport=std::move(report);
+                            antiReportOut=gcReport.anti;
                             std::cerr<<"aster build-t-apk: cache "
                                 "joint-link hit\n";
                             return;
@@ -35630,7 +35708,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                               needed,4096,!noGcSections,!noStrip,
                               false,gcKeep,&gcReport,
                               exportAll?nullptr:&exportNames,
-                              weakAll,&objectKeys);
+                              weakAll,&objectKeys,&antiTamper);
+            antiReportOut=gcReport.anti;
             std::cerr<<"aster build-t-apk: incremental link units "
                      <<gcReport.linkUnitHits<<" hit / "
                      <<gcReport.linkUnitMisses<<" miss\n";
@@ -37838,6 +37917,38 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     std::remove(tempRegisterObj.c_str());
     std::vector<uint8_t> soBytes=p4ReadBytes(tempSo);
     std::remove(tempSo.c_str());
+
+    // Anti-tamper outcome + mapping side file (both modes;
+    // the mapping is not packaged, so it costs no APK bytes).
+    std::cerr<<"aster build-t-apk: anti-tamper "
+             <<(antiTamper.enabled?"on":"off")
+             <<" (formal="<<(formalPackage?"yes":"no")
+             <<" equiv="<<antiReportOut.equivSites
+             <<" stur="<<antiReportOut.sturSites
+             <<" mov="<<antiReportOut.movSites
+             <<" pair="<<antiReportOut.pairSites
+             <<" movz="<<antiReportOut.movzSites
+             <<" xor="<<antiReportOut.xorSites
+             <<" layout-moved="<<antiReportOut.layoutMoved
+             <<" data-moved="<<antiReportOut.dataMoved<<")\n";
+    if(!noMapping){
+        if(antiReportOut.mapping.empty())
+            throw Error("build-t-apk: mapping requested but "
+                        "the link produced none; refusing to "
+                        "ship without it");
+        std::ofstream mapOut(mappingPath);
+        if(!mapOut)
+            throw Error("build-t-apk: cannot write mapping "+
+                        mappingPath);
+        mapOut<<antiReportOut.mapping;
+        mapOut.flush();
+        if(!mapOut)
+            throw Error("build-t-apk: cannot write mapping "+
+                        mappingPath);
+        std::cerr<<"aster build-t-apk: mapping "<<mappingPath
+                 <<" ("<<antiReportOut.mapping.size()
+                 <<" bytes)\n";
+    }
 
     if(patchSoOnly){
         // Same .symtab strip buildApk applies to the packaged
