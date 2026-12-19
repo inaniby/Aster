@@ -4264,6 +4264,28 @@ struct Compiler {
                     varargs);
                 return emitInvoke(member, -1, "", args, varargs);
             }
+            // Upstream-missing host class (placeholders3):
+            // 调试操作.发送调试信息 calls tdr.util.TDRSender,
+            // the Tiecode host-internal debug sender. It is in
+            // no android.jar/dependency/extra_java (verified
+            // against every bundled archive), so name it as
+            // upstream-missing instead of a bare unresolved
+            // name. A user-supplied --dependency providing the
+            // class resolves in the loop above and never
+            // reaches here.
+            std::string dotted;
+            for (size_t i = 0; i < segments.size(); i++) {
+                if (i) dotted += ".";
+                dotted += segments[i];
+            }
+            if (dotted == "tdr.util.TDRSender")
+                fail("upstream-missing",
+                     "tdr.util.TDRSender." + name +
+                         " does not exist in android.jar or any "
+                         "bundled dependency (Tiecode "
+                         "host-internal debug sender from "
+                         "结绳_调试工具/调试操作.发送调试信息, "
+                         "missing upstream)");
         }
         Value object = expr(receiver);
         std::vector<Value> args = compileArgs(e.args);
@@ -4294,9 +4316,33 @@ struct Compiler {
         }
         std::vector<MemberInfo> candidates =
             (*lookupMembers(objectBinary, name, false));
-        if (candidates.empty())
+        if (candidates.empty()) {
+            // Upstream-missing API (placeholders3):
+            // 高级列表项目触摸辅助器.取消项目操作 calls
+            // touchHelper.cancel(), but ItemTouchHelper has
+            // no cancel() in the bundled recyclerview-1.2.1
+            // (verified with javap against the AAR
+            // classes.jar; no such method at all, and no
+            // public-API composition cancels an active
+            // drag/swipe: attachToRecyclerView(null) leaves
+            // mSelected/mActionState untouched). Name it
+            // upstream-missing so a reachable call fails
+            // closed by name at the APK gate; a supplied
+            // dependency that does provide cancel() resolves
+            // above and never reaches here.
+            if (name == "cancel" &&
+                objectBinary ==
+                    "androidx/recyclerview/widget/"
+                    "ItemTouchHelper")
+                fail("upstream-missing",
+                     "androidx.recyclerview.widget."
+                     "ItemTouchHelper.cancel() does not exist "
+                     "in the bundled recyclerview-1.2.1 "
+                     "(高级列表项目触摸辅助器.取消项目操作 "
+                     "calls a nonexistent upstream API)");
             fail("unresolved-method",
                  "no method " + name + " on " + objectBinary);
+        }
         bool varargs = false;
         MemberInfo member;
         try {
@@ -4304,6 +4350,73 @@ struct Compiler {
                                   name + " on " + objectBinary,
                                   true, varargs);
         } catch (const Fail&) {
+            // True implementation (placeholders3):
+            // 可扩展文本构建器.插入字符代码 calls
+            // SpannableStringBuilder.insert(int, int) for a
+            // character code, but that overload does not
+            // exist (javap on android.jar: only
+            // insert(int, CharSequence) and
+            // insert(int, CharSequence, int, int); the
+            // author modelled it on StringBuilder's
+            // append(int codePoint)). Compose the public
+            // API with code-point semantics:
+            // insert(index, new String(Character.toChars(
+            // codePoint))) -- supplementary code points
+            // insert as a surrogate pair, an invalid code
+            // point throws IllegalArgumentException from
+            // toChars, exactly the StringBuilder contract.
+            // Only when no exact (I,I) overload resolved
+            // above, so a future platform overload wins.
+            if (name == "insert" && args.size() == 2 &&
+                args[0].desc == "I" && args[1].desc == "I" &&
+                (objectBinary ==
+                     "android/text/SpannableStringBuilder" ||
+                 objectBinary == "android/text/Editable")) {
+                const MemberInfo* insertMember = nullptr;
+                for (const MemberInfo& cand : candidates) {
+                    MethodSig sig =
+                        parseMethodDesc(cand.descriptor);
+                    if (!cand.isStatic &&
+                        sig.params.size() == 2 &&
+                        sig.params[0] == "I" &&
+                        sig.params[1] ==
+                            "Ljava/lang/CharSequence;")
+                        insertMember = &cand;
+                }
+                const MemberInfo* toChars = nullptr;
+                for (const MemberInfo& cand :
+                     (*lookupMembers("java/lang/Character",
+                                     "toChars", false)))
+                    if (cand.isStatic &&
+                        cand.descriptor == "(I)[C")
+                        toChars = &cand;
+                const MemberInfo* stringCtor = nullptr;
+                for (const MemberInfo& cand :
+                     (*lookupMembers("java/lang/String",
+                                     "<init>", false)))
+                    if (cand.owner == "java/lang/String" &&
+                        cand.descriptor == "([C)V")
+                        stringCtor = &cand;
+                if (insertMember && toChars && stringCtor) {
+                    MemberInfo insertCopy = *insertMember;
+                    MemberInfo toCharsCopy = *toChars;
+                    MemberInfo ctorCopy = *stringCtor;
+                    Value chars = emitInvoke(
+                        toCharsCopy, -1, "", {args[1]}, false);
+                    Value text =
+                        makeValue("Ljava/lang/String;");
+                    unit(static_cast<uint16_t>(
+                        0x22 | (text.reg << 8)));
+                    fixup(DexRefFixup::Kind::Type, "", "",
+                          "Ljava/lang/String;");
+                    emitInvoke(ctorCopy, text.reg, text.desc,
+                               {chars}, false);
+                    return emitInvoke(
+                        insertCopy, object.reg, object.desc,
+                        {args[0], text}, false, 0,
+                        object.genericElem);
+                }
+            }
             // Proxy holder form (receiver-prefixed static).
             bool prefixedForm = false;
             for (const MemberInfo& cand : candidates) {

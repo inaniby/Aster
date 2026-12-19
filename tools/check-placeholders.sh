@@ -7,16 +7,24 @@
 #   (颜色加深/颜色变浅/简单适配器.取项目布局), lambda
 #   generic inference x1 (文本.分割文本 trim), explicit
 #   receiver .t field load x1 (悬浮窗 ViewContainer).
-# Retained 3, named upstream/API mismatches:
+# Retained 3 were reworked 2026-12-19 (placeholders3):
 #   可扩展文本构建器.插入字符代码 insert(int,int) absent on
-#   SpannableStringBuilder, 调试操作.发送调试信息
-#   tdr.util.TDRSender absent, 高级列表项目触摸辅助器
-#   .取消项目操作 ItemTouchHelper.cancel() absent in the
-#   bundled recyclerview-1.2.1 (no such method at all;
-#   verified against the AAR classes.jar).
-#   1. 79/79 program placeholder=3, categories exactly
-#      leaf unresolved-method=2, block unresolved-name=1,
-#      synthetic 250/250; 77-file placeholder=5.
+#   SpannableStringBuilder (javap android.jar) is now a true
+#   implementation: insert(index, new String(Character
+#   .toChars(codePoint))) composed in the degrade layer, so
+#   upstream basic-library copies benefit too.
+#   调试操作.发送调试信息 tdr.util.TDRSender absent and
+#   高级列表项目触摸辅助器.取消项目操作
+#   ItemTouchHelper.cancel() absent in the bundled
+#   recyclerview-1.2.1 (javap AAR classes.jar, no such
+#   method at all) stay upstream-missing: reachable calls
+#   fail closed at compile time naming the member and the
+#   missing API, unreachable ones never fail the build
+#   (section 7; the old TDR import gate also failed
+#   调试输出-only programs).
+#   1. 79/79 program placeholder=2, categories exactly
+#      leaf upstream-missing=1, block upstream-missing=1,
+#      synthetic 250/250; 77-file placeholder=4.
 #   2. Demo dual-carrier APKs （安卓窗口/安卓原生窗口）:
 #      build + verify-t-apk, independent DEX string parse
 #      (pack Object[] descriptor, lambda bridge + narrowed
@@ -59,7 +67,9 @@
 #      NUL pairs (buffer aliasing shape).
 #   6. Old-fail: with ASTER_OLD set (pre-clear binary) the
 #      79-file program reports placeholder=17.
-# Env: ASTER, ASTER_OLD, ASTER_OLD_PACK, P7_DEMO_OUT.
+# Env: ASTER, ASTER_OLD, ASTER_OLD_PACK, ASTER_OLD3
+# (a561dde pre-placeholders3 binary, section 7 old-fail),
+# P7_DEMO_OUT.
 set -eu
 export ASTER_DEBUG_LOG=1
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -93,7 +103,7 @@ fi
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-echo "== 79/79 program placeholder=3 =="
+echo "== 79/79 program placeholder=2 =="
 find stdlib-t -name '*.t' | sort > "$WORK/files79.txt"
 [ "$(wc -l < "$WORK/files79.txt")" -eq 79 ] \
     || fail "stdlib-t file count != 79"
@@ -112,23 +122,23 @@ m = re.search(r"code-placeholder-external=(\d+).*?"
               r"code-synthetic-degraded=(\d+)/250", text)
 assert m, "79 summary mismatch"
 placeholder, degraded, block, synthetic = map(int, m.groups())
-assert placeholder == 3, placeholder
-assert degraded >= 1960 and block >= 848 and synthetic == 250, m.groups()
-assert "code-leaf-categories unresolved-method=2\n" in text
-assert "code-block-categories unresolved-name=1\n" in text
+assert placeholder == 2, placeholder
+assert degraded >= 1961 and block >= 848 and synthetic == 250, m.groups()
+assert "code-leaf-categories upstream-missing=1\n" in text
+assert "code-block-categories upstream-missing=1\n" in text
 fails = [l for l in err.splitlines() if "p7 leaf fail" in l]
-assert len(fails) == 3, fails
+assert len(fails) == 2, fails
 joined = "\n".join(fails)
-for name in ("取消项目操作", "插入字符代码", "发送调试信息"):
+for name in ("取消项目操作", "发送调试信息"):
     assert name in joined, (name, fails)
 for gone in ("runnable", "manager", "list.add", "ViewContainer",
-             "trim", "write-back"):
+             "trim", "write-back", "插入字符代码"):
     assert gone not in joined, (gone, fails)
-print("79/79 placeholder 3, retained named:", len(fails))
+print("79/79 placeholder 2, retained named:", len(fails))
 PYEOF
-pass "79/79 placeholder=3 (was 17), retained 3 named"
+pass "79/79 placeholder=2 (was 17, then 3), retained 2 upstream-missing named"
 
-echo "== 77-file placeholder=5 =="
+echo "== 77-file placeholder=4 =="
 PROGRAM62=$(sed -n 's/^PROGRAM62="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
 [ -n "$PROGRAM62" ] && [ -n "$AN15" ] || fail "program list extraction"
@@ -137,9 +147,9 @@ AN15=$(sed -n 's/^AN15="\(.*\)"$/\1/p' tools/check-p6-an.sh)
     > "$WORK/program77.out" 2>&1 \
     || { cat "$WORK/program77.out" >&2; fail "lower-t --program 77"; }
 head -1 "$WORK/program77.out"
-grep -q "files=77 .*code-placeholder-external=5 " \
+grep -q "files=77 .*code-placeholder-external=4 " \
     "$WORK/program77.out" || fail "77 placeholder line"
-pass "77-file placeholder=5 (was 13)"
+pass "77-file placeholder=4 (was 13, then 5)"
 
 echo "== placeholder demo dual-carrier APKs =="
 for carrier in activity native; do
@@ -535,7 +545,259 @@ if [ -n "${ASTER_OLD:-}" ]; then
         || { cat "$WORK/old79.out" >&2; fail "old lower-t 79"; }
     grep -q "code-placeholder-external=17" "$WORK/old79.out" \
         || { head -1 "$WORK/old79.out" >&2; fail "old placeholder != 17"; }
-    pass "old-fail placeholder=17, new=3"
+    pass "old-fail placeholder=17, new=2"
+fi
+
+echo "== placeholders3: insert true impl, cancel/TDR named fail-closed =="
+# Fixtures replicate the three basic-library leaf shapes
+# verbatim (same code lines), so the degrade-layer handling
+# is exercised exactly as with an upstream rope-package copy.
+cat > "$WORK/ph3-insert.t" <<'EOF'
+包名 示例.插入演示
+@导入Java("android.text.SpannableStringBuilder")
+@指代类("android.text.SpannableStringBuilder")
+类 文本构建器演示
+	方法 插入字符代码(插入索引位置 : 整数, 插入字符代码 : 整数) : 文本构建器演示
+		code return #this.insert(#插入索引位置,#插入字符代码);
+	结束 方法
+	方法 取长度() : 整数
+		code return #this.length();
+	结束 方法
+结束 类
+类 主窗口
+	事件 主窗口:创建完毕()
+		变量 构建器 : 文本构建器演示
+		构建器.插入字符代码(0, 65)
+		显示问候(整数到文本(构建器.取长度()))
+	结束 事件
+结束 类
+EOF
+cat > "$WORK/ph3-cancel.t" <<'EOF'
+包名 示例.取消演示
+@导入Java("androidx.recyclerview.widget.ItemTouchHelper")
+类 触摸辅助演示
+	@code
+	ItemTouchHelper touchHelper;
+	@end
+	方法 取消项目操作()
+		code touchHelper.cancel();
+	结束 方法
+结束 类
+类 主窗口
+	事件 主窗口:创建完毕()
+		变量 辅助器 : 触摸辅助演示 = 创建 触摸辅助演示()
+		辅助器.取消项目操作()
+		显示问候([[cancel]])
+	结束 事件
+结束 类
+EOF
+sed 's/变量 辅助器.*//; s/辅助器.取消项目操作()//' \
+    "$WORK/ph3-cancel.t" > "$WORK/ph3-cancel-dead.t"
+cat > "$WORK/ph3-tdr-call.t" <<'EOF'
+包名 示例.调试演示
+类 主窗口
+	事件 主窗口:创建完毕()
+		调试操作.调试输出([[hello]])
+		调试操作.发送调试信息([[hello]])
+		显示问候([[tdr]])
+	结束 事件
+结束 类
+EOF
+cat > "$WORK/ph3-tdr-log.t" <<'EOF'
+包名 示例.调试演示
+类 主窗口
+	事件 主窗口:创建完毕()
+		调试操作.调试输出([[hello]])
+		显示问候([[log]])
+	结束 事件
+结束 类
+EOF
+PH3_DEPS="--dependency 依赖库/androidx/recyclerview-1.2.1.aar --dependency 依赖库/androidx/core-1.6.0.aar --dependency 依赖库/androidx/customview-1.1.0.aar --dependency 依赖库/androidx/collection-1.1.0.jar"
+# insert: builds both carriers, DEX method refs are the
+# composed public API and never insert(int,int).
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier "$carrier" \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.ph3insert --label insert \
+        --so-name tpl "$WORK/ph3-insert.t" \
+        -o "$WORK/ph3-insert-$carrier.apk" \
+        >"$WORK/ph3-insert-$carrier.log" 2>&1 \
+        || { cat "$WORK/ph3-insert-$carrier.log" >&2; \
+             fail "insert $carrier build"; }
+    "$ASTER" verify-t-apk "$WORK/ph3-insert-$carrier.apk" \
+        >"$WORK/ph3-insert-$carrier.verify" 2>&1 \
+        || { cat "$WORK/ph3-insert-$carrier.verify" >&2; \
+             fail "insert $carrier verify"; }
+done
+python3 - "$WORK/ph3-insert-activity.apk" <<'PYEOF2' || fail "insert DEX method refs"
+import struct, sys, zipfile
+data = zipfile.ZipFile(sys.argv[1]).read("classes.dex")
+def u32(o):
+    return struct.unpack_from("<I", data, o)[0]
+def uleb(o):
+    r = s = 0
+    while True:
+        b = data[o]; o += 1
+        r |= (b & 0x7f) << s
+        if not b & 0x80:
+            return r, o
+        s += 7
+strings = []
+for i in range(u32(56)):
+    _, start = uleb(u32(u32(60) + 4 * i))
+    end = data.index(b"\0", start)
+    strings.append(data[start:end].decode("utf-8", "replace"))
+types = [strings[u32(u32(68) + 4 * i)] for i in range(u32(64))]
+def proto(idx):
+    off = u32(76) + 12 * idx
+    ret = types[u32(off + 4)]
+    poff = u32(off + 8)
+    params = ""
+    if poff:
+        for i in range(u32(poff)):
+            params += types[struct.unpack_from(
+                "<H", data, poff + 4 + 2 * i)[0]]
+    return "(" + params + ")" + ret
+refs = set()
+for i in range(u32(88)):
+    cls, pr, name = struct.unpack_from("<HHI", data, u32(92) + 8 * i)
+    refs.add((types[cls], strings[name], proto(pr)))
+for want in (("Ljava/lang/Character;", "toChars", "(I)[C"),
+             ("Ljava/lang/String;", "<init>", "([C)V"),
+             ("Landroid/text/SpannableStringBuilder;", "insert",
+              "(ILjava/lang/CharSequence;)"
+              "Landroid/text/SpannableStringBuilder;")):
+    assert want in refs, want
+assert not any(name == "insert" and desc.startswith("(II)")
+               for _, name, desc in refs), "insert(II) ref present"
+print("insert DEX refs: toChars + String([C) + insert(I,CharSequence), no insert(II)")
+PYEOF2
+pass "插入字符代码 true implementation, dual-carrier build+verify+DEX refs"
+# cancel reachable: named compile-time fail-closed.
+# shellcheck disable=SC2086
+if "$ASTER" build-t-apk --carrier activity \
+    --runtime-dir "$REPO/src/runtime" $PH3_DEPS \
+    --package com.example.ph3cancel --label cancel \
+    --so-name tpl "$WORK/ph3-cancel.t" \
+    -o "$WORK/ph3-cancel.apk" >"$WORK/ph3-cancel.log" 2>&1; then
+    fail "cancel reachable must fail closed"
+fi
+grep -q "upstream-missing placeholder '触摸辅助演示.取消项目操作'" \
+    "$WORK/ph3-cancel.log" \
+    && grep -q "ItemTouchHelper.cancel() does not exist" \
+        "$WORK/ph3-cancel.log" \
+    && grep -q "recyclerview-1.2.1" "$WORK/ph3-cancel.log" \
+    || { cat "$WORK/ph3-cancel.log" >&2; \
+         fail "cancel error names member + missing API"; }
+pass "取消项目操作 reachable: named upstream-missing fail-closed"
+# cancel unreachable: builds (no false report).
+# shellcheck disable=SC2086
+"$ASTER" build-t-apk --carrier native \
+    --runtime-dir "$REPO/src/runtime" $PH3_DEPS \
+    --package com.example.ph3dead --label dead \
+    --so-name tpl "$WORK/ph3-cancel-dead.t" \
+    -o "$WORK/ph3-cancel-dead.apk" \
+    >"$WORK/ph3-cancel-dead.log" 2>&1 \
+    || { cat "$WORK/ph3-cancel-dead.log" >&2; \
+         fail "cancel unreachable build"; }
+pass "取消项目操作 unreachable: builds, no false report"
+# cancel with explicit placeholder switch: trap, as before.
+# shellcheck disable=SC2086
+"$ASTER" build-t-apk --carrier activity \
+    --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" $PH3_DEPS \
+    --package com.example.ph3cancel --label cancel \
+    --so-name tpl "$WORK/ph3-cancel.t" \
+    -o "$WORK/ph3-cancel-ph.apk" >"$WORK/ph3-cancel-ph.log" 2>&1 \
+    || { cat "$WORK/ph3-cancel-ph.log" >&2; \
+         fail "cancel placeholder build"; }
+grep -q "placeholder trap code-placeholder" \
+    "$WORK/ph3-cancel-ph.log" \
+    || fail "cancel placeholder trap logged"
+pass "取消项目操作 explicit placeholder trap still available"
+# TDR reachable: named fail-closed naming the member.
+if "$ASTER" build-t-apk --carrier activity \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.ph3tdr --label tdr \
+    --so-name tpl "stdlib-t/工具类/结绳_调试工具.t" \
+    "$WORK/ph3-tdr-call.t" -o "$WORK/ph3-tdr-call.apk" \
+    >"$WORK/ph3-tdr-call.log" 2>&1; then
+    fail "发送调试信息 reachable must fail closed"
+fi
+grep -q "调试操作.发送调试信息 is reachable" \
+    "$WORK/ph3-tdr-call.log" \
+    && grep -q "tdr.util.TDRSender not found" \
+        "$WORK/ph3-tdr-call.log" \
+    && grep -q "missing upstream" "$WORK/ph3-tdr-call.log" \
+    && grep -q "调试操作.调试输出" "$WORK/ph3-tdr-call.log" \
+    || { cat "$WORK/ph3-tdr-call.log" >&2; \
+         fail "TDR error names member + missing class + alternative"; }
+pass "发送调试信息 reachable: named upstream-missing fail-closed"
+# TDR unreachable (调试输出 only): builds, note not error.
+"$ASTER" build-t-apk --carrier activity \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.ph3log --label log \
+    --so-name tpl "stdlib-t/工具类/结绳_调试工具.t" \
+    "$WORK/ph3-tdr-log.t" -o "$WORK/ph3-tdr-log.apk" \
+    >"$WORK/ph3-tdr-log.log" 2>&1 \
+    || { cat "$WORK/ph3-tdr-log.log" >&2; \
+         fail "调试输出-only build (TDR unreachable)"; }
+grep -q "发送调试信息 is unreachable; not failing" \
+    "$WORK/ph3-tdr-log.log" \
+    || fail "TDR unreachable note missing"
+pass "发送调试信息 unreachable: 调试输出-only builds, no false report"
+# TDR with explicit placeholder switch: trap log unchanged.
+"$ASTER" build-t-apk --carrier activity \
+    --placeholder-externals \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.ph3tdr --label tdr \
+    --so-name tpl "stdlib-t/工具类/结绳_调试工具.t" \
+    "$WORK/ph3-tdr-call.t" -o "$WORK/ph3-tdr-ph.apk" \
+    >"$WORK/ph3-tdr-ph.log" 2>&1 \
+    || { cat "$WORK/ph3-tdr-ph.log" >&2; \
+         fail "TDR placeholder build"; }
+grep -q "placeholder trap java-import tdr.util.TDRSender" \
+    "$WORK/ph3-tdr-ph.log" \
+    || fail "TDR placeholder trap logged by name"
+pass "发送调试信息 explicit placeholder trap still available"
+if [ -n "${ASTER_OLD3:-}" ]; then
+    echo "== old-fail: a561dde placeholders3 shapes =="
+    if "$ASTER_OLD3" build-t-apk --carrier activity \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.ph3insert --label insert \
+        --so-name tpl "$WORK/ph3-insert.t" \
+        -o "$WORK/ph3-insert-old.apk" \
+        >"$WORK/ph3-insert-old.log" 2>&1; then
+        fail "old insert unexpectedly builds"
+    fi
+    grep -q "unresolved external 'code'" \
+        "$WORK/ph3-insert-old.log" \
+        || { cat "$WORK/ph3-insert-old.log" >&2; \
+             fail "old insert generic error shape"; }
+    # shellcheck disable=SC2086
+    if "$ASTER_OLD3" build-t-apk --carrier activity \
+        --runtime-dir "$REPO/src/runtime" $PH3_DEPS \
+        --package com.example.ph3cancel --label cancel \
+        --so-name tpl "$WORK/ph3-cancel.t" \
+        -o "$WORK/ph3-cancel-old.apk" \
+        >"$WORK/ph3-cancel-old.log" 2>&1; then
+        fail "old cancel unexpectedly builds"
+    fi
+    if grep -q "upstream-missing" "$WORK/ph3-cancel-old.log"; then
+        fail "old cancel unexpectedly names upstream-missing"
+    fi
+    if "$ASTER_OLD3" build-t-apk --carrier activity \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.ph3log --label log \
+        --so-name tpl "stdlib-t/工具类/结绳_调试工具.t" \
+        "$WORK/ph3-tdr-log.t" -o "$WORK/ph3-tdr-log-old.apk" \
+        >"$WORK/ph3-tdr-log-old.log" 2>&1; then
+        fail "old 调试输出-only unexpectedly builds"
+    fi
+    grep -q "tdr.util.TDRSender not found" \
+        "$WORK/ph3-tdr-log-old.log" \
+        || fail "old TDR false-positive shape"
+    pass "old-fail: insert generic error, cancel unnamed, TDR false-positive; new true/named/no-false-report"
 fi
 
 echo "check-placeholders: all PASS"

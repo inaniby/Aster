@@ -122,11 +122,12 @@ assert (form_expr, form_paired, form_caller, form_var) == \
     (39, 24, 3, 7), (form_expr, form_paired, form_caller, form_var)
 for line, ceilings in (
     ("code-leaf-categories", {
-        "signature": 5, "unresolved-method": 2,
+        "signature": 5, "unresolved-method": 0, "upstream-missing": 1,
         "unresolved-name": 0}),
     ("code-block-categories", {
         "t-field": 0, "unresolved-method": 0,
-        "unresolved-name": 1, "write-back-multi": 0}),
+        "unresolved-name": 0, "upstream-missing": 1,
+        "write-back-multi": 0}),
 ):
     cm = re.search(r"^" + line + r" (.*)$", text, re.M)
     assert cm, line + " missing"

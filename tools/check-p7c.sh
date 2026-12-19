@@ -108,7 +108,8 @@ ceilings = {
     "conversion": 0, "event-body": 0,
     "fragment": 0, "hash-ref": 0, "mixed-body": 0,
     "signature": 0, "unresolved-field": 0, "t-field": 0,
-    "unresolved-method": 0, "unresolved-name": 1,
+    "unresolved-method": 0, "unresolved-name": 0,
+    "upstream-missing": 1,  # placeholders3: TDRSender named
     "unresolved-type": 0, "write-back-multi": 0,
 }
 for k, v in cats.items():
