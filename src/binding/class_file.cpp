@@ -546,7 +546,7 @@ ClassFile parseClassFile(const uint8_t* data, size_t size,
                          const std::string& origin) {
     Parser parser{Reader{data, size, origin}, ClassFile{}};
     parser.cls.origin = origin;
-    parser.cls.sha256 = detail::sha256Hex(data, size);
+    parser.cls.sha256 = detail::sha256Raw(data, size);
     parser.parse();
     return std::move(parser.cls);
 }
