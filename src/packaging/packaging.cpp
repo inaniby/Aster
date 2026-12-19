@@ -833,10 +833,12 @@ static const Fe& feP() {
     }();
     return p;
 }
+#if !defined(__SIZEOF_INT128__)
 static uint32_t feMinv() {
     static const uint32_t v = montMinv(feP().v[0]);
     return v;
 }
+#endif
 static bool feIsZero(const Fe& a) {
     uint32_t any = 0;
     for (int i = 0; i < 8; ++i) any |= a.v[i];
@@ -868,6 +870,85 @@ static Fe feSubRaw(const Fe& a, const Fe& b) {
     }
     return r;
 }
+#if defined(__SIZEOF_INT128__)
+__extension__ typedef unsigned __int128 FeU128;
+// a, b in Montgomery form, both < p; result (a*b*R^-1) < p.
+// 64-bit limbs internally (perf-energy5-joint): the same
+// Montgomery reduction with R = 2^256, but 4x4 limb products
+// instead of 8x8 -- ECDSA sign/verify (v1+v2+v3 signing plus
+// the self-verify) is a per-change-build cost, and the
+// residues are exact, so signatures stay byte-identical.
+static Fe feMul(const Fe& a, const Fe& b) {
+    const Fe& p = feP();
+    uint64_t av[4], bv[4], pv[4];
+    for (int i = 0; i < 4; ++i) {
+        av[i] = (uint64_t)a.v[2 * i] |
+                ((uint64_t)a.v[2 * i + 1] << 32);
+        bv[i] = (uint64_t)b.v[2 * i] |
+                ((uint64_t)b.v[2 * i + 1] << 32);
+        pv[i] = (uint64_t)p.v[2 * i] |
+                ((uint64_t)p.v[2 * i + 1] << 32);
+    }
+    uint64_t t[10] = {};
+    for (int i = 0; i < 4; ++i) {
+        if (!av[i]) continue;
+        FeU128 carry = 0;
+        for (int j = 0; j < 4; ++j) {
+            const FeU128 cur =
+                (FeU128)t[i + j] +
+                (FeU128)av[i] * bv[j] + carry;
+            t[i + j] = (uint64_t)cur;
+            carry = cur >> 64;
+        }
+        int k = i + 4;
+        while (carry) {
+            const FeU128 cur =
+                (FeU128)t[k] + carry;
+            t[k] = (uint64_t)cur;
+            carry = cur >> 64;
+            ++k;
+        }
+    }
+    // -p^-1 mod 2^64 by Newton iteration (p odd), computed
+    // once; feMinv() above is the 32-bit form other callers
+    // still use.
+    static const uint64_t minv = [] {
+        const Fe& pp = feP();
+        const uint64_t p0 = (uint64_t)pp.v[0] |
+                            ((uint64_t)pp.v[1] << 32);
+        uint64_t inv = 1;
+        for (int i = 0; i < 6; ++i) inv = inv * (2 - p0 * inv);
+        return uint64_t(0) - inv;
+    }();
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t u = t[i] * minv;
+        if (!u) continue;
+        FeU128 carry = 0;
+        for (int j = 0; j < 4; ++j) {
+            const FeU128 cur =
+                (FeU128)t[i + j] +
+                (FeU128)u * pv[j] + carry;
+            t[i + j] = (uint64_t)cur;
+            carry = cur >> 64;
+        }
+        int k = i + 4;
+        while (carry) {
+            const FeU128 cur =
+                (FeU128)t[k] + carry;
+            t[k] = (uint64_t)cur;
+            carry = cur >> 64;
+            ++k;
+        }
+    }
+    Fe r;
+    for (int i = 0; i < 4; ++i) {
+        r.v[2 * i] = (uint32_t)t[4 + i];
+        r.v[2 * i + 1] = (uint32_t)(t[4 + i] >> 32);
+    }
+    if (t[8] || feCmp(r, p) >= 0) r = feSubRaw(r, p);
+    return r;
+}
+#else
 // a, b in Montgomery form, both < p; result (a*b*R^-1) < p.
 static Fe feMul(const Fe& a, const Fe& b) {
     const Fe& p = feP();
@@ -913,6 +994,7 @@ static Fe feMul(const Fe& a, const Fe& b) {
     if (t[16] || feCmp(r, p) >= 0) r = feSubRaw(r, p);
     return r;
 }
+#endif
 static Fe feToMont(const Fe& a) {
     // Multiply by R^2 mod p (precomputed once via BigInt).
     static const Fe r2 = [] {
@@ -1404,6 +1486,27 @@ static void keySelfCheck(const SigningKey& k, const std::string& what) {
     if (!verifyHash(pub, hash, signHash(k, hash)))
         throw Error(what + ": sign/verify self-check failed");
 }
+// Load-time half of the self-check (perf-energy5-joint): the
+// certificate/private-key public-half match, which is cheap.
+// The sign/verify probe is a full ECDSA (or RSA) sign+verify
+// and used to run on every key load -- including hot builds
+// whose package cache hits and which never sign at all. It
+// now runs only where its result is not already proven:
+// keygen (finishGeneratedKey, full keySelfCheck above) and
+// buildApk without self-verify. With self-verify on, the
+// assembled APK's v1/v2/v3 signatures are verified against
+// the certificate before anything is written, which proves
+// strictly more than the probe; a private key inconsistent
+// with its public half still fails closed there, before any
+// output file is written.
+static void keyMatchCheck(const SigningKey& k, const std::string& what) {
+    const PublicKeyInfo pub = publicKeyInfo(k.spki, what);
+    if (pub.ec != k.ec ||
+        (k.ec ? pub.ecPoint != k.ecPub
+              : (pub.n.empty() || pub.n != minimalBE(k.n) ||
+                 pub.e != minimalBE(k.e))))
+        throw Error(what + ": the certificate's public key does not match the private key");
+}
 
 // ---------------------------------------------------------------- PEM / DER input and output
 // Aster has to read key material that ordinary tools produced, not only what it
@@ -1579,7 +1682,7 @@ static void loadSigningKey(const std::string& keyPath, const std::string& certPa
     loadPrivateKey(keyPath, k);
     loadCertificate(certPath, k);
     k.source = keyPath;
-    keySelfCheck(k, "signing key " + keyPath);
+    keyMatchCheck(k, "signing key " + keyPath);
 }
 static SigningKey loadSigningKey(const std::string& keyPath, const std::string& certPath) {
     SigningKey k;
@@ -3356,23 +3459,32 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
     const bool parseCache = cache && cache->enabled() && optimal &&
                             n >= 8192;
     std::string parseCachePath;
-    std::vector<int> cachedMLen, cachedMDist, cachedALen, cachedADist,
-        cachedBLen, cachedBDist, cachedCLen, cachedCDist;
+    // One packed record per position (perf-energy5-joint):
+    // lengths fit u16 (<=258) and distances fit u16 (<=32768),
+    // so the cached frontier is 16 B/position, not the old
+    // 8 x i32 = 32 B -- the payload is read, SHA-256-tagged,
+    // deserialised, rebuilt and rewritten on every edit build,
+    // and halving it halves all of that. Symbol end offsets
+    // are cumulative lengths, recomputed on load instead of
+    // stored. The v4 material orphans v3 payloads.
+    struct MatchRec {
+        uint16_t mLen, mDist, aLen, aDist, bLen, bDist, cLen, cDist;
+    };
+    std::vector<MatchRec> cachedMatches;
     size_t matchReuse = 0;
     if (reuseOut) *reuseOut = 0;
     if (parseCache) {
-        const std::string material = "pkg-deflate-v3|" + cache->salt +
+        const std::string material = "pkg-deflate-v4|" + cache->salt +
             "|" + std::string(kVersion) + "|" + what;
         parseCachePath = cache->dir + "/pkg-deflate-" +
             pkgHex(pkgSha256(material)) + ".bin";
         std::vector<uint8_t> payload;
         if (pkgCacheLoad(parseCachePath, payload)) {
             // Payload: u64 rawSize, raw, u64 symCount,
-            // symCount x (lit,dist,lenExtra,distExtra u16,
-            // endOffset u32), u64 matchCount,
-            // matchCount x (mLen,mDist,aLen,aDist,bLen,bDist,
-            // cLen,cDist i32): longest, nearest, longest within
-            // 256, longest within 4096 (size-20261219b). All LE.
+            // symCount x (lit,dist,lenExtra,distExtra u16),
+            // u64 matchCount, matchCount x MatchRec (longest,
+            // nearest, longest within 256, longest within
+            // 4096; size-20261219b). All LE.
             auto rd64 = [&](size_t at) -> uint64_t {
                 uint64_t v = 0;
                 for (int k = 0; k < 8; ++k)
@@ -3392,23 +3504,33 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 at += (size_t)oldSize;
                 symCount = rd64(at); at += 8;
                 ok = symCount <= oldSize &&
-                     payload.size() >= at + symCount * 12 + 8;
+                     payload.size() >= at + symCount * 8 + 8;
             }
             std::vector<Symbol> oldSyms;
             std::vector<uint32_t> oldEnds;
             if (ok) {
-                uint32_t prevEnd = 0;
-                for (uint64_t k = 0; k < symCount && ok; ++k) {
+                oldSyms.resize((size_t)symCount);
+                oldEnds.resize((size_t)symCount);
+#if defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                if (symCount)
+                    std::memcpy(oldSyms.data(), payload.data() + at,
+                                (size_t)symCount * sizeof(Symbol));
+#else
+                for (uint64_t k = 0; k < symCount; ++k) {
                     auto rd16 = [&](size_t o) -> uint16_t {
                         return (uint16_t)(payload[o] |
                                           (payload[o + 1] << 8));
                     };
-                    Symbol sym{rd16(at), rd16(at + 2), rd16(at + 4),
-                               rd16(at + 6)};
-                    uint32_t end = 0;
-                    for (int j = 0; j < 4; ++j)
-                        end |= (uint32_t)payload[at + 8 + j] << (8 * j);
-                    at += 12;
+                    oldSyms[(size_t)k] = Symbol{
+                        rd16(at + k * 8), rd16(at + k * 8 + 2),
+                        rd16(at + k * 8 + 4), rd16(at + k * 8 + 6)};
+                }
+#endif
+                at += (size_t)symCount * 8;
+                uint32_t prevEnd = 0;
+                for (uint64_t k = 0; k < symCount && ok; ++k) {
+                    const Symbol& sym = oldSyms[(size_t)k];
                     uint32_t len = 0;
                     if (sym.lit < 256) {
                         len = 1;
@@ -3422,55 +3544,72 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                     } else {
                         ok = false;
                     }
-                    ok = ok && end == prevEnd + len && end <= oldSize;
+                    const uint32_t end = prevEnd + len;
+                    ok = ok && end <= oldSize;
                     prevEnd = end;
-                    oldSyms.push_back(sym);
-                    oldEnds.push_back(end);
+                    oldEnds[(size_t)k] = end;
                 }
                 ok = ok && prevEnd == oldSize;
             }
             if (ok) {
                 matchCount = rd64(at); at += 8;
                 ok = matchCount == oldSize &&
-                     payload.size() == at + matchCount * 32;
+                     payload.size() ==
+                         at + matchCount * sizeof(MatchRec);
             }
             if (ok) {
-                cachedMLen.assign((size_t)matchCount, 0);
-                cachedMDist.assign((size_t)matchCount, 0);
-                cachedALen.assign((size_t)matchCount, 0);
-                cachedADist.assign((size_t)matchCount, 0);
-                cachedBLen.assign((size_t)matchCount, 0);
-                cachedBDist.assign((size_t)matchCount, 0);
-                cachedCLen.assign((size_t)matchCount, 0);
-                cachedCDist.assign((size_t)matchCount, 0);
-                for (uint64_t k = 0; k < matchCount && ok; ++k) {
-                    int32_t v[8] = {};
-                    for (int f = 0; f < 8; ++f)
-                        for (int j = 0; j < 4; ++j)
-                            v[f] |= (int32_t)payload[at + f * 4 + j]
-                                    << (8 * j);
-                    at += 32;
-                    ok = true;
+                cachedMatches.resize((size_t)matchCount);
+#if defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                if (matchCount)
+                    std::memcpy(cachedMatches.data(),
+                                payload.data() + at,
+                                (size_t)matchCount *
+                                    sizeof(MatchRec));
+#else
+                for (uint64_t k = 0; k < matchCount; ++k) {
+                    uint16_t* f = &cachedMatches[(size_t)k].mLen;
+                    for (int j = 0; j < 8; ++j) {
+                        const size_t o = at + k * 16 + j * 2;
+                        f[j] = (uint16_t)(payload[o] |
+                                          (payload[o + 1] << 8));
+                    }
+                }
+#endif
+                for (const MatchRec& rec : cachedMatches) {
+                    const uint16_t v[8] = {rec.mLen, rec.mDist,
+                                           rec.aLen, rec.aDist,
+                                           rec.bLen, rec.bDist,
+                                           rec.cLen, rec.cDist};
                     for (int f = 0; f < 8; f += 2)
                         ok = ok &&
                              (v[f] == 0 ||
                               (v[f] >= 3 && v[f] <= 258)) &&
-                             v[f + 1] >= 0 && v[f + 1] <= 32768 &&
+                             v[f + 1] <= 32768 &&
                              (v[f] < 3 || v[f + 1] >= 1);
-                    cachedMLen[(size_t)k] = v[0];
-                    cachedMDist[(size_t)k] = v[1];
-                    cachedALen[(size_t)k] = v[2];
-                    cachedADist[(size_t)k] = v[3];
-                    cachedBLen[(size_t)k] = v[4];
-                    cachedBDist[(size_t)k] = v[5];
-                    cachedCLen[(size_t)k] = v[6];
-                    cachedCDist[(size_t)k] = v[7];
+                    if (!ok) break;
                 }
             }
             if (ok) {
                 const size_t common =
                     std::min<size_t>(n, (size_t)oldSize);
                 size_t diff = 0;
+                while (diff + 8 <= common) {
+                    uint64_t a, b;
+                    std::memcpy(&a, oldRaw + diff, 8);
+                    std::memcpy(&b, p + diff, 8);
+                    const uint64_t x = a ^ b;
+                    if (x) {
+#if defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+                        diff += __builtin_clzll(x) / 8;
+#else
+                        diff += __builtin_ctzll(x) / 8;
+#endif
+                        break;
+                    }
+                    diff += 8;
+                }
                 while (diff < common && oldRaw[diff] == p[diff])
                     ++diff;
                 const size_t limit = diff > 260 ? diff - 260 : 0;
@@ -3490,14 +3629,7 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 }
                 matchReuse = std::min(limit, common);
             } else {
-                cachedMLen.clear();
-                cachedMDist.clear();
-                cachedALen.clear();
-                cachedADist.clear();
-                cachedBLen.clear();
-                cachedBDist.clear();
-                cachedCLen.clear();
-                cachedCDist.clear();
+                cachedMatches.clear();
             }
         }
     }
@@ -3670,14 +3802,15 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         cDist.assign(n, 0);
         for (size_t pos = 0; pos < n; pos++) {
             if (pos < matchReuse) {
-                mLen[pos] = cachedMLen[pos];
-                mDist[pos] = cachedMDist[pos];
-                aLen[pos] = cachedALen[pos];
-                aDist[pos] = cachedADist[pos];
-                bLen[pos] = cachedBLen[pos];
-                bDist[pos] = cachedBDist[pos];
-                cLen[pos] = cachedCLen[pos];
-                cDist[pos] = cachedCDist[pos];
+                const MatchRec& rec = cachedMatches[pos];
+                mLen[pos] = rec.mLen;
+                mDist[pos] = rec.mDist;
+                aLen[pos] = rec.aLen;
+                aDist[pos] = rec.aDist;
+                bLen[pos] = rec.bLen;
+                bDist[pos] = rec.bDist;
+                cLen[pos] = rec.cLen;
+                cDist[pos] = rec.cDist;
             } else {
                 int cand[3][2];
                 findMatch(pos, mLen[pos], mDist[pos], cand, 1024);
@@ -3717,6 +3850,11 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 if (!distLen[k]) distLen[k] = 5;
         };
         std::vector<Symbol> cur = syms;
+        std::vector<Symbol> prevDp;
+        // DP scratch reused across reprice iterations instead
+        // of three fresh zeroed n-int vectors per iteration.
+        std::vector<int> cost(n + 1, 0), choiceLen(n, 0),
+            choiceDist(n, 0);
         for (int iter = 0; iter < 3; iter++) {
             uint8_t litLen[288], distLen[30];
             lengthsOf(cur, litLen, distLen);
@@ -3729,8 +3867,7 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                 const int lc = lengthCode(len, lev);
                 lenCost[len] = litLen[lc] + kLenExtra[lc - 257];
             }
-            std::vector<int> cost(n + 1, 0), choiceLen(n, 0),
-                choiceDist(n, 0);
+            cost[n] = 0;
             for (size_t pos = n; pos-- > 0;) {
                 int bestCost = litLen[p[pos]] + cost[pos + 1];
                 int bestLen = 0, bestDist = 0;
@@ -3781,12 +3918,31 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
                     pos++;
                 }
             }
+            // Convergence / cycle stop (perf-energy5-joint):
+            // the reprice map is deterministic, so a dp parse
+            // equal to the parse that priced it (cur) repeats
+            // forever, and one equal to the greedy parse or
+            // the previous dp parse cycles through parses
+            // whose emissions were already considered. The
+            // strictly-smaller selection cannot change, so
+            // the remaining DP + emit rounds are pure waste.
+            auto sameParse = [](const std::vector<Symbol>& a,
+                                const std::vector<Symbol>& b) {
+                return a.size() == b.size() &&
+                       (a.empty() ||
+                        std::memcmp(a.data(), b.data(),
+                                    a.size() * sizeof(Symbol)) == 0);
+            };
+            if (sameParse(dp, cur) || sameParse(dp, syms) ||
+                sameParse(dp, prevDp))
+                break;
             std::vector<uint8_t> out = emitAll(dp);
             if (greedySpawned)
                 dpOuts.push_back(std::move(out));
             else if (out.size() < best.size())
                 best = out;
-            cur = dp;
+            prevDp = dp;
+            cur = std::move(dp);
         }
     }
     deflateLap("dp+emit");
@@ -3803,42 +3959,58 @@ inline std::vector<uint8_t> compress(const uint8_t* p, size_t n,
         // Record this parse for the next edit of the same
         // entry (format documented at the load site).
         std::vector<uint8_t> payload;
+        payload.reserve(24 + n + syms.size() * sizeof(Symbol) +
+                        mLen.size() * sizeof(MatchRec));
         auto put64 = [&](uint64_t v) {
             for (int k = 0; k < 8; ++k)
                 payload.push_back((uint8_t)(v >> (8 * k)));
         };
-        auto put32 = [&](uint32_t v) {
-            for (int k = 0; k < 4; ++k)
-                payload.push_back((uint8_t)(v >> (8 * k)));
-        };
-        auto put16 = [&](uint16_t v) {
-            payload.push_back((uint8_t)v);
-            payload.push_back((uint8_t)(v >> 8));
+        auto putBytes = [&](const void* src, size_t bytes) {
+            const uint8_t* b = reinterpret_cast<const uint8_t*>(src);
+            payload.insert(payload.end(), b, b + bytes);
         };
         put64(n);
         payload.insert(payload.end(), p, p + n);
         put64(syms.size());
-        uint32_t end = 0;
+#if defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (!syms.empty())
+            putBytes(syms.data(), syms.size() * sizeof(Symbol));
+#else
         for (const Symbol& sym : syms) {
-            end += sym.lit < 256
-                ? 1
-                : (uint32_t)kLenBase[sym.lit - 257] + sym.lenExtraVal;
-            put16(sym.lit);
-            put16(sym.dist);
-            put16(sym.lenExtraVal);
-            put16(sym.distExtraVal);
-            put32(end);
+            const uint16_t f[4] = {sym.lit, sym.dist,
+                                   sym.lenExtraVal,
+                                   sym.distExtraVal};
+            for (uint16_t v : f) {
+                payload.push_back((uint8_t)v);
+                payload.push_back((uint8_t)(v >> 8));
+            }
         }
+#endif
         put64(mLen.size());
-        for (size_t pos = 0; pos < mLen.size(); ++pos) {
-            put32((uint32_t)mLen[pos]);
-            put32((uint32_t)mDist[pos]);
-            put32((uint32_t)aLen[pos]);
-            put32((uint32_t)aDist[pos]);
-            put32((uint32_t)bLen[pos]);
-            put32((uint32_t)bDist[pos]);
-            put32((uint32_t)cLen[pos]);
-            put32((uint32_t)cDist[pos]);
+        {
+            std::vector<MatchRec> recs(mLen.size());
+            for (size_t pos = 0; pos < mLen.size(); ++pos)
+                recs[pos] = MatchRec{
+                    (uint16_t)mLen[pos], (uint16_t)mDist[pos],
+                    (uint16_t)aLen[pos], (uint16_t)aDist[pos],
+                    (uint16_t)bLen[pos], (uint16_t)bDist[pos],
+                    (uint16_t)cLen[pos], (uint16_t)cDist[pos]};
+#if defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            if (!recs.empty())
+                putBytes(recs.data(), recs.size() * sizeof(MatchRec));
+#else
+            for (const MatchRec& rec : recs) {
+                const uint16_t f[8] = {rec.mLen, rec.mDist, rec.aLen,
+                                       rec.aDist, rec.bLen, rec.bDist,
+                                       rec.cLen, rec.cDist};
+                for (uint16_t v : f) {
+                    payload.push_back((uint8_t)v);
+                    payload.push_back((uint8_t)(v >> 8));
+                }
+            }
+#endif
         }
         pkgCacheStore(cache->dir, parseCachePath, payload);
     }
@@ -5535,6 +5707,11 @@ int buildApk(const std::string& out, const std::string& pkg, const std::string& 
                     bool stripSymtab, bool verbose,
                     const std::vector<std::string>& capabilities,
                     const ApkExtras& extras) {
+    // Sign/verify probe (see keyMatchCheck): with self-verify
+    // on, the final APK verification proves the key; without
+    // it, prove the key here before signing anything.
+    if (!selfVerify)
+        keySelfCheck(key, "signing key " + key.source);
     // v0.23.77-dev (audit A-14): --abi has to describe the library the APK
     // ships. It used to accept any ABI-shaped name, so building with
     // `--abi x86_64` around an AArch64 shared object produced an APK that no
