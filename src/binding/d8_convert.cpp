@@ -3339,7 +3339,7 @@ struct ConvertedClass {
 ConvertedClass convertClass(const ClassFile& cls,
                             const ClassLookup& lookup) {
     if (cls.binaryName == "module-info")
-        fail(cls.origin + ": module-info is outside the D8 subset");
+        fail(cls.originText() + ": module-info is outside the D8 subset");
     // invokedynamic plan: resolve every call site in the class
     // (dead code included, matching checkSubset) before converting
     // any method, so synthetic names, widenings and accessors are
@@ -3552,16 +3552,16 @@ D8Result convertInputs(
             result.stats.inputMethods += uint32_t(cls.methods.size());
             SeenTable::Entry* prior = seen.find(cls.binaryName);
             if (prior) {
-                if (!prior->sha.empty() && !cls.sha256.empty() &&
-                    prior->sha != std::string_view(cls.sha256))
+                if (!prior->sha.empty() && cls.hasSha256 &&
+                    prior->sha != cls.shaView())
                     fail("duplicate class " + cls.binaryName +
                          " with different bytes (second copy at " +
-                         cls.origin + ")");
+                         cls.originText() + ")");
                 if (prior->packaged || !packaged)
                     continue;  // already converted/excluded, or still compile-only
                 prior->packaged = true;  // compile-only copy upgraded
             } else {
-                seen.insert(cls.binaryName, cls.sha256, packaged);
+                seen.insert(cls.binaryName, cls.shaView(), packaged);
                 if (!packaged) continue;  // compile-only: input only
             }
             if (std::binary_search(excluded.begin(), excluded.end(),

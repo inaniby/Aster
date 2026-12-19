@@ -664,8 +664,11 @@ walkedDone:
         CHECK(!table.mergedREntries().empty(), "merged R entries");
         // Different bytes under the same name are an error naming origins.
         ClassFile mutated = *activity;
-        mutated.sha256 = "0000";
-        mutated.origin = "elsewhere.jar!AppCompatActivity.class";
+        mutated.sha256.fill(0);
+        mutated.hasSha256 = true;
+        mutated.origin = shareString(
+            "elsewhere.jar!AppCompatActivity.class");
+        mutated.originDerived = false;
         CHECK(throwsWith([&] { table.addClass(mutated); },
                          "different bytes"),
               "duplicate class with different bytes must throw");

@@ -17,11 +17,25 @@ namespace {
 struct Reader {
     const uint8_t* bytes;
     size_t size;
-    const std::string& origin;
+    // Origin as prefix + entry views (perf-energy7-
+    // archive): the joined "<archive>!<entry>" string
+    // is built only on the error path, never per class
+    // on a successful parse. originEntry empty means
+    // the prefix is the whole origin.
+    std::string_view originPrefix;
+    std::string_view originEntry;
     size_t pos = 0;
 
+    std::string originText() const {
+        if (originEntry.empty())
+            return std::string(originPrefix);
+        std::string out(originPrefix);
+        out.push_back('!');
+        out += originEntry;
+        return out;
+    }
     [[noreturn]] void fail(const std::string& msg) const {
-        throw Error("binding: " + origin + ": " + msg);
+        throw Error("binding: " + originText() + ": " + msg);
     }
     void need(size_t n) const {
         if (pos + n > size) fail("unexpected end of class file");
@@ -46,7 +60,7 @@ struct Reader {
 
 // Decode modified UTF-8 to standard UTF-8.
 std::string decodeModifiedUtf8(const uint8_t* p, size_t n,
-                               const std::string& origin) {
+                               const Reader& reader) {
     // ASCII fast path: most constant-pool strings are plain
     // ASCII, where modified UTF-8 is byte-identical (a raw
     // NUL byte decodes to itself either way).
@@ -83,23 +97,23 @@ std::string decodeModifiedUtf8(const uint8_t* p, size_t n,
     };
     size_t i = 0;
     auto readUnit = [&]() -> uint32_t {
-        if (i >= n) throw Error("binding: " + origin + ": truncated UTF-8");
+        if (i >= n) reader.fail("truncated UTF-8");
         uint8_t c = p[i];
         if (c < 0x80) { ++i; return c; }
         if ((c & 0xE0) == 0xC0) {
-            if (i + 2 > n) throw Error("binding: " + origin + ": truncated UTF-8");
+            if (i + 2 > n) reader.fail("truncated UTF-8");
             uint32_t v = ((c & 0x1F) << 6) | (p[i + 1] & 0x3F);
             i += 2;
             return v;
         }
         if ((c & 0xF0) == 0xE0) {
-            if (i + 3 > n) throw Error("binding: " + origin + ": truncated UTF-8");
+            if (i + 3 > n) reader.fail("truncated UTF-8");
             uint32_t v = ((c & 0x0F) << 12) | ((p[i + 1] & 0x3F) << 6) |
                          (p[i + 2] & 0x3F);
             i += 3;
             return v;
         }
-        throw Error("binding: " + origin + ": invalid modified UTF-8");
+        reader.fail("invalid modified UTF-8");
     };
     while (i < n) {
         uint32_t unit = readUnit();
@@ -353,7 +367,7 @@ struct Parser {
                 case 1: {
                     uint16_t len = r.u2();
                     r.need(len);
-                    c.utf8 = decodeModifiedUtf8(&r.bytes[r.pos], len, r.origin);
+                    c.utf8 = decodeModifiedUtf8(&r.bytes[r.pos], len, r);
                     r.skip(len);
                     break;
                 }
@@ -544,10 +558,48 @@ struct Parser {
 
 ClassFile parseClassFile(const uint8_t* data, size_t size,
                          const std::string& origin) {
-    Parser parser{Reader{data, size, origin}, ClassFile{}};
-    parser.cls.origin = origin;
-    parser.cls.sha256 = detail::sha256Raw(data, size);
+    Parser parser{Reader{data, size, origin, {}}, ClassFile{}};
+    parser.cls.origin = shareString(origin);
+    detail::sha256RawInto(data, size,
+                          parser.cls.sha256.data());
+    parser.cls.hasSha256 = true;
     parser.parse();
+    return std::move(parser.cls);
+}
+
+ClassFile parseClassFileEntry(
+    const uint8_t* data, size_t size,
+    const std::shared_ptr<const std::string>& originPrefix,
+    const std::string& entryName) {
+    Parser parser{Reader{data, size,
+                         originPrefix
+                             ? std::string_view(*originPrefix)
+                             : std::string_view(),
+                         entryName},
+                  ClassFile{}};
+    detail::sha256RawInto(data, size,
+                          parser.cls.sha256.data());
+    parser.cls.hasSha256 = true;
+    parser.parse();
+    ClassFile& cls = parser.cls;
+    // Derived origin when the entry is the binary name
+    // (the overwhelmingly common jar layout): the
+    // shared prefix plus binaryName reconstructs the
+    // exact origin text. Anything else keeps the full
+    // joined text in its own shared allocation.
+    if (entryName.size() == cls.binaryName.size() + 6 &&
+        entryName.compare(0, cls.binaryName.size(),
+                          cls.binaryName) == 0 &&
+        entryName.compare(cls.binaryName.size(), 6,
+                          ".class") == 0) {
+        cls.origin = originPrefix;
+        cls.originDerived = true;
+    } else {
+        cls.origin = shareString(
+            (originPrefix ? *originPrefix : std::string()) +
+            "!" + entryName);
+        cls.originDerived = false;
+    }
     return std::move(parser.cls);
 }
 

@@ -303,11 +303,12 @@ void BindingTable::addClass(ClassFile cls) {
     if (byName_[at].index != ~size_t(0)) {
         size_t existingIndex = byName_[at].index;
         ClassFile& existing = classes_[existingIndex];
-        if (!existing.sha256.empty() && !cls.sha256.empty() &&
+        if (existing.hasSha256 && cls.hasSha256 &&
             existing.sha256 != cls.sha256)
             throw Error("binding: duplicate class " + cls.binaryName +
-                        " with different bytes: " + existing.origin +
-                        " vs " + cls.origin);
+                        " with different bytes: " +
+                        existing.originText() +
+                        " vs " + cls.originText());
         // Identical bytes merge; a packaged copy wins over compile-only.
         // A shell copy (constant pool / code not materialised,
         // build-t-apk archive cache) yields to a full copy, so a
@@ -343,7 +344,7 @@ std::string BindingTable::replaceClass(ClassFile cls) {
         return "";
     }
     size_t index = byName_[at].index;
-    std::string replacedOrigin = classes_[index].origin;
+    std::string replacedOrigin = classes_[index].originText();
     classes_[index] = std::move(cls);
     byName_[at].name = classes_[index].binaryName;
     return replacedOrigin;
