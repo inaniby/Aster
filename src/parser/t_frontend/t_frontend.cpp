@@ -2,7 +2,7 @@
 
 #include "t_frontend.h"
 
-#include <fstream>
+#include <cstdio>
 #include <iostream>
 #include <sstream>
 
@@ -37,12 +37,33 @@ std::string jsonEscape(const std::string& s) {
 }
 
 std::string readFileOrThrow(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
+    // Sized fread (2026-12-19 energy): ostringstream<<rdbuf
+    // copied every source byte through streambuf machinery.
+    std::FILE* in = std::fopen(path.c_str(), "rb");
     if (!in)
         throw std::runtime_error("无法读取文件: " + path);
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
+    std::string bytes;
+    if (std::fseek(in, 0, SEEK_END) == 0) {
+        long size = std::ftell(in);
+        if (size > 0) bytes.resize(static_cast<size_t>(size));
+        std::fseek(in, 0, SEEK_SET);
+    }
+    size_t got = bytes.empty()
+        ? 0
+        : std::fread(bytes.data(), 1, bytes.size(), in);
+    bool ok = got == bytes.size();
+    if (ok) {
+        // File grew between ftell and fread: append the rest.
+        char chunk[65536];
+        size_t more;
+        while ((more = std::fread(chunk, 1, sizeof(chunk), in)) > 0)
+            bytes.append(chunk, more);
+        ok = std::feof(in) != 0;
+    }
+    std::fclose(in);
+    if (!ok)
+        throw std::runtime_error("无法读取文件: " + path);
+    return bytes;
 }
 
 const char* memberKindName(TMemberKind kind) {

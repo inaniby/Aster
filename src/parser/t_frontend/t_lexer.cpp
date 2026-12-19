@@ -25,17 +25,34 @@ bool isTName(const TToken& tok, const char* name) {
 namespace {
 
 // .t keywords (结绳语法.md keyword table). Whole-identifier match only.
+// Length-bucketed (2026-12-19 energy): every identifier token
+// probed all 32 keywords; most identifiers are longer than any
+// keyword and now reject on size alone.
 bool isKeywordText(const std::string& text) {
-    static const char* kKeywords[] = {
-        "包名", "类", "继承", "变量", "常量", "为", "本对象", "父对象",
-        "属于", "创建", "返回", "结束", "属性", "事件", "定义事件",
-        "订阅事件", "方法", "属性读", "属性写", "假如", "是", "如果",
-        "则", "否则", "且", "或", "循环", "退出循环", "跳过循环",
-        "等待", "真", "假", "空",
-    };
-    for (const char* kw : kKeywords)
-        if (text == kw) return true;
-    return false;
+    switch (text.size()) {
+    case 3:  // 类 为 是 则 且 或 真 假 空
+        return text == "类" || text == "为" || text == "是" ||
+               text == "则" || text == "且" || text == "或" ||
+               text == "真" || text == "假" || text == "空";
+    case 6:  // 包名 继承 变量 常量 属于 创建 返回 结束 属性
+             // 事件 方法 假如 如果 否则 循环 等待
+        return text == "包名" || text == "继承" ||
+               text == "变量" || text == "常量" ||
+               text == "属于" || text == "创建" ||
+               text == "返回" || text == "结束" ||
+               text == "属性" || text == "事件" ||
+               text == "方法" || text == "假如" ||
+               text == "如果" || text == "否则" ||
+               text == "循环" || text == "等待";
+    case 9:  // 本对象 父对象 属性读 属性写
+        return text == "本对象" || text == "父对象" ||
+               text == "属性读" || text == "属性写";
+    case 12:  // 定义事件 订阅事件 退出循环 跳过循环
+        return text == "定义事件" || text == "订阅事件" ||
+               text == "退出循环" || text == "跳过循环";
+    default:
+        return false;
+    }
 }
 
 // Full-width punctuation -> ASCII (standing 全角标点归一化 decision).
@@ -188,6 +205,7 @@ public:
 
     std::vector<TToken> run() {
         std::vector<TToken> out;
+        out.reserve(src_.size() / 6 + 16);
         while (true) {
             skipWhitespaceAndComments();
             TSourcePos begin{line_, column_, pos_};

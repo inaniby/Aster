@@ -31146,34 +31146,60 @@ static int runBuildTApk(int argc,char**argv){
     std::vector<std::string> dexStaticRoots;
     std::map<std::string, size_t> dexRootKinds;
     std::map<std::string, std::string> dexRootReasonByBinary;
-    std::set<std::string> dexDefinedNames;
+    // Energy (2026-12-19): defined-name set + by-binary index
+    // were std::set/std::map<std::string, ...> -- a node
+    // allocation and a name copy per defined class (~2.2k),
+    // rebuilt every build. Views into dexClasses (alive until
+    // the joint fixpoint replaces it, after the last use of
+    // these indexes) in flat tables; the sorted view list
+    // preserves the set's iteration order where roots are
+    // appended in defined-name order.
+    FlatHashMap<std::string_view, char> dexDefinedNames;
+    std::vector<std::string_view> dexDefinedSorted;
+    FlatHashMap<std::string_view, const aster::dex::DexClass*>
+        dexByBinary;
     {
-        std::set<std::string>& defined=dexDefinedNames;
-        std::map<std::string, const aster::dex::DexClass*> byBinary;
+        dexDefinedNames.reserve(dexClasses.size());
+        dexByBinary.reserve(dexClasses.size());
+        dexDefinedSorted.reserve(dexClasses.size());
         for (const auto& cls : dexClasses) {
-            defined.insert(cls.binaryName);
-            byBinary[cls.binaryName] = &cls;
+            if (dexDefinedNames.emplace(cls.binaryName, 1).second)
+                dexDefinedSorted.push_back(cls.binaryName);
+            dexByBinary.emplace(cls.binaryName, &cls);
         }
+        std::sort(dexDefinedSorted.begin(), dexDefinedSorted.end());
+        const auto& defined = dexDefinedNames;
+        const auto& byBinary = dexByBinary;
         // RegisterNatives targets must exist on the peer class:
         // the native table binds these name/descriptor pairs, and
         // a missing one is UnsatisfiedLinkError at registration.
         for (const auto& peer : peers) {
-            auto it = byBinary.find(peer.binaryName);
-            if (it == byBinary.end())
+            const aster::dex::DexClass* const* found =
+                byBinary.find(peer.binaryName);
+            if (!found)
                 throw Error("build-t-apk: peer class " +
                             peer.binaryName + " (" + peer.tName +
                             ") missing from the DEX class set");
-            std::set<std::pair<std::string, std::string>> members;
-            for (const auto& m : it->second->methods)
-                members.insert({m.name, m.descriptor});
+            std::vector<std::pair<std::string_view,
+                                  std::string_view>> members;
+            members.reserve((*found)->methods.size());
+            for (const auto& m : (*found)->methods)
+                members.push_back({m.name, m.descriptor});
+            std::sort(members.begin(), members.end());
+            auto hasMember = [&](std::string_view name,
+                                 std::string_view desc) {
+                return std::binary_search(
+                    members.begin(), members.end(),
+                    std::make_pair(name, desc));
+            };
             if (!p7StaticHolder(peer) &&
-                !members.count({"nativeRelease", "(J)V"}))
+                !hasMember("nativeRelease", "(J)V"))
                 throw Error("build-t-apk: peer class " +
                             peer.binaryName +
                             " lacks nativeRelease(J)V "
                             "(RegisterNatives target)");
             for (const auto& pm : peer.methods)
-                if (!members.count({pm.dexName, pm.descriptor}))
+                if (!hasMember(pm.dexName, pm.descriptor))
                     throw Error(
                         "build-t-apk: peer class " + peer.binaryName +
                         " lacks RegisterNatives target " + pm.dexName +
@@ -31316,45 +31342,57 @@ static int runBuildTApk(int argc,char**argv){
             // sources: reflection / class_of / layout inflation
             // resolve these strings with no static edge.
             {
-                // Hash map, not std::map (2026-12-19): ~4.4k
-                // name forms built and probed per token on
-                // every build; iteration order is never used.
-                std::unordered_map<std::string, std::string>
+                // View index (2026-12-19 energy): ~4.4k name
+                // forms, but only the dotted forms own storage
+                // (reserved up front so views stay valid);
+                // tokens are probed as views into the resource
+                // bytes, no per-token or per-resource copy.
+                FlatHashMap<std::string_view, std::string_view>
                     nameForms;
                 nameForms.reserve(defined.size() * 2);
-                for (const auto& binary : defined) {
-                    nameForms[binary] = binary;
-                    std::string dotted = binary;
+                std::vector<std::string> dottedForms;
+                dottedForms.reserve(defined.size());
+                for (std::string_view binary : dexDefinedSorted) {
+                    nameForms.emplace(binary, binary);
+                    std::string dotted(binary);
                     for (char& c : dotted)
                         if (c == '/') c = '.';
-                    nameForms[dotted] = binary;
+                    dottedForms.push_back(std::move(dotted));
+                    nameForms.emplace(dottedForms.back(), binary);
                 }
-                auto scanText = [&](const std::string& text) {
-                    std::string token;
-                    auto flush = [&]() {
-                        if (!token.empty()) {
-                            auto it = nameForms.find(token);
-                            if (it != nameForms.end())
-                                addRoot(it->second, "named-string");
-                            token.clear();
-                        }
+                auto scanText = [&](std::string_view text) {
+                    size_t tokenStart = 0;
+                    bool inToken = false;
+                    auto flush = [&](size_t end) {
+                        if (!inToken) return;
+                        inToken = false;
+                        const std::string_view* hit = nameForms.find(
+                            text.substr(tokenStart, end - tokenStart));
+                        if (hit)
+                            addRoot(std::string(*hit),
+                                    "named-string");
                     };
-                    for (char c : text) {
+                    for (size_t i = 0; i < text.size(); ++i) {
+                        char c = text[i];
                         bool part = (c >= 'a' && c <= 'z') ||
                                     (c >= 'A' && c <= 'Z') ||
                                     (c >= '0' && c <= '9') ||
                                     c == '_' || c == '$' || c == '.' ||
                                     c == '/';
-                        if (part) token.push_back(c);
-                        else flush();
+                        if (part) {
+                            if (!inToken) {
+                                inToken = true;
+                                tokenStart = i;
+                            }
+                        } else flush(i);
                     }
-                    flush();
+                    flush(text.size());
                 };
-                for (const auto& res : apkResources) {
-                    std::string text(res.bytes.begin(),
-                                     res.bytes.end());
-                    scanText(text);
-                }
+                for (const auto& res : apkResources)
+                    scanText(std::string_view(
+                        reinterpret_cast<const char*>(
+                            res.bytes.data()),
+                        res.bytes.size()));
                 // .t sources are NOT token-scanned (deep-gc):
                 // @指代类/@导入Java declarations and @code bodies
                 // in dead basic-library classes name dependency
@@ -31714,11 +31752,14 @@ static int runBuildTApk(int argc,char**argv){
         };
         auto methodDefined=[&](const std::string& simple,
                                const std::string& method){
-            for(const auto& cls:dexClasses){
-                if(cls.binaryName!=packageBinary+"/"+simple)continue;
-                for(const auto& m:cls.methods)
-                    if(m.name==method)return true;
-            }
+            // Indexed lookup: the linear scan rebuilt the
+            // package+"/"+simple key string for every one of
+            // the ~2.2k defined classes, per probe.
+            const aster::dex::DexClass* const* found =
+                dexByBinary.find(packageBinary+"/"+simple);
+            if(!found)return false;
+            for(const auto& m:(*found)->methods)
+                if(m.name==method)return true;
             return false;
         };
         auto weaken=[&](bool surfaceAbsent,
@@ -35861,7 +35902,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // passes whole: --no-member-gc, --no-dex-gc and
         // --no-gc-sections never weaken forwarding glue.
         const bool jointGc=!noDexGc&&!noGcSections&&!noMemberGc;
-        std::set<std::string> generatedClasses,peerDexNames;
+        std::set<std::string> generatedClasses;
+        FlatHashMap<std::string_view,char> peerDexNames;
+        peerDexNames.reserve(peers.size()*8);
         std::map<std::string,std::tuple<std::string,std::string,
                                         std::string>> glueMethod;
         if(jointGc){
@@ -35870,12 +35913,12 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 for(const auto& extra:peer.extraClasses)
                     generatedClasses.insert(extra.binaryName);
                 for(const auto& pm:peer.methods){
-                    peerDexNames.insert(pm.dexName);
+                    peerDexNames.emplace(pm.dexName,1);
                     glueMethod[pm.glueFn]={peer.binaryName,pm.dexName,
                                            pm.descriptor};
                 }
                 for(const auto& glue:peer.leafGlues)
-                    peerDexNames.insert(glue.dexName);
+                    peerDexNames.emplace(glue.dexName,1);
             }
             std::string packageBinary=packageName;
             for(auto& c:packageBinary)if(c=='.')c='/';
@@ -36099,21 +36142,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             namedStringIndex;
         std::set<size_t> definedNameLengths;
         {
-            std::set<std::string> peerBinaries;
+            FlatHashMap<std::string_view,char> peerBinaries;
+            peerBinaries.reserve(peers.size());
             for(const auto& peer:peers)
-                peerBinaries.insert(peer.binaryName);
-            for(const std::string& binary:dexDefinedNames){
+                peerBinaries.emplace(peer.binaryName,1);
+            for(std::string_view binary:dexDefinedSorted){
                 if(peerBinaries.count(binary))continue;
-                std::string dotted=binary;
+                std::string dotted(binary);
                 for(auto& c:dotted)if(c=='/')c='.';
-                dottedDefinedNames.push_back(dotted);
+                dottedDefinedNames.push_back(std::move(dotted));
                 definedNameLengths.insert(binary.size());
             }
             size_t di=0;
-            for(const std::string& binary:dexDefinedNames){
+            for(std::string_view binary:dexDefinedSorted){
                 if(peerBinaries.count(binary))continue;
-                namedStringIndex[binary]=binary;
-                namedStringIndex[dottedDefinedNames[di]]=binary;
+                namedStringIndex[binary]=std::string(binary);
+                namedStringIndex[dottedDefinedNames[di]]=
+                    std::string(binary);
                 di++;
             }
         }
@@ -36137,12 +36182,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         // nameRoots set held every string in the .so, so a
         // string-literal edit changed the dex-prune cache key
         // and re-ran the prune over 2436 classes for nothing.
-        std::unordered_set<std::string> dexMemberNames;
+        // View set: ~30k member names of the defined classes,
+        // membership-tested only; views into dexClasses.
+        FlatHashMap<std::string_view,char> dexMemberNames;
+        dexMemberNames.reserve(dexClasses.size()*3);
         for(const auto& cls:dexClasses){
             for(const auto& m:cls.methods)
-                dexMemberNames.insert(m.name);
+                dexMemberNames.emplace(m.name,1);
             for(const auto& f:cls.fields)
-                dexMemberNames.insert(f.name);
+                dexMemberNames.emplace(f.name,1);
         }
         for(auto it=reflectionNamesCache.begin();
             it!=reflectionNamesCache.end();)
@@ -36346,8 +36394,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             std::unordered_set<std::string_view> exactNames;
             exactNames.reserve(dexMemberNames.size()+
                                degrade.tClassBinary.size()+1);
-            for(const auto& n:dexMemberNames)
-                exactNames.insert(n);
+            for(const auto& slot:dexMemberNames.slots)
+                if(slot.used)exactNames.insert(slot.key);
             for(const auto& kv:degrade.tClassBinary)
                 exactNames.insert(kv.first);
             size_t minDefinedLen=SIZE_MAX,maxNameLen=0;
@@ -36824,7 +36872,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 // the closure, and the class_of map would
                 // otherwise root every peer it names.
                 const std::vector<uint8_t>& soRaw=readSoRaw();
-                std::set<std::string> namedSet;
+                FlatHashMap<std::string_view,char> namedSet;
                 size_t runStart=0;
                 for(size_t i=0;i<=soRaw.size();i++){
                     if(i<soRaw.size()&&soRaw[i]!=0)continue;
@@ -36837,17 +36885,17 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                     soRaw.data()+i-len),len);
                             auto it=namedStringIndex.find(suffix);
                             if(it!=namedStringIndex.end())
-                                namedSet.insert(it->second);
+                                namedSet.emplace(it->second,1);
                         }
                     runStart=i+1;
                 }
                 size_t named=0;
-                for(const std::string& binary:dexDefinedNames){
-                    if(rootSet.count(binary)||
-                       !namedSet.count(binary))continue;
-                    rootSet.insert(binary);
-                    roots.push_back(binary);
-                    dexRootReasonByBinary[binary]=
+                for(std::string_view binary:dexDefinedSorted){
+                    if(!namedSet.count(binary)||
+                       rootSet.count(std::string(binary)))continue;
+                    rootSet.insert(std::string(binary));
+                    roots.push_back(std::string(binary));
+                    dexRootReasonByBinary[std::string(binary)]=
                         "root:named-string-in-so";
                     named++;
                 }
@@ -37025,26 +37073,32 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 // onCreateView overrides ride the kept onInit
                 // code fixup + hierarchy dispatch keep.
                 {
-                    std::map<std::string,std::string> superOf;
+                    FlatHashMap<std::string_view,
+                                std::string_view> superOf;
+                    superOf.reserve(dexClasses.size());
                     for(const auto& cls:dexClasses)
-                        superOf[cls.binaryName]=cls.superName;
+                        superOf.emplace(cls.binaryName,
+                                        cls.superName);
                     // Creation surface only: a peer whose
                     // p7_create the native link kept (the seed
                     // runs there), plus its ancestors. Rooting
                     // on mere DEX rootedness pulled the whole
                     // view-init subtree into the Toast-only
                     // template (+28 methods, +1 class).
-                    std::set<std::string> rootedOrAncestor;
+                    FlatHashMap<std::string_view,char>
+                        rootedOrAncestor;
                     for(size_t i=0;i<peers.size();++i){
                         if(!gcReport.keptNames.count(
                                "p7_create_"+std::to_string(i)))
                             continue;
-                        std::string cur=peers[i].binaryName;
+                        std::string_view cur=peers[i].binaryName;
                         while(!cur.empty()&&
-                              rootedOrAncestor.insert(cur).second){
-                            auto it=superOf.find(cur);
-                            if(it==superOf.end())break;
-                            cur=it->second;
+                              rootedOrAncestor.emplace(cur,1)
+                                  .second){
+                            const std::string_view* sup=
+                                superOf.find(cur);
+                            if(!sup)break;
+                            cur=*sup;
                         }
                     }
                     for(const auto& cls:dexClasses){
