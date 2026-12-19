@@ -156,6 +156,18 @@ bool shaNiAvailable() {
 
 }  // namespace
 
+void sha256Compress(uint32_t h[8], const uint8_t* data,
+                    size_t blocks) {
+#ifdef ASTER_SHA_NI
+    if (blocks > 0 && shaNiAvailable()) {
+        compressShaNi(h, data, blocks);
+        return;
+    }
+#endif
+    for (size_t block = 0; block < blocks; ++block)
+        compressScalar(h, data + block * 64);
+}
+
 std::string sha256Hex(const uint8_t* data, size_t size) {
     uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
@@ -170,16 +182,7 @@ std::string sha256Hex(const uint8_t* data, size_t size) {
     while (tailLen < tailTotal - 8) tail[tailLen++] = 0;
     for (int i = 7; i >= 0; --i)
         tail[tailLen++] = uint8_t(bitLen >> (8 * i));
-    size_t fullBlocks = size / 64;
-#ifdef ASTER_SHA_NI
-    if (fullBlocks > 0 && shaNiAvailable()) {
-        compressShaNi(h, data, fullBlocks);
-    } else
-#endif
-    {
-        for (size_t block = 0; block < fullBlocks; ++block)
-            compressScalar(h, data + block * 64);
-    }
+    sha256Compress(h, data, size / 64);
     for (size_t at = 0; at < tailTotal; at += 64)
         compressScalar(h, tail + at);
     static const char* hex = "0123456789abcdef";

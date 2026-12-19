@@ -46,6 +46,7 @@
 //       The library has 0 occurrences; the syntax doc documents the form.
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -67,9 +68,25 @@ std::vector<TJStmtPtr> parseCodeBlock(const std::vector<TToken>& tokens,
                                       const TNodePos& wholeRange,
                                       bool memberContext = false);
 
+// Range forms (2026-12-19 energy3): the slice is a view into
+// the caller's token vector, not a copy. Collecting a @code
+// block used to copy every token in it (two strings each)
+// into a fresh vector just to hand it here; the parser only
+// ever reads the slice. The vector forms above forward.
+std::vector<TJStmtPtr> parseCodeBlock(const TToken* tokens,
+                                      std::size_t count,
+                                      const std::string& source,
+                                      const TNodePos& wholeRange,
+                                      bool memberContext = false);
+
 // Parse a single-line `code` statement slice (tokens on the `code` line,
 // up to and including the first `;` when present) into a statement list.
 std::vector<TJStmtPtr> parseCodeLine(const std::vector<TToken>& tokens,
+                                     const std::string& source,
+                                     const TNodePos& wholeRange,
+                                     bool memberContext = false);
+std::vector<TJStmtPtr> parseCodeLine(const TToken* tokens,
+                                     std::size_t count,
                                      const std::string& source,
                                      const TNodePos& wholeRange,
                                      bool memberContext = false);
@@ -78,6 +95,9 @@ std::vector<TJStmtPtr> parseCodeLine(const std::vector<TToken>& tokens,
 // and including the first `;` when present) into one Java expression.
 // Throws when the slice holds more than one expression.
 TJExprPtr parseCodeExpr(const std::vector<TToken>& tokens,
+                        const std::string& source,
+                        const TNodePos& wholeRange);
+TJExprPtr parseCodeExpr(const TToken* tokens, std::size_t count,
                         const std::string& source,
                         const TNodePos& wholeRange);
 
