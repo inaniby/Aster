@@ -18362,7 +18362,15 @@ static ReachFront computeReachFront(
         reach.inactiveReason = gateReason;
         return reach;
     }
-    std::unordered_map<std::string, const aster::TClassDecl*>
+    // View keys throughout reach-front (2026-12-19
+    // perf-20261219c): the inventory/edge indexes built
+    // ~25k string-key copies + node allocations per build
+    // for a few hundred live lookups. Views point into
+    // program/result/member strings that outlive the call
+    // (members is reserved up front so MemberInfo storage
+    // never moves).
+    std::unordered_map<std::string_view,
+                       const aster::TClassDecl*>
         byName;
     byName.reserve(program.classes.size() * 2);
     for (const auto& cls : program.classes)
@@ -18381,9 +18389,10 @@ static ReachFront computeReachFront(
                aster::cnMangleSymbolPart(owner) + "_" +
                aster::cnMangleSymbolPart(name);
     };
-    std::unordered_map<std::string, const Function*> fnByName;
+    std::unordered_map<std::string_view, const Function*>
+        fnByName;
     fnByName.reserve(result.functions.size() * 2);
-    std::unordered_set<std::string> newClassOwners;
+    std::unordered_set<std::string_view> newClassOwners;
     for (const auto& fn : result.functions) {
         if (!fn.external) fnByName.emplace(fn.name, &fn);
         if (!fn.external && !fn.sourceName.empty() &&
@@ -18450,19 +18459,33 @@ static ReachFront computeReachFront(
         bool javaLazy = false;
     };
     std::vector<MemberInfo> members;
-    std::unordered_map<std::string, std::vector<size_t>>
+    {
+        size_t memberCap = 0;
+        for (const auto& cls : program.classes)
+            for (const auto& member : cls.members)
+                memberCap +=
+                    member.kind ==
+                            aster::TMemberKind::CodeBlock
+                        ? member.javaStmts.size() + 1
+                        : 1;
+        members.reserve(memberCap);
+    }
+    std::unordered_map<std::string_view, std::vector<size_t>>
         membersOfClass, membersByName, membersByMangledName;
     membersOfClass.reserve(program.classes.size() * 2);
+    membersByName.reserve(4096);
+    membersByMangledName.reserve(4096);
     auto addMember = [&](MemberInfo info) {
         info.mangledOwner =
             aster::cnMangleSymbolPart(info.owner);
         info.mangledName =
             aster::cnMangleSymbolPart(info.name);
-        membersOfClass[info.owner].push_back(members.size());
-        membersByName[info.name].push_back(members.size());
-        membersByMangledName[info.mangledName].push_back(
-            members.size());
         members.push_back(std::move(info));
+        const MemberInfo& stored = members.back();
+        size_t at = members.size() - 1;
+        membersOfClass[stored.owner].push_back(at);
+        membersByName[stored.name].push_back(at);
+        membersByMangledName[stored.mangledName].push_back(at);
     };
     auto typeTokens = [](const aster::TTypeRef& type,
                          std::vector<std::string>& out) {
@@ -18632,15 +18655,33 @@ static ReachFront computeReachFront(
     // Native graph: functions then globals, name-resolved edges.
     const size_t fnCount = result.functions.size();
     const size_t nodeCount = fnCount + result.globals.size();
-    std::unordered_map<std::string_view, std::vector<uint32_t>>
-        bySymbol;
-    bySymbol.reserve(nodeCount * 2);
+    // Flat first-id table + duplicate overflow: most
+    // symbols are unique, so a vector per symbol was ~10k
+    // allocations for the ~324 live lookups.
+    FlatHashMap<std::string_view, uint32_t> bySymbol;
+    bySymbol.reserve(nodeCount);
+    std::unordered_map<std::string_view,
+                       std::vector<uint32_t>>
+        dupBySymbol;
+    auto addSymbol = [&](std::string_view name, uint32_t id) {
+        auto placed = bySymbol.emplace(name, id);
+        if (!placed.second) dupBySymbol[name].push_back(id);
+    };
     for (size_t i = 0; i < fnCount; i++)
-        bySymbol[result.functions[i].name].push_back(
-            static_cast<uint32_t>(i));
+        addSymbol(result.functions[i].name,
+                  static_cast<uint32_t>(i));
     for (size_t i = 0; i < result.globals.size(); i++)
-        bySymbol[result.globals[i].name].push_back(
-            static_cast<uint32_t>(fnCount + i));
+        addSymbol(result.globals[i].name,
+                  static_cast<uint32_t>(fnCount + i));
+    auto forEachSymbolId = [&](std::string_view name,
+                               auto&& fn) {
+        if (const uint32_t* first = bySymbol.find(name)) {
+            fn(*first);
+            auto it = dupBySymbol.find(name);
+            if (it != dupBySymbol.end())
+                for (uint32_t id : it->second) fn(id);
+        }
+    };
     // Edges are collected lazily in the fixpoint (2026-12-19):
     // only live nodes' references are ever followed, and the
     // template's live set is ~324 of 10307 nodes, so walking
@@ -18659,18 +18700,27 @@ static ReachFront computeReachFront(
     // parse validates the exact generated shape (hex parts,
     // known infixes), so a symbol the five-key map would
     // have missed still misses.
-    std::unordered_map<std::string, std::vector<size_t>>
+    std::vector<std::string> memberKeys;
+    memberKeys.reserve(members.size());
+    FlatHashMap<std::string_view, uint32_t>
         memberByOwnerName;
-    memberByOwnerName.reserve(members.size() * 2);
+    memberByOwnerName.reserve(members.size());
+    std::unordered_map<std::string_view,
+                       std::vector<size_t>>
+        dupMemberByOwnerName;
     for (size_t i = 0; i < members.size(); i++) {
         const MemberInfo& info = members[i];
-        memberByOwnerName[info.mangledOwner + "_" +
-                          info.mangledName]
-            .push_back(i);
+        memberKeys.push_back(info.mangledOwner + "_" +
+                             info.mangledName);
+        auto placed = memberByOwnerName.emplace(
+            std::string_view(memberKeys.back()),
+            static_cast<uint32_t>(i));
+        if (!placed.second)
+            dupMemberByOwnerName[memberKeys.back()]
+                .push_back(i);
     }
-    auto membersForSymbol =
-        [&](const std::string& symbol)
-        -> const std::vector<size_t>* {
+    auto forEachMemberForSymbol =
+        [&](const std::string& symbol, auto&& fn) {
         std::string_view rest(symbol);
         bool thunk = false;
         if (rest.rfind("__aster_cn_method_", 0) == 0)
@@ -18680,9 +18730,9 @@ static ReachFront computeReachFront(
             rest.remove_prefix(23);
             thunk = true;
         } else
-            return nullptr;
+            return;
         size_t us = rest.find('_');
-        if (us == std::string_view::npos) return nullptr;
+        if (us == std::string_view::npos) return;
         std::string_view owner = rest.substr(0, us);
         std::string_view name = rest.substr(us + 1);
         if (!thunk) {
@@ -18700,21 +18750,27 @@ static ReachFront computeReachFront(
                     return false;
             return true;
         };
-        if (!isHex(owner) || !isHex(name)) return nullptr;
+        if (!isHex(owner) || !isHex(name)) return;
         std::string key(owner);
         key += '_';
         key += name;
-        auto it = memberByOwnerName.find(key);
-        return it == memberByOwnerName.end() ? nullptr
-                                             : &it->second;
+        if (const uint32_t* first =
+                memberByOwnerName.find(key)) {
+            fn(*first);
+            auto it = dupMemberByOwnerName.find(key);
+            if (it != dupMemberByOwnerName.end())
+                for (size_t mi : it->second) fn(mi);
+        }
     };
-    // Sorted symbol names for static-field prefix ranges:
+    // Sorted static-field symbol names for prefix ranges:
     // the class-work step used to scan the whole symbol map
-    // for every live class.
+    // for every live class. Only static-field symbols are
+    // ever range-probed, so only those are sorted.
     std::vector<std::string_view> sortedSymbols;
-    sortedSymbols.reserve(bySymbol.size());
-    for (const auto& kv : bySymbol)
-        sortedSymbols.push_back(kv.first);
+    for (const auto& slot : bySymbol.slots)
+        if (slot.used &&
+            slot.key.rfind("__aster_cn_static_field_", 0) == 0)
+            sortedSymbols.push_back(slot.key);
     std::sort(sortedSymbols.begin(), sortedSymbols.end());
     if (timer) timer->lap("reach-edges");
     // Placeholder symbol -> code leaf record index.
@@ -18755,9 +18811,9 @@ static ReachFront computeReachFront(
         };
     std::function<void(std::string_view)> rootSymbol =
         [&](std::string_view name) {
-            auto it = bySymbol.find(name);
-            if (it != bySymbol.end())
-                for (uint32_t id : it->second) rootNode(id);
+            forEachSymbolId(name, [&](uint32_t id) {
+                rootNode(id);
+            });
         };
     std::function<void(size_t)> rootMember = [&](size_t i) {
         if (!memberLive[i]) {
@@ -18870,10 +18926,9 @@ static ReachFront computeReachFront(
                         std::string(name.substr(16)));
                     continue;
                 }
-                auto it = bySymbol.find(name);
-                if (it == bySymbol.end()) continue;
-                for (uint32_t edge : it->second)
+                forEachSymbolId(name, [&](uint32_t edge) {
                     rootNode(edge);
+                });
             }
             for (const auto& slot : slots)
                 if (dispatchedSlots.insert(slot).second) {
@@ -18893,8 +18948,9 @@ static ReachFront computeReachFront(
                 id < fnCount ? result.functions[id].name
                              : result.globals[id - fnCount].name;
             reach.liveSymbols.insert(symbol);
-            if (const auto* mit = membersForSymbol(symbol))
-                for (size_t mi : *mit) rootMember(mi);
+            forEachMemberForSymbol(symbol, [&](size_t mi) {
+                rootMember(mi);
+            });
             // Arity-suffixed method symbol.
             size_t us = symbol.rfind('_');
             if (us != std::string::npos &&
@@ -18902,9 +18958,9 @@ static ReachFront computeReachFront(
                 symbol.find_first_not_of("0123456789",
                                          us + 1) ==
                     std::string::npos) {
-                if (const auto* ait = membersForSymbol(
-                        symbol.substr(0, us)))
-                    for (size_t mi : *ait) rootMember(mi);
+                forEachMemberForSymbol(
+                    symbol.substr(0, us),
+                    [&](size_t mi) { rootMember(mi); });
             }
             auto lit = leafBySymbol.find(symbol);
             if (lit != leafBySymbol.end())
@@ -18918,9 +18974,11 @@ static ReachFront computeReachFront(
                     std::string member = record.member;
                     if (member.rfind("事件 ", 0) == 0)
                         member = member.substr(7);
-                    for (size_t mi : membersByName[member])
-                        if (members[mi].owner == owner)
-                            rootMember(mi);
+                    auto mnit = membersByName.find(member);
+                    if (mnit != membersByName.end())
+                        for (size_t mi : mnit->second)
+                            if (members[mi].owner == owner)
+                                rootMember(mi);
                 }
             if (id < fnCount) {
                 const std::string& source =
@@ -18942,7 +19000,8 @@ static ReachFront computeReachFront(
         while (!classWork.empty()) {
             std::string name = classWork.back();
             classWork.pop_back();
-            const aster::TClassDecl& cls = *byName[name];
+            const aster::TClassDecl& cls =
+                *byName.find(name)->second;
             if (cls.hasBase) rootClass(cls.base.name);
             std::string mangledName =
                 aster::cnMangleSymbolPart(name);
@@ -18957,13 +19016,16 @@ static ReachFront computeReachFront(
                  sit != sortedSymbols.end() &&
                  sit->rfind(staticPrefix, 0) == 0;
                  ++sit)
-                for (uint32_t id : bySymbol[*sit])
+                forEachSymbolId(*sit, [&](uint32_t id) {
                     rootNode(id);
+                });
             for (const auto& handler : result.eventHandlers)
                 if (handler.ownerClass == name)
                     rootSymbol(handler.symbol);
             bool whole = wholeSurface.count(name) > 0;
-            for (size_t mi : membersOfClass[name]) {
+            auto mocIt = membersOfClass.find(name);
+            if (mocIt != membersOfClass.end())
+            for (size_t mi : mocIt->second) {
                 if (whole || members[mi].root)
                     rootMember(mi);
                 else if (dispatchedSlots.count(
@@ -18987,19 +19049,21 @@ static ReachFront computeReachFront(
             if (kinIt == kinMemo.end()) {
                 std::vector<std::string> kin;
                 const aster::TClassDecl* cur =
-                    byName[info.owner];
+                    byName.find(info.owner)->second;
                 std::set<std::string> seen;
                 while (cur && cur->hasBase &&
                        byName.count(cur->base.name) &&
                        seen.insert(cur->name).second) {
                     kin.push_back(cur->base.name);
-                    cur = byName[cur->base.name];
+                    cur = byName.find(cur->base.name)->second;
                 }
                 std::vector<std::string> stack = {info.owner};
                 while (!stack.empty()) {
                     std::string at = stack.back();
                     stack.pop_back();
-                    for (const auto& sub : subclasses[at]) {
+                    auto subIt = subclasses.find(at);
+                    if (subIt == subclasses.end()) continue;
+                    for (const auto& sub : subIt->second) {
                         kin.push_back(sub);
                         stack.push_back(sub);
                     }
@@ -19011,9 +19075,11 @@ static ReachFront computeReachFront(
             const std::vector<std::string>& kin = kinIt->second;
             for (const std::string& clsName : kin) {
                 if (!reach.liveClasses.count(clsName)) continue;
-                for (size_t ki : membersOfClass[clsName])
-                    if (members[ki].name == info.name)
-                        rootMember(ki);
+                auto kocIt = membersOfClass.find(clsName);
+                if (kocIt != membersOfClass.end())
+                    for (size_t ki : kocIt->second)
+                        if (members[ki].name == info.name)
+                            rootMember(ki);
             }
             // Java text tokens: class names root classes,
             // member names root same-name members of live
@@ -19093,8 +19159,11 @@ static ReachFront computeReachFront(
                 reach.liveClasses.count(cls.name) ? "live:"
                                                   : "dead:";
             std::set<std::string> names;
-            for (size_t mi : membersOfClass[cls.name])
-                if (memberLive[mi]) names.insert(members[mi].name);
+            auto focIt = membersOfClass.find(cls.name);
+            if (focIt != membersOfClass.end())
+                for (size_t mi : focIt->second)
+                    if (memberLive[mi])
+                        names.insert(members[mi].name);
             for (const auto& n : names) {
                 classMat += n;
                 classMat += ',';
@@ -29232,6 +29301,134 @@ static int runBuildTApk(int argc,char**argv){
             // Thread creation refused: inline load below.
         }
     }
+    // D8 prefetch (2026-12-19 perf-20261219c): the d8 unit
+    // (~1.9k converted dependency classes, of which dex-gc
+    // keeps a handful on the template) deserialised serially
+    // at the d8 stage, after derive-peers. Its key covers
+    // the archive keys plus the exclusion list (extra-java
+    // defined names + carrier/peer/extra-java class names),
+    // and the peer part is only known after derive, so the
+    // key cannot be predicted from inputs alone. Instead
+    // the d8 site stores a small index entry -- archive
+    // keys + extra-java key + package/carrier/peer-class
+    // options + input file list -> the d8 key it computed
+    // -- and this prefetch loads the index, then the d8
+    // unit it names, overlapping extra-java+validate
+    // through derive-peers. It starts after archive-read
+    // (the archive keys and platform key are real by then,
+    // and the parallel archive load is over) and
+    // deserialises with two chunk workers: starting it at
+    // binding-consume measured net-zero (the parallel
+    // archive load was still running), and one worker
+    // after archive-read did not finish inside the
+    // extra-java..derive window. The real key is recomputed at the d8
+    // site and the prefetched unit is used only on an exact
+    // match (the extra-java prefetch contract); a body-only
+    // edit keeps the peer set, so the prediction hits, and
+    // any doubt discards it and loads inline exactly as
+    // before, then refreshes the index. The index is a
+    // hint only: it can cost a wasted load, never a wrong
+    // unit, because the unit key itself covers the full
+    // exclusion list.
+    auto d8IndexKeyFor=[&](
+            const std::vector<std::string>& keys,
+            const std::string& extraKey){
+        std::string material;
+        for(const std::string& key:keys)
+            material+="|archive:"+key;
+        material+="|extra-java:"+extraKey;
+        material+="|package:"+packageName;
+        material+="|so:"+soName;
+        material+="|carrier:"+carrier;
+        material+="|peer-auto:"+
+            std::string(peerAuto?"1":"0");
+        material+="|dev-hotpatch:"+
+            std::string(devHotpatch?"1":"0");
+        for(const std::string& name:peerClassNames)
+            material+="|peer-class:"+name;
+        for(const std::string& file:files)
+            material+="|file:"+file;
+        return tapkCache.keyFor("d8-index",material);
+    };
+    aster::binding::D8Result prefetchedD8;
+    std::string prefetchedD8Key;
+    bool prefetchedD8Loaded=false;
+    // Prefetch inputs, copied in at the start site (after
+    // archive-read): the holders are declared before
+    // archiveKeys/platformKey, so the thread must not read
+    // those directly -- on an exception unwind they would
+    // be destroyed before the Prefetch destructor joins.
+    std::vector<std::string> d8PrefetchArchiveKeys;
+    std::string d8PrefetchPlatformKey;
+    Prefetch d8Prefetch;
+    auto startD8Prefetch=[&]{
+    if(tapkJobs()>1&&!g_resident&&tapkCache.enabled&&useD8){
+        try{
+            d8Prefetch.worker=std::thread([&]{
+                tapkJobsCap=2;
+                auto start=std::chrono::steady_clock::now();
+                try{
+                    const std::vector<std::string>& keys=
+                        d8PrefetchArchiveKeys;
+                    bool cacheable=
+                        !d8PrefetchPlatformKey.empty();
+                    for(const std::string& key:keys)
+                        if(key.empty())cacheable=false;
+                    std::string extraKey;
+                    if(!extraJavaFiles.empty()){
+                        std::string material;
+                        for(const std::string& key:keys)
+                            material+="|archive:"+key;
+                        material+="|platform:"+
+                            d8PrefetchPlatformKey;
+                        for(const std::string& file:
+                                extraJavaFiles){
+                            std::string hash=
+                                tapkCache.fileHash(file);
+                            if(hash.empty())
+                                cacheable=false;
+                            material+="|java:"+file+"="+hash;
+                        }
+                        extraKey=tapkCache.keyFor(
+                            "extra-java",material);
+                    }
+                    std::string indexPayload;
+                    if(cacheable&&tapkCache.load(
+                           "d8-index",
+                           d8IndexKeyFor(keys,extraKey),
+                           indexPayload)&&
+                       !indexPayload.empty()){
+                        prefetchedD8Key=indexPayload;
+                        std::string payload;
+                        if(tapkCache.load("d8",
+                               prefetchedD8Key,payload)){
+                            TResidentStore scratch;
+                            if(residentIngestPayload(
+                                   scratch,"d8",
+                                   prefetchedD8Key,payload)){
+                                prefetchedD8=std::move(
+                                    scratch.d8[
+                                        prefetchedD8Key]);
+                                prefetchedD8Loaded=true;
+                            }
+                        }
+                    }
+                }catch(...){
+                    d8Prefetch.error=
+                        std::current_exception();
+                }
+                d8Prefetch.ms=
+                    std::chrono::duration<double,
+                        std::milli>(
+                        std::chrono::steady_clock::now()-
+                        start).count();
+            });
+            d8Prefetch.started=true;
+        }catch(...){
+            // Thread creation refused: inline load at d8.
+        }
+    }
+    };
 
     aster::binding::BindingTable table;
     std::vector<aster::binding::Archive> archives;
@@ -29433,6 +29630,9 @@ static int runBuildTApk(int argc,char**argv){
         table.addArchive(std::move(platformSlot.archive));
     }
     tapkTimer.mark("archive-read");
+    d8PrefetchArchiveKeys=archiveKeys;
+    d8PrefetchPlatformKey=platformKey;
+    startD8Prefetch();
     aster::dex::JavaCompileResult extraJava;
     std::string extraJavaKey;
     if(!extraJavaFiles.empty()){
@@ -30502,6 +30702,10 @@ static int runBuildTApk(int argc,char**argv){
         {
             std::string d8Key;
             bool d8Loaded=false;
+            if(d8Prefetch.started){
+                d8Prefetch.join();
+                tapkTimer.lap("d8-prefetch");
+            }
             if(tapkCache.enabled){
                 std::string material;
                 bool cacheable=true;
@@ -30516,7 +30720,25 @@ static int runBuildTApk(int argc,char**argv){
                 if(cacheable){
                     d8Key=tapkCache.keyFor("d8",material);
                     d8CacheKey=d8Key;
-                    if(g_resident){
+                    // Prefetched unit: usable only when the
+                    // index prediction proves it is this
+                    // exact unit; a prefetch failure for
+                    // this key rethrows here, a mismatched
+                    // prediction is discarded and the inline
+                    // load below runs as before.
+                    if(d8Prefetch.started&&
+                       prefetchedD8Key==d8Key){
+                        if(d8Prefetch.error)
+                            std::rethrow_exception(
+                                d8Prefetch.error);
+                        if(prefetchedD8Loaded){
+                            converted=std::move(prefetchedD8);
+                            d8Loaded=true;
+                            std::cerr<<"aster build-t-apk: cache "
+                                "d8 hit\n";
+                        }
+                    }
+                    if(g_resident&&!d8Loaded){
                         auto rit=g_resident->d8.find(d8Key);
                         if(rit!=g_resident->d8.end()){
                             converted=std::move(rit->second);
@@ -30578,6 +30800,18 @@ static int runBuildTApk(int argc,char**argv){
                     tapkCache.store("d8",d8Key,payload);
                 }
             }
+            // Refresh the d8 index hint when this build's
+            // key is not the one the prefetch predicted
+            // (first build, peer set changed, serial build):
+            // the next build then prefetches this unit.
+            // A correct prediction writes nothing.
+            if(!g_resident&&!d8Key.empty()&&
+               prefetchedD8Key!=d8Key&&
+               (extraJavaFiles.empty()||
+                !extraJavaKey.empty()))
+                tapkCache.store("d8-index",
+                    d8IndexKeyFor(archiveKeys,extraJavaKey),
+                    d8Key);
         }
         std::cerr<<"aster build-t-apk: D8 subset converted "
                  <<converted.stats.convertedClasses<<" classes / "
@@ -35942,7 +36176,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
            !dexClassesFingerprint.empty()){
             CacheWriter kw;
             kw.startHash();
-            kw.str("joint-seed-v3");
+            kw.str("joint-seed-v4");
             kw.str(bootstrapKey);
             kw.str(carrier);kw.str(packageName);kw.str(soName);
             kw.boolean(useRuntime);kw.boolean(exportAll);
@@ -36063,14 +36297,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     }else curLen=0;
                 }
             };
-            auto writeMatched=[&](
+            auto writeMatched=[](
+                    CacheWriter& w,
                     std::vector<std::string>& matched){
                 std::sort(matched.begin(),matched.end());
                 matched.erase(std::unique(matched.begin(),
                                           matched.end()),
                               matched.end());
-                kw.u32(static_cast<uint32_t>(matched.size()));
-                for(const auto& name:matched)kw.str(name);
+                w.u32(static_cast<uint32_t>(matched.size()));
+                for(const auto& name:matched)w.str(name);
             };
             // Boundary fragments: a name run can span two
             // adjacent symbols in the compacted .so, but only
@@ -36079,7 +36314,8 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             // and a fragment longer than every name can
             // neither complete an exact match nor hide a
             // suffix the internal projection missed.
-            auto writeBoundary=[&](const uint8_t* p,size_t n){
+            auto writeBoundary=[&](CacheWriter& w,
+                    const uint8_t* p,size_t n){
                 auto printable=[](uint8_t c){
                     return (c>=0x20&&c<0x7f)||c>=0x80;
                 };
@@ -36087,11 +36323,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 while(head<n&&printable(p[head]))head++;
                 size_t tail=n;
                 while(tail>0&&printable(p[tail-1]))tail--;
-                if(head>maxNameLen)kw.str(">");
-                else kw.str(std::string(
+                if(head>maxNameLen)w.str(">");
+                else w.str(std::string(
                     reinterpret_cast<const char*>(p),head));
-                if(n-tail>maxNameLen)kw.str(">");
-                else kw.str(std::string(
+                if(n-tail>maxNameLen)w.str(">");
+                else w.str(std::string(
                     reinterpret_cast<const char*>(p+tail),
                     n-tail));
             };
@@ -36104,42 +36340,86 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             // nothing new keeps the fingerprint while an
             // immediate forming a member name cannot slip
             // past it.
-            size_t jointFnCount=0;
-            for(const auto& fn:funcs)
-                if(!bootstrapFnNames.count(fn.name))
-                    jointFnCount++;
-            kw.u32(static_cast<uint32_t>(jointFnCount));
-            for(const auto& fn:funcs){
-                if(bootstrapFnNames.count(fn.name))
-                    continue;
-                kw.str(fn.name);
-                kw.u64(fn.code.size());
-                kw.u32(fn.frameBytes);
-                kw.u32(static_cast<uint32_t>(fn.relocs.size()));
-                for(const auto& r:fn.relocs){
-                    kw.u64(r.offset);
-                    kw.str(r.symbol);
-                    kw.u32(r.type);
+            // Chunked sub-hashes (2026-12-19
+            // perf-20261219c): the funcs/globals projection
+            // walks were the serial tail of the fingerprint
+            // (~50 ms hot). Each fixed chunk hashes exactly
+            // the fields the serial walk wrote, in order;
+            // the chunk hashes combine into kw in chunk
+            // order, so the fingerprint covers the same
+            // inputs and is independent of the job count
+            // (ASTER_T_JOBS=1 computes the same key, just
+            // serially). Chunks range over the filtered
+            // item list, never the raw vector: the bootstrap
+            // segment size differs between a cold build and
+            // a snapshot hit, and raw-index boundaries would
+            // shift every sub-hash although the filtered
+            // items are identical (the serial walk skipped
+            // the segment entirely). v4: the byte stream
+            // changed, old seed entries simply miss once.
+            auto writeChunkHashes=[&](size_t n,
+                    auto&& writeRange){
+                const size_t chunks=
+                    n<32?n:32;
+                std::vector<std::string> hashes(chunks);
+                tapkParallelFor(chunks,1,[&](size_t c){
+                    CacheWriter cw;
+                    cw.startHash();
+                    writeRange(cw,n*c/chunks,
+                               n*(c+1)/chunks);
+                    hashes[c]=cw.finishHash();
+                });
+                kw.u32(static_cast<uint32_t>(chunks));
+                for(const auto& h:hashes)kw.str(h);
+            };
+            std::vector<size_t> jointFnIdx;
+            jointFnIdx.reserve(funcs.size());
+            for(size_t i=0;i<funcs.size();i++)
+                if(!bootstrapFnNames.count(funcs[i].name))
+                    jointFnIdx.push_back(i);
+            kw.u32(static_cast<uint32_t>(jointFnIdx.size()));
+            writeChunkHashes(jointFnIdx.size(),
+                [&](CacheWriter& w,size_t begin,size_t end){
+                for(size_t at=begin;at<end;at++){
+                    const auto& fn=funcs[jointFnIdx[at]];
+                    w.str(fn.name);
+                    w.u64(fn.code.size());
+                    w.u32(fn.frameBytes);
+                    w.u32(static_cast<uint32_t>(
+                        fn.relocs.size()));
+                    for(const auto& r:fn.relocs){
+                        w.u64(r.offset);
+                        w.str(r.symbol);
+                        w.u32(r.type);
+                    }
+                    std::vector<std::string> matched;
+                    const uint8_t* codeBytes=
+                        reinterpret_cast<const uint8_t*>(
+                            fn.code.data());
+                    const size_t codeLen=fn.code.size()*4;
+                    if(codeLen)
+                        projectNameRuns(codeBytes,codeLen,
+                                        matched);
+                    writeMatched(w,matched);
+                    writeBoundary(w,codeBytes,codeLen);
                 }
-                std::vector<std::string> matched;
-                const uint8_t* codeBytes=
-                    reinterpret_cast<const uint8_t*>(
-                        fn.code.data());
-                const size_t codeLen=fn.code.size()*4;
-                if(codeLen)
-                    projectNameRuns(codeBytes,codeLen,matched);
-                writeMatched(matched);
-                writeBoundary(codeBytes,codeLen);
-            }
+            });
+            std::vector<size_t> jointExtIdx;
             for(size_t i=0;i<result.functions.size();i++){
-                if(i>=bootstrapFnBefore&&
-                   i<bootstrapFnEnd)
+                if(i>=bootstrapFnBefore&&i<bootstrapFnEnd)
                     continue;
                 const auto& fn=result.functions[i];
                 if(fn.external||
-                   fn.name.rfind("__aster_cn_class_thunk_",0)==0)
-                    kw.str(fn.name);
+                   fn.name.rfind(
+                       "__aster_cn_class_thunk_",0)==0)
+                    jointExtIdx.push_back(i);
             }
+            writeChunkHashes(jointExtIdx.size(),
+                [&](CacheWriter& w,size_t begin,size_t end){
+                for(size_t at=begin;at<end;at++)
+                    w.str(result.functions[
+                        jointExtIdx[at]].name);
+            });
             tapkTimer.mark("joint-seed-fp-funcs");
             // Globals: shape + data edges; contents (string or
             // not) and init values only through the
@@ -36150,42 +36430,49 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             // fingerprint. Init values reach the loop only as
             // .data bytes and init-function code, both
             // projected.
-            kw.u32(static_cast<uint32_t>(
-                result.globals.size()-
-                (bootstrapGlEnd-bootstrapGlBefore)));
-            for(size_t gi=0;gi<result.globals.size();gi++){
-                if(gi>=bootstrapGlBefore&&
-                   gi<bootstrapGlEnd)
-                    continue;
-                const auto& g=result.globals[gi];
-                kw.str(g.name);
-                kw.boolean(g.external);
-                kw.boolean(g.isString);
-                kw.boolean(g.tls);
-                kw.boolean(g.isArray);
-                kw.u32(g.count);
-                kw.u64(g.align);
-                kw.u64(g.rawData.size());
-                kw.u32(static_cast<uint32_t>(
-                    g.dataRelocs.size()));
-                for(const auto& r:g.dataRelocs){
-                    kw.u64(r.offset);
-                    kw.str(r.symbol);
-                    kw.i64(r.addend);
+            std::vector<size_t> jointGlIdx;
+            jointGlIdx.reserve(result.globals.size());
+            for(size_t gi=0;gi<result.globals.size();gi++)
+                if(gi<bootstrapGlBefore||
+                   gi>=bootstrapGlEnd)
+                    jointGlIdx.push_back(gi);
+            kw.u32(static_cast<uint32_t>(jointGlIdx.size()));
+            writeChunkHashes(jointGlIdx.size(),
+                [&](CacheWriter& w,size_t begin,size_t end){
+                for(size_t at=begin;at<end;at++){
+                    const auto& g=
+                        result.globals[jointGlIdx[at]];
+                    w.str(g.name);
+                    w.boolean(g.external);
+                    w.boolean(g.isString);
+                    w.boolean(g.tls);
+                    w.boolean(g.isArray);
+                    w.u32(g.count);
+                    w.u64(g.align);
+                    w.u64(g.rawData.size());
+                    w.u32(static_cast<uint32_t>(
+                        g.dataRelocs.size()));
+                    for(const auto& r:g.dataRelocs){
+                        w.u64(r.offset);
+                        w.str(r.symbol);
+                        w.i64(r.addend);
+                    }
+                    // Run-level projection (see
+                    // projectNameRuns above): an embedded
+                    // NUL or non-printable byte splits the
+                    // contents into the runs the .so scans
+                    // actually see.
+                    std::vector<std::string> matched;
+                    if(!g.rawData.empty())
+                        projectNameRuns(g.rawData.data(),
+                                        g.rawData.size(),
+                                        matched);
+                    writeMatched(w,matched);
+                    if(!g.isString)
+                        writeBoundary(w,g.rawData.data(),
+                                      g.rawData.size());
                 }
-                // Run-level projection (see projectNameRuns
-                // above): an embedded NUL or non-printable
-                // byte splits the contents into the runs the
-                // .so scans actually see.
-                std::vector<std::string> matched;
-                if(!g.rawData.empty())
-                    projectNameRuns(g.rawData.data(),
-                                    g.rawData.size(),matched);
-                writeMatched(matched);
-                if(!g.isString)
-                    writeBoundary(g.rawData.data(),
-                                  g.rawData.size());
-            }
+            });
             jointSeedKey=tapkCache.keyFor("joint-seed",
                                           kw.finishHash());
             tapkTimer.mark("joint-seed-fingerprint");
