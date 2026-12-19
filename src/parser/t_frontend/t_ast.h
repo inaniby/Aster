@@ -41,12 +41,293 @@
 //     TJVarDeclarator, TJParam, TJAnonMethod, TJRefKind
 #pragma once
 
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
+#include <mutex>
+#include <new>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace aster {
+
+// ---------------------------------------------------------------------------
+// Node pool allocator (2026-12-20 energy5)
+// ---------------------------------------------------------------------------
+// A sampling profile of diagnose-t / lower-t over the 79-file
+// basic library put ~40% of parse+lower CPU in libc, almost all
+// of it _int_malloc/free: ~135k allocations for diagnose alone,
+// of which the fat shared_ptr AST nodes (TExpr 432 B, TJExpr
+// 584 B, TStmt 728 B, TJStmt 1,160 B, each one make_shared
+// allocation; 55,594 node allocations in diagnose, 55,875 in
+// lower-t) are the largest single class. This allocator backs
+// allocate_shared for those nodes with exact-size free
+// lists (per-thread cache, process-wide stash): a block is
+// reused only
+// after the last shared_ptr released it (dispose already
+// destroyed the node), so lifetime semantics are exactly
+// shared_ptr's -- a node that escapes its TProgram stays
+// valid, unlike an arena. Process-wide (not per-thread)
+// because parse allocates on worker threads and the merged
+// AST is released on the main thread, and a daemon's next
+// build must reuse what the last build released. The
+// per-thread cache serves the common alloc/release pair
+// lock-free and refills/drains the stash in batches under
+// one lock, never across malloc/free. Retained blocks are
+// capped (8 MiB stash + 512 KiB per thread) so resident set
+// grows by at most the caps, never per build. The pool object is
+// intentionally leaked: at process exit the OS reclaims the
+// retained blocks, and freeing them in a destructor would
+// repay exactly the free() cost this pool exists to avoid
+// (and would race other statics releasing nodes at exit).
+// ASTER_TNODEPOOL_STATS=1 prints reuse hits and stash
+// refill failures at exit.
+namespace tnodepool {
+struct Bucket {
+    std::size_t bytes = 0;
+    void* head = nullptr;
+    std::size_t retained = 0;
+    // LocalCache only: the stash was empty for this size at
+    // the last refill attempt; skip the lock for a while
+    // (diagnose-t keeps every node live, so the stash stays
+    // empty and every alloc would otherwise lock + scan).
+    bool stashEmpty = false;
+    unsigned sinceRefill = 0;
+};
+inline Bucket* findBucket(Bucket* buckets, std::size_t bytes,
+                          bool create) {
+    Bucket* empty = nullptr;
+    for (int i = 0; i < 12; ++i) {
+        if (buckets[i].bytes == bytes) {
+            // Move-to-front: a handful of sizes dominate.
+            if (i > 0) {
+                Bucket tmp = buckets[0];
+                buckets[0] = buckets[i];
+                buckets[i] = tmp;
+            }
+            return &buckets[0];
+        }
+        if (buckets[i].bytes == 0 && !empty) empty = &buckets[i];
+    }
+    if (create && empty) {
+        empty->bytes = bytes;
+        return empty;
+    }
+    return nullptr;
+}
+// Process-wide stash: blocks released on one thread (the
+// merged AST is freed on the main thread) must be reusable
+// by the next build's parse workers and by a daemon's next
+// build. Guarded by a mutex, but only touched in batches
+// (see LocalCache), never per node.
+struct Pool {
+    std::mutex mu;
+    Bucket buckets[12];
+    std::size_t retainedBytes = 0;
+    std::size_t hits = 0;
+    std::size_t misses = 0;
+    static constexpr std::size_t kCapBytes = 8u << 20;
+    bool disabled =
+        std::getenv("ASTER_TNODEPOOL_DISABLE") != nullptr;
+    Pool() {
+        if (std::getenv("ASTER_TNODEPOOL_STATS"))
+            std::atexit(&Pool::printStats);
+    }
+    static void printStats();
+};
+inline Pool& pool() {
+    static Pool* instance = new Pool();
+    return *instance;
+}
+inline void Pool::printStats() {
+    Pool& p = pool();
+    std::lock_guard<std::mutex> lock(p.mu);
+    std::fprintf(stderr,
+                 "tnodepool hits=%zu misses=%zu retained=%zu\n",
+                 p.hits, p.misses, p.retainedBytes);
+    for (auto& b : p.buckets)
+        if (b.bytes)
+            std::fprintf(stderr, "  bucket bytes=%zu retained=%zu\n",
+                         b.bytes, b.retained);
+}
+// Per-thread cache in front of the stash: the common
+// alloc/release pair never locks. A cache miss refills up
+// to 32 blocks of that size from the stash under one lock;
+// a cache over its cap drains half of each bucket back.
+// At thread exit the whole cache drains to the stash, so
+// short-lived parse workers hand their blocks to the next
+// build instead of leaking or freeing them.
+struct LocalCache {
+    Bucket buckets[12];
+    std::size_t retainedBytes = 0;
+    std::size_t hits = 0;
+    static constexpr std::size_t kCapBytes = 512u << 10;
+    ~LocalCache() {
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lock(p.mu);
+        p.hits += hits;
+        for (auto& b : buckets) {
+            if (!b.head) continue;
+            if (p.retainedBytes + b.retained * b.bytes <=
+                Pool::kCapBytes) {
+                Bucket* g = findBucket(p.buckets, b.bytes, true);
+                if (g) {
+                    // Splice the whole local list onto the stash.
+                    void* tail = b.head;
+                    while (*static_cast<void**>(tail))
+                        tail = *static_cast<void**>(tail);
+                    *static_cast<void**>(tail) = g->head;
+                    g->head = b.head;
+                    g->retained += b.retained;
+                    p.retainedBytes += b.retained * b.bytes;
+                    b.head = nullptr;
+                    b.retained = 0;
+                    continue;
+                }
+            }
+            void* q = b.head;
+            while (q) {
+                void* next = *static_cast<void**>(q);
+                std::free(q);
+                q = next;
+            }
+        }
+    }
+    void drainHalf() {
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lock(p.mu);
+        for (auto& b : buckets) {
+            std::size_t move = b.retained / 2;
+            if (!move) continue;
+            if (p.retainedBytes + move * b.bytes >
+                Pool::kCapBytes)
+                continue;
+            Bucket* g = findBucket(p.buckets, b.bytes, true);
+            if (!g) continue;
+            void* tail = b.head;
+            for (std::size_t i = 1; i < move; ++i)
+                tail = *static_cast<void**>(tail);
+            void* rest = *static_cast<void**>(tail);
+            *static_cast<void**>(tail) = g->head;
+            g->head = b.head;
+            g->retained += move;
+            p.retainedBytes += move * b.bytes;
+            b.head = rest;
+            b.retained -= move;
+            retainedBytes -= move * b.bytes;
+            b.stashEmpty = false;
+        }
+    }
+};
+inline LocalCache& localCache() {
+    thread_local LocalCache cache;
+    return cache;
+}
+inline void* allocNode(std::size_t bytes) {
+    Pool& p = pool();
+    if (!p.disabled && bytes <= 4096) {
+        LocalCache& local = localCache();
+        Bucket* b = findBucket(local.buckets, bytes, true);
+        if (b && b->head) {
+            void* q = b->head;
+            b->head = *static_cast<void**>(q);
+            --b->retained;
+            local.retainedBytes -= bytes;
+            ++local.hits;
+            return q;
+        }
+        if (b && !(b->stashEmpty && ++b->sinceRefill < 1024)) {
+            // Refill a batch from the stash under one lock.
+            std::lock_guard<std::mutex> lock(p.mu);
+            Bucket* g = findBucket(p.buckets, bytes, false);
+            if (g && g->head) {
+                std::size_t take =
+                    g->retained < 32 ? g->retained : 32;
+                void* tail = g->head;
+                for (std::size_t i = 1; i < take; ++i)
+                    tail = *static_cast<void**>(tail);
+                void* rest = *static_cast<void**>(tail);
+                *static_cast<void**>(tail) = nullptr;
+                b->head = g->head;
+                b->retained = take;
+                local.retainedBytes += take * bytes;
+                g->head = rest;
+                g->retained -= take;
+                p.retainedBytes -= take * bytes;
+                void* q = b->head;
+                b->head = *static_cast<void**>(q);
+                --b->retained;
+                local.retainedBytes -= bytes;
+                ++local.hits;
+                b->stashEmpty = false;
+                return q;
+            }
+            ++p.misses;
+            b->stashEmpty = true;
+            b->sinceRefill = 0;
+        }
+    }
+    void* q = std::malloc(bytes);
+    if (!q) throw std::bad_alloc();
+    return q;
+}
+inline void releaseNode(void* q, std::size_t bytes) {
+    Pool& p = pool();
+    if (!p.disabled && bytes <= 4096) {
+        LocalCache& local = localCache();
+        if (Bucket* b = findBucket(local.buckets, bytes, true)) {
+            *static_cast<void**>(q) = b->head;
+            b->head = q;
+            ++b->retained;
+            local.retainedBytes += bytes;
+            if (local.retainedBytes > LocalCache::kCapBytes)
+                local.drainHalf();
+            return;
+        }
+    }
+    std::free(q);
+}
+} // namespace tnodepool
+
+template <typename T>
+struct TNodePoolAlloc {
+    using value_type = T;
+    TNodePoolAlloc() = default;
+    template <typename U>
+    TNodePoolAlloc(const TNodePoolAlloc<U>&) {}
+    T* allocate(std::size_t n) {
+        if (n != 1)
+            return static_cast<T*>(::operator new(n * sizeof(T)));
+        return static_cast<T*>(
+            tnodepool::allocNode(sizeof(T)));
+    }
+    void deallocate(T* p, std::size_t n) {
+        if (n != 1) {
+            ::operator delete(p);
+            return;
+        }
+        tnodepool::releaseNode(p, sizeof(T));
+    }
+    template <typename U>
+    bool operator==(const TNodePoolAlloc<U>&) const {
+        return true;
+    }
+    template <typename U>
+    bool operator!=(const TNodePoolAlloc<U>&) const {
+        return false;
+    }
+};
+
+// make_shared through the node pool; drop-in for the fat AST
+// node types (TExpr/TJExpr/TStmt/TJStmt/TEventBlock).
+template <typename T, typename... Args>
+std::shared_ptr<T> makeTNode(Args&&... args) {
+    return std::allocate_shared<T>(TNodePoolAlloc<T>{},
+                                   std::forward<Args>(args)...);
+}
 
 // Start (line/column) and end position of a node. Lines and columns are
 // 1-based; columns count Unicode code points (lexer convention).
