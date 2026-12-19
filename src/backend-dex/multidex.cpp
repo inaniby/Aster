@@ -10,6 +10,9 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "backend-dex/dex_internal.h"
@@ -587,7 +590,8 @@ ClassRefs collectClassRefs(const DexClass& cls) {
 }
 
 void validateClassSet(const std::vector<DexClass>& classes) {
-    std::set<std::string> names;
+    std::unordered_set<std::string_view> names;
+    names.reserve(classes.size());
     for (const DexClass& cls : classes) {
         if (!names.insert(cls.binaryName).second)
             fail("duplicate class " + quoted(cls.binaryName));
@@ -875,57 +879,116 @@ std::vector<std::vector<DexClass>> partitionDexClasses(
     return result;
 }
 
+namespace {
+
+// Energy (2026-12-19): the prune passes indexed every class /
+// member with std::map<std::string, ...> -- a node allocation
+// plus a key copy per entry, rebuilt on every cold/change
+// build over ~2.4k classes / ~30k members. The indexes below
+// key by string_view into the caller's class set (alive for
+// the whole call) in flat hash tables; iteration order of an
+// index is never observed, so results are unchanged.
+struct ViewHash {
+    size_t operator()(std::string_view v) const noexcept {
+        return static_cast<size_t>(flatStrHash(v));
+    }
+};
+using ByBinary = FlatStrMap<size_t>;
+ByBinary indexByBinary(const std::vector<DexClass>& classes) {
+    ByBinary byBinary;
+    byBinary.reserve(classes.size());
+    for (size_t i = 0; i < classes.size(); ++i)
+        byBinary.insertOrAssign(classes[i].binaryName, i);
+    return byBinary;
+}
+// Reflection name forms (dotted Class.forName / slash FindClass
+// / L<binary>; descriptor) resolved by transforming the query
+// instead of materialising three owned keys per class. Binary
+// names contain no '.' or ';', so the forms cannot collide
+// across classes; a dotted query containing '/' is not a name
+// form and never matches, exactly as the materialised table.
+size_t findNameForm(const ByBinary& byBinary, std::string_view s) {
+    if (const size_t* hit = byBinary.find(s)) return *hit;
+    if (s.size() >= 3 && s.front() == 'L' && s.back() == ';') {
+        if (const size_t* hit =
+                byBinary.find(s.substr(1, s.size() - 2)))
+            return *hit;
+    }
+    if (s.find('.') != std::string_view::npos &&
+        s.find('/') == std::string_view::npos) {
+        std::string binary(s);
+        for (char& c : binary)
+            if (c == '.') c = '/';
+        if (const size_t* hit = byBinary.find(binary)) return *hit;
+    }
+    return static_cast<size_t>(-1);
+}
+struct MemberViewKey {
+    std::string_view owner, name, descriptor;
+    bool operator==(const MemberViewKey& o) const {
+        return owner == o.owner && name == o.name &&
+               descriptor == o.descriptor;
+    }
+};
+struct MemberViewHash {
+    size_t operator()(const MemberViewKey& k) const noexcept {
+        ViewHash h;
+        size_t a = h(k.owner), b = h(k.name), c = h(k.descriptor);
+        return a ^ (b + 0x9e3779b97f4a7c15ull + (a << 6) + (a >> 2)) ^
+               (c + 0x9e3779b97f4a7c15ull + (b << 6) + (b >> 2));
+    }
+};
+// Keep-reason without building the string on every edge: the
+// reason text is materialised only for a newly kept class.
+struct Why {
+    std::string_view prefix;
+    const char* suffix = nullptr;
+};
+
+}  // namespace
+
 DexGcResult pruneDexClasses(
     const std::vector<DexClass>& classes,
     const std::vector<std::string>& rootBinaryNames,
     const std::map<std::string, std::string>& rootReasons) {
     detail::validateClassSet(classes);
-    std::map<std::string, size_t> byBinary;
-    for (size_t i = 0; i < classes.size(); ++i)
-        byBinary[classes[i].binaryName] = i;
-    // Reflection name forms -> class index: dotted (Class.forName,
-    // layout XML, manifest), slash (FindClass, saved state) and
-    // descriptor (Signature text, class literals in strings).
-    std::map<std::string, size_t> byNameForm;
-    for (size_t i = 0; i < classes.size(); ++i) {
-        const std::string& binary = classes[i].binaryName;
-        byNameForm[binary] = i;
-        byNameForm["L" + binary + ";"] = i;
-        std::string dotted = binary;
-        for (char& c : dotted)
-            if (c == '/') c = '.';
-        byNameForm[dotted] = i;
-    }
+    ByBinary byBinary = indexByBinary(classes);
     std::vector<char> kept(classes.size(), 0);
     std::vector<char> typeReached(classes.size(), 0);
     std::vector<std::string> reasons(classes.size());
     std::vector<size_t> work;
-    auto keep = [&](size_t i, bool viaType,
-                    const std::string& why = "root") {
+    auto keep = [&](size_t i, bool viaType, Why why) {
         if (viaType) typeReached[i] = 1;
         if (!kept[i]) {
             kept[i] = 1;
-            reasons[i] = why;
+            reasons[i] = why.suffix
+                ? std::string(why.prefix) + why.suffix
+                : std::string(why.prefix);
             work.push_back(i);
         }
     };
-    std::set<std::string> roots;
+    FlatStrMap<char> roots;
+    roots.reserve(rootBinaryNames.size());
     for (const std::string& root : rootBinaryNames) {
-        auto it = byBinary.find(root);
-        if (it == byBinary.end())
+        const size_t* at = byBinary.find(root);
+        if (!at)
             detail::fail("dex-gc root class '" + root +
                          "' is not defined in the class set; "
                          "refusing to prune around a missing root");
-        if (roots.insert(root).second) {
+        if (!roots.count(root)) {
+            roots.insert(root);
             auto rit = rootReasons.find(root);
-            keep(it->second, true,
-                 rit == rootReasons.end() ? "root" : rit->second);
+            keep(*at, true,
+                 {rit == rootReasons.end()
+                      ? std::string_view("root")
+                      : std::string_view(rit->second),
+                  nullptr});
         }
     }
-    auto keepBinary = [&](const std::string& binary, bool viaType,
-                          const std::string& why = "root") {
-        auto it = byBinary.find(binary);
-        if (it != byBinary.end()) keep(it->second, viaType, why);
+    auto keepBinary = [&](std::string_view binary, bool viaType,
+                          Why why) {
+        if (const size_t* at = byBinary.find(binary))
+            keep(*at, viaType, why);
     };
     while (!work.empty()) {
         size_t i = work.back();
@@ -935,31 +998,33 @@ DexGcResult pruneDexClasses(
         // EnclosingClass semantics assume the outer identity).
         size_t dollar = cls.binaryName.rfind('$');
         if (dollar != std::string::npos && dollar > 0)
-            keepBinary(cls.binaryName.substr(0, dollar), true,
-                       cls.binaryName + " via outer-class");
+            keepBinary(std::string_view(cls.binaryName).substr(0, dollar),
+                       true, {cls.binaryName, " via outer-class"});
         detail::ClassRefs refs = detail::collectClassRefs(cls);
         for (const std::string& desc : refs.types) {
             size_t pos = 0;
             while (pos < desc.size() && desc[pos] == '[') ++pos;
             if (desc.size() >= pos + 3 && desc[pos] == 'L' &&
                 desc.back() == ';')
-                keepBinary(desc.substr(pos + 1, desc.size() - pos - 2),
-                           true, cls.binaryName + " via type-ref");
+                keepBinary(std::string_view(desc).substr(
+                               pos + 1, desc.size() - pos - 2),
+                           true, {cls.binaryName, " via type-ref"});
         }
-        for (const std::string& s : refs.strings) {
-            auto it = byNameForm.find(s);
-            if (it != byNameForm.end() && it->second != i)
-                keep(it->second, false,
-                     cls.binaryName + " via reflection-string");
+        for (const std::string& str : refs.strings) {
+            size_t named = findNameForm(byBinary, str);
+            if (named != static_cast<size_t>(-1) && named != i)
+                keep(named, false,
+                     {cls.binaryName, " via reflection-string"});
             // Embedded descriptors (generic Signature strings and
             // any other text carrying L<binary>;): conservative
             // reflection edge, never a guess at a partial name.
-            for (size_t at = s.find('L'); at != std::string::npos;
-                 at = s.find('L', at + 1)) {
-                size_t semi = s.find(';', at + 1);
+            for (size_t at = str.find('L'); at != std::string::npos;
+                 at = str.find('L', at + 1)) {
+                size_t semi = str.find(';', at + 1);
                 if (semi == std::string::npos) break;
-                std::string cand = s.substr(at + 1, semi - at - 1);
-                if (cand.find('/') == std::string::npos) continue;
+                std::string_view cand =
+                    std::string_view(str).substr(at + 1, semi - at - 1);
+                if (cand.find('/') == std::string_view::npos) continue;
                 bool shape = true;
                 for (char c : cand) {
                     bool ok = (c >= 'a' && c <= 'z') ||
@@ -970,8 +1035,8 @@ DexGcResult pruneDexClasses(
                 }
                 if (shape)
                     keepBinary(cand, false,
-                               cls.binaryName +
-                                   " via reflection-string");
+                               {cls.binaryName,
+                                " via reflection-string"});
             }
         }
     }
@@ -983,7 +1048,7 @@ DexGcResult pruneDexClasses(
             result.report.keepReasons[classes[i].binaryName] =
                 reasons[i];
             if (!typeReached[i]) ++result.report.reflectionKept;
-            result.classes.push_back(std::move(classes[i]));
+            result.classes.push_back(classes[i]);
         } else {
             result.report.prunedNames.push_back(classes[i].binaryName);
         }
@@ -991,7 +1056,6 @@ DexGcResult pruneDexClasses(
     result.report.keptClasses = result.classes.size();
     return result;
 }
-
 
 DexMemberGcReport pruneDexMembers(
     std::vector<DexClass>& classes,
@@ -1024,11 +1088,11 @@ DexMemberGcReport pruneDexMembers(
     report.fieldsKept = 0;
     report.emptyMethodsKept = 0;
     report.emptyClassesKept = 0;
-    std::map<std::string, size_t> byBinary;
-    for (size_t i = 0; i < classes.size(); ++i)
-        byBinary[classes[i].binaryName] = i;
-    std::set<std::string> entry(entryBinaryNames.begin(),
-                                entryBinaryNames.end());
+    ByBinary byBinary = indexByBinary(classes);
+    FlatStrMap<char> entry;
+    entry.reserve(entryBinaryNames.size());
+    for (const std::string& name : entryBinaryNames)
+        entry.insert(name);
     // Member names held as string constants in kept classes
     // (reflection / JNI-by-name from Java) plus the caller's
     // native-string roots. Recomputed each round so a name
@@ -1073,9 +1137,9 @@ DexMemberGcReport pruneDexMembers(
             std::string cur = std::get<0>(key);
             std::set<std::string> seen;
             while (!cur.empty() && seen.insert(cur).second) {
-                auto it = byBinary.find(cur);
-                if (it == byBinary.end()) break;
-                const DexClass& cls = classes[it->second];
+                const size_t* at = byBinary.find(cur);
+                if (!at) break;
+                const DexClass& cls = classes[*at];
                 extra.push_back(
                     {cur, std::get<1>(key), std::get<2>(key)});
                 // Interfaces can hold the definition too (default
@@ -1104,19 +1168,19 @@ DexMemberGcReport pruneDexMembers(
         std::vector<std::string> supers;
         while (!cur.empty() && seen.insert(cur).second) {
             supers.push_back(cur);
-            auto it = byBinary.find(cur);
-            if (it == byBinary.end()) break;
+            const size_t* at = byBinary.find(cur);
+            if (!at) break;
             for (const std::string& iface :
-                 classes[it->second].interfaces)
+                 classes[*at].interfaces)
                 supers.push_back(iface);
-            cur = classes[it->second].superName;
+            cur = classes[*at].superName;
         }
         for (const std::string& iface : cls.interfaces)
             supers.push_back(iface);
         for (const std::string& sup : supers) {
-            auto it = byBinary.find(sup);
-            if (it == byBinary.end()) continue;
-            for (const DexMethod& m : classes[it->second].methods)
+            const size_t* at = byBinary.find(sup);
+            if (!at) continue;
+            for (const DexMethod& m : classes[*at].methods)
                 if (mine.count({m.name, m.descriptor})) {
                     overrideMethods.insert(
                         {sup, m.name, m.descriptor});
@@ -1251,33 +1315,28 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
                        kEnum = 0x4000;
     detail::validateClassSet(classes);
     const size_t n = classes.size();
-    std::map<std::string, size_t> byBinary;
-    for (size_t i = 0; i < n; ++i) byBinary[classes[i].binaryName] = i;
-    std::map<std::string, size_t> byNameForm;
-    for (size_t i = 0; i < n; ++i) {
-        const std::string& binary = classes[i].binaryName;
-        byNameForm[binary] = i;
-        byNameForm["L" + binary + ";"] = i;
-        std::string dotted = binary;
-        for (char& c : dotted)
-            if (c == '/') c = '.';
-        byNameForm[dotted] = i;
-    }
+    ByBinary byBinary = indexByBinary(classes);
     auto isGenerated = [&](size_t i) {
         return options.generatedClasses.count(classes[i].binaryName) != 0;
     };
-    std::set<std::string> entry(options.entryClasses.begin(),
-                                options.entryClasses.end());
+    FlatStrMap<char> entry;
+    entry.reserve(options.entryClasses.size());
+    for (const std::string& name : options.entryClasses)
+        entry.insert(name);
     // Defined ancestors (superclass chain + interfaces, transitive)
     // and direct subclasses, for dispatch expansion.
     std::vector<std::vector<size_t>> ancestors(n), subclasses(n);
+    std::vector<int> seenMark(n, 0);
+    int seenGen = 0;
     for (size_t i = 0; i < n; ++i) {
-        std::set<size_t> seen;
+        ++seenGen;
         std::vector<size_t> stack;
         auto push = [&](const std::string& binary) {
-            auto it = byBinary.find(binary);
-            if (it != byBinary.end() && seen.insert(it->second).second)
-                stack.push_back(it->second);
+            const size_t* at = byBinary.find(binary);
+            if (at && seenMark[*at] != seenGen) {
+                seenMark[*at] = seenGen;
+                stack.push_back(*at);
+            }
         };
         push(classes[i].superName);
         for (const std::string& iface : classes[i].interfaces) push(iface);
@@ -1289,11 +1348,11 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
             for (const std::string& iface : classes[cur].interfaces)
                 push(iface);
         }
-        auto sit = byBinary.find(classes[i].superName);
-        if (sit != byBinary.end()) subclasses[sit->second].push_back(i);
+        if (const size_t* sit = byBinary.find(classes[i].superName))
+            subclasses[*sit].push_back(i);
         for (const std::string& iface : classes[i].interfaces) {
-            auto iit = byBinary.find(iface);
-            if (iit != byBinary.end()) subclasses[iit->second].push_back(i);
+            if (const size_t* iit = byBinary.find(iface))
+                subclasses[*iit].push_back(i);
         }
     }
     std::vector<char> externalSuper(n, 0), serializable(n, 0),
@@ -1310,9 +1369,23 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
         }
     }
     using MemberKey = std::tuple<std::string, std::string, std::string>;
-    std::map<MemberKey, std::pair<size_t, size_t>> methodAt, fieldAt;
-    std::map<std::string, std::vector<std::pair<size_t, size_t>>>
+    std::unordered_map<MemberViewKey, std::pair<size_t, size_t>,
+                       MemberViewHash>
+        methodAt, fieldAt;
+    std::unordered_map<std::string_view,
+                       std::vector<std::pair<size_t, size_t>>, ViewHash>
         methodsByName, fieldsByName;
+    {
+        size_t methodTotal = 0, fieldTotal = 0;
+        for (size_t i = 0; i < n; ++i) {
+            methodTotal += classes[i].methods.size();
+            fieldTotal += classes[i].fields.size();
+        }
+        methodAt.reserve(methodTotal);
+        fieldAt.reserve(fieldTotal);
+        methodsByName.reserve(methodTotal / 2);
+        fieldsByName.reserve(fieldTotal / 2);
+    }
     for (size_t i = 0; i < n; ++i) {
         for (size_t mi = 0; mi < classes[i].methods.size(); ++mi) {
             const DexMethod& m = classes[i].methods[mi];
@@ -1340,27 +1413,29 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
     // rooting peer members by it kept holder @code methods like
     // getLayout whose bodies dragged the component peer chain
     // back in (measured 2026-12-14).
-    std::set<std::string> keptStrings;  // strings in kept DEX code
+    FlatStrMap<char> keptStrings;
     struct Work { int kind; size_t cls; size_t member; };  // 0 class 1 method 2 field
     std::vector<Work> work;
-    std::function<void(size_t, bool, const std::string&)> keepClass =
-        [&](size_t i, bool viaType, const std::string& why) {
+    std::function<void(size_t, bool, Why)> keepClass =
+        [&](size_t i, bool viaType, Why why) {
             if (viaType) typeReached[i] = 1;
             if (!keptClass[i]) {
                 keptClass[i] = 1;
-                reasons[i] = why;
+                reasons[i] = why.suffix
+                    ? std::string(why.prefix) + why.suffix
+                    : std::string(why.prefix);
                 work.push_back({0, i, 0});
             }
         };
     std::function<void(size_t, size_t)> keepMethod = [&](size_t i, size_t mi) {
-        keepClass(i, true, "root:member-root");
+        keepClass(i, true, {"root:member-root", nullptr});
         if (!keptMethod[i][mi]) {
             keptMethod[i][mi] = 1;
             work.push_back({1, i, mi});
         }
     };
     std::function<void(size_t, size_t)> keepField = [&](size_t i, size_t fi) {
-        keepClass(i, true, "root:member-root");
+        keepClass(i, true, {"root:member-root", nullptr});
         if (!keptField[i][fi]) {
             keptField[i][fi] = 1;
             work.push_back({2, i, fi});
@@ -1371,32 +1446,30 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
         while (pos < desc.size() && desc[pos] == '[') ++pos;
         if (desc.size() >= pos + 3 && desc[pos] == 'L' &&
             desc.back() == ';')
-            return desc.substr(pos + 1, desc.size() - pos - 2);
-        return std::string();
+            return std::string_view(desc).substr(
+                pos + 1, desc.size() - pos - 2);
+        return std::string_view();
     };
     // Strong edge: keeps even a generated class.
-    std::function<void(const std::string&, const std::string&)> keepTypeStrong =
-        [&](const std::string& desc, const std::string& why) {
-            std::string binary = binaryOfDesc(desc);
-            auto it = byBinary.find(binary);
-            if (it != byBinary.end()) keepClass(it->second, true, why);
+    std::function<void(const std::string&, Why)> keepTypeStrong =
+        [&](const std::string& desc, Why why) {
+            if (const size_t* at = byBinary.find(binaryOfDesc(desc)))
+                keepClass(*at, true, why);
         };
     // Descriptor mention: keeps non-generated classes only.
-    std::function<void(const std::string&, const std::string&)> keepTypeWeak =
-        [&](const std::string& desc, const std::string& why) {
-            std::string binary = binaryOfDesc(desc);
-            auto it = byBinary.find(binary);
-            if (it != byBinary.end() && !isGenerated(it->second))
-                keepClass(it->second, true, why);
+    std::function<void(const std::string&, Why)> keepTypeWeak =
+        [&](const std::string& desc, Why why) {
+            const size_t* at = byBinary.find(binaryOfDesc(desc));
+            if (at && !isGenerated(*at)) keepClass(*at, true, why);
         };
-    std::function<void(const DexValue&, const std::string&)> keepValue =
-        [&](const DexValue& v, const std::string& why) {
+    std::function<void(const DexValue&, Why)> keepValue =
+        [&](const DexValue& v, Why why) {
             using Kind = DexValue::Kind;
             if (v.kind == Kind::Type) keepTypeStrong(v.text, why);
             if (v.kind == Kind::Field || v.kind == Kind::Method ||
                 v.kind == Kind::Enum) {
                 keepTypeStrong(v.owner, why);
-                std::string binary = binaryOfDesc(v.owner);
+                std::string_view binary = binaryOfDesc(v.owner);
                 if (v.kind == Kind::Method) {
                     auto it = methodAt.find({binary, v.name, v.descriptor});
                     if (it != methodAt.end())
@@ -1414,10 +1487,9 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
                     keepValue(el.second, why);
             }
         };
-    std::function<void(const std::vector<DexAnnotation>&,
-                       const std::string&)>
+    std::function<void(const std::vector<DexAnnotation>&, Why)>
         keepAnnotations = [&](const std::vector<DexAnnotation>& anns,
-                              const std::string& why) {
+                              Why why) {
             for (const DexAnnotation& ann : anns) {
                 keepTypeStrong(ann.type, why);
                 for (const auto& el : ann.elements)
@@ -1425,16 +1497,18 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
             }
         };
     auto keepReflectionString = [&](const std::string& s, size_t from) {
-        auto it = byNameForm.find(s);
-        if (it != byNameForm.end() && it->second != from)
-            keepClass(it->second, false,
-                      classes[from].binaryName + " via reflection-string");
+        size_t named = findNameForm(byBinary, s);
+        if (named != static_cast<size_t>(-1) && named != from)
+            keepClass(named, false,
+                      {classes[from].binaryName,
+                       " via reflection-string"});
         for (size_t at = s.find('L'); at != std::string::npos;
              at = s.find('L', at + 1)) {
             size_t semi = s.find(';', at + 1);
             if (semi == std::string::npos) break;
-            std::string cand = s.substr(at + 1, semi - at - 1);
-            if (cand.find('/') == std::string::npos) continue;
+            std::string_view cand =
+                std::string_view(s).substr(at + 1, semi - at - 1);
+            if (cand.find('/') == std::string_view::npos) continue;
             bool shape = true;
             for (char c : cand) {
                 bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -1443,11 +1517,11 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
                 if (!ok) { shape = false; break; }
             }
             if (shape) {
-                auto cit = byBinary.find(cand);
-                if (cit != byBinary.end() && cit->second != from)
-                    keepClass(cit->second, false,
-                              classes[from].binaryName +
-                                  " via reflection-string");
+                const size_t* cit = byBinary.find(cand);
+                if (cit && *cit != from)
+                    keepClass(*cit, false,
+                              {classes[from].binaryName,
+                               " via reflection-string"});
             }
         }
     };
@@ -1465,22 +1539,27 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
                 if (keptClass[at.first]) keepField(at.first, at.second);
     };
     // Roots, fail-closed on undefined names.
-    std::set<std::string> rootSet;
+    FlatStrMap<char> rootSet;
+    rootSet.reserve(options.roots.size());
     for (const std::string& root : options.roots) {
-        auto it = byBinary.find(root);
-        if (it == byBinary.end())
+        const size_t* at = byBinary.find(root);
+        if (!at)
             detail::fail("dex joint-gc root class '" + root +
                          "' is not defined in the class set; refusing "
                          "to prune around a missing root");
-        if (rootSet.insert(root).second) {
+        if (!rootSet.count(root)) {
+            rootSet.insert(root);
             auto rit = options.rootReasons.find(root);
-            keepClass(it->second, true,
-                      rit == options.rootReasons.end() ? "root"
-                                                       : rit->second);
+            keepClass(*at, true,
+                      {rit == options.rootReasons.end()
+                           ? std::string_view("root")
+                           : std::string_view(rit->second),
+                       nullptr});
         }
     }
     for (const MemberKey& key : options.methodRoots) {
-        auto it = methodAt.find(key);
+        auto it = methodAt.find({std::get<0>(key), std::get<1>(key),
+                                 std::get<2>(key)});
         if (it == methodAt.end())
             detail::fail("dex joint-gc method root '" +
                          std::get<0>(key) + "." + std::get<1>(key) +
@@ -1490,7 +1569,8 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
         keepMethod(it->second.first, it->second.second);
     }
     for (const MemberKey& key : options.fieldRoots) {
-        auto it = fieldAt.find(key);
+        auto it = fieldAt.find({std::get<0>(key), std::get<1>(key),
+                                std::get<2>(key)});
         if (it == fieldAt.end())
             detail::fail("dex joint-gc field root '" + std::get<0>(key) +
                          "." + std::get<1>(key) + ":" +
@@ -1581,22 +1661,23 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
         Work w = work.back();
         work.pop_back();
         const DexClass& cls = classes[w.cls];
-        const std::string why = cls.binaryName + " via type-ref";
+        const Why why{cls.binaryName, " via type-ref"};
         if (w.kind == 0) {
             size_t dollar = cls.binaryName.rfind('$');
             if (dollar != std::string::npos && dollar > 0) {
-                auto it = byBinary.find(cls.binaryName.substr(0, dollar));
-                if (it != byBinary.end())
-                    keepClass(it->second, true,
-                              cls.binaryName + " via outer-class");
+                const size_t* at = byBinary.find(
+                    std::string_view(cls.binaryName).substr(0, dollar));
+                if (at)
+                    keepClass(*at, true,
+                              {cls.binaryName, " via outer-class"});
             }
             if (!cls.superName.empty()) {
-                auto it = byBinary.find(cls.superName);
-                if (it != byBinary.end()) keepClass(it->second, true, why);
+                if (const size_t* at = byBinary.find(cls.superName))
+                    keepClass(*at, true, why);
             }
             for (const std::string& iface : cls.interfaces) {
-                auto it = byBinary.find(iface);
-                if (it != byBinary.end()) keepClass(it->second, true, why);
+                if (const size_t* at = byBinary.find(iface))
+                    keepClass(*at, true, why);
             }
             keepAnnotations(cls.annotations, why);
             for (size_t mi = 0; mi < cls.methods.size(); ++mi)
@@ -1631,8 +1712,10 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
             for (const DexRefFixup& f : m.fixups) {
                 switch (f.kind) {
                     case DexRefFixup::Kind::String:
-                        if (keptStrings.insert(f.name).second)
+                        if (!keptStrings.count(f.name)) {
+                            keptStrings.insert(f.name);
                             keepNamedMembers(f.name);
+                        }
                         keepReflectionString(f.name, w.cls);
                         break;
                     case DexRefFixup::Kind::Type:
@@ -1640,13 +1723,13 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
                         break;
                     case DexRefFixup::Kind::Field: {
                         keepTypeStrong(f.owner, why);
-                        std::string binary = binaryOfDesc(f.owner);
+                        std::string_view binary = binaryOfDesc(f.owner);
                         auto it = fieldAt.find({binary, f.name, f.descriptor});
                         if (it != fieldAt.end())
                             keepField(it->second.first, it->second.second);
-                        auto oit = byBinary.find(binary);
-                        if (oit != byBinary.end())
-                            for (size_t anc : ancestors[oit->second]) {
+                        const size_t* oit = byBinary.find(binary);
+                        if (oit)
+                            for (size_t anc : ancestors[*oit]) {
                                 auto ait = fieldAt.find(
                                     {classes[anc].binaryName, f.name,
                                      f.descriptor});
@@ -1658,14 +1741,14 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
                     }
                     case DexRefFixup::Kind::Method: {
                         keepTypeStrong(f.owner, why);
-                        std::string binary = binaryOfDesc(f.owner);
+                        std::string_view binary = binaryOfDesc(f.owner);
                         auto it =
                             methodAt.find({binary, f.name, f.descriptor});
                         if (it != methodAt.end())
                             keepMethod(it->second.first, it->second.second);
-                        auto oit = byBinary.find(binary);
-                        if (oit != byBinary.end()) {
-                            for (size_t anc : ancestors[oit->second]) {
+                        const size_t* oit = byBinary.find(binary);
+                        if (oit) {
+                            for (size_t anc : ancestors[*oit]) {
                                 auto ait = methodAt.find(
                                     {classes[anc].binaryName, f.name,
                                      f.descriptor});
@@ -1676,12 +1759,13 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
                             // Overrides in already-kept subclasses
                             // are dispatch targets of this call.
                             std::vector<size_t> stack =
-                                subclasses[oit->second];
-                            std::set<size_t> seen;
+                                subclasses[*oit];
+                            ++seenGen;
                             while (!stack.empty()) {
                                 size_t sub = stack.back();
                                 stack.pop_back();
-                                if (!seen.insert(sub).second) continue;
+                                if (seenMark[sub] == seenGen) continue;
+                                seenMark[sub] = seenGen;
                                 for (size_t s2 : subclasses[sub])
                                     stack.push_back(s2);
                                 if (!keptClass[sub]) continue;
@@ -1706,11 +1790,12 @@ DexJointResult pruneDexJoint(const std::vector<DexClass>& classes,
                     keepMethod(it->second.first, it->second.second);
             }
             std::vector<size_t> stack = subclasses[w.cls];
-            std::set<size_t> seen;
+            ++seenGen;
             while (!stack.empty()) {
                 size_t sub = stack.back();
                 stack.pop_back();
-                if (!seen.insert(sub).second) continue;
+                if (seenMark[sub] == seenGen) continue;
+                seenMark[sub] = seenGen;
                 for (size_t s2 : subclasses[sub]) stack.push_back(s2);
                 if (!keptClass[sub]) continue;
                 auto it = methodAt.find(
