@@ -540,7 +540,7 @@ struct TLoweringContext {
     // it regardless of file order), and literal static constants by
     // "类.常量" for annotation-argument resolution.
     std::string currentFile;
-    std::set<std::string> programClassNames;
+    std::set<std::string, std::less<>> programClassNames;
     std::map<std::string, std::string> constValues;
     // @全局类 members: member name -> owning classes (AN-5).
     std::map<std::string, std::vector<std::string>, std::less<>>
@@ -703,7 +703,7 @@ TRegisterSnapshot regCapture(TLoweringContext& ctx,
                              const RegMark& mark, bool prelude);
 
 // Forward declarations for the mutually recursive lowering core.
-Ty resolveTy(TLoweringContext& ctx, const std::string& typeName,
+Ty resolveTy(TLoweringContext& ctx, std::string_view typeName,
              const TNodePos& pos);
 std::string substType(const TClassInfo& cls, const std::string& typeName);
 E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
@@ -1826,21 +1826,47 @@ struct ChainName {
                              : baseTypeNameView(className));
     }
 };
-bool chainSeen(const std::vector<std::string_view>& seen,
-               std::string_view cur) {
-    for (std::string_view s : seen)
-        if (s == cur) return true;
-    return false;
+// Inheritance-chain visited set (2026-12-20 energy5): the
+// std::vector form heap-allocated on the first push_back of
+// every member lookup (findMethod/findField/findProp/
+// findOperator/isSubclassOf and friends run per expression).
+// Chains are a handful of levels; eight inline slots cover
+// them with no allocation, deeper chains spill to a vector.
+struct SeenSet {
+    std::string_view small[8];
+    std::size_t count = 0;
+    std::vector<std::string_view> spill;
+    void push_back(std::string_view s) {
+        if (count < 8)
+            small[count++] = s;
+        else
+            spill.push_back(s);
+    }
+    bool contains(std::string_view cur) const {
+        for (std::size_t i = 0; i < count; ++i)
+            if (small[i] == cur) return true;
+        for (std::string_view s : spill)
+            if (s == cur) return true;
+        return false;
+    }
+};
+bool chainSeen(const SeenSet& seen, std::string_view cur) {
+    return seen.contains(cur);
 }
 
-Ty resolveTy(TLoweringContext& ctx, const std::string& typeNameIn,
+// View form (2026-12-20 energy5): the const std::string&
+// form copied the type name on entry (and again per array
+// dimension through elemTypeName) on every resolveTy call.
+Ty resolveTy(TLoweringContext& ctx, std::string_view typeNameIn,
              const TNodePos& pos) {
-    std::string typeName = typeNameIn;
+    std::string_view typeName = typeNameIn;
     if (!typeName.empty() && typeName.back() == '?')
-        typeName.pop_back(); // nullable: same representation (S-01-3)
+        typeName.remove_suffix(1); // nullable: same repr (S-01-3)
     if (typeName.empty()) return Ty::Void;
-    if (isArrayTypeName(typeName)) {
-        Ty elem = resolveTy(ctx, elemTypeName(typeName), pos);
+    if (typeName.size() >= 2 &&
+        typeName.compare(typeName.size() - 2, 2, "[]") == 0) {
+        Ty elem = resolveTy(
+            ctx, typeName.substr(0, typeName.size() - 2), pos);
         if (elem == Ty::Void) elem = Ty::Ptr;
         return tyPtrToElem(elem);
     }
@@ -1848,19 +1874,19 @@ Ty resolveTy(TLoweringContext& ctx, const std::string& typeNameIn,
     if (isBuiltinScalar(typeName, builtin)) return builtin;
     // P5 R6: 任务<T> / 任务组 are opaque task-object pointers
     // (TdTask* / group key); the API lowers to td_task_* calls.
-    if (baseTypeName(typeName) == "任务" ||
-        baseTypeName(typeName) == "任务组")
+    if (baseTypeNameView(typeName) == "任务" ||
+        baseTypeNameView(typeName) == "任务组")
         return Ty::Ptr;
     // Generic instantiation 集合<文本>: monomorphize on demand (T-03).
     size_t lt = typeName.find('<');
-    if (lt != std::string::npos) {
-        std::string base = typeName.substr(0, lt);
+    if (lt != std::string_view::npos) {
+        std::string_view base = typeName.substr(0, lt);
         auto tmpl = ctx.classes.find(base);
         if (tmpl != ctx.classes.end() && tmpl->second.isGenericTemplate) {
             if (!ctx.classes.count(typeName)) {
                 // Parse the argument list text back into type refs.
                 std::vector<TTypeRef> args;
-                std::string inner =
+                std::string_view inner =
                     typeName.substr(lt + 1, typeName.size() - lt - 2);
                 int depth = 0;
                 std::string cur;
@@ -1924,7 +1950,7 @@ Ty resolveTy(TLoweringContext& ctx, const std::string& typeNameIn,
         if (cls->second.sid >= 0) return Ty::ptrTo(cls->second.sid);
         return Ty::Ptr;
     }
-    ctx.unresolved(pos, "type '" + typeName + "'");
+    ctx.unresolved(pos, "type '" + std::string(typeName) + "'");
     return Ty::Ptr; // opaque placeholder; recorded above, not hidden
 }
 
@@ -1936,7 +1962,7 @@ bool isSubclassOf(TLoweringContext& ctx, std::string_view sub,
     std::string_view cur =
         ctx.classes.count(sub) ? sub : baseTypeNameView(sub);
     const std::string_view baseName = baseTypeNameView(base);
-    std::vector<std::string_view> seen;
+    SeenSet seen;
     while (!cur.empty() && !chainSeen(seen, cur)) {
         seen.push_back(cur);
         if (cur == baseName) return true;
@@ -1956,7 +1982,7 @@ const TMethodInfo* findMethod(TLoweringContext& ctx,
     ChainName chain;
     chain.setStart(ctx, className);
     std::string_view cur = chain.view;
-    std::vector<std::string_view> seen;
+    SeenSet seen;
     const TMethodInfo* fallback = nullptr;
     std::string_view fallbackOwner;
     while (!cur.empty() && !chainSeen(seen, cur)) {
@@ -2020,7 +2046,7 @@ const TFieldInfo* findField(TLoweringContext& ctx,
     ChainName chain;
     chain.setStart(ctx, className);
     std::string_view cur = chain.view;
-    std::vector<std::string_view> seen;
+    SeenSet seen;
     while (!cur.empty() && !chainSeen(seen, cur)) {
         seen.push_back(cur);
         auto cls = ctx.classes.find(cur);
@@ -2043,9 +2069,24 @@ const TPropInfo* findProp(TLoweringContext& ctx,
     ChainName chain;
     chain.setStart(ctx, className);
     std::string_view cur = chain.view;
-    std::vector<std::string_view> seen;
-    std::string key(name);
-    key += isRead ? "/r" : "/w";
+    SeenSet seen;
+    // Stack-buffer key (2026-12-20 energy5): props is keyed
+    // "name/r"|"name/w" with a transparent comparator, so a
+    // view into a stack buffer probes it without building a
+    // heap string per lookup (Chinese names exceed SSO).
+    char keyBuf[64];
+    std::string keyOwned;
+    std::string_view key;
+    if (name.size() + 2 <= sizeof(keyBuf)) {
+        std::memcpy(keyBuf, name.data(), name.size());
+        keyBuf[name.size()] = '/';
+        keyBuf[name.size() + 1] = isRead ? 'r' : 'w';
+        key = std::string_view(keyBuf, name.size() + 2);
+    } else {
+        keyOwned.assign(name);
+        keyOwned += isRead ? "/r" : "/w";
+        key = keyOwned;
+    }
     while (!cur.empty() && !chainSeen(seen, cur)) {
         seen.push_back(cur);
         auto cls = ctx.classes.find(cur);
@@ -2065,7 +2106,7 @@ const TMethodInfo* findOperator(TLoweringContext& ctx,
     ChainName chain;
     chain.setStart(ctx, className);
     std::string_view cur = chain.view;
-    std::vector<std::string_view> seen;
+    SeenSet seen;
     while (!cur.empty() && !chainSeen(seen, cur)) {
         seen.push_back(cur);
         auto cls = ctx.classes.find(cur);
@@ -2136,7 +2177,7 @@ E defaultValue(TLoweringContext& ctx, const std::string& typeName,
         tImplicitActionKindName(TImplicitActionKind::ZeroDefault));
     // P6 batch 2: 文本[] is an array (null default), not a string;
     // the empty-string default is only for a plain 文本.
-    if (isStringTypeName(baseTypeName(typeName)) &&
+    if (isStringTypeName(baseTypeNameView(typeName)) &&
         !isArrayTypeName(typeName) &&
         typeName.find('[') == std::string::npos) {
         E e = mkExpr(Expr::String, pos);
@@ -2184,7 +2225,7 @@ std::string proxyAutoCreateOwner(TLoweringContext& ctx,
     std::string_view cur = baseTypeNameView(typeName);
     Ty builtin;
     if (isBuiltinScalar(cur, builtin)) return "";
-    std::vector<std::string_view> seen;
+    SeenSet seen;
     while (!cur.empty() && !chainSeen(seen, cur)) {
         seen.push_back(cur);
         auto cls = ctx.classes.find(cur);
@@ -2998,7 +3039,7 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
         if (const TPropInfo* p = findProp(ctx, objType, e->name, true))
             return p->typeName;
         if (e->name == "长度" || e->name == "大小") return "整数";
-        if (baseTypeName(objType) == "任务") {
+        if (baseTypeNameView(objType) == "任务") {
             if (e->name == "是否完成" || e->name == "是否成功" ||
                 e->name == "是否取消")
                 return "逻辑型";
@@ -3035,11 +3076,11 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
                 e->object->object->kind == TExprKind::Name &&
                 ctx.classes.count(e->object->object->name))
                 objType = e->object->object->name;
-            if (baseTypeName(objType) == "任务") {
+            if (baseTypeNameView(objType) == "任务") {
                 if (e->object->name == "取消") return "逻辑型";
                 return "";
             }
-            if (baseTypeName(objType) == "任务组") {
+            if (baseTypeNameView(objType) == "任务组") {
                 if (e->object->name == "全部完成") return "任务<空>";
                 return "";
             }
@@ -3070,8 +3111,8 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
             return m->returnTypeName;
         std::string right = typeOfExpr(ctx, e->rhs);
         if (e->op == "+" &&
-            (isStringTypeName(baseTypeName(left)) ||
-             isStringTypeName(baseTypeName(right))))
+            (isStringTypeName(baseTypeNameView(left)) ||
+             isStringTypeName(baseTypeNameView(right))))
             return "文本";
         if (left == "小数" || right == "小数") return "小数";
         if (left == "单精度小数" || right == "单精度小数")
@@ -3085,7 +3126,7 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
     case TExprKind::Assign: return typeOfExpr(ctx, e->rhs);
     case TExprKind::Await: {
         std::string operand = typeOfExpr(ctx, e->object);
-        if (baseTypeName(operand) == "任务") {
+        if (baseTypeNameView(operand) == "任务") {
             size_t lt = operand.find('<');
             size_t gt = operand.rfind('>');
             if (lt != std::string::npos && gt != std::string::npos &&
@@ -3138,7 +3179,7 @@ E castReceiverToOwner(TLoweringContext& ctx, const std::string& owner,
                       const TNodePos& pos) {
     auto ownerCls = ctx.classes.find(owner);
     if (ownerCls != ctx.classes.end() && ownerCls->second.sid >= 0 &&
-        baseTypeName(receiverType) != owner)
+        baseTypeNameView(receiverType) != owner)
         return mkCast(std::move(receiver),
                       Ty::ptrTo(ownerCls->second.sid), pos);
     if (ownerCls != ctx.classes.end() && ownerCls->second.sid < 0) {
@@ -3146,7 +3187,7 @@ E castReceiverToOwner(TLoweringContext& ctx, const std::string& owner,
         // ptr-this cast as callMethod, noted there by method;
         // property sites note by owner.
         Ty scalar;
-        if (isBuiltinScalar(baseTypeName(receiverType), scalar)) {
+        if (isBuiltinScalar(baseTypeNameView(receiverType), scalar)) {
             ctx.note("proxy scalar receiver '" + receiverType +
                      "' cast to ptr for '" + owner +
                      "' property placeholder call (P7 #this)");
@@ -3233,7 +3274,7 @@ TImplicitAction planImplicitConversion(TLoweringContext& ctx,
         // wants the parameter Ty exactly. Exact matches keep
         // the old uncast shape, byte for byte.
         auto noteParamCast = [&](const std::string& paramType) {
-            if (baseTypeName(paramType) != srcBase) {
+            if (baseTypeNameView(paramType) != srcBase) {
                 action.detail = paramType;
                 action.targetTy = resolveTy(ctx, paramType, pos);
                 action.hasTargetTy = true;
@@ -3414,7 +3455,7 @@ TImplicitAction planImplicitConversion(TLoweringContext& ctx,
     auto targetCls = ctx.classes.find(targetBase);
     if (targetCls != ctx.classes.end() &&
         !targetCls->second.valueTypeName.empty() &&
-        baseTypeName(targetCls->second.valueTypeName) == srcBase)
+        baseTypeNameView(targetCls->second.valueTypeName) == srcBase)
         return done(TImplicitActionKind::ValueTypeIdentity);
     // P6 batch 2: conversion to a pointer-shaped target whose class
     // is outside this program (`变量 压缩文件 : 文件 = 欲压缩路径`
@@ -3557,7 +3598,7 @@ bool planContextFill(TLoweringContext& ctx, TImplicitArgPlan& plan) {
     // a field and disqualifies it.
     std::string fieldName, methodName;
     int fieldCount = 0, methodCount = 0;
-    std::vector<std::string_view> seen;
+    SeenSet seen;
     std::string_view cur = ctx.frame.className;
     while (!cur.empty() && !chainSeen(seen, cur)) {
         seen.push_back(cur);
@@ -3672,7 +3713,7 @@ E expandCallArg(TLoweringContext& ctx, const TMethodInfo& method,
     case TImplicitArgFill::ContextZeroArgMethod: {
         // Expand through a synthetic source expression so member /
         // method resolution is exactly the written form's.
-        TExprPtr synth = std::make_shared<TExpr>();
+        TExprPtr synth = makeTNode<TExpr>();
         synth->pos = pos;
         if (plan.fill == TImplicitArgFill::ContextThis) {
             synth->kind = TExprKind::This;
@@ -3681,7 +3722,7 @@ E expandCallArg(TLoweringContext& ctx, const TMethodInfo& method,
             synth->name = plan.memberName;
         } else {
             synth->kind = TExprKind::Call;
-            synth->object = std::make_shared<TExpr>();
+            synth->object = makeTNode<TExpr>();
             synth->object->kind = TExprKind::Name;
             synth->object->name = plan.memberName;
             synth->object->pos = pos;
@@ -3801,7 +3842,7 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
         owner->second.vtableSid >= 0 && !owner->second.isProxy;
     if (canVirtual) {
         std::string receiverType = typeOfExpr(ctx, receiverExpr);
-        auto receiverCls = ctx.classes.find(baseTypeName(receiverType));
+        auto receiverCls = ctx.classes.find(baseTypeNameView(receiverType));
         // AN-9 global-base methods dispatch directly: the
         // receiver's vtable has no slot for a method it does
         // not inherit.
@@ -3833,7 +3874,7 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
         E receiver = lowerExpr(ctx, receiverExpr);
         std::string receiverType = typeOfExpr(ctx, receiverExpr);
         if (owner != ctx.classes.end() && owner->second.sid >= 0 &&
-            baseTypeName(receiverType) != method.owner)
+            baseTypeNameView(receiverType) != method.owner)
             receiver = mkCast(std::move(receiver),
                               Ty::ptrTo(owner->second.sid), pos);
         else if (owner != ctx.classes.end() && owner->second.sid < 0) {
@@ -3844,7 +3885,7 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
             // placeholder call; the code leaf traps today and
             // P7 inline semantics use #this at its scalar type.
             Ty scalar;
-            if (isBuiltinScalar(baseTypeName(receiverType), scalar)) {
+            if (isBuiltinScalar(baseTypeNameView(receiverType), scalar)) {
                 receiver = castProxyScalarReceiver(std::move(receiver),
                                                    scalar, pos);
                 ctx.note("proxy scalar receiver '" + receiverType +
@@ -3883,11 +3924,11 @@ E lowerNameExpr(TLoweringContext& ctx, const TExprPtr& e,
     auto parts = splitDots(name);
     if (parts.size() == 2 && ctx.classes.count(parts[0])) {
         // 类.静态成员 in dotted-name form.
-        TExprPtr field = std::make_shared<TExpr>();
+        TExprPtr field = makeTNode<TExpr>();
         field->kind = TExprKind::Field;
         field->pos = e->pos;
         field->name = parts[1];
-        field->object = std::make_shared<TExpr>();
+        field->object = makeTNode<TExpr>();
         field->object->kind = TExprKind::Name;
         field->object->name = parts[0];
         field->object->pos = e->pos;
@@ -3973,7 +4014,7 @@ E lowerLengthExpr(TLoweringContext& ctx, const TExprPtr& object,
             if (digits) return mkNum(std::stoull(inner), pos);
         }
     }
-    if (isStringTypeName(baseTypeName(objType)) &&
+    if (isStringTypeName(baseTypeNameView(objType)) &&
         !isArrayTypeName(objType)) {
         ensureStrLength(ctx, pos);
         E call = mkCall("__aster_cn_t_str_length", pos);
@@ -4033,7 +4074,7 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
     // everywhere else (concat); non-ASCII differs from Java
     // UTF-16 length, a pre-existing deviation, not new here.
     if ((e->name == "长度" || e->name == "大小") &&
-        isStringTypeName(baseTypeName(objType)) &&
+        isStringTypeName(baseTypeNameView(objType)) &&
         !isArrayTypeName(objType)) {
         return lowerLengthExpr(ctx, e->object, e->pos);
     }
@@ -4045,7 +4086,7 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
             e->pos));
         return call;
     }
-    if (baseTypeName(objType) == "任务") {
+    if (baseTypeNameView(objType) == "任务") {
         struct Prop { const char* name; const char* symbol; Ty ret;
                       int cmpValue; };
         static const Prop kProps[] = {
@@ -4098,7 +4139,7 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
 std::vector<std::string> embeddedOwnerChain(TLoweringContext& ctx,
                                             std::string_view start) {
     std::vector<std::string> chain;
-    std::vector<std::string_view> seen;
+    SeenSet seen;
     ChainName name;
     name.setStart(ctx, start);
     std::string_view cur = name.view;
@@ -4312,7 +4353,7 @@ E lowerEmbeddedExpr(TLoweringContext& ctx, const TExprPtr& e,
             // discarded call chain via convertValue to 对象.
             (void)sideEffects;
         }
-        TExprPtr create = std::make_shared<TExpr>();
+        TExprPtr create = makeTNode<TExpr>();
         create->kind = TExprKind::Create;
         create->pos = e->pos;
         create->type.name = baseTypeName(typeName);
@@ -4322,7 +4363,7 @@ E lowerEmbeddedExpr(TLoweringContext& ctx, const TExprPtr& e,
                                  ? method.returnTypeName
                                  : expectedType;
         if (!target.empty() &&
-            baseTypeName(target) != baseTypeName(typeName))
+            baseTypeNameView(target) != baseTypeNameView(typeName))
             return mkCast(std::move(value),
                           resolveTy(ctx, target, e->pos), e->pos);
         return value;
@@ -4344,15 +4385,15 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
         auto parts = splitDots(name);
         if (parts.size() == 2) {
             // 文件操作.文件是否存在(...) dotted callee form.
-            TExprPtr field = std::make_shared<TExpr>();
+            TExprPtr field = makeTNode<TExpr>();
             field->kind = TExprKind::Field;
             field->pos = callee->pos;
             field->name = parts[1];
-            field->object = std::make_shared<TExpr>();
+            field->object = makeTNode<TExpr>();
             field->object->kind = TExprKind::Name;
             field->object->name = parts[0];
             field->object->pos = callee->pos;
-            TExprPtr call = std::make_shared<TExpr>(*e);
+            TExprPtr call = makeTNode<TExpr>(*e);
             call->object = field;
             return lowerCallExpr(ctx, call, expectedType);
         }
@@ -4485,9 +4526,9 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                                   expectedType, e->pos);
         }
         std::string objType = typeOfExpr(ctx, callee->object);
-        if (baseTypeName(objType) == "任务" ||
-            baseTypeName(objType) == "任务组") {
-            const bool isGroup = baseTypeName(objType) == "任务组";
+        if (baseTypeNameView(objType) == "任务" ||
+            baseTypeNameView(objType) == "任务组") {
+            const bool isGroup = baseTypeNameView(objType) == "任务组";
             struct Api { const char* member; const char* symbol;
                          Ty ret; int args; };
             static const Api kTaskApi[] = {
@@ -4562,14 +4603,14 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
     // numeric/bool/string/null semantics win over overloads
     // (T-OPERATOR-SPEC.md §5.1); `?` is a binary operator, `^` xor.
     bool valueTypedLeft = false;
-    if (auto cls = ctx.classes.find(baseTypeName(leftType));
+    if (auto cls = ctx.classes.find(baseTypeNameView(leftType));
         cls != ctx.classes.end() &&
         !cls->second.valueTypeName.empty())
         valueTypedLeft = isNumericTypeName(
-            baseTypeName(cls->second.valueTypeName));
+            baseTypeNameView(cls->second.valueTypeName));
     const bool builtinLeft =
-        isNumericTypeName(baseTypeName(leftType)) ||
-        isStringTypeName(baseTypeName(leftType)) || leftType == "空" ||
+        isNumericTypeName(baseTypeNameView(leftType)) ||
+        isStringTypeName(baseTypeNameView(leftType)) || leftType == "空" ||
         leftType.empty() || valueTypedLeft;
     if (!builtinLeft) {
         if (const TMethodInfo* method = findOperator(ctx, leftType, op)) {
@@ -4585,8 +4626,8 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
                          "' (? is a binary operator, not a conditional)");
     // String concatenation / comparison via the bilingual runtime
     // externals (T-10 representation: NUL-terminated UTF-8).
-    if (op == "+" && (isStringTypeName(baseTypeName(leftType)) ||
-                      isStringTypeName(baseTypeName(rightType)))) {
+    if (op == "+" && (isStringTypeName(baseTypeNameView(leftType)) ||
+                      isStringTypeName(baseTypeNameView(rightType)))) {
         ensureStrConcat(ctx, e->pos);
         E call = mkCall("__aster_cn_str_concat", e->pos);
         // A non-text operand (proxy/peer instance, 对象)
@@ -4597,7 +4638,7 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
                            const std::string& sideType) {
             E value = lowerExpr(ctx, side, "文本");
             if (!sideType.empty() &&
-                !isStringTypeName(baseTypeName(sideType)))
+                !isStringTypeName(baseTypeNameView(sideType)))
                 value = convertValue(ctx, std::move(value),
                                      sideType, "文本", e->pos);
             return mkCast(std::move(value), tyPtrToElem(Ty::U8),
@@ -4609,8 +4650,8 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
     }
     if ((op == "==" || op == "!=" || op == "<" || op == ">" ||
          op == "<=" || op == ">=") &&
-        isStringTypeName(baseTypeName(leftType)) &&
-        isStringTypeName(baseTypeName(rightType))) {
+        isStringTypeName(baseTypeNameView(leftType)) &&
+        isStringTypeName(baseTypeNameView(rightType))) {
         ensureStrOrder(ctx, e->pos);
         E call = mkCall("__aster_cn_str_order", e->pos);
         call->args.push_back(mkCast(lowerExpr(ctx, e->object, "文本"),
@@ -4649,10 +4690,10 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
     else if (op == ">>") kind = Expr::Shr;
     else fail(e->pos, "unsupported binary operator '" + op + "'");
     E result = mkExpr(kind, e->pos);
-    std::string leftExpected = isNumericTypeName(baseTypeName(rightType))
+    std::string leftExpected = isNumericTypeName(baseTypeNameView(rightType))
                                    ? rightType
                                    : expectedType;
-    std::string rightExpected = isNumericTypeName(baseTypeName(leftType))
+    std::string rightExpected = isNumericTypeName(baseTypeNameView(leftType))
                                     ? leftType
                                     : expectedType;
     result->a = lowerExpr(ctx, e->object, leftExpected);
@@ -4856,10 +4897,10 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         Ty objBuiltin;
         const bool opaqueObj =
             !isArrayTypeName(objType) &&
-            !isStringTypeName(baseTypeName(objType)) &&
+            !isStringTypeName(baseTypeNameView(objType)) &&
             (objType == "对象" || objType.empty() ||
-             (!isBuiltinScalar(baseTypeName(objType), objBuiltin) &&
-              !ctx.classes.count(baseTypeName(objType))));
+             (!isBuiltinScalar(baseTypeNameView(objType), objBuiltin) &&
+              !ctx.classes.count(baseTypeNameView(objType))));
         if (opaqueObj) {
             std::string elem = expectedType.empty() ? "对象"
                                                     : expectedType;
@@ -4915,7 +4956,7 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         // (`变量 新坐标 : 坐标 = (x, y)` in JVM_基本数据结构.t).
         // Anywhere else it stays an explicit error, never a guess.
         if (!expectedType.empty() &&
-            isClassType(ctx, baseTypeName(expectedType))) {
+            isClassType(ctx, baseTypeNameView(expectedType))) {
             if (const TMethodInfo* conv =
                     findOperator(ctx, expectedType, "=")) {
                 if (conv->paramTypeNames.size() == e->elements.size()) {
@@ -4940,7 +4981,7 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
             concreteClassName(ctx, renderTypeName(e->type));
         auto cls = ctx.classes.find(className);
         if (cls == ctx.classes.end())
-            cls = ctx.classes.find(baseTypeName(className));
+            cls = ctx.classes.find(baseTypeNameView(className));
         if (cls == ctx.classes.end()) {
             ctx.unresolved(e->pos, "created type '" + className + "'");
             return mkNum(0, e->pos);
@@ -5180,7 +5221,7 @@ std::vector<Stmt> lowerVarDecl(TLoweringContext& ctx, const TFieldDecl& field,
         // its Java target through the bootstrap (see
         // proxyAutoCreateOwner). Nullable (`?`) suppresses it.
         const bool nullable = field.hasType && field.type.nullable;
-        auto cls = ctx.classes.find(baseTypeName(typeName));
+        auto cls = ctx.classes.find(baseTypeNameView(typeName));
         std::string proxyOwner =
             nullable ? std::string()
                      : proxyAutoCreateOwner(ctx, typeName);
@@ -5945,7 +5986,7 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
             out.push_back(std::move(let));
             auto first = lowerAssign(ctx, e->object, e->rhs, stmt.pos);
             for (auto& s : first) out.push_back(std::move(s));
-            TExprPtr tempExpr = std::make_shared<TExpr>();
+            TExprPtr tempExpr = makeTNode<TExpr>();
             tempExpr->kind = TExprKind::Name;
             tempExpr->name = temp;
             tempExpr->pos = stmt.pos;
@@ -5957,7 +5998,7 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
             TStmt ret = stmt;
             ret.kind = TStmtKind::Return;
             ret.expr = e->object;
-            return lowerStmt(ctx, std::make_shared<TStmt>(ret));
+            return lowerStmt(ctx, makeTNode<TStmt>(ret));
         }
         if (e->kind == TExprKind::BreakLoop ||
             e->kind == TExprKind::ContinueLoop) {
@@ -6183,11 +6224,11 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
             fullBody.push_back(std::move(keyLet));
         }
         if (!loop.valueVar.empty()) {
-            TExprPtr indexExpr = std::make_shared<TExpr>();
+            TExprPtr indexExpr = makeTNode<TExpr>();
             indexExpr->kind = TExprKind::Index;
             indexExpr->pos = stmt.pos;
             indexExpr->object = loop.iterable;
-            indexExpr->index = std::make_shared<TExpr>();
+            indexExpr->index = makeTNode<TExpr>();
             indexExpr->index->kind = TExprKind::Name;
             indexExpr->index->name = indexName;
             indexExpr->index->pos = stmt.pos;
@@ -6635,6 +6676,7 @@ std::vector<Stmt> embTransformList(TLoweringContext& ctx,
                                    const EmbFlags& flags,
                                    EmbGuard guard, bool inLoop) {
     std::vector<Stmt> out;
+    out.reserve(stmts.size());
     // Hoist this list's Lets before the per-statement guards:
     // a Let inside one guard If would scope the variable away
     // from the following statements (loop bodies included).
@@ -7657,7 +7699,7 @@ std::vector<Stmt> lowerNetworkSequence(
     std::vector<Stmt> out;
     std::string resultName = embTemp(ctx, "net_result");
     {
-        TExprPtr create = std::make_shared<TExpr>();
+        TExprPtr create = makeTNode<TExpr>();
         create->kind = TExprKind::Create;
         create->pos = pos;
         create->type.name = resultClass;
@@ -7745,7 +7787,7 @@ std::vector<Stmt> lowerVariableStatement(TLoweringContext& ctx,
         if (!inner)
             fail(e->pos, "@嵌入式代码 " + qualified +
                              " requires a statement argument");
-        TStmtPtr stmt = std::make_shared<TStmt>();
+        TStmtPtr stmt = makeTNode<TStmt>();
         stmt->kind = TStmtKind::ExprStmt;
         stmt->pos = e->pos;
         stmt->expr = inner;
@@ -7770,17 +7812,17 @@ std::vector<Stmt> lowerVariableStatement(TLoweringContext& ctx,
             fail(e->pos, "@嵌入式代码 " + qualified +
                              " requires target, condition and "
                              "both branch values");
-        TStmtPtr ifStmt = std::make_shared<TStmt>();
+        TStmtPtr ifStmt = makeTNode<TStmt>();
         ifStmt->kind = TStmtKind::If;
         ifStmt->pos = e->pos;
         ifStmt->cond = cond;
         auto assignStmt = [&](const TExprPtr& value) {
-            TExprPtr assign = std::make_shared<TExpr>();
+            TExprPtr assign = makeTNode<TExpr>();
             assign->kind = TExprKind::Assign;
             assign->pos = e->pos;
             assign->object = target;
             assign->rhs = value;
-            TStmtPtr stmt = std::make_shared<TStmt>();
+            TStmtPtr stmt = makeTNode<TStmt>();
             stmt->kind = TStmtKind::ExprStmt;
             stmt->pos = e->pos;
             stmt->expr = assign;
@@ -7805,7 +7847,7 @@ std::vector<Stmt> lowerVariableStatement(TLoweringContext& ctx,
     TExprPtr value = argAt(1);
     if (!value) {
         // 自增/自减/自乘/自除 default step 1.
-        value = std::make_shared<TExpr>();
+        value = makeTNode<TExpr>();
         value->kind = TExprKind::Literal;
         value->pos = e->pos;
         value->literalKind = TLiteralKind::Int;
@@ -7813,7 +7855,7 @@ std::vector<Stmt> lowerVariableStatement(TLoweringContext& ctx,
         value->literalValue = "1";
     }
     if (op.empty()) return lowerAssign(ctx, target, value, e->pos);
-    TExprPtr binary = std::make_shared<TExpr>();
+    TExprPtr binary = makeTNode<TExpr>();
     binary->kind = TExprKind::Binary;
     binary->pos = e->pos;
     binary->op = op;
@@ -7828,7 +7870,7 @@ std::vector<Stmt> lowerVariableStatement(TLoweringContext& ctx,
 // the embedded paired block; the Java prefix/suffix/catch text
 // becomes synthetic code statements.
 TStmtPtr embCodeStmt(const std::string& java, const TNodePos& pos) {
-    TStmtPtr stmt = std::make_shared<TStmt>();
+    TStmtPtr stmt = makeTNode<TStmt>();
     stmt->kind = TStmtKind::CodeBlock;
     stmt->pos = pos;
     stmt->javaRawText = java;
@@ -8001,6 +8043,9 @@ bool tryLowerEmbeddedSequence(TLoweringContext& ctx,
 std::vector<Stmt> lowerStmts(TLoweringContext& ctx,
                              const std::vector<TStmtPtr>& stmts) {
     std::vector<Stmt> out;
+    // Output is at least one classic Stmt per .t statement
+    // typically; reserve avoids fat-Stmt growth moves (energy5).
+    out.reserve(stmts.size());
     for (size_t i = 0; i < stmts.size();) {
         if (!stmts[i]) { ++i; continue; }
         size_t consumed = 0;
@@ -8063,7 +8108,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
         std::string base = renderTypeName(cls.base);
         // Substitute generic parameters in the base name.
         base = substType(subst, base);
-        auto baseIt = ctx.classes.find(baseTypeName(base));
+        auto baseIt = ctx.classes.find(baseTypeNameView(base));
         Ty builtin;
         if (baseIt != ctx.classes.end()) {
             if (baseIt->second.noInherit)
@@ -8074,12 +8119,12 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
             // (`集合<文本>`); the instantiation is materialised
             // before bodies lower (lowerClassInternal).
             info.baseName = base;
-        } else if (ctx.programClassNames.count(baseTypeName(base))) {
+        } else if (ctx.programClassNames.count(baseTypeNameView(base))) {
             // P6: base class defined later in the program (another
             // file, or later in this file). It registers before any
             // body is lowered, so the reference truly resolves.
             info.baseName = base;
-        } else if (isBuiltinScalar(baseTypeName(base), builtin)) {
+        } else if (isBuiltinScalar(baseTypeNameView(base), builtin)) {
             ctx.note("class '" + registryName + "' base '" + base +
                      "' is a builtin type; no fields inherited");
         } else {
@@ -8211,8 +8256,8 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                         fail(method.pos,
                              "= operator overload must be @静态 "
                              "(T-OPERATOR-SPEC.md §3.1)");
-                    if (baseTypeName(methodInfo.returnTypeName) !=
-                        baseTypeName(registryName))
+                    if (baseTypeNameView(methodInfo.returnTypeName) !=
+                        baseTypeNameView(registryName))
                         ctx.note("= operator in '" + registryName +
                                  "' returns '" +
                                  methodInfo.returnTypeName +
@@ -8326,7 +8371,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
             if (!prop)
                 ctx.note("@属性需求(" + target + ") in '" + registryName +
                          "' has no visible property writer (AN-6)");
-            else if (baseTypeName(prop->typeName) != "逻辑型")
+            else if (baseTypeNameView(prop->typeName) != "逻辑型")
                 fail(req->pos, "@属性需求(" + target +
                                    ") writer must take 逻辑型 (AN-6)");
         }
@@ -8995,7 +9040,7 @@ struct AsyncTransform {
         if (!operand)
             fail(pos, "等待 without an operand (S-11)");
         std::string operandType = typeOfExpr(ctx, operand);
-        const bool isTask = baseTypeName(operandType) == "任务";
+        const bool isTask = baseTypeNameView(operandType) == "任务";
         std::string valueType = typeOfExpr(ctx, awaitExpr);
         if (!isTask && valueType.empty())
             valueType = resolvedSyncVoidCall(operand) ? "空" : "对象";
@@ -9098,7 +9143,7 @@ struct AsyncTransform {
                            "循环(条件)");
         int seg = newSegment();
         std::vector<Stmt> body = lowerStmt(
-            ctx, std::make_shared<TStmt>(stmt));
+            ctx, makeTNode<TStmt>(stmt));
         body.push_back(setState(next, stmt.pos));
         segments[seg] = std::move(body);
         return seg;
@@ -9177,7 +9222,7 @@ struct AsyncTransform {
             }
             int seg = newSegment();
             std::vector<Stmt> body = lowerStmt(
-                ctx, std::make_shared<TStmt>(stmt));
+                ctx, makeTNode<TStmt>(stmt));
             body.push_back(setState(next, stmt.pos));
             segments[seg] = std::move(body);
             return seg;
@@ -9870,7 +9915,7 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
     const TEventSignature* sig = nullptr;
     for (const std::string& candidate :
          {targetType, ownerName, ctx.frame.className}) {
-        auto cls = ctx.classes.find(baseTypeName(candidate));
+        auto cls = ctx.classes.find(baseTypeNameView(candidate));
         if (cls != ctx.classes.end()) {
             auto it = cls->second.events.find(block.eventName);
             if (it != cls->second.events.end()) {
@@ -9890,15 +9935,15 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
                                 "' parameter count does not match its "
                                 "定义事件 (U-04-2)");
         for (size_t i = 0; i < params.size(); ++i)
-            if (baseTypeName(params[i].second) !=
-                    baseTypeName(sig->paramTypeNames[i]) &&
+            if (baseTypeNameView(params[i].second) !=
+                    baseTypeNameView(sig->paramTypeNames[i]) &&
                 !isSubclassOf(ctx, params[i].second, sig->paramTypeNames[i]))
                 fail(block.pos, "event handler '" + block.eventName +
                                     "' parameter type '" + params[i].second +
                                     "' is incompatible with 定义事件 type '" +
                                     sig->paramTypeNames[i] + "' (U-04-2)");
         if (!returnTypeName.empty() && !sig->returnTypeName.empty() &&
-            baseTypeName(returnTypeName) != baseTypeName(sig->returnTypeName) &&
+            baseTypeNameView(returnTypeName) != baseTypeNameView(sig->returnTypeName) &&
             !isSubclassOf(ctx, returnTypeName, sig->returnTypeName))
             fail(block.pos, "event handler '" + block.eventName +
                                 "' return type is incompatible with its "
@@ -10012,7 +10057,7 @@ void tLowerInterfaceEquivalent(TLoweringContext& ctx, const TClassDecl& cls) {
     // during migration, not silently dropped here.
     if (cls.hasBase) {
         std::string base = renderTypeName(cls.base);
-        if (!ctx.classes.count(baseTypeName(base)))
+        if (!ctx.classes.count(baseTypeNameView(base)))
             ctx.binding("interface-relation", owner, "",
                         "extends " + base, cls.pos);
     }
@@ -10089,7 +10134,7 @@ std::vector<TTableEntry> parseLayoutTextTable(const std::string& text,
         if (entry.name.empty() || raw.empty())
             fail(pos, "@布局配置 entry '" + item +
                           "' has an empty key or value");
-        auto value = std::make_shared<TExpr>();
+        auto value = makeTNode<TExpr>();
         value->pos = pos;
         if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
             value->kind = TExprKind::Literal;
@@ -10116,7 +10161,7 @@ std::vector<TTableEntry> parseLayoutTextTable(const std::string& text,
             if (raw[0] == '-') {
                 value->kind = TExprKind::Unary;
                 value->op = "-";
-                auto inner = std::make_shared<TExpr>();
+                auto inner = makeTNode<TExpr>();
                 inner->kind = TExprKind::Literal;
                 inner->literalKind = TLiteralKind::Int;
                 inner->literalText = raw.substr(1);
@@ -10249,11 +10294,11 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                     findMethod(ctx, parentType, entry.name, 2);
                 if (method) {
                     TMethodInfo copy = *method;
-                    TExprPtr parentExpr = std::make_shared<TExpr>();
+                    TExprPtr parentExpr = makeTNode<TExpr>();
                     parentExpr->kind = TExprKind::Name;
                     parentExpr->name = parentVariable;
                     parentExpr->pos = field.pos;
-                    TExprPtr selfExpr = std::make_shared<TExpr>();
+                    TExprPtr selfExpr = makeTNode<TExpr>();
                     selfExpr->kind = TExprKind::Name;
                     selfExpr->name = field.name;
                     selfExpr->pos = field.pos;
@@ -10361,7 +10406,7 @@ std::vector<std::pair<std::string, TMethodInfo>> effectiveMethods(
     TLoweringContext& ctx, const std::string& className) {
     std::vector<std::string_view> chain;
     std::string_view cur = className;
-    std::vector<std::string_view> seen;
+    SeenSet seen;
     while (!cur.empty() && !chainSeen(seen, cur)) {
         seen.push_back(cur);
         chain.push_back(cur);
@@ -10450,7 +10495,7 @@ void lowerStaticGlobals(TLoweringContext& ctx, const TClassInfo& cls) {
                 global.runtimeInit = true;
                 ctx.frame = saved;
             }
-        } else if (isStringTypeName(baseTypeName(typeName))) {
+        } else if (isStringTypeName(baseTypeNameView(typeName))) {
             E value = mkExpr(Expr::String,
                              field.decl ? field.decl->pos : field.pos);
             value->name = internString(ctx, "");
@@ -12181,7 +12226,7 @@ void lowerConstructorInternal(TLoweringContext& ctx,
             const bool nullable = field.codeMember ||
                                   (field.decl && field.decl->hasType &&
                                    field.decl->type.nullable);
-            auto fieldCls = ctx.classes.find(baseTypeName(field.typeName));
+            auto fieldCls = ctx.classes.find(baseTypeNameView(field.typeName));
             std::string proxyOwner =
                 nullable ? std::string()
                          : proxyAutoCreateOwner(ctx, field.typeName);
@@ -12419,6 +12464,7 @@ E cloneSegExpr(const Expr& e) {
     z->name = e.name;
     if (e.a) z->a = cloneSegExpr(*e.a);
     if (e.b) z->b = cloneSegExpr(*e.b);
+    z->args.reserve(e.args.size());
     for (const auto& arg : e.args) z->args.push_back(cloneSegExpr(*arg));
     z->sourceName = e.sourceName;
     z->ty = e.ty;
@@ -12457,9 +12503,13 @@ Stmt cloneSegStmt(const Stmt& s) {
     z.isConst = s.isConst;
     z.subs = s.subs;
     z.isArrayInit = s.isArrayInit;
+    z.thenBody.reserve(s.thenBody.size());
     for (const auto& b : s.thenBody) z.thenBody.push_back(cloneSegStmt(b));
+    z.elseBody.reserve(s.elseBody.size());
     for (const auto& b : s.elseBody) z.elseBody.push_back(cloneSegStmt(b));
+    z.forInit.reserve(s.forInit.size());
     for (const auto& b : s.forInit) z.forInit.push_back(cloneSegStmt(b));
+    z.forStep.reserve(s.forStep.size());
     for (const auto& b : s.forStep) z.forStep.push_back(cloneSegStmt(b));
     for (const auto& e : s.caseExprs)
         z.caseExprs.push_back(e ? cloneSegExpr(*e) : E());

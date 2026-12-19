@@ -377,6 +377,27 @@ private:
     // (column +1, never a newline: U+000A is ASCII). Same
     // TD-F-101 failure advanceCp reported.
     void consumeNonAscii() {
+        // Fast path (2026-12-20 energy5): a well-formed
+        // 3-byte sequence (the CJK bulk of .t source) is
+        // validated by byte ranges alone -- E0 needs second
+        // byte >= A0 (overlong), ED needs <= 9F (surrogate),
+        // exactly decodeUtf8's checks. Anything else takes
+        // the original decode path and its TD-F-101.
+        unsigned char b0 =
+            static_cast<unsigned char>(src_[pos_]);
+        if (b0 >= 0xE0 && b0 <= 0xEF && pos_ + 2 < src_.size()) {
+            unsigned char b1 =
+                static_cast<unsigned char>(src_[pos_ + 1]);
+            unsigned char b2 =
+                static_cast<unsigned char>(src_[pos_ + 2]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 &&
+                (b0 != 0xE0 || b1 >= 0xA0) &&
+                (b0 != 0xED || b1 <= 0x9F)) {
+                pos_ += 3;
+                ++column_;
+                return;
+            }
+        }
         char32_t cp = 0;
         std::size_t len = 0;
         if (!decodeUtf8(src_, pos_, cp, len))
@@ -607,6 +628,26 @@ private:
                 ++pos_;
                 ++column_;
                 continue;
+            }
+            // CJK fast path (2026-12-20 energy5): U+4E00..
+            // U+9FFF is E4 B8.. / E5..E9 lead bytes with
+            // valid continuations; those code points are
+            // always identifier-continue and never full-width
+            // alnum, so the decode + range tables are skipped
+            // for the bulk of .t identifiers. Invalid forms
+            // fall through to the original path (TD-F-101).
+            if (b >= 0xE4 && b <= 0xE9 && pos_ + 2 < src_.size()) {
+                unsigned char b1 =
+                    static_cast<unsigned char>(src_[pos_ + 1]);
+                unsigned char b2 =
+                    static_cast<unsigned char>(src_[pos_ + 2]);
+                if ((b1 & 0xC0) == 0x80 &&
+                    (b2 & 0xC0) == 0x80 &&
+                    (b != 0xE4 || b1 >= 0xB8)) {
+                    pos_ += 3;
+                    ++column_;
+                    continue;
+                }
             }
             char32_t cp = 0;
             std::size_t len = 0;

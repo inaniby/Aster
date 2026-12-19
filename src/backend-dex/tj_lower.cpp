@@ -2731,28 +2731,28 @@ struct Compiler {
         return desc;
     }
     static TJExprPtr synthIdent(const std::string& name) {
-        auto e = std::make_shared<TJExpr>();
+        auto e = makeTNode<TJExpr>();
         e->kind = TJExprKind::Ident;
         e->name = name;
         return e;
     }
     static TJStmtPtr synthAssign(const TJExprPtr& lhs,
                                  const TJExprPtr& rhs) {
-        auto e = std::make_shared<TJExpr>();
+        auto e = makeTNode<TJExpr>();
         e->kind = TJExprKind::Assign;
         e->op = "=";
         e->lhs = lhs;
         e->rhs = rhs;
-        auto s = std::make_shared<TJStmt>();
+        auto s = makeTNode<TJStmt>();
         s->kind = TJStmtKind::ExprStmt;
         s->expr = e;
         return s;
     }
     static TJStmtPtr synthFieldAssign(const std::string& field,
                                       const TJExprPtr& rhs) {
-        auto lhs = std::make_shared<TJExpr>();
+        auto lhs = makeTNode<TJExpr>();
         lhs->kind = TJExprKind::Field;
-        auto self = std::make_shared<TJExpr>();
+        auto self = makeTNode<TJExpr>();
         self->kind = TJExprKind::This;
         lhs->object = self;
         lhs->name = field;
@@ -2760,13 +2760,13 @@ struct Compiler {
     }
     static TJStmtPtr synthDelegation(bool isSuper,
                                      const std::vector<TJExprPtr>& args) {
-        auto callee = std::make_shared<TJExpr>();
+        auto callee = makeTNode<TJExpr>();
         callee->kind = isSuper ? TJExprKind::Super : TJExprKind::This;
-        auto call = std::make_shared<TJExpr>();
+        auto call = makeTNode<TJExpr>();
         call->kind = TJExprKind::Call;
         call->object = callee;
         call->args = args;
-        auto s = std::make_shared<TJStmt>();
+        auto s = makeTNode<TJStmt>();
         s->kind = TJStmtKind::ExprStmt;
         s->expr = call;
         return s;
@@ -2783,7 +2783,7 @@ struct Compiler {
             e->object && e->object->kind == TJExprKind::Literal) {
             TJExpr neg = *e->object;
             neg.literalText = "-" + neg.literalText;
-            auto holder = std::make_shared<TJExpr>(neg);
+            auto holder = makeTNode<TJExpr>(neg);
             return literalConstant(holder, desc, out);
         }
         if (e->kind != TJExprKind::Literal) return false;
@@ -3801,7 +3801,7 @@ struct Compiler {
         // Class-name head: android.graphics.Color.RED, Color.RED,
         // Outer.Inner.CONST -- longest class prefix wins.
         std::vector<std::string> segments;
-        TJExprPtr self = std::make_shared<TJExpr>(e);
+        TJExprPtr self = makeTNode<TJExpr>(e);
         if (flattenChain(self, segments) && segments.size() >= 2 &&
             !locals.count(segments[0])) {
             for (size_t take = segments.size() - 1; take >= 1; take--) {
@@ -5857,29 +5857,29 @@ struct Compiler {
     // Synthesized `if (name != null) name.close();` for one
     // try-with-resources variable.
     TJStmtPtr closeStmt(const std::string& name) {
-        auto ident = std::make_shared<TJExpr>();
+        auto ident = makeTNode<TJExpr>();
         ident->kind = TJExprKind::Ident;
         ident->name = name;
-        auto nullLit = std::make_shared<TJExpr>();
+        auto nullLit = makeTNode<TJExpr>();
         nullLit->kind = TJExprKind::Literal;
         nullLit->literalKind = "null";
         nullLit->literalText = "null";
-        auto cond = std::make_shared<TJExpr>();
+        auto cond = makeTNode<TJExpr>();
         cond->kind = TJExprKind::Binary;
         cond->op = "!=";
         cond->lhs = ident;
         cond->rhs = nullLit;
-        auto field = std::make_shared<TJExpr>();
+        auto field = makeTNode<TJExpr>();
         field->kind = TJExprKind::Field;
         field->object = ident;
         field->name = "close";
-        auto call = std::make_shared<TJExpr>();
+        auto call = makeTNode<TJExpr>();
         call->kind = TJExprKind::Call;
         call->object = field;
-        auto exprStmt = std::make_shared<TJStmt>();
+        auto exprStmt = makeTNode<TJStmt>();
         exprStmt->kind = TJStmtKind::ExprStmt;
         exprStmt->expr = call;
-        auto ifStmt = std::make_shared<TJStmt>();
+        auto ifStmt = makeTNode<TJStmt>();
         ifStmt->kind = TJStmtKind::If;
         ifStmt->cond = cond;
         ifStmt->thenBranch = exprStmt;
@@ -5906,7 +5906,7 @@ struct Compiler {
         }
         TJStmtPtr finallyBlock;
         if (s->hasFinally || !resourceNames.empty()) {
-            finallyBlock = std::make_shared<TJStmt>();
+            finallyBlock = makeTNode<TJStmt>();
             finallyBlock->kind = TJStmtKind::Block;
             for (size_t i = resourceNames.size(); i-- > 0;)
                 finallyBlock->stmts.push_back(
@@ -6833,7 +6833,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
         plan.decl.kind = TJMemberKind::Constructor;
         plan.decl.name = spec.simpleName;
         plan.decl.hasBody = true;
-        auto body = std::make_shared<TJStmt>();
+        auto body = makeTNode<TJStmt>();
         body->kind = TJStmtKind::Block;
         plan.decl.body = body;
         plan.paramDescs = prefixDescs;
@@ -7493,15 +7493,15 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
     std::vector<TJStmtPtr> clinitStmts;
     if (spec.isEnum) {
         for (size_t k = 0; k < spec.enumConstants.size(); k++) {
-            auto created = std::make_shared<TJExpr>();
+            auto created = makeTNode<TJExpr>();
             created->kind = TJExprKind::New;
             created->type.name = spec.simpleName;
-            auto nameLit = std::make_shared<TJExpr>();
+            auto nameLit = makeTNode<TJExpr>();
             nameLit->kind = TJExprKind::Literal;
             nameLit->literalKind = "string";
             nameLit->literalText =
                 "\"" + spec.enumConstants[k] + "\"";
-            auto ordLit = std::make_shared<TJExpr>();
+            auto ordLit = makeTNode<TJExpr>();
             ordLit->kind = TJExprKind::Literal;
             ordLit->literalKind = "int";
             ordLit->literalText = std::to_string(k);
@@ -7512,7 +7512,7 @@ DexClass Compiler::buildClassMembers(const ClassBuildSpec& spec) {
             clinitStmts.push_back(synthAssign(
                 synthIdent(spec.enumConstants[k]), created));
         }
-        auto arrayInit = std::make_shared<TJExpr>();
+        auto arrayInit = makeTNode<TJExpr>();
         arrayInit->kind = TJExprKind::NewArray;
         arrayInit->type.name = spec.simpleName;
         arrayInit->type.arrayDims = 1;
@@ -7711,7 +7711,7 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
             bodyStmts = e.lambdaBlock->stmts;
             scanStmt(e.lambdaBlock, scan);
         } else if (e.lambdaExpr) {
-            auto stmt = std::make_shared<TJStmt>();
+            auto stmt = makeTNode<TJStmt>();
             stmt->kind = sig.ret == "V" ? TJStmtKind::ExprStmt
                                         : TJStmtKind::Return;
             stmt->expr = e.lambdaExpr;
@@ -7747,7 +7747,7 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
                 if (k) dotted += ".";
                 dotted += segments[k];
             }
-            auto created = std::make_shared<TJExpr>();
+            auto created = makeTNode<TJExpr>();
             // Array constructor reference (String[]::new): the
             // parser rides the dims in the name ("[]::new");
             // desugar to new String[arg$0], not a String ctor.
@@ -7771,16 +7771,16 @@ int Compiler::generateLambda(const Value& v, const std::string& to,
             }
             call = created;
         } else {
-            auto callee = std::make_shared<TJExpr>();
+            auto callee = makeTNode<TJExpr>();
             callee->kind = TJExprKind::Field;
             callee->object = e.object;
             callee->name = targetName;
-            call = std::make_shared<TJExpr>();
+            call = makeTNode<TJExpr>();
             call->kind = TJExprKind::Call;
             call->object = callee;
             call->args = callArgs;
         }
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = sig.ret == "V" ? TJStmtKind::ExprStmt
                                     : TJStmtKind::Return;
         stmt->expr = call;
@@ -8202,7 +8202,7 @@ TjResult lowerSingleLineLeaf(const std::vector<TJStmtPtr>& stmts,
     // return value (`code (byte)#this` in JVM_基本类型).
     if (ctx.returnDesc != "V" && stmts.size() == 1 && stmts[0] &&
         stmts[0]->kind == TJStmtKind::ExprStmt && stmts[0]->expr) {
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::Return;
         stmt->expr = stmts[0]->expr;
         return runLeaf({stmt}, ctx);
@@ -8266,7 +8266,7 @@ TjClassResult lowerClassMembers(
 
 TjResult lowerSingleCodeExpr(const TJExprPtr& expr,
                              const TjLeafContext& ctx) {
-    auto stmt = std::make_shared<TJStmt>();
+    auto stmt = makeTNode<TJStmt>();
     stmt->kind = ctx.returnDesc == "V" ? TJStmtKind::ExprStmt
                                        : TJStmtKind::Return;
     stmt->expr = expr;

@@ -298,7 +298,7 @@ public:
                 TTypeRef ty = parseTypeRef();
                 if (check(TTokenKind::Comma) ||
                     check(TTokenKind::RParen)) {
-                    auto e = std::make_shared<TExpr>();
+                    auto e = makeTNode<TExpr>();
                     e->kind = TExprKind::TypeName;
                     e->type = ty;
                     e->pos = ty.pos;
@@ -445,7 +445,7 @@ public:
                 method.bodyKind = TMethodBodyKind::Placeholder;
             } else if (isKw("返回")) {
                 TToken ret = advance(); // 返回
-                auto retExpr = std::make_shared<TExpr>();
+                auto retExpr = makeTNode<TExpr>();
                 retExpr->kind = TExprKind::Return;
                 retExpr->pos = posOf(ret);
                 if (!atEnd() && current().line() == ret.line() &&
@@ -577,6 +577,7 @@ public:
     // pair and returns the body.
     std::vector<TStmtPtr> parseStatementsUntilEnd(const char* endKind) {
         std::vector<TStmtPtr> stmts;
+        if (!isKw("结束")) stmts.reserve(8);
         while (true) {
             if (atEnd())
                 failAtCurrent("TD-F-201",
@@ -597,7 +598,7 @@ public:
 
     TStmtPtr parseStatement() {
         if (isKw("变量") || isKw("常量")) {
-            auto stmt = std::make_shared<TStmt>();
+            auto stmt = makeTNode<TStmt>();
             stmt->kind = TStmtKind::VarDecl;
             stmt->field = parseFieldDecl({});
             stmt->pos = stmt->field.pos;
@@ -608,7 +609,7 @@ public:
         if (isKw("循环")) return parseLoop();
         if (isKw("返回")) {
             TToken begin = advance(); // 返回
-            auto stmt = std::make_shared<TStmt>();
+            auto stmt = makeTNode<TStmt>();
             stmt->kind = TStmtKind::Return;
             stmt->pos = posOf(begin);
             // 返回() is a valueless return (P6 batch 3:
@@ -634,7 +635,7 @@ public:
         }
         if (isKw("退出循环")) {
             TToken begin = advance();
-            auto stmt = std::make_shared<TStmt>();
+            auto stmt = makeTNode<TStmt>();
             stmt->kind = TStmtKind::BreakLoop;
             stmt->pos = posOf(begin);
             match(TTokenKind::Semicolon);
@@ -642,7 +643,7 @@ public:
         }
         if (isKw("跳过循环")) {
             TToken begin = advance();
-            auto stmt = std::make_shared<TStmt>();
+            auto stmt = makeTNode<TStmt>();
             stmt->kind = TStmtKind::ContinueLoop;
             stmt->pos = posOf(begin);
             match(TTokenKind::Semicolon);
@@ -650,7 +651,7 @@ public:
         }
         if (isKw("订阅事件")) {
             TToken begin = advance(); // 订阅事件
-            auto stmt = std::make_shared<TStmt>();
+            auto stmt = makeTNode<TStmt>();
             stmt->kind = TStmtKind::SubscribeEvent;
             stmt->pos = posOf(begin);
             if (check(TTokenKind::LParen)) {
@@ -682,10 +683,10 @@ public:
             return stmt;
         }
         if (isKw("事件")) {
-            auto stmt = std::make_shared<TStmt>();
+            auto stmt = makeTNode<TStmt>();
             stmt->kind = TStmtKind::EventBlock;
             stmt->eventBlock =
-                std::make_shared<TEventBlock>(parseEventBlock({}));
+                makeTNode<TEventBlock>(parseEventBlock({}));
             stmt->pos = stmt->eventBlock->pos;
             return stmt;
         }
@@ -695,7 +696,7 @@ public:
                 if (!ann.annotations.empty())
                     failAt(ann.codeToken, "TD-F-201",
                            "@code 不能与其他注解并用");
-                auto stmt = std::make_shared<TStmt>();
+                auto stmt = makeTNode<TStmt>();
                 stmt->kind = TStmtKind::CodeBlock;
                 CodeCollect collected = collectCodeBlock(ann.codeToken);
                 stmt->javaStmts = std::move(collected.stmts);
@@ -711,7 +712,7 @@ public:
         }
         if (isTName(current(), "code")) {
             TToken codeTok = advance(); // code
-            auto stmt = std::make_shared<TStmt>();
+            auto stmt = makeTNode<TStmt>();
             stmt->kind = TStmtKind::CodeStmt;
             CodeCollect collected = collectCodeLine(codeTok);
             stmt->javaStmts = std::move(collected.stmts);
@@ -723,7 +724,7 @@ public:
             isKw("属性读") || isKw("属性写") || isKw("包名")) {
             failAtCurrent("TD-F-201", "该声明只能出现在类成员位置");
         }
-        auto stmt = std::make_shared<TStmt>();
+        auto stmt = makeTNode<TStmt>();
         stmt->kind = TStmtKind::ExprStmt;
         stmt->expr = parseExpression();
         stmt->pos = stmt->expr->pos;
@@ -734,6 +735,7 @@ public:
     // Statements of an 如果 branch: until 否则 / 结束 / EOF.
     std::vector<TStmtPtr> parseIfBody() {
         std::vector<TStmtPtr> stmts;
+        if (!isKw("否则") && !isKw("结束")) stmts.reserve(8);
         while (true) {
             if (atEnd())
                 failAtCurrent("TD-F-201", "缺少“结束 如果”");
@@ -744,7 +746,7 @@ public:
     }
 
     TStmtPtr parseIf() {
-        auto stmt = std::make_shared<TStmt>();
+        auto stmt = makeTNode<TStmt>();
         stmt->kind = TStmtKind::If;
         TToken begin = advance(); // 如果
         stmt->pos = posOf(begin);
@@ -814,7 +816,7 @@ public:
     }
 
     TStmtPtr parseMatch() {
-        auto stmt = std::make_shared<TStmt>();
+        auto stmt = makeTNode<TStmt>();
         stmt->kind = TStmtKind::Match;
         TToken begin = advance(); // 假如
         stmt->pos = posOf(begin);
@@ -865,7 +867,7 @@ public:
     }
 
     TStmtPtr parseLoop() {
-        auto stmt = std::make_shared<TStmt>();
+        auto stmt = makeTNode<TStmt>();
         stmt->kind = TStmtKind::Loop;
         TToken begin = advance(); // 循环
         stmt->pos = posOf(begin);
@@ -1068,7 +1070,7 @@ public:
             TTokenKind opKind = current().kind;
             std::string_view opText = current().text;
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = opKind == TTokenKind::Swap ? TExprKind::Swap
                                                  : TExprKind::Assign;
             TNodePos lhsPos = lhs->pos;
@@ -1134,7 +1136,7 @@ public:
             if (prec < minPrec) return lhs;
             std::string_view opText = cur.text;
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             TNodePos lhsPos = lhs->pos;
             e->object = std::move(lhs);
             e->op = opText;
@@ -1156,7 +1158,7 @@ public:
         if (check(TTokenKind::Plus) || check(TTokenKind::Minus) ||
             check(TTokenKind::Bang)) {
             TToken op = advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Unary;
             e->op = op.text;
             e->object = parseUnary();
@@ -1165,7 +1167,7 @@ public:
         }
         if (isKw("等待")) {
             TToken op = advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Await;
             e->object = parseUnary();
             e->pos = mergePos(posOf(op), e->object->pos);
@@ -1173,12 +1175,13 @@ public:
         }
         if (isKw("创建")) {
             TToken begin = advance(); // 创建
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Create;
             e->type = parseTypeRef();
             if (check(TTokenKind::LParen)) {
                 advance();
                 if (!check(TTokenKind::RParen)) {
+                    e->args.reserve(4);
                     while (true) {
                         e->args.push_back(parseCallArg());
                         if (!check(TTokenKind::Comma)) break;
@@ -1193,7 +1196,7 @@ public:
         }
         if (isKw("返回")) {
             TToken begin = advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Return;
             e->pos = posOf(begin);
             // 返回() valueless form, as in statement position.
@@ -1216,14 +1219,14 @@ public:
         }
         if (isKw("退出循环")) {
             TToken begin = advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::BreakLoop;
             e->pos = posOf(begin);
             return e;
         }
         if (isKw("跳过循环")) {
             TToken begin = advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::ContinueLoop;
             e->pos = posOf(begin);
             return e;
@@ -1245,7 +1248,7 @@ public:
             if (check(TTokenKind::Dot)) {
                 advance();
                 TToken name = expectName("成员名");
-                auto field = std::make_shared<TExpr>();
+                auto field = makeTNode<TExpr>();
                 field->kind = TExprKind::Field;
                 field->name = name.text;
                 field->pos = mergePos(expr->pos, posOf(name));
@@ -1258,7 +1261,7 @@ public:
             }
             if (check(TTokenKind::LBracket)) {
                 advance();
-                auto idx = std::make_shared<TExpr>();
+                auto idx = makeTNode<TExpr>();
                 idx->kind = TExprKind::Index;
                 idx->index = parseExpression();
                 expect(TTokenKind::RBracket, "]");
@@ -1278,11 +1281,12 @@ public:
 
     TExprPtr parseCallArgs(TExprPtr&& callee) {
         expect(TTokenKind::LParen, "(");
-        auto call = std::make_shared<TExpr>();
+        auto call = makeTNode<TExpr>();
         call->kind = TExprKind::Call;
         TNodePos calleePos = callee->pos;
         call->object = std::move(callee);
         if (!check(TTokenKind::RParen)) {
+            call->args.reserve(4);
             while (true) {
                 call->args.push_back(parseCallArg());
                 if (!check(TTokenKind::Comma)) break;
@@ -1315,7 +1319,7 @@ public:
         case TTokenKind::FloatLit:
         case TTokenKind::DoubleLit: {
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Literal;
             e->literalKind = tok.kind == TTokenKind::LongLit
                                  ? TLiteralKind::Long
@@ -1331,7 +1335,7 @@ public:
         }
         case TTokenKind::CharLit: {
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Literal;
             e->literalKind = TLiteralKind::Char;
             e->literalText = tok.text;
@@ -1341,7 +1345,7 @@ public:
         }
         case TTokenKind::StringLit: {
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Literal;
             e->literalKind = TLiteralKind::String;
             e->literalText = tok.text;
@@ -1351,7 +1355,7 @@ public:
         }
         case TTokenKind::LongStringLit: {
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Literal;
             e->literalKind = TLiteralKind::LongString;
             e->literalText = tok.text;
@@ -1367,7 +1371,7 @@ public:
             if (check(TTokenKind::RParen)) {
                 advance();
                 // `()` — an empty tuple (rare); keep as empty Tuple.
-                auto e = std::make_shared<TExpr>();
+                auto e = makeTNode<TExpr>();
                 e->kind = TExprKind::Tuple;
                 e->pos = rangeFrom(tok, prev());
                 return e;
@@ -1380,7 +1384,7 @@ public:
                 first->pos = rangeFrom(tok, prev());
                 return first;
             }
-            auto tuple = std::make_shared<TExpr>();
+            auto tuple = makeTNode<TExpr>();
             tuple->kind = TExprKind::Tuple;
             tuple->elements.push_back(std::move(first));
             while (check(TTokenKind::Comma)) {
@@ -1397,7 +1401,7 @@ public:
         }
         if (isKw("真") || isKw("假")) {
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Literal;
             e->literalKind = TLiteralKind::Bool;
             e->literalText = tok.text;
@@ -1407,7 +1411,7 @@ public:
         }
         if (isKw("空")) {
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Literal;
             e->literalKind = TLiteralKind::Null;
             e->literalText = tok.text;
@@ -1417,21 +1421,21 @@ public:
         }
         if (isKw("本对象")) {
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::This;
             e->pos = posOf(tok);
             return e;
         }
         if (isKw("父对象")) {
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Super;
             e->pos = posOf(tok);
             return e;
         }
         if (isTName(tok, "code")) {
             advance(); // code
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Code;
             std::string raw;
             e->javaExpr = parseInlineCodeExpr(tok, &raw);
@@ -1443,7 +1447,7 @@ public:
         }
         if (isIdentTok(tok)) {
             advance();
-            auto e = std::make_shared<TExpr>();
+            auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Name;
             e->name = tok.text;
             e->pos = posOf(tok);
@@ -1457,7 +1461,7 @@ public:
     // (or `$name = ...`), otherwise an array literal.
     TExprPtr parseTableOrArrayLiteral() {
         TToken open = advance(); // {
-        auto e = std::make_shared<TExpr>();
+        auto e = makeTNode<TExpr>();
         bool isTable = false;
         if (!check(TTokenKind::RBrace)) {
             std::size_t save = pos_;

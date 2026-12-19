@@ -111,7 +111,7 @@ public:
                 // fragments. A balanced slice that fails to parse is
                 // a real error and rethrows.
                 if (!looksLikeSplitOpen(e)) throw;
-                auto frag = std::make_shared<TJStmt>();
+                auto frag = makeTNode<TJStmt>();
                 frag->kind = TJStmtKind::Fragment;
                 frag->fragmentKind = "split-open";
                 frag->pos = whole_;
@@ -145,7 +145,7 @@ public:
     // like the matching try-open fragment.
     TJStmtPtr parseTryCloseFragment() {
         TToken begin = advance(); // }
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::Fragment;
         stmt->fragmentKind = "close";
         bool any = false;
@@ -271,6 +271,7 @@ public:
     // Parse statements until `}` (not consumed) or end of slice.
     std::vector<TJStmtPtr> parseStatementListUntilRBrace() {
         std::vector<TJStmtPtr> out;
+        if (!atEnd() && !check(TTokenKind::RBrace)) out.reserve(8);
         while (!atEnd() && !check(TTokenKind::RBrace)) {
             if (check(TTokenKind::Semicolon)) {
                 advance();
@@ -409,7 +410,7 @@ private:
         if (atEnd())
             fail("TD-F-201", "语句块未闭合，缺少 }", posOf(begin));
         TToken end = advance(); // }
-        auto block = std::make_shared<TJStmt>();
+        auto block = makeTNode<TJStmt>();
         block->kind = TJStmtKind::Block;
         block->stmts = std::move(stmts);
         block->pos = rangeFrom(begin, end);
@@ -419,7 +420,7 @@ private:
     TJStmtPtr parseBlockOrSingle() {
         if (check(TTokenKind::LBrace)) return parseBlock();
         TJStmtPtr single = parseStatement();
-        auto block = std::make_shared<TJStmt>();
+        auto block = makeTNode<TJStmt>();
         block->kind = TJStmtKind::Block;
         if (single) block->stmts.push_back(std::move(single));
         block->pos = single ? single->pos : posOf(current());
@@ -436,7 +437,7 @@ private:
     }
 
     TJStmtPtr parseMemberStmt() {
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::Member;
         stmt->member = parseMemberDecl();
         stmt->annotations = stmt->member.annotations;
@@ -508,7 +509,7 @@ private:
         TToken begin = current();
         TJExprPtr expr = parseExpression();
         expectStmtEnd();
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::ExprStmt;
         stmt->expr = expr;
         stmt->pos = rangeFrom(begin, prev());
@@ -518,7 +519,7 @@ private:
     TJStmtPtr parseSwitch() {
         TToken begin = advance(); // switch
         expect(TTokenKind::LParen, "(");
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::Switch;
         stmt->expr = parseExpression();
         expect(TTokenKind::RParen, ")");
@@ -574,7 +575,7 @@ private:
     TJStmtPtr parseSynchronized() {
         TToken begin = advance(); // synchronized
         expect(TTokenKind::LParen, "(");
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::Synchronized;
         stmt->expr = parseExpression();
         expect(TTokenKind::RParen, ")");
@@ -585,7 +586,7 @@ private:
 
     TJStmtPtr parseAssert() {
         TToken begin = advance(); // assert
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::Assert;
         stmt->expr = parseExpression();
         if (check(TTokenKind::Colon)) {
@@ -602,7 +603,7 @@ private:
         expect(TTokenKind::LParen, "(");
         TJExprPtr cond = parseExpression();
         expect(TTokenKind::RParen, ")");
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::If;
         stmt->cond = std::move(cond);
         stmt->thenBranch = parseBlockOrSingle();
@@ -633,7 +634,7 @@ private:
         ++loopDepth_;
         TJStmtPtr body = parseBlockOrSingle();
         --loopDepth_;
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::While;
         stmt->cond = std::move(cond);
         stmt->body = std::move(body);
@@ -653,7 +654,7 @@ private:
         TJExprPtr cond = parseExpression();
         expect(TTokenKind::RParen, ")");
         expectStmtEnd();
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::DoWhile;
         stmt->body = std::move(body);
         stmt->cond = std::move(cond);
@@ -678,7 +679,7 @@ private:
     TJStmtPtr parseFor() {
         TToken begin = advance(); // for
         expect(TTokenKind::LParen, "(");
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::For;
         // Speculative enhanced-for check (restores the cursor on failure).
         std::size_t savePos = pos_;
@@ -716,7 +717,7 @@ private:
             } else {
                 while (true) {
                     TJExprPtr e = parseExpression();
-                    auto es = std::make_shared<TJStmt>();
+                    auto es = makeTNode<TJStmt>();
                     es->kind = TJStmtKind::ExprStmt;
                     es->pos = e->pos;
                     es->expr = std::move(e);
@@ -735,7 +736,7 @@ private:
         if (!check(TTokenKind::RParen)) {
             while (true) {
                 TJExprPtr e = parseExpression();
-                auto es = std::make_shared<TJStmt>();
+                auto es = makeTNode<TJStmt>();
                 es->kind = TJStmtKind::ExprStmt;
                 es->pos = e->pos;
                 es->expr = std::move(e);
@@ -754,7 +755,7 @@ private:
 
     TJStmtPtr parseTry() {
         TToken begin = advance(); // try
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::Try;
         // Try-with-resources: `try (Type name = init; ...)` — the
         // resource declarations ride in stmt->resources (P6 third
@@ -768,7 +769,7 @@ private:
                     for (auto& d : decls) stmt->resources.push_back(std::move(d));
                 } else {
                     // Bare resource expression (Java 9 form).
-                    auto res = std::make_shared<TJStmt>();
+                    auto res = makeTNode<TJStmt>();
                     res->kind = TJStmtKind::ExprStmt;
                     res->expr = parseExpression();
                     res->pos = res->expr->pos;
@@ -788,10 +789,10 @@ private:
             std::vector<TJStmtPtr> stmts =
                 parseStatementListUntilRBrace();
             if (atEnd()) {
-                auto frag = std::make_shared<TJStmt>();
+                auto frag = makeTNode<TJStmt>();
                 frag->kind = TJStmtKind::Fragment;
                 frag->fragmentKind = "try-open";
-                frag->tryBody = std::make_shared<TJStmt>();
+                frag->tryBody = makeTNode<TJStmt>();
                 frag->tryBody->kind = TJStmtKind::Block;
                 frag->tryBody->stmts = std::move(stmts);
                 frag->tryBody->pos = rangeFrom(brace, prev());
@@ -799,7 +800,7 @@ private:
                 return frag;
             }
             TToken end = advance(); // }
-            stmt->tryBody = std::make_shared<TJStmt>();
+            stmt->tryBody = makeTNode<TJStmt>();
             stmt->tryBody->kind = TJStmtKind::Block;
             stmt->tryBody->stmts = std::move(stmts);
             stmt->tryBody->pos = rangeFrom(brace, end);
@@ -835,7 +836,7 @@ private:
 
     TJStmtPtr parseReturn() {
         TToken begin = advance(); // return
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::Return;
         // The return value, when present, starts on the same line as
         // `return` (a value on the next line would be the next statement).
@@ -851,7 +852,7 @@ private:
         TToken begin = advance(); // throw
         TJExprPtr expr = parseExpression();
         expectStmtEnd();
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = TJStmtKind::Throw;
         stmt->expr = expr;
         stmt->pos = rangeFrom(begin, prev());
@@ -873,7 +874,7 @@ private:
                          : "continue 只许在循环内",
                  posOf(begin));
         expectStmtEnd();
-        auto stmt = std::make_shared<TJStmt>();
+        auto stmt = makeTNode<TJStmt>();
         stmt->kind = isBreak ? TJStmtKind::Break : TJStmtKind::Continue;
         stmt->label = label;
         stmt->pos = rangeFrom(begin, prev());
@@ -1555,7 +1556,7 @@ private:
                      "var 声明须带初始化器（var 的类型由初始化表达式推断）",
                      posOf(nameTok));
             }
-            auto stmt = std::make_shared<TJStmt>();
+            auto stmt = makeTNode<TJStmt>();
             stmt->kind = TJStmtKind::VarDecl;
             stmt->isFinal = isFinal;
             stmt->isVar = isVar;
@@ -1761,7 +1762,7 @@ private:
                 lhs->kind != TJExprKind::Ref)
                 fail("TD-F-201", "赋值左值须为变量、字段或数组元素",
                      lhs->pos);
-            auto expr = std::make_shared<TJExpr>();
+            auto expr = makeTNode<TJExpr>();
             expr->kind = TJExprKind::Assign;
             expr->op = opText;
             expr->lhs = std::move(lhs);
@@ -1779,7 +1780,7 @@ private:
         TJExprPtr then = parseExpression();
         expect(TTokenKind::Colon, ":");
         TJExprPtr els = parseTernary();
-        auto expr = std::make_shared<TJExpr>();
+        auto expr = makeTNode<TJExpr>();
         expr->kind = TJExprKind::Ternary;
         expr->pos = cond->pos;
         expr->pos.endLine = els->pos.endLine;
@@ -1845,7 +1846,7 @@ private:
                 // RHS is a type, not an expression: `x instanceof
                 // byte[]`, `x instanceof String s` (pattern).
                 TJTypeRef type = parseType();
-                rhs = std::make_shared<TJExpr>();
+                rhs = makeTNode<TJExpr>();
                 rhs->kind = TJExprKind::Ident;
                 rhs->name = type.name;
                 for (int i = 0; i < type.arrayDims; ++i)
@@ -1858,7 +1859,7 @@ private:
             } else {
                 rhs = parseBinary(prec + 1);
             }
-            auto expr = std::make_shared<TJExpr>();
+            auto expr = makeTNode<TJExpr>();
             expr->kind = TJExprKind::Binary;
             expr->op = op;
             expr->pos = lhs->pos;
@@ -1877,7 +1878,7 @@ private:
             check(TTokenKind::PlusPlus) || check(TTokenKind::MinusMinus)) {
             TToken op = advance();
             TJExprPtr operand = parseUnary();
-            auto expr = std::make_shared<TJExpr>();
+            auto expr = makeTNode<TJExpr>();
             expr->kind = TJExprKind::Unary;
             expr->op = op.text;
             expr->object = operand;
@@ -1890,7 +1891,7 @@ private:
             TJTypeRef type = parseType();
             expect(TTokenKind::RParen, ")");
             TJExprPtr operand = parseUnary();
-            auto expr = std::make_shared<TJExpr>();
+            auto expr = makeTNode<TJExpr>();
             expr->kind = TJExprKind::Cast;
             expr->type = type;
             expr->object = operand;
@@ -1943,7 +1944,7 @@ private:
                     // `fw.#ViewContainer` — hash field reference.
                     advance(); // #
                     TToken name = expectIdent("字段或方法名");
-                    auto field = std::make_shared<TJExpr>();
+                    auto field = makeTNode<TJExpr>();
                     field->kind = TJExprKind::Field;
                     field->name = "#";
                     field->name += name.text;
@@ -1962,7 +1963,7 @@ private:
                     failUnsupported("显式泛型方法调用 obj.<T>m(…) 不在方案 A 子集内");
                 }
                 TToken name = expectIdent("字段或方法名");
-                auto field = std::make_shared<TJExpr>();
+                auto field = makeTNode<TJExpr>();
                 field->kind = TJExprKind::Field;
                 field->name = name.text;
                 field->pos = expr->pos;
@@ -1992,7 +1993,7 @@ private:
                 }
                 advance(); // ::
                 TToken name = expectIdent("方法引用名");
-                auto ref = std::make_shared<TJExpr>();
+                auto ref = makeTNode<TJExpr>();
                 ref->kind = TJExprKind::MethodRef;
                 ref->name = dims + "::";
                 ref->name += name.text;
@@ -2007,7 +2008,7 @@ private:
                 advance();
                 TJExprPtr idx = parseExpression();
                 expect(TTokenKind::RBracket, "]");
-                auto ix = std::make_shared<TJExpr>();
+                auto ix = makeTNode<TJExpr>();
                 ix->kind = TJExprKind::Index;
                 ix->pos = expr->pos;
                 ix->pos.endLine = prev().line();
@@ -2023,7 +2024,7 @@ private:
             }
             if (check(TTokenKind::PlusPlus) || check(TTokenKind::MinusMinus)) {
                 TToken op = advance();
-                auto unary = std::make_shared<TJExpr>();
+                auto unary = makeTNode<TJExpr>();
                 unary->kind = TJExprKind::Unary;
                 unary->op = op.text;
                 unary->isPostfix = true;
@@ -2040,11 +2041,12 @@ private:
 
     TJExprPtr parseCallArgs(TJExprPtr&& callee) {
         expect(TTokenKind::LParen, "(");
-        auto call = std::make_shared<TJExpr>();
+        auto call = makeTNode<TJExpr>();
         call->kind = TJExprKind::Call;
         TNodePos calleePos = callee->pos;
         call->object = std::move(callee);
         if (!check(TTokenKind::RParen)) {
+            call->args.reserve(4);
             while (true) {
                 call->args.push_back(parseExpression());
                 if (!check(TTokenKind::Comma)) break;
@@ -2071,7 +2073,7 @@ private:
 
     TJExprPtr parseLambda() {
         TToken begin = current();
-        auto expr = std::make_shared<TJExpr>();
+        auto expr = makeTNode<TJExpr>();
         expr->kind = TJExprKind::Lambda;
         if (check(TTokenKind::Ident)) {
             // Single untyped parameter: `x -> ...`
@@ -2138,7 +2140,7 @@ private:
         case TTokenKind::StringLit:
         case TTokenKind::LongStringLit: {
             TToken t = advance();
-            auto expr = std::make_shared<TJExpr>();
+            auto expr = makeTNode<TJExpr>();
             expr->kind = TJExprKind::Literal;
             expr->literalText = t.text;
             switch (t.kind) {
@@ -2161,7 +2163,7 @@ private:
             std::string text(current().text);
             if (text == "空" || text == "真" || text == "假") {
                 advance();
-                auto expr = std::make_shared<TJExpr>();
+                auto expr = makeTNode<TJExpr>();
                 expr->kind = TJExprKind::Literal;
                 expr->literalText = text;
                 expr->literalKind = text == "空" ? "null" : "bool";
@@ -2175,7 +2177,7 @@ private:
             std::string text(current().text);
             if (text == "true" || text == "false") {
                 advance();
-                auto expr = std::make_shared<TJExpr>();
+                auto expr = makeTNode<TJExpr>();
                 expr->kind = TJExprKind::Literal;
                 expr->literalText = text;
                 expr->literalKind = "bool";
@@ -2184,7 +2186,7 @@ private:
             }
             if (text == "null" || text == "空") {
                 advance();
-                auto expr = std::make_shared<TJExpr>();
+                auto expr = makeTNode<TJExpr>();
                 expr->kind = TJExprKind::Literal;
                 expr->literalText = text;
                 expr->literalKind = "null";
@@ -2193,7 +2195,7 @@ private:
             }
             if (text == "真" || text == "假") {
                 advance();
-                auto expr = std::make_shared<TJExpr>();
+                auto expr = makeTNode<TJExpr>();
                 expr->kind = TJExprKind::Literal;
                 expr->literalText = text;
                 expr->literalKind = "bool";
@@ -2202,14 +2204,14 @@ private:
             }
             if (text == "this") {
                 advance();
-                auto expr = std::make_shared<TJExpr>();
+                auto expr = makeTNode<TJExpr>();
                 expr->kind = TJExprKind::This;
                 expr->pos = posOf(begin);
                 return expr;
             }
             if (text == "super") {
                 advance();
-                auto expr = std::make_shared<TJExpr>();
+                auto expr = makeTNode<TJExpr>();
                 expr->kind = TJExprKind::Super;
                 expr->pos = posOf(begin);
                 return expr;
@@ -2225,7 +2227,7 @@ private:
                               "关键字 " + text + " 不能作表达式");
             }
             advance();
-            auto expr = std::make_shared<TJExpr>();
+            auto expr = makeTNode<TJExpr>();
             expr->kind = TJExprKind::Ident;
             expr->name = text;
             expr->pos = posOf(begin);
@@ -2237,7 +2239,7 @@ private:
             advance();
             TJExprPtr inner = parseExpression();
             expect(TTokenKind::RParen, ")");
-            auto expr = std::make_shared<TJExpr>();
+            auto expr = makeTNode<TJExpr>();
             expr->kind = TJExprKind::Paren;
             expr->object = inner;
             expr->pos = rangeFrom(begin, prev());
@@ -2246,7 +2248,7 @@ private:
         case TTokenKind::LBrace: {
             // Array initializer `{...}` (also `new int[]{...}` uses it).
             advance();
-            auto expr = std::make_shared<TJExpr>();
+            auto expr = makeTNode<TJExpr>();
             expr->kind = TJExprKind::ArrayInit;
             if (!check(TTokenKind::RBrace)) {
                 while (true) {
@@ -2268,7 +2270,7 @@ private:
     TJExprPtr parseNew() {
         TToken begin = advance(); // new
         TJTypeRef type = parseType(/*withDims=*/false);
-        auto expr = std::make_shared<TJExpr>();
+        auto expr = makeTNode<TJExpr>();
         expr->pos = posOf(begin);
         if (check(TTokenKind::LBracket)) {
             // Array creation: new T[e][e]... [{...}]
@@ -2354,7 +2356,7 @@ private:
                 method.pos = member.pos;
                 expr->anonMethods.push_back(std::move(method));
             } else {
-                auto stmt = std::make_shared<TJStmt>();
+                auto stmt = makeTNode<TJStmt>();
                 stmt->kind = TJStmtKind::Member;
                 stmt->member = member;
                 stmt->annotations = member.annotations;
@@ -2435,7 +2437,7 @@ private:
             fail("TD-F-402", "# 后须跟引用名", posOf(hash));
         std::string name(current().text);
         TToken nameTok = advance();
-        auto expr = std::make_shared<TJExpr>();
+        auto expr = makeTNode<TJExpr>();
         expr->kind = TJExprKind::Ref;
         expr->pos = rangeFrom(hash, nameTok);
         if (name == "this") {
