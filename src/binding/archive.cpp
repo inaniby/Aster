@@ -56,8 +56,7 @@ void throwZipErrors(const detail::ZipEachResult& result) {
 
 void addJarClasses(const std::vector<uint8_t>& jarBytes,
                    const std::string& originPrefix,
-                   Archive& archive,
-                   std::vector<std::string>* entryNamesOut) {
+                   Archive& archive) {
     // Fused inflate+parse (2026-12-16 cold-archive2): each
     // entry inflates into a per-thread scratch and .class
     // entries parse in place into index slots; the merge
@@ -108,7 +107,6 @@ void addJarClasses(const std::vector<uint8_t>& jarBytes,
         if (classes[i])
             archive.classes.push_back(std::move(*classes[i]));
     }
-    if (entryNamesOut) *entryNamesOut = std::move(result.names);
 }
 
 }  // namespace
@@ -119,12 +117,9 @@ Archive readArchive(const std::string& path, bool packaged) {
     archive.packaged = packaged;
     std::vector<uint8_t> bytes = detail::readFileBytes(path);
     if (detail::endsWithNoCase(path, ".jar")) {
-        // One fused pass: entry names and classes come from
-        // the same decompression. This used to inflate the
-        // whole jar twice (once for names, once for classes)
-        // -- ~30 MB of android.jar entries on every cold
-        // build.
-        addJarClasses(bytes, path, archive, &archive.entryNames);
+        // One fused pass over the entries (inflate +
+        // class parse in place).
+        addJarClasses(bytes, path, archive);
         return archive;
     }
     if (!detail::endsWithNoCase(path, ".aar"))
@@ -162,11 +157,10 @@ Archive readArchive(const std::string& path, bool packaged) {
         if (name == "classes.jar") {
             sawClassJar = true;
             addJarClasses(*kept[i], path + "!classes.jar",
-                          archive, nullptr);
+                          archive);
         } else if (name.rfind("libs/", 0) == 0) {
             sawClassJar = true;
-            addJarClasses(*kept[i], path + "!" + name, archive,
-                          nullptr);
+            addJarClasses(*kept[i], path + "!" + name, archive);
         } else if (name == "R.txt") {
             archive.rEntries = parseRText(*kept[i], path);
         } else if (name == "AndroidManifest.xml") {
@@ -176,7 +170,6 @@ Archive readArchive(const std::string& path, bool packaged) {
                 {name, std::move(*kept[i])});
         }
     }
-    archive.entryNames = std::move(result.names);
     if (!sawClassJar)
         throw Error("binding: " + path +
                     ": AAR has neither classes.jar nor libs/*.jar");

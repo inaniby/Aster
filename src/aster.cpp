@@ -1610,7 +1610,28 @@ static bool cacheDeserChunkedItems(const std::string& payload,
         spans.push_back({cursor, cursor + len});
         cursor += len;
     }
-    std::vector<std::vector<T>> parts(chunks);
+    // Direct-slot form (2026-12-20 perf-energy5-archive):
+    // chunk item counts sit at each span head, so the
+    // final vector is sized once and chunks deserialise
+    // straight into their slots. The old form built a
+    // vector per chunk and then move-merged every item
+    // (a ClassFile/DexClass/CompiledFunction move is
+    // dozens of string/vector moves) on every cache hit.
+    // Counts are bounds-checked against the payload
+    // (every item costs at least one byte in its chunk)
+    // before anything is sized from them.
+    std::vector<size_t> begins(chunks + 1, 0);
+    for (uint32_t c = 0; c < chunks; c++) {
+        CacheReader countReader(payload);
+        countReader.at = spans[c].first;
+        countReader.n = spans[c].second;
+        uint32_t count = countReader.count();
+        if (!countReader.ok) return false;
+        begins[c + 1] = begins[c] + count;
+        if (begins[c + 1] > payload.size()) return false;
+    }
+    items.clear();
+    items.resize(begins[chunks]);
     std::vector<char> partOk(chunks, 0);
     tapkParallelFor(chunks, 1, [&](size_t c) {
         CacheReader reader(payload);
@@ -1618,23 +1639,18 @@ static bool cacheDeserChunkedItems(const std::string& payload,
         reader.n = spans[c].second;
         if (intern) reader.enableIntern();
         uint32_t count = reader.count();
-        if (!reader.ok) return;
-        parts[c].reserve(count);
-        for (uint32_t i = 0; i < count && reader.ok; i++) {
-            T item{};
-            deser(reader, item);
-            parts[c].push_back(std::move(item));
-        }
+        if (!reader.ok ||
+            count != begins[c + 1] - begins[c])
+            return;
+        for (uint32_t i = 0; i < count && reader.ok; i++)
+            deser(reader, items[begins[c] + i]);
         partOk[c] = reader.done() ? 1 : 0;
     });
     for (char ok : partOk)
-        if (!ok) return false;
-    size_t total = 0;
-    for (const auto& part : parts) total += part.size();
-    items.clear();
-    items.reserve(total);
-    for (auto& part : parts)
-        for (auto& item : part) items.push_back(std::move(item));
+        if (!ok) {
+            items.clear();
+            return false;
+        }
     at = cursor;
     return true;
 }
@@ -14125,53 +14141,109 @@ static std::string p5AmalgamateRuntime(const std::string& dir,
     files.push_back({dir+"/../hal",carrier=="native"
         ?"td_hal_android_native.ast":"td_hal_android_activity.ast"});
     files.push_back({dir+"/../hal","td_hal_m2.ast"});
+    // One fread per file + line views (2026-12-20
+    // perf-energy5-archive): the old form read through
+    // istreambuf_iterator (char by char), then made two
+    // istringstream/getline passes with std::set<string>
+    // declaration tables and a temporary string per
+    // output line, on every build -- the amalgamated
+    // source is only hashed / token-scanned / parsed on
+    // a runtime-TU cache miss. Output bytes are exactly
+    // the old form's (getline line splitting, duplicate
+    // extern/const suppression, trailing newline per
+    // line); the suite dump-compares against the old
+    // binary.
     std::vector<std::string> sources;
+    size_t totalBytes=0;
     for(const auto& file:files){
         residentRecordDep(file.first+"/"+file.second);
-        std::ifstream in(file.first+"/"+file.second);
-        if(!in)throw Error("build-t-apk: cannot read runtime/HAL source "+
-                           file.first+"/"+file.second);
-        sources.push_back(p5HalForCarrier(std::string(
-            std::istreambuf_iterator<char>(in),
-            std::istreambuf_iterator<char>()),carrier,file.second));
+        std::string path=file.first+"/"+file.second;
+        std::string bytes;
+        std::FILE* in=std::fopen(path.c_str(),"rb");
+        bool ok=in!=nullptr;
+        if(ok&&std::fseek(in,0,SEEK_END)==0){
+            long size=std::ftell(in);
+            if(size>0)bytes.resize(static_cast<size_t>(size));
+            std::fseek(in,0,SEEK_SET);
+            size_t got=bytes.empty()?0:std::fread(
+                bytes.data(),1,bytes.size(),in);
+            ok=got==bytes.size()&&std::fgetc(in)==EOF;
+        }else if(ok){
+            char chunk[65536];
+            size_t got;
+            while((got=std::fread(chunk,1,sizeof(chunk),in))>0)
+                bytes.append(chunk,got);
+            ok=std::feof(in)!=0;
+        }
+        if(in)std::fclose(in);
+        if(!ok)throw Error("build-t-apk: cannot read runtime/HAL source "+
+                           path);
+        sources.push_back(p5HalForCarrier(
+            std::move(bytes),carrier,file.second));
+        totalBytes+=sources.back().size();
     }
-    auto declName=[&](const std::string& line,const std::string& kw,
-                      std::string& name)->bool{
-        if(line.rfind(kw,0)!=0)return false;
-        size_t b=kw.size(),e=b;
-        while(e<line.size()&&(std::isalnum((unsigned char)line[e])||
-                              line[e]=='_'))++e;
-        if(e==b)return false;
-        name=line.substr(b,e-b);
+    auto declName=[](std::string_view line,const char* kw,
+                     std::string_view& name)->bool{
+        size_t kwLen=std::strlen(kw);
+        if(line.size()<kwLen||
+           line.compare(0,kwLen,kw)!=0)return false;
+        size_t e=kwLen;
+        while(e<line.size()&&
+              (std::isalnum((unsigned char)line[e])||
+               line[e]=='_'))++e;
+        if(e==kwLen)return false;
+        name=line.substr(kwLen,e-kwLen);
         return true;
     };
-    std::set<std::string> definedFn,definedLet;
+    auto eachLine=[](const std::string& src,auto&& fn){
+        size_t pos=0;
+        while(pos<src.size()){
+            size_t eol=src.find('\n',pos);
+            if(eol==std::string::npos){
+                fn(std::string_view(src).substr(pos));
+                break;
+            }
+            fn(std::string_view(src).substr(pos,eol-pos));
+            pos=eol+1;
+        }
+    };
+    FlatHashMap<std::string_view,char> definedFn,definedLet;
+    definedFn.reserve(2048);
+    definedLet.reserve(2048);
     for(const auto& src:sources){
-        std::istringstream lines(src);std::string line,name;
-        while(std::getline(lines,line)){
+        eachLine(src,[&](std::string_view line){
+            std::string_view name;
             if(declName(line,"fn ",name))definedFn.insert(name);
-            else if(declName(line,"let ",name))definedLet.insert(name);
+            else if(declName(line,"let ",name))
+                definedLet.insert(name);
             else if(declName(line,"tls let ",name))
                 definedLet.insert(name);
-        }
+        });
     }
-    std::set<std::string> seenFn,seenLet,seenConst;
+    FlatHashMap<std::string_view,char> seenFn,seenLet,seenConst;
+    seenFn.reserve(1024);
+    seenLet.reserve(256);
+    seenConst.reserve(256);
     std::string out;
+    out.reserve(totalBytes+sources.size());
     for(const auto& src:sources){
-        std::istringstream lines(src);std::string line,name;
-        while(std::getline(lines,line)){
+        eachLine(src,[&](std::string_view line){
+            std::string_view name;
             if(declName(line,"extern fn ",name)){
-                if(seenFn.count(name)||definedFn.count(name))continue;
+                if(seenFn.count(name)||definedFn.count(name))
+                    return;
                 seenFn.insert(name);
             }else if(declName(line,"extern let ",name)){
-                if(seenLet.count(name)||definedLet.count(name))continue;
+                if(seenLet.count(name)||definedLet.count(name))
+                    return;
                 seenLet.insert(name);
             }else if(declName(line,"const ",name)){
-                if(seenConst.count(name))continue;
+                if(seenConst.count(name))return;
                 seenConst.insert(name);
             }
-            out+=line+"\n";
-        }
+            out.append(line);
+            out.push_back('\n');
+        });
     }
     return out;
 }
@@ -15356,16 +15428,51 @@ struct TApkCache {
         std::FILE* in = std::fopen(path.c_str(), "rb");
         if (!in) return false;
         bytes.clear();
+        // Sized direct read (2026-12-20
+        // perf-energy5-archive): no 64 KiB chunk copy on
+        // the pack-index / hash-memo reads. A file that
+        // grows or shrinks mid-read fails closed exactly
+        // as the append form's feof check did.
+        long fileSize = -1;
         if (std::fseek(in, 0, SEEK_END) == 0) {
-            long size = std::ftell(in);
-            if (size > 0) bytes.reserve(static_cast<size_t>(size));
+            fileSize = std::ftell(in);
             std::fseek(in, 0, SEEK_SET);
         }
-        char chunk[65536];
-        size_t got;
-        while ((got = std::fread(chunk, 1, sizeof(chunk), in)) > 0)
-            bytes.append(chunk, got);
-        bool ok = std::feof(in) != 0;
+        bool ok = true;
+        if (fileSize > 0) {
+            bytes.resize(static_cast<size_t>(fileSize));
+            size_t off = 0;
+            while (off < bytes.size()) {
+                size_t want = bytes.size() - off;
+                if (want > 262144) want = 262144;
+                size_t got =
+                    std::fread(bytes.data() + off, 1, want, in);
+                if (got == 0) { ok = false; break; }
+                off += got;
+            }
+            char extra;
+            if (ok && std::fread(&extra, 1, 1, in) == 1) {
+                // Grew after sizing: read to EOF as the
+                // append form did.
+                bytes.push_back(extra);
+                char chunk[65536];
+                size_t got;
+                while ((got = std::fread(chunk, 1,
+                                         sizeof(chunk),
+                                         in)) > 0)
+                    bytes.append(chunk, got);
+                ok = std::feof(in) != 0;
+            }
+        } else if (fileSize == 0) {
+            ok = std::fgetc(in) == EOF;
+        } else {
+            char chunk[65536];
+            size_t got;
+            while ((got = std::fread(chunk, 1,
+                                     sizeof(chunk), in)) > 0)
+                bytes.append(chunk, got);
+            ok = std::feof(in) != 0;
+        }
         std::fclose(in);
         if (!ok) bytes.clear();
         return ok;
@@ -15589,21 +15696,80 @@ struct TApkCache {
             return false;
         }
         std::string storedTag(header + magic.size(), 32);
+        // Direct read + fused integrity hash (2026-12-20
+        // perf-energy5-archive): the old form copied every
+        // payload through a 64 KiB stack chunk into the
+        // string, then hashed the assembled string in a
+        // second pass -- two extra passes over ~15 MB of
+        // cache payloads per hot build. The payload buffer
+        // is sized from the file, read in place, and each
+        // chunk is hashed while it is still cache-hot.
+        // The tag comparison and every failure shape
+        // (short read, torn entry, tag mismatch) are the
+        // old ones: a miss, never a wrong payload.
         payload.clear();
+        CacheHasher hasher;
+        bool ok = true;
+        long fileSize = -1;
         if (std::fseek(in, 0, SEEK_END) == 0) {
-            long size = std::ftell(in);
-            if (size > static_cast<long>(headerLen))
-                payload.reserve(
-                    static_cast<size_t>(size) - headerLen);
+            fileSize = std::ftell(in);
             std::fseek(in, static_cast<long>(headerLen),
                        SEEK_SET);
         }
-        char chunk[65536];
-        while ((got = std::fread(chunk, 1, sizeof(chunk), in)) > 0)
-            payload.append(chunk, got);
-        bool ok = std::feof(in) != 0;
+        if (fileSize > static_cast<long>(headerLen)) {
+            payload.resize(
+                static_cast<size_t>(fileSize) - headerLen);
+            size_t off = 0;
+            while (off < payload.size()) {
+                size_t want = payload.size() - off;
+                if (want > 262144) want = 262144;
+                got = std::fread(payload.data() + off, 1,
+                                 want, in);
+                if (got == 0) { ok = false; break; }
+                hasher.update(
+                    reinterpret_cast<const uint8_t*>(
+                        payload.data() + off),
+                    got);
+                off += got;
+            }
+            char extra;
+            if (ok && std::fread(&extra, 1, 1, in) == 1) {
+                // Grew after sizing (a concurrent store
+                // renamed over it mid-read): keep reading
+                // to EOF exactly as the append form did;
+                // the tag check below decides.
+                hasher.update(
+                    reinterpret_cast<const uint8_t*>(&extra),
+                    1);
+                payload.push_back(extra);
+                char chunk[65536];
+                while ((got = std::fread(chunk, 1,
+                                         sizeof(chunk),
+                                         in)) > 0) {
+                    hasher.update(
+                        reinterpret_cast<const uint8_t*>(
+                            chunk),
+                        got);
+                    payload.append(chunk, got);
+                }
+                ok = std::feof(in) != 0;
+            }
+        } else if (fileSize ==
+                   static_cast<long>(headerLen)) {
+            ok = std::fgetc(in) == EOF;
+        } else {
+            char chunk[65536];
+            while ((got = std::fread(chunk, 1,
+                                     sizeof(chunk), in)) > 0) {
+                hasher.update(
+                    reinterpret_cast<const uint8_t*>(chunk),
+                    got);
+                payload.append(chunk, got);
+            }
+            ok = std::feof(in) != 0;
+        }
         std::fclose(in);
-        if (!ok || cacheHashHex(payload) != storedTag) {
+        if (!ok || hasher.finishHex() != storedTag) {
             misses++;
             payload.clear();
             return false;
@@ -16248,7 +16414,14 @@ cacheSerArchiveShellAndBodies(
     header.boolean(a.packaged);
     cacheSer(header, a.rEntries);
     header.bytes(a.manifestBytes);
-    cacheSer(header, a.entryNames);
+    // No entryNames (2026-12-20 perf-energy5-archive):
+    // the ZIP entry name list had no consumer anywhere,
+    // yet every shell serialised / stored / loaded /
+    // hashed / deserialised it (~8k strings for the
+    // template) on every build. The field is removed
+    // from Archive; pre-change entries are orphaned by
+    // the compiler hash in the archive key, never
+    // misread by this reader.
     cacheSer(header, a.serviceProviders);
     header.u32(static_cast<uint32_t>(a.payloadEntries.size()));
     for (const auto& payload : a.payloadEntries) {
@@ -16294,7 +16467,6 @@ static bool cacheDeserArchiveShell(const std::string& payload,
     a.packaged = reader.boolean();
     cacheDeser(reader, a.rEntries);
     a.manifestBytes = reader.bytes();
-    cacheDeser(reader, a.entryNames);
     cacheDeser(reader, a.serviceProviders);
     {
         uint32_t payloadCount = reader.count();
@@ -30436,7 +30608,15 @@ static int runBuildTApk(int argc,char**argv){
         // duplicate-class resolution is unchanged. The
         // dependency shells land in table.archives()
         // [0, dependencies.size()) in the same order the
-        // old copied vector held them.
+        // old copied vector held them. Sized once up
+        // front so insertion does not rehash/refresh per
+        // archive.
+        {
+            size_t totalClasses=0;
+            for(const auto& slot:slots)
+                totalClasses+=slot.archive.classes.size();
+            table.reserve(totalClasses);
+        }
         for(size_t i=0;i<dependencies.size();i++)
             table.addArchive(std::move(slots[i].archive));
         table.addArchive(std::move(platformSlot.archive));
@@ -30690,42 +30870,86 @@ static int runBuildTApk(int argc,char**argv){
         throw Error("build-t-apk: @指代类 target "+kv.second+" (owner "+kv.first+
                     ") not found in android.jar/dependencies");
     }
-    // Wildcard resolutions memoised per import string
-    // (2026-12-19): the basic library repeats the same
-    // wildcard imports across classes (198 in the template
-    // program, ~40 distinct), and each unmemoised resolution
-    // prefix-scanned the whole binding table (~8k classes,
-    // platform packages only match near the end). The first
-    // occurrence still scans and still throws naming that
-    // import; repeats reuse its result.
+    // Wildcard resolutions (2026-12-19 memoised per
+    // import string; 2026-12-20 perf-energy5-archive
+    // single-pass): the basic library repeats the same
+    // wildcard imports across classes (198 in the
+    // template program, 45 distinct), and each distinct
+    // resolution used to prefix-scan the whole binding
+    // table (~8k classes, platform packages only match
+    // near the end). Now one pass over the classes
+    // probes each binary name's slash/dollar prefixes
+    // against the wanted-prefix set: a class matches a
+    // wildcard prefix P (ending '/') iff P is one of
+    // its slash prefixes, and the inner-class form
+    // (android.widget.AdapterView.*, binary names join
+    // inner classes with $) iff the $-form is one of
+    // its dollar prefixes -- exactly the old
+    // starts-with test, inverted. Errors still throw
+    // in import order naming the import; the precompute
+    // has no side effects.
     std::unordered_map<std::string,bool> wildcardMemo;
+    {
+        std::vector<std::string> distinct;
+        std::vector<std::string> ownedPrefixes;
+        FlatHashMap<std::string_view,uint32_t> wanted;
+        auto isWildcard=[](const std::string& imp){
+            return imp.size()>2&&imp.back()=='*'&&
+                (imp[imp.size()-2]=='.'||
+                 imp[imp.size()-2]=='/');
+        };
+        for(const auto& imp:consumption.javaImports){
+            if(!isWildcard(imp)||wildcardMemo.count(imp))
+                continue;
+            wildcardMemo.emplace(imp,false);
+            distinct.push_back(imp);
+        }
+        if(!distinct.empty()){
+            ownedPrefixes.reserve(distinct.size()*2);
+            wanted.reserve(distinct.size()*2);
+            for(size_t i=0;i<distinct.size();i++){
+                std::string prefix=
+                    distinct[i].substr(
+                        0,distinct[i].size()-1);
+                for(auto& c:prefix)if(c=='.')c='/';
+                ownedPrefixes.push_back(prefix);
+                wanted.emplace(
+                    std::string_view(ownedPrefixes.back()),
+                    static_cast<uint32_t>(i));
+                std::string inner=prefix;
+                if(!inner.empty()&&inner.back()=='/')
+                    inner.back()='$';
+                ownedPrefixes.push_back(std::move(inner));
+                wanted.emplace(
+                    std::string_view(ownedPrefixes.back()),
+                    static_cast<uint32_t>(i));
+            }
+            std::vector<char> found(distinct.size(),0);
+            size_t remaining=distinct.size();
+            for(const auto& cls:table.classes()){
+                if(remaining==0)break;
+                std::string_view name=cls.binaryName;
+                for(size_t i=0;i<name.size();i++){
+                    if(name[i]!='/'&&name[i]!='$')continue;
+                    const uint32_t* hit=
+                        wanted.find(name.substr(0,i+1));
+                    if(hit&&!found[*hit]){
+                        found[*hit]=1;
+                        remaining--;
+                    }
+                }
+            }
+            for(size_t i=0;i<distinct.size();i++)
+                wildcardMemo[distinct[i]]=found[i]!=0;
+        }
+    }
     for(const auto& imp:consumption.javaImports){
-        std::string binary=imp;
-        for(auto& c:binary)if(c=='.')c='/';
         // P6: wildcard package imports (@导入Java("android.graphics.*"),
         // common in the stdlib) resolve when the package exists in
         // android.jar/dependencies; a missing package still errors.
-        if(binary.size()>2&&binary.compare(binary.size()-2,2,"/*")==0){
-            auto memo=wildcardMemo.find(imp);
-            bool found;
-            if(memo!=wildcardMemo.end()){
-                found=memo->second;
-            }else{
-                std::string prefix=binary.substr(0,binary.size()-1);
-                found=false;
-                // Inner-class wildcard (android.widget.AdapterView.*):
-                // binary names join inner classes with $, not /.
-                std::string innerPrefix=prefix;
-                if(!innerPrefix.empty()&&innerPrefix.back()=='/')
-                    innerPrefix.back()='$';
-                for(const auto& cls:table.classes())
-                    if(cls.binaryName.rfind(prefix,0)==0||
-                       cls.binaryName.rfind(innerPrefix,0)==0){
-                        found=true;break;
-                    }
-                wildcardMemo.emplace(imp,found);
-            }
-            if(!found)
+        auto memo=wildcardMemo.find(imp);
+        if(memo!=wildcardMemo.end()){
+            if(!memo->second)
                 throw Error("build-t-apk: @导入Java "+imp+" package not found in android.jar/dependencies");
             continue;
         }
@@ -34562,7 +34786,10 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             "extern fn td_on_broadcast(env: ptr, clazz: ptr, handle: i64, action: ptr, intent: ptr) : void;\n"
             "extern fn td_set_window_event_hook(hook: ptr, self: ptr) : void;\n"
             "extern fn td_set_window_object_hook(hook: ptr) : void;\n";
-        bootstrap=prelude+bootstrap;
+        // Insert into the reserved buffer instead of
+        // allocating + copying the whole synthesised
+        // source for the concatenation.
+        bootstrap.insert(0,prelude);
     }
     if(const char* dumpPath=std::getenv("ASTER_P7_DUMP_BOOTSTRAP")){
         std::ofstream dump(dumpPath); dump<<bootstrap;
@@ -34758,47 +34985,146 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                 static_cast<uint32_t>(
                                     bootBase+id));
                 };
-                std::vector<std::vector<uint32_t>>
-                    lowerEdges(lowerCount);
-                // Vtable-slot suffixes per lowering
-                // function, recorded during the edge walk
+                // Flat edge/slot buffers per range
+                // (2026-12-20 perf-energy5-archive): the
+                // old form allocated a vector per lowering
+                // function/global (~13k) plus a second
+                // vector per function for vtable-slot
+                // suffixes (recorded during the edge walk
                 // so the dispatched-slot union below does
-                // not re-walk every live function body
-                // serially (perf-bootstrap-materialise).
+                // not re-walk every live body serially),
+                // and resolved every referenced name
+                // through two hash tables even though
+                // callees repeat across bodies. Ranges
+                // append into one flat buffer each and
+                // memoise name -> resolved ids per range
+                // (name views point into the lowering AST,
+                // which outlives the closure). Edge order
+                // per node is exactly the old walk's.
+                struct IdSpan{
+                    const uint32_t* p=nullptr;
+                    size_t n=0;
+                    const uint32_t* begin()const{return p;}
+                    const uint32_t* end()const{return p+n;}
+                };
+                struct ViewSpan{
+                    const std::string_view* p=nullptr;
+                    size_t n=0;
+                    const std::string_view* begin()const{
+                        return p;}
+                    const std::string_view* end()const{
+                        return p+n;}
+                };
+                size_t edgeRanges=1;
+                if(lowerCount>0){
+                    size_t want=static_cast<size_t>(
+                        tapkJobs())*8;
+                    if(want<1)want=1;
+                    edgeRanges=std::min(lowerCount,want);
+                }
+                size_t edgeRangeSize=lowerCount==0?1:
+                    (lowerCount+edgeRanges-1)/edgeRanges;
+                edgeRanges=lowerCount==0?1:
+                    (lowerCount+edgeRangeSize-1)/
+                        edgeRangeSize;
+                std::vector<std::vector<uint32_t>>
+                    lowerEdgeBufs(edgeRanges);
                 std::vector<std::vector<std::string_view>>
-                    lowerSlots(lowerFn);
-                tapkParallelFor(lowerCount,256,
-                    [&](size_t i){
-                    static thread_local
-                        std::vector<std::string_view>
-                            names;
-                    names.clear();
-                    if(i<lowerFn)
-                        bootstrapCollectFnRefs(
-                            result.functions[i],names);
-                    else
-                        bootstrapCollectGlRefs(
-                            result.globals[i-lowerFn],names);
+                    lowerSlotBufs(edgeRanges);
+                std::vector<uint32_t> lowerEdgeOff(
+                    lowerCount,0),lowerEdgeLen(lowerCount,0);
+                std::vector<uint32_t> lowerSlotOff(
+                    lowerFn,0),lowerSlotLen(lowerFn,0);
+                auto lowerEdgeSpan=[&](size_t i)->IdSpan{
+                    const auto& buf=
+                        lowerEdgeBufs[i/edgeRangeSize];
+                    return {buf.data()+lowerEdgeOff[i],
+                            lowerEdgeLen[i]};
+                };
+                auto lowerSlotSpan=[&](size_t i)->ViewSpan{
+                    const auto& buf=
+                        lowerSlotBufs[i/edgeRangeSize];
+                    return {buf.data()+lowerSlotOff[i],
+                            lowerSlotLen[i]};
+                };
+                tapkParallelFor(edgeRanges,1,
+                    [&](size_t range){
+                    size_t begin=range*edgeRangeSize;
+                    size_t end=std::min(
+                        lowerCount,begin+edgeRangeSize);
                     std::vector<uint32_t>& ids=
-                        lowerEdges[i];
-                    ids.reserve(names.size());
-                    for(const auto& name:names){
-                        if(i<lowerFn){
-                            // Peer glue is rooted by the
-                            // candidate criteria, not by
-                            // ordinary function edges.
-                            if(name.rfind("p7_peer_",0)==0)
+                        lowerEdgeBufs[range];
+                    std::vector<std::string_view>& slots=
+                        lowerSlotBufs[range];
+                    ids.reserve((end-begin)*8);
+                    FlatHashMap<std::string_view,
+                        std::pair<uint32_t,uint32_t>> memo;
+                    memo.reserve((end-begin)*2);
+                    std::vector<uint32_t> memoIds;
+                    std::vector<std::string_view> names;
+                    names.reserve(64);
+                    for(size_t i=begin;i<end;i++){
+                        names.clear();
+                        if(i<lowerFn)
+                            bootstrapCollectFnRefs(
+                                result.functions[i],names);
+                        else
+                            bootstrapCollectGlRefs(
+                                result.globals[i-lowerFn],
+                                names);
+                        lowerEdgeOff[i]=static_cast<
+                            uint32_t>(ids.size());
+                        if(i<lowerFn)
+                            lowerSlotOff[i]=static_cast<
+                                uint32_t>(slots.size());
+                        for(const auto& name:names){
+                            if(i<lowerFn){
+                                // Peer glue is rooted by
+                                // the candidate criteria,
+                                // not by ordinary edges.
+                                if(name.rfind(
+                                       "p7_peer_",0)==0)
+                                    continue;
+                                if(name.rfind(
+                                       "__aster_cn_slot_",
+                                       0)==0)
+                                    slots.push_back(
+                                        name.substr(16));
+                            }
+                            if(const auto* hit=
+                                   memo.find(name)){
+                                const uint32_t* src=
+                                    memoIds.data()+
+                                    hit->first;
+                                ids.insert(ids.end(),src,
+                                           src+hit->second);
                                 continue;
-                            if(name.rfind(
-                                   "__aster_cn_slot_",0)==0)
-                                lowerSlots[i].push_back(
-                                    name.substr(16));
+                            }
+                            size_t at=ids.size();
+                            resolve(name,ids);
+                            uint32_t len=static_cast<
+                                uint32_t>(ids.size()-at);
+                            memo.emplace(name,
+                                std::make_pair(
+                                    static_cast<uint32_t>(
+                                        memoIds.size()),
+                                    len));
+                            memoIds.insert(memoIds.end(),
+                                ids.begin()+
+                                    static_cast<long>(at),
+                                ids.end());
                         }
-                        resolve(name,ids);
+                        lowerEdgeLen[i]=static_cast<
+                            uint32_t>(ids.size())-
+                            lowerEdgeOff[i];
+                        if(i<lowerFn)
+                            lowerSlotLen[i]=static_cast<
+                                uint32_t>(slots.size())-
+                                lowerSlotOff[i];
+                        // No sort/unique: rootNode dedups
+                        // via nodeLive, duplicate ids only
+                        // recheck a byte.
                     }
-                    // No sort/unique: rootNode dedups via
-                    // nodeLive, duplicate ids only recheck
-                    // a byte.
                 });
                 tapkTimer.lap("closure-lower-edges");
                 std::vector<char> nodeLive(nodeCount,0);
@@ -34995,7 +35321,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         work.pop_back();
                         if(node<lowerCount){
                             for(uint32_t id:
-                                lowerEdges[node])
+                                lowerEdgeSpan(node))
                                 rootNode(id);
                         }else{
                             const auto& item=
@@ -35791,7 +36117,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                         for(size_t i=0;i<lowerFn;i++){
                             if(!nodeLive[i])continue;
                             for(uint32_t id:
-                                lowerEdges[i]){
+                                lowerEdgeSpan(i)){
                                 if(id<lowerFn||
                                    id>=lowerCount)
                                     continue;
@@ -35839,7 +36165,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                             for(size_t i=0;i<lowerFn;i++){
                                 if(!nodeLive[i])continue;
                                 for(uint32_t id:
-                                    lowerEdges[i]){
+                                    lowerEdgeSpan(i)){
                                     if(id>=lowerCount)
                                         continue;
                                     int32_t pit=
@@ -35932,11 +36258,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                                 dispatched.insert(sl.key);
                         // Live lowering bodies' slot
                         // suffixes were recorded during
-                        // the edge walk (lowerSlots).
+                        // the edge walk (lowerSlotSpan).
                         for(size_t i=0;i<lowerFn;i++){
                             if(!nodeLive[i])continue;
                             for(std::string_view suffix:
-                                lowerSlots[i])
+                                lowerSlotSpan(i))
                                 dispatched.insert(suffix);
                         }
                         for(size_t i=0;

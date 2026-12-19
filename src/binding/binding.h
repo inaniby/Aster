@@ -116,7 +116,10 @@ struct Archive {
         std::vector<uint8_t> bytes;
     };
     std::vector<PayloadEntry> payloadEntries;
-    std::vector<std::string> entryNames;
+    // No entryNames list (2026-12-20
+    // perf-energy5-archive): the ZIP entry names had no
+    // consumer, yet every archive shell serialised and
+    // deserialised them on every build.
     // META-INF/services provider class names (dotted, as written):
     // ServiceLoader instantiates these by name, so dex-gc roots
     // them even though no static reference names them.
@@ -185,6 +188,12 @@ class BindingTable {
     // need the classes afterwards read classes().
     void addArchive(Archive&& archive);
     void addClass(ClassFile cls);
+    // Size the class vector + name table for `classCount`
+    // classes up front (2026-12-20 perf-energy5-archive):
+    // archive-by-archive growth rehashed the name table
+    // and refreshed every name view on each of the ~21
+    // dependency insertions.
+    void reserve(size_t classCount);
     // App-priority insert (P7g extra_java): when the binary name
     // is already defined, the new definition replaces it in
     // place and the replaced origin is returned; otherwise the
@@ -231,12 +240,16 @@ class BindingTable {
     std::vector<NameSlot> byName_;
     size_t byNameCount_ = 0;
     const size_t* findNameSlot(std::string_view name) const;
+    // Single probe (2026-12-20 perf-energy5-archive):
+    // returns the slot holding `name`, or the first
+    // empty slot on its probe chain when absent (the
+    // caller distinguishes by slot.index). Insertion
+    // used to hash + probe twice per class (find, then
+    // insert); the table must be grown before probing
+    // for an insertion.
+    size_t probeNameSlot(std::string_view name) const;
     void growNameTable(size_t wantCount);
     void refreshNameViews();
-    // Re-point one slot after its class was replaced in
-    // place (same name, new string buffer).
-    void refreshNameView(size_t index);
-    void insertNameView(size_t index);
     // Reserve room for one more class, refreshing name
     // views if classes_ reallocates.
     void ensureClassCapacity();
