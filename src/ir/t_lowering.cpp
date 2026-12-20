@@ -981,6 +981,19 @@ void ensureLinuxCallTextToLong(TLoweringContext& ctx,
 void ensureLinuxCallText(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxCallDouble(TLoweringContext& ctx,
                            const TNodePos& pos);
+// C int (i32) indirect calls: the result is read from w0 and
+// sign-extended, unlike 调用长整数函数 which only guarantees the
+// low 32 bits of x0 for an int-returning callee.
+void ensureLinuxCallInt0(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxCallInt1(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxCallInt2(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxCallInt3(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxCallTextToInt(TLoweringContext& ctx,
+                              const TNodePos& pos);
+// Arena copy of a NUL-terminated char* (null answers ""); shared
+// by dlerror / 调用文本函数 results and @外部函数 文本 returns.
+void ensureLinuxCopyText(TLoweringContext& ctx,
+                         const TNodePos& pos);
 std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
@@ -1869,6 +1882,22 @@ void checkAnnotations(TLoweringContext& ctx,
     }();
     for (const auto& a : anns) {
         if (kDigested.find(a.name)) continue;
+        if (a.name == "外部函数") {
+            // @外部函数([[strlen]], [[libc.so]]) on a @静态 method
+            // declares a direct PLT import of a C function (Linux
+            // --linux / --so shapes only). Registration validates
+            // the declaration and records it; the method body
+            // lowers to a wrapper calling the C symbol. Any other
+            // placement is fail-closed here (a property also
+            // carries embedded info, so registerClass refuses that
+            // placement by name).
+            if (!embedded)
+                fail(a.pos, "@外部函数 on '" + owner + "." + member +
+                                "' is not a method; only a @静态 "
+                                "method declaration is supported, "
+                                "refusing to drop it");
+            continue;
+        }
         if (a.name == "嵌入式代码") {
             // AN-2 pass-through registration (P6 fifth segment).
             // Only method/property placement is registered; any
@@ -5472,6 +5501,26 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                  "__aster_cn_t_linux_call_double",
                  {"长整数", "小数", nullptr}, 2,
                  ensureLinuxCallDouble},
+                {"Linux调用整数函数0",
+                 "__aster_cn_t_linux_call_int0",
+                 {"长整数", nullptr, nullptr}, 1,
+                 ensureLinuxCallInt0},
+                {"Linux调用整数函数1",
+                 "__aster_cn_t_linux_call_int1",
+                 {"长整数", "长整数", nullptr}, 2,
+                 ensureLinuxCallInt1},
+                {"Linux调用整数函数2",
+                 "__aster_cn_t_linux_call_int2",
+                 {"长整数", "长整数", "长整数"}, 3,
+                 ensureLinuxCallInt2},
+                {"Linux调用整数函数3",
+                 "__aster_cn_t_linux_call_int3",
+                 {"长整数", "长整数", "长整数", "长整数"}, 4,
+                 ensureLinuxCallInt3},
+                {"Linux以文本调用整数函数",
+                 "__aster_cn_t_linux_call_text_to_int",
+                 {"长整数", "文本", nullptr}, 2,
+                 ensureLinuxCallTextToInt},
             };
             for (const LinuxPrim& prim : kLinuxPrims) {
                 if (name != prim.name ||
@@ -9675,6 +9724,295 @@ namespace {
 // cross-class calls resolve regardless of declaration order.
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// @外部函数 declaration form (Linux 动态库线, 2026-12-20): a @静态
+// method with an empty body declares a direct import of a C
+// function, called through the linker's PLT stub with DT_NEEDED
+// naming the declared library:
+//
+//   @静态
+//   @外部函数([[strlen]], [[libc.so]])
+//   方法 长度(内容: 文本): 长整数
+//   结束 方法
+//
+// The library argument may be omitted (@外部函数([[labs]])), in
+// which case the linker derives DT_NEEDED from the symbol name
+// (ndkLibraryFor: dl* -> libdl.so, math -> libm.so, else
+// libc.so); a named library overrides that derivation, which is
+// the explicit-needed channel for arbitrary library names
+// (libm.so.6, a vendor .so, ...). Named-argument spelling
+// @外部函数(函数名=[[strlen]], 库名=[[libc.so]]) is equivalent.
+// No original 结绳 sample of this annotation exists (the Android
+// library and the grammar doc carry @外部依赖库/@外部动态库 but
+// no @外部函数), so the shape is a documented superset addition
+// in the same style, not a claim about the original.
+//
+// Supported parameter/return types are exactly 整数 (C int,
+// sign-extended from w0), 长整数 (int64/pointer), 文本 (char*,
+// NUL-terminated UTF-8 in, arena copy out), 小数 (double, d0)
+// and 空 / no return type (void return only). Anything else is a
+// named error at registration, never a silent placeholder. The
+// declaration only lowers where a dynamic linker loads the image
+// (options.linuxDlImport: build-t --linux / --so); the static
+// shapes and the Android carrier refuse it by name, so their
+// products stay byte-identical for programs not using it and
+// fail closed for programs that do.
+// ---------------------------------------------------------------------------
+struct ExternalFunctionDecl {
+    std::string symbol;  // C function name
+    std::string library; // DT_NEEDED name, "" = derive from symbol
+};
+
+// Map a .t type name to the C ABI type of an @外部函数
+// parameter/return. isText marks 文本 (char*); ty is then the
+// pointer type the external symbol is declared with.
+bool externalTypeTy(std::string_view typeName, bool isReturn,
+                    Ty& ty, bool& isText) {
+    isText = false;
+    if (typeName == "整数" || typeName == "整型" ||
+        typeName == "int")
+        ty = Ty::I32;
+    else if (typeName == "长整数" || typeName == "长整型" ||
+             typeName == "long")
+        ty = Ty::I64;
+    else if (typeName == "小数" || typeName == "双精度小数" ||
+             typeName == "double")
+        ty = Ty::F64;
+    else if (typeName == "文本" || typeName == "字符串" ||
+             typeName == "String") {
+        ty = tyPtrToElem(Ty::U8);
+        isText = true;
+    } else if (isReturn && (typeName.empty() ||
+                            typeName == "空" ||
+                            typeName == "void"))
+        ty = Ty::Void;
+    else
+        return false;
+    return true;
+}
+
+ExternalFunctionDecl parseExternalFunctionDecl(
+    const TMethodDecl& method, const std::string& owner) {
+    const TAnnotation* ann = nullptr;
+    for (const auto& a : method.annotations) {
+        if (a.name != "外部函数") continue;
+        if (ann)
+            fail(a.pos, "@外部函数 on '" + owner + "." +
+                            method.name +
+                            "' is declared twice; keep one "
+                            "declaration");
+        ann = &a;
+    }
+    ExternalFunctionDecl decl;
+    if (!ann) return decl;
+    auto literalOf = [&](const TAnnotationArg& arg,
+                         const char* what) -> std::string {
+        if (!arg.value || arg.value->kind != TExprKind::Literal ||
+            (arg.value->literalKind != TLiteralKind::String &&
+             arg.value->literalKind != TLiteralKind::LongString))
+            fail(arg.pos, std::string("@外部函数 ") + what +
+                              " on '" + owner + "." + method.name +
+                              "' must be a text literal, e.g. "
+                              "@外部函数([[strlen]], [[libc.so]])");
+        return arg.value->literalValue;
+    };
+    if (!ann->chain.empty())
+        fail(ann->pos, "@外部函数 on '" + owner + "." +
+                           method.name +
+                           "' takes no chained suffix; write "
+                           "@外部函数([[函数名]], [[库名]])");
+    bool sawPositional = false, sawNamed = false;
+    for (const auto& arg : ann->args) {
+        if (arg.name.empty()) {
+            sawPositional = true;
+            if (decl.symbol.empty() && !sawNamed)
+                decl.symbol = literalOf(arg, "函数名");
+            else if (decl.library.empty())
+                decl.library = literalOf(arg, "库名");
+            else
+                fail(arg.pos, "@外部函数 on '" + owner + "." +
+                                  method.name +
+                                  "' takes at most two arguments "
+                                  "(函数名, 库名)");
+        } else if (arg.name == "函数名" || arg.name == "库名") {
+            sawNamed = true;
+            std::string& slot =
+                arg.name == "函数名" ? decl.symbol : decl.library;
+            if (!slot.empty())
+                fail(arg.pos, "@外部函数 " + arg.name + " on '" +
+                                  owner + "." + method.name +
+                                  "' is given twice");
+            slot = literalOf(arg, arg.name.c_str());
+        } else {
+            fail(arg.pos, "@外部函数 on '" + owner + "." +
+                              method.name +
+                              "' has unknown named argument '" +
+                              arg.name +
+                              "'; only 函数名=/库名= are supported");
+        }
+    }
+    if (sawPositional && sawNamed)
+        fail(ann->pos, "@外部函数 on '" + owner + "." +
+                           method.name +
+                           "' mixes positional and named "
+                           "arguments; use one form");
+    if (decl.symbol.empty())
+        fail(ann->pos, "@外部函数 on '" + owner + "." +
+                           method.name +
+                           "' names no C function; write "
+                           "@外部函数([[strlen]], [[libc.so]])");
+    auto identStart = [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+               c == '_';
+    };
+    auto identChar = [&](char c) {
+        return identStart(c) || (c >= '0' && c <= '9');
+    };
+    bool symbolOk = identStart(decl.symbol[0]);
+    for (char c : decl.symbol) symbolOk = symbolOk && identChar(c);
+    if (!symbolOk)
+        fail(ann->pos, "@外部函数 C function name '" +
+                           decl.symbol + "' on '" + owner + "." +
+                           method.name +
+                           "' is not a C identifier");
+    for (char c : decl.library) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u <= ' ' || c == '=')
+            fail(ann->pos, "@外部函数 library name '" +
+                               decl.library + "' on '" + owner +
+                               "." + method.name +
+                               "' must be a plain DT_NEEDED name "
+                               "without spaces, e.g. [[libc.so]]");
+    }
+    return decl;
+}
+
+// Validate one @外部函数 method declaration and record it as a
+// binding:外部函数 record ("<symbol> <library|-> <signature>"),
+// which the build-t driver turns into the linker's explicit
+// symbol -> library map. Called from registerClass with the
+// substituted signature, so generic instantiations validate
+// their concrete types (the template itself is skipped).
+void validateExternalFunction(TLoweringContext& ctx,
+                              const std::string& owner,
+                              const TMethodDecl& method,
+                              const TMethodInfo& info) {
+    ExternalFunctionDecl decl =
+        parseExternalFunctionDecl(method, owner);
+    const TAnnotation* ann =
+        findAnn(method.annotations, "外部函数");
+    const std::string where = "'" + owner + "." + method.name +
+                              "' (@外部函数 " + decl.symbol + ")";
+    if (!ctx.options.linuxDlImport)
+        fail(ann->pos,
+             "@外部函数 " + where +
+                 " needs a dynamic linker （需要动态链接器）: only build-t --linux / "
+                 "--so can import it through PLT + DT_NEEDED; "
+                 "the static shapes (--linux-static / ET_EXEC) "
+                 "and the Android carrier have no such import "
+                 "channel, refusing to degrade it silently");
+    if (!info.isStatic)
+        fail(ann->pos, "@外部函数 " + where +
+                           " must be @静态 (a C function has no "
+                           "receiver)");
+    if (method.isOperator)
+        fail(ann->pos, "@外部函数 " + where +
+                           " cannot be an operator method");
+    for (const char* bad :
+         {"异步方法", "虚拟方法", "虚拟事件", "嵌入式代码",
+          "属性读", "属性写", "布局属性"})
+        if (hasAnn(method.annotations, bad))
+            fail(ann->pos, "@外部函数 " + where +
+                               " cannot combine with @" + bad);
+    if (method.bodyKind != TMethodBodyKind::Block ||
+        !method.body.empty())
+        fail(ann->pos, "@外部函数 " + where +
+                           " must have an empty body "
+                           "（方法体必须为空） (the "
+                           "declaration is the implementation); "
+                           "write 方法 ... / 结束 方法 with no "
+                           "statements between");
+    int intSlots = 0, floatSlots = 0;
+    std::string signature;
+    for (size_t i = 0; i < info.paramTypeNames.size(); ++i) {
+        Ty ty;
+        bool isText;
+        if (!externalTypeTy(info.paramTypeNames[i], false, ty,
+                            isText))
+            fail(ann->pos,
+                 "@外部函数 " + where + " parameter " +
+                     std::to_string(i + 1) + " type '" +
+                     info.paramTypeNames[i] +
+                     "' is not supported; only 整数/长整数/文本/"
+                     "小数 cross the C boundary");
+        if (ty == Ty::F64) ++floatSlots;
+        else ++intSlots;
+        if (!signature.empty()) signature += ",";
+        signature += isText ? "text" : tyName(ty);
+    }
+    Ty retTy;
+    bool retText;
+    if (!externalTypeTy(info.returnTypeName, true, retTy,
+                        retText))
+        fail(ann->pos, "@外部函数 " + where + " return type '" +
+                           info.returnTypeName +
+                           "' is not supported; only 整数/长整数/"
+                           "文本/小数/空 cross the C boundary");
+    // AAPCS64 register arguments only: stack-passed C arguments
+    // are not modelled, so refuse them by name instead of
+    // emitting an Aster-convention call the callee misreads.
+    if (intSlots > 8 || floatSlots > 8)
+        fail(ann->pos, "@外部函数 " + where + " has " +
+                           std::to_string(intSlots) +
+                           " integer/text and " +
+                           std::to_string(floatSlots) +
+                           " 小数 parameters; at most 8 of each "
+                           "fit AAPCS64 registers (stack-passed C "
+                           "arguments are not supported)");
+    signature = std::string(retText ? "text" : tyName(retTy)) +
+                "(" + signature + ")";
+    const std::string value = decl.symbol + " " +
+                              (decl.library.empty()
+                                   ? std::string("-")
+                                   : decl.library) +
+                              " " + signature;
+    for (const auto& record : ctx.result.bindings) {
+        if (record.kind != "binding:外部函数") continue;
+        // "<symbol> <library|-> <signature>"
+        size_t sp1 = record.value.find(' ');
+        size_t sp2 = record.value.find(' ', sp1 + 1);
+        if (sp1 == std::string::npos ||
+            sp2 == std::string::npos)
+            continue;
+        if (record.value.compare(0, sp1, decl.symbol) != 0)
+            continue;
+        std::string otherLib =
+            record.value.substr(sp1 + 1, sp2 - sp1 - 1);
+        std::string otherSig = record.value.substr(sp2 + 1);
+        if (otherSig != signature)
+            fail(ann->pos,
+                 "@外部函数 " + where + " signature " + signature +
+                     " conflicts with the earlier declaration at '" +
+                     record.owner + "." + record.name +
+                     "' (" + otherSig +
+                     "); one C symbol has one signature");
+        if (!decl.library.empty() && otherLib != "-" &&
+            otherLib != decl.library)
+            fail(ann->pos,
+                 "@外部函数 " + where + " library '" +
+                     decl.library +
+                     "' conflicts with the earlier declaration "
+                     "at '" +
+                     record.owner + "." + record.name +
+                     "' (library '" + otherLib +
+                     "'); one C symbol names one library");
+        if (record.owner == owner && record.name == method.name)
+            return; // same declaration re-registered
+    }
+    ctx.binding("binding:外部函数", owner, method.name, value,
+                ann->pos);
+}
+
 std::string methodSymbol(const std::string& ownerHex,
                          const TMethodDecl& decl) {
     std::string part = decl.isOperator ? opSuffix(decl.name)
@@ -9859,6 +10197,10 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
             for (const auto& param : method.params)
                 methodInfo.paramTypeNames.push_back(
                     substName(paramTypeNameOf(ctx, param)));
+            if (hasAnn(method.annotations, "外部函数") &&
+                !isTemplate)
+                validateExternalFunction(ctx, registryName,
+                                         method, methodInfo);
             if (method.isOperator) {
                 if (method.name == "=") {
                     if (!methodInfo.isStatic)
@@ -9889,6 +10231,13 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
             TEmbeddedInfo embedded = embeddedInfoOf(property);
             checkAnnotations(ctx, property.annotations, registryName,
                              property.name, &embedded);
+            if (const TAnnotation* ext =
+                    findAnn(property.annotations, "外部函数"))
+                fail(ext->pos, "@外部函数 on '" + registryName +
+                                   "." + property.name +
+                                   "' is a property; only a @静态 "
+                                   "method declaration is supported, "
+                                   "refusing to drop it");
             if (property.kind == TPropertyKind::Read &&
                 !property.params.empty())
                 fail(property.pos, "属性读 must take no parameters (T-07)");
@@ -11303,6 +11652,76 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
             fail(decl.pos, "virtual @异步方法 is not supported by the "
                            "R6 state machine");
         lowerAsyncMethodBody(ctx, cls, method);
+        return;
+    }
+    if (hasAnn(decl.annotations, "外部函数")) {
+        // @外部函数 wrapper: the method symbol is an ordinary
+        // static method whose body calls the C symbol directly.
+        // The symbol stays undefined in the object, so the
+        // executable linker binds it through a PLT stub +
+        // JUMP_SLOT and names the declared library in DT_NEEDED
+        // (explicit symbol -> library map from the binding
+        // record; gc-sections prunes the wrapper, and with it
+        // the import, when nothing calls it). Registration has
+        // already validated the declaration and the shape gate.
+        ExternalFunctionDecl ext =
+            parseExternalFunctionDecl(decl, cls.name);
+        std::vector<std::pair<std::string, std::string>> params;
+        std::vector<Ty> paramTys;
+        for (size_t i = 0; i < decl.params.size(); ++i) {
+            params.push_back(
+                {decl.params[i].name, method.paramTypeNames[i]});
+            Ty ty;
+            bool isText;
+            externalTypeTy(method.paramTypeNames[i], false, ty,
+                           isText);
+            paramTys.push_back(ty);
+        }
+        Ty retTy;
+        bool retText;
+        externalTypeTy(method.returnTypeName, true, retTy,
+                       retText);
+        ensureExternal(ctx, ext.symbol, paramTys, retTy,
+                       cls.name + "." + decl.name);
+        if (retText) ensureLinuxCopyText(ctx, decl.pos);
+        Function fn = makeFunction(ctx, method.symbol, decl.name,
+                                   cls.name, true, params,
+                                   method.returnTypeName, decl.pos);
+        E call = mkCall(ext.symbol, decl.pos);
+        call->sourceName = decl.name;
+        for (size_t i = 0; i < decl.params.size(); ++i) {
+            E arg = mkVar(decl.params[i].name, decl.pos);
+            // 文本 rides as char*; the .t value is already a
+            // NUL-terminated UTF-8 pointer, only the type tag
+            // changes.
+            if (paramTys[i].k == Ty::Ptr)
+                arg = mkCast(std::move(arg), paramTys[i],
+                             decl.pos);
+            call->args.push_back(std::move(arg));
+        }
+        if (retTy == Ty::Void) {
+            Stmt invoke = mkStmt(Stmt::Expr, decl.pos);
+            invoke.expr = std::move(call);
+            fn.body.push_back(std::move(invoke));
+            fn.body.push_back(mkStmt(Stmt::Return, decl.pos));
+        } else {
+            Stmt ret = mkStmt(Stmt::Return, decl.pos);
+            if (retText) {
+                // char* out is copied to the arena (null answers
+                // ""); freeing the original stays the caller's
+                // business, per the callee's contract.
+                E copy = mkCall("__aster_cn_t_linux_copy_text",
+                                decl.pos);
+                copy->args.push_back(std::move(call));
+                ret.expr = mkCast(std::move(copy), Ty::string(),
+                                  decl.pos);
+            } else {
+                ret.expr = std::move(call);
+            }
+            fn.body.push_back(std::move(ret));
+        }
+        ctx.result.functions.push_back(std::move(fn));
+        ++ctx.result.methodCount;
         return;
     }
     std::vector<std::pair<std::string, std::string>> params;
@@ -21658,13 +22077,30 @@ void ensureLinuxThreadStart(TLoweringContext& ctx,
 // reason, instead of an unresolvable import or a crash. The
 // indirect-call primitives work in both shapes (a 0 address
 // answers 0 / "" / 0.0 rather than branching to null).
+// @外部函数 declarations refuse those shapes by name at
+// registration (validateExternalFunction).
+//
+// Static-PIE dlopen was evaluated (2026-12-20) and stays out:
+// a static PIE has no interpreter, so dlopen would mean
+// shipping a dynamic loader inside the image -- mapping PT_LOAD
+// segments, walking DT_NEEDED recursively, applying RELATIVE /
+// GLOB_DAT / JUMP_SLOT / ABS64 / TLSDESC / IRELATIVE (IFUNC)
+// relocations, gnu-hash symbol lookup with versioning, TLS
+// block setup against a TPIDR_EL0 the kernel/bionic already
+// owns, and init-array ordering, for both glibc and bionic
+// libc whose internals (errno TLS, libdl state, seccomp and
+// namespace policy) assume the real linker set them up. That
+// is reimplementing ld.so/linker64 with a large fragile
+// surface for a shape whose point is running without one;
+// the named failure stands, and --linux is the dynamic shape.
 // ---------------------------------------------------------------------------
-namespace {
 // lxLiteralText: shared with the 系统操作 primitives above.
 // __aster_cn_t_linux_copy_text(char*) -> 文本: arena copy of a
 // NUL-terminated string; null answers "". Internal helper for
-// dlerror / 调用文本函数 results, whose storage the caller does
-// not own.
+// dlerror / 调用文本函数 results and @外部函数 文本 returns,
+// whose storage the caller does not own. (No nested anonymous
+// namespace here: the forward declaration near the other
+// ensureLinux* declarations must name this same function.)
 void ensureLinuxCopyText(TLoweringContext& ctx,
                          const TNodePos& pos) {
     if (ctx.functionNames.count("__aster_cn_t_linux_copy_text"))
@@ -21731,7 +22167,6 @@ Stmt lxFnLet(const std::vector<Ty>& sigParams, Ty sigRet,
 E lxFnCall(ExprList args, const TNodePos& pos) {
     return lxCall("__aster_cn_t_lx_fn", std::move(args), pos);
 }
-} // namespace
 
 // Linux动态打开(路径) -> 长整数句柄: dlopen(path, RTLD_NOW=2).
 // Empty/null path answers 0 (never the main-program handle).
@@ -21883,19 +22318,22 @@ namespace {
 // Linux调用长整数函数N(地址, 参数1..N) -> 长整数: indirect
 // call, i64 parameters in x0.. and the i64 result from x0. A
 // C int result only guarantees the low 32 bits (AAPCS64 leaves
-// the upper half of x0 unspecified); documented in 动态库.t.
+// the upper half of x0 unspecified); int-returning callees use
+// the 调用整数函数 shape below, whose i32 signature reads w0
+// and sign-extends. Documented in 动态库.t.
 void ensureLinuxCallLongImpl(TLoweringContext& ctx,
-                             const TNodePos& pos, int arity) {
+                             const TNodePos& pos, int arity,
+                             bool intResult = false) {
     const std::string symbol =
-        "__aster_cn_t_linux_call_long" + std::to_string(arity);
+        std::string("__aster_cn_t_linux_call_") +
+        (intResult ? "int" : "long") + std::to_string(arity);
     if (ctx.functionNames.count(symbol)) return;
-    Function fn = lxFunction(
-        symbol.c_str(),
-        arity == 0   ? "Linux调用长整数函数0"
-        : arity == 1 ? "Linux调用长整数函数1"
-        : arity == 2 ? "Linux调用长整数函数2"
-                     : "Linux调用长整数函数3",
-        Ty::I64);
+    const std::string sourceName =
+        std::string(intResult ? "Linux调用整数函数"
+                              : "Linux调用长整数函数") +
+        std::to_string(arity);
+    Function fn = lxFunction(symbol.c_str(), sourceName.c_str(),
+                             intResult ? Ty::I32 : Ty::I64);
     addParam(fn, "__aster_cn_t_lx_addr", Ty::I64);
     std::vector<Ty> sigParams;
     ExprList args;
@@ -21910,8 +22348,9 @@ void ensureLinuxCallLongImpl(TLoweringContext& ctx,
         lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_addr", pos),
               lxNum(0, pos), pos),
         lxNum(0, pos), pos));
-    fn.body.push_back(
-        lxFnLet(sigParams, Ty::I64, "__aster_cn_t_lx_addr", pos));
+    fn.body.push_back(lxFnLet(sigParams,
+                              intResult ? Ty::I32 : Ty::I64,
+                              "__aster_cn_t_lx_addr", pos));
     fn.body.push_back(
         returnStmt(lxFnCall(std::move(args), pos), pos));
     lxFinish(ctx, fn);
@@ -21934,28 +22373,62 @@ void ensureLinuxCallLong3(TLoweringContext& ctx,
                           const TNodePos& pos) {
     ensureLinuxCallLongImpl(ctx, pos, 3);
 }
+void ensureLinuxCallInt0(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    ensureLinuxCallLongImpl(ctx, pos, 0, true);
+}
+void ensureLinuxCallInt1(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    ensureLinuxCallLongImpl(ctx, pos, 1, true);
+}
+void ensureLinuxCallInt2(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    ensureLinuxCallLongImpl(ctx, pos, 2, true);
+}
+void ensureLinuxCallInt3(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    ensureLinuxCallLongImpl(ctx, pos, 3, true);
+}
 
 // Linux以文本调用长整数函数(地址, 文本) -> 长整数: char* in
-// x0, i64 result (strlen/atol shape).
-void ensureLinuxCallTextToLong(TLoweringContext& ctx,
-                               const TNodePos& pos) {
-    if (ctx.functionNames.count(
-            "__aster_cn_t_linux_call_text_to_long"))
-        return;
-    Function fn = lxFunction("__aster_cn_t_linux_call_text_to_long",
-                             "Linux以文本调用长整数函数", Ty::I64);
+// x0, i64 result (strlen/atol shape). The 整数 shape reads the
+// C int result from w0 and sign-extends (atoi shape).
+namespace {
+void ensureLinuxCallTextToIntImpl(TLoweringContext& ctx,
+                                  const TNodePos& pos,
+                                  bool intResult) {
+    const char* symbol = intResult
+                             ? "__aster_cn_t_linux_call_text_to_int"
+                             : "__aster_cn_t_linux_call_text_to_long";
+    if (ctx.functionNames.count(symbol)) return;
+    Function fn = lxFunction(
+        symbol,
+        intResult ? "Linux以文本调用整数函数"
+                  : "Linux以文本调用长整数函数",
+        intResult ? Ty::I32 : Ty::I64);
     addParam(fn, "__aster_cn_t_lx_addr", Ty::I64);
     addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
     fn.body.push_back(ifReturn(
         lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_addr", pos),
               lxNum(0, pos), pos),
         lxNum(0, pos), pos));
-    fn.body.push_back(lxFnLet({tyPtrToElem(Ty::U8)}, Ty::I64,
+    fn.body.push_back(lxFnLet({tyPtrToElem(Ty::U8)},
+                              intResult ? Ty::I32 : Ty::I64,
                               "__aster_cn_t_lx_addr", pos));
     fn.body.push_back(returnStmt(
         lxFnCall(ExprList(lxVar("__aster_cn_t_lx_text", pos)), pos),
         pos));
     lxFinish(ctx, fn);
+}
+} // namespace
+
+void ensureLinuxCallTextToLong(TLoweringContext& ctx,
+                               const TNodePos& pos) {
+    ensureLinuxCallTextToIntImpl(ctx, pos, false);
+}
+void ensureLinuxCallTextToInt(TLoweringContext& ctx,
+                              const TNodePos& pos) {
+    ensureLinuxCallTextToIntImpl(ctx, pos, true);
 }
 
 // Linux调用文本函数(地址, 文本) -> 文本: char* in, char* out
