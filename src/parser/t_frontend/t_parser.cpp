@@ -554,11 +554,24 @@ public:
                          TEventBlock& block) {
         block.annotations = std::move(annotations);
         TToken begin = advance(); // 事件
-        // Target: a postfix expression only (no binary operators, no
-        // `:` cast) — the `:` after the target separates the event name.
-        block.target = parsePostfixOnly();
-        expect(TTokenKind::Colon, ":");
-        block.eventName = expectName("事件名").text;
+        if (isIdentTok(current()) &&
+            peek(1).kind == TTokenKind::LParen) {
+            // Bare override form 事件 被启动() (the 线程 subclass
+            // shape): no target, the name is the event itself and
+            // the handler belongs to 本对象. A target is never a
+            // call, so name+'(' cannot be the target form;
+            // previously a parse error, so no existing program
+            // changes meaning.
+            block.eventName = expectName("事件名").text;
+            block.target = nullptr;
+        } else {
+            // Target: a postfix expression only (no binary
+            // operators, no `:` cast) — the `:` after the target
+            // separates the event name.
+            block.target = parsePostfixOnly();
+            expect(TTokenKind::Colon, ":");
+            block.eventName = expectName("事件名").text;
+        }
         expect(TTokenKind::LParen, "(");
         parseParamList(block.params);
         expect(TTokenKind::RParen, ")");
