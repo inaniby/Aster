@@ -6,12 +6,14 @@
 # asserting DOM structure, 创建完毕, click handling, 内容 read/write,
 # 弹出提示 -> alert and 控制台.输出行 -> console.log, plus
 # multi-page hash routing, code-embedded JS, @自定义组件,
-# user-class events/closures/exceptions and the gen2 sample
-# superset （线性布局/可视化组件/自定义组件继承/异步调度器）.
+# user-class events/closures/exceptions, the gen2 sample
+# superset （线性布局/可视化组件/自定义组件继承/异步调度器）
+# and table/list/dialog/details components.
 # Unsupported shapes must fail closed with a named error. Old
-# binary (ASTER_OLD, main dc47c7c) must fail the new multi-page
-# and gen2 probes while producing byte-identical single-page
-# template HTML; ASTER_OLD_WEB likewise rejects app4.
+# binary (ASTER_OLD, previous release bb12e9d) must fail the
+# table/list/dialog probe while producing byte-identical
+# single-page template HTML; ASTER_OLD_WEB (dc47c7c, pre-web2)
+# likewise rejects the multi-page/gen2/app4 probes.
 # Usage: sh tools/check-t-web.sh [aster-binary]
 set -eu
 BIN="${1:-build-web/aster}"
@@ -820,6 +822,224 @@ EOF
 fi
 
 
+# 表格/列表/对话框/详情框：添加表头行/添加行（集合与数组
+# 字面量）、手工行/单元格、清空/取行数、添加列表项（返回项
+# 继续添加组件）、对话框显示/模态/关闭/是否打开/关闭事件
+# （含无 dialog 方法的假 DOM 容错腿）、详情框展开、
+# @自定义组件 继承对话框、动态创建表格、非集合参数具名抛错
+cat >"$TMP/app-table.t" <<'EOF'
+@自定义组件
+类 我的对话框 : 对话框
+    方法 打开()
+        本对象.内容 = [[自定义对话框]]
+        本对象.显示对话框()
+    结束 方法
+    方法 状态() : 逻辑型
+        返回 本对象.是否打开
+    结束 方法
+    方法 关上()
+        本对象.关闭对话框()
+    结束 方法
+结束 类
+
+类 启动页 : 网页
+    @布局配置([[根布局=真,布局方向="纵向"]])
+    变量 根 : 弹性布局
+    @布局配置([[父布局=根,边框宽度="1px",单元格间距="2px"]])
+    变量 表格1 : 表格
+    @布局配置([[父布局=表格1]])
+    变量 手工行 : 表格行
+    @布局配置([[父布局=手工行,内容="手工格"]])
+    变量 手工格 : 表格单元格
+    @布局配置([[父布局=手工行,内容="手工表头"]])
+    变量 手工表头 : 表头单元格
+    @布局配置([[父布局=根]])
+    变量 列表1 : 无序列表
+    @布局配置([[父布局=根]])
+    变量 有序1 : 有序列表
+    @布局配置([[父布局=有序1,内容="手工项"]])
+    变量 手工项 : 列表项
+    @布局配置([[父布局=根,内容="你好"]])
+    变量 对话框1 : 对话框
+    @布局配置([[父布局=根,内容="容错"]])
+    变量 对话框2 : 对话框
+    @布局配置([[父布局=根]])
+    变量 我的对话框1 : 我的对话框
+    @布局配置([[父布局=根]])
+    变量 详情1 : 详情框
+    @布局配置([[父布局=详情1,内容="更多"]])
+    变量 摘要1 : 摘要
+    @布局配置([[父布局=详情1,内容="详情内容"]])
+    变量 详情内容 : 段落布局
+    变量 关闭次数 : 整数 = 0
+
+    事件 对话框1:关闭()
+        关闭次数 = 关闭次数 + 1
+        控制台.输出行([[对话框已关闭]] + 关闭次数)
+    结束 事件
+
+    事件 启动页:创建完毕()
+        变量 表头 : 集合 = 创建 集合()
+        表头.添加成员([[姓名]])
+        表头.添加成员([[年龄]])
+        表格1.添加表头行(表头)
+        变量 行一 : 集合 = 创建 集合()
+        行一.添加成员([[小明]])
+        行一.添加成员(18)
+        变量 新行 : 表格行 = 表格1.添加行(行一)
+        变量 小按钮 : 按钮 = 创建 按钮()
+        小按钮.内容 = [[行内钮]]
+        新行.添加组件(小按钮)
+        表格1.添加数据行({[[小红]], 空})
+        控制台.输出行([[行数]] + 表格1.取行数())
+        控制台.输出行([[边框]] + 表格1.边框宽度 + [[间距]] + 表格1.单元格间距)
+        尝试
+            表格1.添加行([[不是集合]])
+            控制台.输出行([[不该到]])
+        捕获(错误 : 异常)
+            控制台.输出行([[非集合]] + 错误.取异常信息())
+        结束 尝试
+        表格1.清空表格()
+        控制台.输出行([[清空后行数]] + 表格1.取行数())
+        表格1.添加表头行(表头)
+        表格1.添加行(行一)
+
+        列表1.添加列表项([[第一项]])
+        变量 第二项 : 列表项 = 列表1.添加列表项([[第二项]])
+        变量 项内钮 : 按钮 = 创建 按钮()
+        项内钮.内容 = [[项内钮]]
+        第二项.添加组件(项内钮)
+        控制台.输出行([[列表项数]] + 列表1.取列表项数())
+        列表1.清空列表()
+        控制台.输出行([[清空后项数]] + 列表1.取列表项数())
+        列表1.添加列表项([[保留项]])
+        有序1.添加列表项([[有序一]])
+
+        控制台.输出行([[初始打开]] + 对话框1.是否打开)
+        对话框1.显示对话框()
+        控制台.输出行([[显示后]] + 对话框1.是否打开)
+        对话框1.显示模态对话框()
+        对话框1.关闭对话框()
+        控制台.输出行([[关闭后]] + 对话框1.是否打开)
+        对话框1.关闭对话框()
+        对话框1.显示模态对话框()
+        控制台.输出行([[模态后]] + 对话框1.是否打开)
+        对话框1.关闭对话框()
+
+        事件 对话框2:关闭()
+            控制台.输出行([[容错对话框已关闭]])
+        结束 事件
+        对话框2.显示模态对话框()
+        控制台.输出行([[容错打开]] + 对话框2.是否打开)
+        对话框2.关闭对话框()
+        控制台.输出行([[容错关闭后]] + 对话框2.是否打开)
+
+        我的对话框1.打开()
+        控制台.输出行([[自定义打开]] + 我的对话框1.状态())
+        我的对话框1.关上()
+        控制台.输出行([[自定义关闭后]] + 我的对话框1.状态())
+
+        控制台.输出行([[初始展开]] + 详情1.展开)
+        详情1.展开 = 真
+        控制台.输出行([[展开后]] + 详情1.展开)
+
+        变量 动态表 : 表格 = 创建 表格()
+        动态表.添加行({[[动态格]]})
+        根.添加组件(动态表)
+        控制台.输出行([[动态行数]] + 动态表.取行数())
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --web "$TMP/app-table.t" -o "$TMP/app-table.html" >"$TMP/build-table.log" 2>&1 || {
+    echo "FAIL table/list/dialog build"; cat "$TMP/build-table.log"; exit 1; }
+if command -v node >/dev/null 2>&1; then
+    cat >"$TMP/run-table.js" <<'EOF'
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const js = html.match(/<script>([\s\S]*)<\/script>/)[1];
+let dialogCount = 0;
+class El { constructor(t) { this.tagName = t.toUpperCase(); this.children = [];
+    this.style = {}; this.listeners = {}; this.textContent = ""; this.value = "";
+    this.className = ""; this.parentNode = null; this.open = false;
+    const self = this;
+    this.classList = { _s: new Set(),
+      add(...n) { n.forEach(x => this._s.add(x)); self.className = [...this._s].join(" "); },
+      remove(...n) { n.forEach(x => this._s.delete(x)); self.className = [...this._s].join(" "); },
+      contains(n) { return this._s.has(n); } };
+    if (this.tagName === "DIALOG" && ++dialogCount !== 2) {
+      // 第 2 个对话框不给 show/showModal/close，验包装容错腿
+      this.__modal = false;
+      this.show = () => { if (this.open) throw new Error("already open");
+        this.open = true; this.__modal = false; };
+      this.showModal = () => { if (this.open) throw new Error("already open");
+        this.open = true; this.__modal = true; };
+      this.close = () => { if (!this.open) return;
+        this.open = false; this.__modal = false; this.fire("close"); };
+    } }
+  get firstChild() { return this.children[0] || null; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  removeChild(c) { this.children = this.children.filter(x => x !== c);
+    c.parentNode = null; return c; }
+  addEventListener(n, f) { (this.listeners[n] ||= []).push(f); }
+  fire(n, e) { for (const fn of this.listeners[n] || []) fn(e || {}); }
+  dispatchEvent(e) { this.fire(e.type, e); return true; }
+  click() { this.fire("click"); }
+  focus() {} blur() {} }
+const body = new El("body");
+global.document = { body, title: "", createElement: (t) => new El(t) };
+global.alert = () => {};
+const logs = []; const o = console.log;
+console.log = (m) => logs.push(String(m));
+eval(js);
+function assert(c, m) { if (!c) { console.error("FAIL " + m + " logs=" + logs.join(",")); process.exit(1); } }
+for (const w of ["行数4", "边框1px间距2px", "清空后行数0",
+    "列表项数2", "清空后项数0", "初始打开false", "显示后true",
+    "对话框已关闭1", "关闭后false", "模态后true", "对话框已关闭2",
+    "容错打开true", "容错对话框已关闭", "容错关闭后false",
+    "自定义打开true", "自定义关闭后false",
+    "初始展开false", "展开后true", "动态行数1"])
+  assert(logs.includes(w), "log " + w);
+assert(logs.some(l => l.startsWith("非集合") && l.includes("集合")),
+  "非集合参数具名抛错: " + logs.join(","));
+assert(!logs.some(l => l.includes("不该到")), "非集合未抛错");
+assert(!logs.includes("对话框已关闭3"), "重复关闭不触发关闭事件");
+const root = body.children[0];
+const [table, ul, ol, dlg, dlg2, myDlg, details, dynTable] = root.children;
+assert(table.tagName === "TABLE" && table.style.borderWidth === "1px" &&
+  table.style.borderStyle === "solid" && table.style.borderSpacing === "2px",
+  "表格边框/间距 style");
+assert(table.children.length === 2, "清空后重加两行, got " + table.children.length);
+const headRow = table.children[0], dataRow = table.children[1];
+assert(headRow.tagName === "TR" &&
+  headRow.children.map(c => c.tagName + ":" + c.textContent).join() === "TH:姓名,TH:年龄",
+  "表头行 th 文本");
+assert(dataRow.tagName === "TR" &&
+  dataRow.children.map(c => c.tagName + ":" + c.textContent).join() === "TD:小明,TD:18",
+  "数据行 td 文本");
+assert(ul.tagName === "UL" && ul.children.length === 1 &&
+  ul.children[0].tagName === "LI" && ul.children[0].textContent === "保留项",
+  "无序列表清空后保留项");
+assert(ol.tagName === "OL" &&
+  ol.children.map(c => c.tagName + ":" + c.textContent).join() === "LI:手工项,LI:有序一",
+  "有序列表手工项+添加列表项");
+assert(dlg.tagName === "DIALOG" && dlg.textContent === "你好" &&
+  dlg.open === false && dlg.__modal === false, "对话框关闭终态");
+assert(dlg2.tagName === "DIALOG" && dlg2.open === false, "容错对话框关闭终态");
+assert(myDlg.tagName === "DIALOG" && myDlg.textContent === "自定义对话框" &&
+  myDlg.open === false, "自定义对话框根元素/内容");
+assert(details.tagName === "DETAILS" && details.open === true &&
+  details.children[0].tagName === "SUMMARY" &&
+  details.children[0].textContent === "更多" &&
+  details.children[1].textContent === "详情内容", "详情框展开+摘要");
+assert(dynTable.tagName === "TABLE" && dynTable.children.length === 1 &&
+  dynTable.children[0].children[0].textContent === "动态格", "动态创建表格");
+console.log = o;
+console.log("PASS node table/list/dialog/details");
+EOF
+    node "$TMP/run-table.js" "$TMP/app-table.html"
+fi
+
+
 # 负例：不支持形态具名报错，不静默吞
 expect_fail() {
     name="$1"; needle="$2"; file="$3"
@@ -1223,6 +1443,60 @@ cat >"$TMP/neg-align.t" <<'EOF'
 结束 类
 EOF
 expect_fail "对齐方式 on 按钮" "对齐方式" "$TMP/neg-align.t"
+cat >"$TMP/neg-table-prop.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 按钮1 : 按钮
+    事件 启动页:创建完毕()
+        按钮1.展开 = 真
+    结束 事件
+结束 类
+EOF
+expect_fail "展开 on 按钮" "展开" "$TMP/neg-table-prop.t"
+cat >"$TMP/neg-dialog-readonly.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 对话框1 : 对话框
+    事件 启动页:创建完毕()
+        对话框1.是否打开 = 真
+    结束 事件
+结束 类
+EOF
+expect_fail "是否打开 read-only" "是否打开" "$TMP/neg-dialog-readonly.t"
+cat >"$TMP/neg-table-method.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 表格1 : 表格
+    事件 启动页:创建完毕()
+        表格1.添加列表项([[x]])
+    结束 事件
+结束 类
+EOF
+expect_fail "添加列表项 on 表格" "添加列表项" "$TMP/neg-table-method.t"
+cat >"$TMP/neg-list-method.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 列表1 : 无序列表
+    事件 启动页:创建完毕()
+        列表1.显示对话框()
+    结束 事件
+结束 类
+EOF
+expect_fail "显示对话框 on 无序列表" "显示对话框" "$TMP/neg-list-method.t"
+cat >"$TMP/neg-dialog-layout.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真,是否打开=真]])
+    变量 对话框1 : 对话框
+结束 类
+EOF
+expect_fail "是否打开 in @布局配置" "是否打开" "$TMP/neg-dialog-layout.t"
+cat >"$TMP/neg-border-layout.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真,边框宽度="1px"]])
+    变量 列表1 : 无序列表
+结束 类
+EOF
+expect_fail "边框宽度 on 无序列表 layout" "边框宽度" "$TMP/neg-border-layout.t"
 cat >"$TMP/neg-sched.t" <<'EOF'
 类 启动页 : 网页
     事件 启动页:创建完毕()
@@ -1247,19 +1521,15 @@ EOF
     echo "FAIL code/plain-class event block rejected"; exit 1; }
 echo "PASS code + plain-class event block accepted"
 
-# 旧二进制（main dc47c7c）旧败新过：多页探针须具名失败，
-# 单页模板产物与新版逐字节一致（旧行为回归）
+# 旧二进制（上一版 bb12e9d）旧败新过：表格/列表/对话框/
+# 详情框探针须具名失败，单页模板产物与新版逐字节一致
+# （不用新组件的旧页面回归）。
 if [ -n "${ASTER_OLD:-}" ]; then
-    if "$ASTER_OLD" build-t --web examples/t-webpage/multi.t \
-            -o "$TMP/old-multi.html" >"$TMP/old.log" 2>&1; then
-        echo "FAIL old binary accepted multi-page probe"; exit 1
+    if "$ASTER_OLD" build-t --web "$TMP/app-table.t" \
+            -o "$TMP/old-table.html" >"$TMP/old-table.log" 2>&1; then
+        echo "FAIL old binary accepted table/list/dialog app"; exit 1
     fi
-    echo "PASS old binary rejects multi-page probe"
-    if "$ASTER_OLD" build-t --web "$TMP/app-gen2.t" \
-            -o "$TMP/old-gen2.html" >"$TMP/old-gen2.log" 2>&1; then
-        echo "FAIL old binary accepted gen2 superset app"; exit 1
-    fi
-    echo "PASS old binary rejects gen2 app (old FAIL / new PASS)"
+    echo "PASS old binary rejects table/list/dialog app (old FAIL / new PASS)"
     "$ASTER_OLD" build-t --web examples/t-webpage/main.t \
         -o "$TMP/old-template.html" >"$TMP/old2.log" 2>&1
     cmp "$TMP/old-template.html" "$TMP/index.html" || {
@@ -1268,9 +1538,19 @@ if [ -n "${ASTER_OLD:-}" ]; then
     echo "PASS single-page template byte-identical to old binary"
 fi
 
-# 旧败新过：上一版（dc47c7c，已有 --web）二进制对
-# 事件/闭包/异常用例必须 FAIL，新二进制 PASS（上方 app4）。
+# 旧败新过：更早版（dc47c7c，已有 --web、无 web2）二进制对
+# 多页/gen2/事件闭包异常用例必须 FAIL，新二进制 PASS。
 if [ -n "${ASTER_OLD_WEB:-}" ]; then
+    if "$ASTER_OLD_WEB" build-t --web examples/t-webpage/multi.t \
+            -o "$TMP/old-multi.html" >"$TMP/old.log" 2>&1; then
+        echo "FAIL old-web binary accepted multi-page probe"; exit 1
+    fi
+    echo "PASS old-web binary rejects multi-page probe"
+    if "$ASTER_OLD_WEB" build-t --web "$TMP/app-gen2.t" \
+            -o "$TMP/old-gen2.html" >"$TMP/old-gen2.log" 2>&1; then
+        echo "FAIL old-web binary accepted gen2 superset app"; exit 1
+    fi
+    echo "PASS old-web binary rejects gen2 app (old FAIL / new PASS)"
     if "$ASTER_OLD_WEB" build-t --web "$TMP/app4.t" \
             -o "$TMP/old4.html" >"$TMP/old4.log" 2>&1; then
         echo "FAIL old-web binary accepted events/closure/exception"
