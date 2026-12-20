@@ -767,6 +767,168 @@ set -e
 [ "$code" = 0 ] && [ "$out" = "SCALAR-OK" ] || { echo "FAIL explicit api3b run: code=$code out=$out"; exit 1; }
 echo "PASS explicit stdlib files 标量方法/对象取类名取地址/文本? qemu 直跑"
 
+# 控制台变体形（输出/输出行/输出错误行任意类型、读入(变量)
+# 按类型解析赋值）、格式化输出逻辑型/字符、类型转换.文本到小数
+# 与文本.到小数、杂类操作.赋值/自增/自减 全 API 自检（退出码 +
+# stdout/stderr 全文判据，stdin 六行喂读入变体形）。
+cat >"$TMP/api3c.t" <<'EOF'
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        // 控制台.输出 变体形（stdout 全文判据在 check 脚本）
+        控制台.输出(42)
+        控制台.输出([[|]])
+        控制台.输出(1234567890123)
+        控制台.输出([[|]])
+        控制台.输出(2.5)
+        控制台.输出([[|]])
+        控制台.输出(真)
+        控制台.输出([[|]])
+        控制台.输出(假)
+        控制台.输出([[|]])
+        控制台.输出('A')
+        控制台.输出行([[|行尾]])
+        控制台.输出行(7)
+        控制台.输出错误行(9)
+        // 格式化输出 逻辑型/字符
+        控制台.格式化输出([[b=%s ]], 真)
+        控制台.格式化输出([[bd=%d ]], 假)
+        控制台.格式化输出([[c=%s ]], 'B')
+        控制台.格式化输出([[cd=%d ]], 'B')
+        控制台.格式化输出([[cc=%c]], 67)
+        控制台.输出行([[]])
+        // 类型转换.文本到小数
+        如果 类型转换.文本到小数([[3.14]]) < 3.139 或 类型转换.文本到小数([[3.14]]) > 3.141 则
+            返回 81
+        结束 如果
+        如果 类型转换.小数到文本(类型转换.文本到小数([[-0.5e2]])) != [[-50]] 则
+            返回 82
+        结束 如果
+        如果 类型转换.文本到小数([[1e3]]) != 1000.0 则
+            返回 83
+        结束 如果
+        如果 类型转换.文本到小数([[.5]]) != 0.5 则
+            返回 84
+        结束 如果
+        如果 类型转换.文本到小数([[5.]]) != 5.0 则
+            返回 85
+        结束 如果
+        如果 类型转换.文本到小数([[  +2.25x]]) != 2.25 则
+            返回 86
+        结束 如果
+        如果 类型转换.文本到小数([[abc]]) != 0.0 则
+            返回 87
+        结束 如果
+        如果 类型转换.文本到小数([[-1.5e-2]]) > -0.0149 或 类型转换.文本到小数([[-1.5e-2]]) < -0.0151 则
+            返回 88
+        结束 如果
+        如果 类型转换.小数到文本(类型转换.文本到小数([[1e400]])) != [[Infinity]] 则
+            返回 89
+        结束 如果
+        如果 类型转换.小数到文本(类型转换.文本到小数([[-inf]])) != [[-Infinity]] 则
+            返回 90
+        结束 如果
+        如果 类型转换.小数到文本(类型转换.文本到小数([[nan]])) != [[NaN]] 则
+            返回 91
+        结束 如果
+        变量 文本小数 : 文本 = [[0.125]]
+        如果 文本小数.到小数() != 0.125 则
+            返回 92
+        结束 如果
+        // 杂类操作 赋值/自增/自减
+        变量 n : 整数 = 10
+        杂类操作.赋值(n, 42)
+        如果 n != 42 则
+            返回 93
+        结束 如果
+        杂类操作.自增(n)
+        杂类操作.自增(n, 7)
+        杂类操作.自减(n)
+        杂类操作.自减(n, 9)
+        如果 n != 40 则
+            返回 94
+        结束 如果
+        变量 d : 小数 = 1.5
+        杂类操作.自增(d, 0.25)
+        如果 d != 1.75 则
+            返回 95
+        结束 如果
+        变量 s : 文本 = [[旧]]
+        杂类操作.赋值(s, [[新]])
+        如果 s != [[新]] 则
+            返回 96
+        结束 如果
+        变量 a : 整数[] = {1, 2, 3}
+        杂类操作.自增(a[1], 10)
+        如果 a[1] != 12 则
+            返回 97
+        结束 如果
+        // 控制台.读入(变量) 变体形：stdin 六行
+        变量 读文本 : 文本 = [[]]
+        控制台.读入(读文本)
+        如果 读文本 != [[你好]] 则
+            返回 98
+        结束 如果
+        变量 读整数 : 整数 = 0
+        控制台.读入(读整数)
+        如果 读整数 != -123 则
+            返回 99
+        结束 如果
+        变量 读长 : 长整数 = 0
+        控制台.读入(读长)
+        如果 读长 != 1234567890123 则
+            返回 100
+        结束 如果
+        变量 读小数 : 小数 = 0.0
+        控制台.读入(读小数)
+        如果 读小数 != 2.5 则
+            返回 101
+        结束 如果
+        变量 读逻辑 : 逻辑型 = 假
+        控制台.读入(读逻辑)
+        如果 读逻辑 == 假 则
+            返回 102
+        结束 如果
+        变量 读字符 : 字符 = 'x'
+        控制台.读入(读字符)
+        如果 读字符 != 'Q' 则
+            返回 103
+        结束 如果
+        变量 读单 : 单精度小数 = 0.5
+        控制台.输出行(读单)
+        控制台.输出行([[api3cc-ok]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+printf '你好\n-123\n1234567890123\n2.5\n真\nQ\n' >"$TMP/api3c.stdin"
+API3C_EXPECTED='42|1234567890123|2.5|真|假|A|行尾
+7
+b=真 bd=0 c=B cd=66 cc=C
+0.5
+api3cc-ok'
+"$BIN" build-t --linux "$TMP/api3c.t" -o "$TMP/api3c" >"$TMP/build-api3c.log" 2>&1
+python3 tools/check-t-linux-pie.py "$TMP/api3c"
+echo "PASS --linux Android PIE with 控制台变体形/杂类写回/文本到小数 API"
+"$BIN" build-t --linux-static "$TMP/api3c.t" -o "$TMP/api3c-static" >"$TMP/build-api3c-static.log" 2>&1
+python3 tools/check-t-linux-pie.py --static "$TMP/api3c-static"
+set +e
+out=$(qemu-aarch64 "$TMP/api3c-static" <"$TMP/api3c.stdin" 2>"$TMP/api3c.err")
+code=$?
+set -e
+[ "$code" = 0 ] && [ "$out" = "$API3C_EXPECTED" ] && [ "$(cat "$TMP/api3c.err")" = "9" ] || { echo "FAIL static api3c run: code=$code out=$out err=$(cat "$TMP/api3c.err")"; exit 1; }
+echo "PASS --linux-static 控制台变体形/杂类写回/文本到小数 qemu 直跑（stdin 喂读入）"
+"$BIN" build-t stdlib-t-linux/控制台.t stdlib-t-linux/文件操作.t \
+    stdlib-t-linux/时间操作.t stdlib-t-linux/工具类.t \
+    stdlib-t-linux/基本类型.t stdlib-t-linux/数据结构.t \
+    stdlib-t-linux/多线程.t "$TMP/api3c.t" -o "$TMP/api3c-exec" >"$TMP/build-api3c-exec.log" 2>&1
+set +e
+out=$(qemu-aarch64 "$TMP/api3c-exec" <"$TMP/api3c.stdin" 2>"$TMP/api3c-exec.err")
+code=$?
+set -e
+[ "$code" = 0 ] && [ "$out" = "$API3C_EXPECTED" ] && [ "$(cat "$TMP/api3c-exec.err")" = "9" ] || { echo "FAIL explicit api3c run: code=$code out=$out err=$(cat "$TMP/api3c-exec.err")"; exit 1; }
+echo "PASS explicit stdlib files 控制台变体形/杂类写回/文本到小数 qemu 直跑"
+
 # 绳包副本形态：项目 绳包/Linux基本库/源代码/ 七文件，入口在
 # 子目录、cwd 在别处时从入口文件目录向上发现；显式传齐七文件
 # 不重复带入；显式只传控制台.t 时从同目录补齐其余；绳包缺文件
@@ -859,11 +1021,19 @@ if [ -n "${ASTER_OLD:-}" ]; then
         exit 1
     fi
     echo "PASS old binary fails api3b check (old-fail/new-pass)"
+    if "$ASTER_OLD" build-t --linux-static "$TMP/api3c.t" -o "$TMP/api3c-old" >"$TMP/old-api3c.log" 2>&1 \
+       && out=$(qemu-aarch64 "$TMP/api3c-old" <"$TMP/api3c.stdin" 2>/dev/null) \
+       && [ "$out" = "$API3C_EXPECTED" ]; then
+        echo "FAIL old binary unexpectedly passes api3c check"
+        exit 1
+    fi
+    echo "PASS old binary fails api3c check (old-fail/new-pass)"
 fi
 # Branch-baseline old binary: it already passes the PIE/api/api2
 # legs above, so ASTER_OLD (pre-Linux-PIE) cannot be used for the
-# api3a/api3b old-fail legs. ASTER_OLD_API3 names a baseline
-# binary that must fail api3a/api3b while the new binary passes them.
+# api3a/api3b/api3c old-fail legs. ASTER_OLD_API3 names a
+# baseline binary that must fail api3a/api3b/api3c while the
+# new binary passes them.
 if [ -z "${ASTER_OLD:-}" ] && [ -n "${ASTER_OLD_API3:-}" ]; then
     mkdir "$TMP/run3a-old"
     if "$ASTER_OLD_API3" build-t --linux-static "$TMP/api3a.t" -o "$TMP/api3a-old" >"$TMP/old-api3a.log" 2>&1 \
@@ -880,5 +1050,12 @@ if [ -z "${ASTER_OLD:-}" ] && [ -n "${ASTER_OLD_API3:-}" ]; then
         exit 1
     fi
     echo "PASS baseline old binary fails api3b check (old-fail/new-pass)"
+    if "$ASTER_OLD_API3" build-t --linux-static "$TMP/api3c.t" -o "$TMP/api3c-old" >"$TMP/old-api3c.log" 2>&1 \
+       && out=$(qemu-aarch64 "$TMP/api3c-old" <"$TMP/api3c.stdin" 2>/dev/null) \
+       && [ "$out" = "$API3C_EXPECTED" ]; then
+        echo "FAIL baseline old binary unexpectedly passes api3c check"
+        exit 1
+    fi
+    echo "PASS baseline old binary fails api3c check (old-fail/new-pass)"
 fi
 echo "ALL PASS check-t-linux"
