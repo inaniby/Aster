@@ -3332,7 +3332,7 @@ static std::string fnContentHash(const Function& fn) {
     return w.finishHash();
 }
 namespace {
-std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functions,std::vector<Global>& globals,bool sharedObject=false,bool chainTail=true,bool boundsCheck=false,bool debugLine=false,bool compactFrames=false,FnCodegenCache* fnCache=nullptr){
+std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functions,std::vector<Global>& globals,bool sharedObject=false,bool chainTail=true,bool boundsCheck=false,bool debugLine=false,bool compactFrames=false,FnCodegenCache* fnCache=nullptr,bool externalVarGat=false){
     // Phase 4: signature tables + Sema are built lazily on the
     // first codegen miss. A hot / string-edit build hits every
     // function (and the synthetic initializer) in the codegen
@@ -3362,6 +3362,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     FlatStrMap<const FuncSig*> globalFuncSigMap;
     FlatStrMap<const FuncSig*> globalReturnFuncSigMap;
     FlatStrMap<char> tlsGlobalNames;
+    FlatStrMap<char> externalGlobalNames;
     FlatStrMap<const FuncSig*> returnFuncSigMap;
     FlatStrMap<const FuncSig*> returnReturnFuncSigMap;
     FlatStrMap<std::vector<ParamSig>> paramFuncSigMap;
@@ -3408,6 +3409,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         globalFuncSigMap.reserve(glCap<subCap?glCap:subCap);
         globalReturnFuncSigMap.reserve(glCap<subCap?glCap:subCap);
         tlsGlobalNames.reserve(glCap<subCap?glCap:subCap);
+        externalGlobalNames.reserve(glCap<subCap?glCap:subCap);
         for(const auto& f:functions){
             arities.insertOrAssign(f.name,f.params.size());
             if(f.returnPtr)pointerReturnFunctions.insert(f.name);
@@ -3453,6 +3455,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             if(g.returnIsFunc)
                 globalReturnFuncSigMap.insertOrAssign(g.name,&g.returnFuncSig);
             if(g.tls)tlsGlobalNames.insert(g.name);
+            if(g.external)externalGlobalNames.insert(g.name);
         }
         // v0.23.21-dev: `load_ptr` yields a ptr (see exprYieldsPtr);
         // a program defining its own load_ptr shadows the intrinsic
@@ -3534,6 +3537,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                 tw.boolean(sharedObject);tw.boolean(chainTail);
                 tw.boolean(boundsCheck);tw.boolean(debugLine);
                 tw.boolean(compactFrames);tw.boolean(needInit);
+                tw.boolean(externalVarGat);
                 cacheSer(tw,g_structs);
                 cacheSer(tw,g_structIndex);
                 cacheSer(tw,g_enums);
@@ -3689,7 +3693,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                     try{
                         Sema localSema(arities,globalNames,externFunctions,arrayGlobals,constGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,globalReturnFuncSigMap,returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap);
                         localSema.check(*f);
-                        Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+                        Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,externalGlobalNames,externalVarGat,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
                         CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
                         cf.preservesRa=!cg.isMain;
                         out[i]=std::move(cf);
@@ -3723,7 +3727,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             if (!f->sourceFile.empty()) cnSetDiagnosticFile(f->sourceFile);
             try {
             sema->check(*f);
-            Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+            Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,externalGlobalNames,externalVarGat,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
             CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
             cf.preservesRa=!cg.isMain;
             (*fnCache->entries)[keys[i]]=cf;
@@ -3744,7 +3748,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         if (!f->sourceFile.empty()) cnSetDiagnosticFile(f->sourceFile);
         try {
         sema->check(*f);
-        Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+        Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,externalGlobalNames,externalVarGat,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
         CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
         cf.preservesRa=!cg.isMain;out.push_back(std::move(cf));
         } catch (...) {
@@ -3807,7 +3811,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             fnCache->misses++;
             validateInit();
             sema->check(init);
-            Codegen cg(init.name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
+            Codegen cg(init.name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,externalGlobalNames,externalVarGat,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
             CompiledFunction cf;cf.name=init.name;cf.code=cg.run(init);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
             cf.preservesRa=!cg.isMain;
             (*fnCache->entries)[key]=cf;
@@ -3816,7 +3820,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         }
         validateInit();
         sema->check(init);   // the synthetic initializer is type-checked too
-        Codegen cg(init.name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
+        Codegen cg(init.name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,externalGlobalNames,externalVarGat,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
         CompiledFunction cf;cf.name=init.name;cf.code=cg.run(init);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
         cf.preservesRa=!cg.isMain;
         out.push_back(std::move(cf));
@@ -15187,8 +15191,14 @@ static int runBuildT(int argc,char**argv){
     // already refused declarations in shapes without a dynamic
     // linker, so this map is empty there.
     std::map<std::string,std::string> importLibraries;
+    // @外部变量 data imports: symbol -> declared size, so the
+    // PIE linker emits a GOT slot + R_AARCH64_GLOB_DAT instead
+    // of a PLT stub (codegen addresses the variable through
+    // its __aster_gat_ slot in this shape).
+    std::map<std::string,uint64_t> importObjectSizes;
     for(const auto& record:result.bindings){
-        if(record.kind!="binding:外部函数")continue;
+        if(record.kind!="binding:外部函数"&&
+           record.kind!="binding:外部变量")continue;
         size_t sp1=record.value.find(' ');
         size_t sp2=sp1==std::string::npos
             ?std::string::npos:record.value.find(' ',sp1+1);
@@ -15199,7 +15209,19 @@ static int runBuildT(int argc,char**argv){
         std::string library=
             record.value.substr(sp1+1,sp2-sp1-1);
         if(library!="-")importLibraries[symbol]=library;
-        std::cerr<<"aster build-t: note: @外部函数 "<<record.owner
+        if(record.kind=="binding:外部变量"){
+            const std::string sig=record.value.substr(sp2+1);
+            uint64_t size=0;
+            if(sig=="i32"||sig=="f32"||sig=="bool")size=4;
+            else if(sig=="i64"||sig=="f64"||sig=="text")size=8;
+            if(size==0)
+                throw Error("build-t: malformed @外部变量 record '"+
+                            record.value+"'");
+            importObjectSizes[symbol]=size;
+        }
+        std::cerr<<"aster build-t: note: @"
+                 <<(record.kind=="binding:外部变量"?"外部变量":"外部函数")
+                 <<" "<<record.owner
                  <<"."<<record.name<<" -> "<<symbol
                  <<" ("<<(library=="-"?"DT_NEEDED 按符号派生":library)
                  <<")\n";
@@ -15491,7 +15513,8 @@ static int runBuildT(int argc,char**argv){
         }
         result.functions.push_back(std::move(mainFn));
     }
-    auto funcs=compileProgram(result.functions,result.globals,shared,!shared,false,false,false);
+    auto funcs=compileProgram(result.functions,result.globals,shared,!shared,false,false,false,nullptr,
+                              linuxStdlib&&!staticPie&&!shared);
     if(funcs.empty())throw Error("build-t produced no functions");
     // Linux coroutine runtime TU: splice when the program
     // references the td_task_* contract (async state machine,
@@ -15550,7 +15573,7 @@ static int runBuildT(int argc,char**argv){
         // five-file library (2026-12-20: 17.3 KB text without,
         // the conversion/format primitives alone ~8 KB).
         else if(staticPie)linkObjects(linkObjs,output,0,3,linuxStdlib?16384:4096,linuxStdlib,false,{},{},"",true);
-        else if(linuxStdlib)linkObjects(linkObjs,output,0,3,16384,true,false,{},{},"/system/bin/linker64",true,importLibraries);
+        else if(linuxStdlib)linkObjects(linkObjs,output,0,3,16384,true,false,{},{},"/system/bin/linker64",true,importLibraries,importObjectSizes);
         else linkObjects(linkObjs,output,0x400000,2);
     }catch(...){std::remove(temp.c_str());std::remove(tempRuntime.c_str());throw;}
     std::remove(temp.c_str());

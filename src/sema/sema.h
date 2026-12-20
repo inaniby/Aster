@@ -2558,10 +2558,15 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             }
             return Ty::I32;
         }
-        if(*sig!=e.args.size())throw Error(loc(e.line,e.col,"wrong argument count calling "+e.displayName()+": expected "+std::to_string(*sig)+", got "+std::to_string(e.args.size())));
+        // A direct call carrying a stamped signature is a variadic
+        // @外部函数 call site (Linux 动态库线): the declaration holds
+        // only the fixed parameters and the stamp carries every
+        // argument's promoted type for this one call.
+        const size_t wantArgs=e.hasCallSig?e.callSig.params.size():*sig;
+        if(wantArgs!=e.args.size())throw Error(loc(e.line,e.col,"wrong argument count calling "+e.displayName()+": expected "+std::to_string(wantArgs)+", got "+std::to_string(e.args.size())));
         static const std::vector<Ty> noTypes;
         const std::vector<Ty>* const* tp=paramTypes.find(e.name);
-        const std::vector<Ty>& at=tp?**tp:noTypes;
+        const std::vector<Ty>& at=e.hasCallSig?e.callSig.params:(tp?**tp:noTypes);
         // v0.23.38-dev: the declared function type of each parameter, so an
         // argument that is itself a fn-pointer is checked against the
         // signature the callee asked for and not merely for being a ptr.
