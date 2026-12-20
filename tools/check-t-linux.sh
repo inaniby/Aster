@@ -344,6 +344,132 @@ set -e
 [ "$code" = 0 ] && [ "$out" = "$API2_EXPECTED" ] || { echo "FAIL explicit api2 run: code=$code out=$out"; exit 1; }
 echo "PASS explicit stdlib files 类型转换/工具/文本方法/格式化输出 qemu 直跑"
 
+# 标量基本类型方法 / 对象.取类名·取地址 / 文本 ? 包含运算符
+# 自检（退出码判据 81..103 + SCALAR-OK 全文判据）：逻辑型
+# 到整数/到文本（真/假）、整数 到文本/到逻辑值、长整数 到文本、
+# 小数/单精度小数 到整数（截断）/到文本、字符 到整数/到文本、
+# 文本 ? 子串包含（空针恒真）、对象 取类名 多态（动物变量装
+# 猫得“猫”、对象变量装动物得“动物”）与 取地址 非零且互异。
+cat >"$TMP/api3.t" <<'EOF'
+类 动物
+    方法 叫(): 文本
+        返回 [[叫]]
+    结束 方法
+结束 类
+类 猫 : 动物
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        变量 b : 逻辑型 = 真
+        如果 b.到整数() != 1 则
+            返回 81
+        结束 如果
+        变量 f : 逻辑型 = 假
+        如果 f.到整数() != 0 则
+            返回 82
+        结束 如果
+        如果 b.到文本() != [[真]] 则
+            返回 83
+        结束 如果
+        如果 f.到文本() != [[假]] 则
+            返回 84
+        结束 如果
+        变量 n : 整数 = -42
+        如果 n.到文本() != [[-42]] 则
+            返回 85
+        结束 如果
+        如果 n.到逻辑值() == 假 则
+            返回 86
+        结束 如果
+        变量 z : 整数 = 0
+        如果 z.到逻辑值() 则
+            返回 87
+        结束 如果
+        变量 big : 长整数 = -9223372036854775807
+        如果 big.到文本() != [[-9223372036854775807]] 则
+            返回 88
+        结束 如果
+        变量 d : 小数 = -2.75
+        如果 d.到整数() != -2 则
+            返回 89
+        结束 如果
+        如果 d.到文本() != [[-2.75]] 则
+            返回 90
+        结束 如果
+        变量 g : 小数 = 3.14159265
+        如果 g.到文本() != [[3.141593]] 则
+            返回 91
+        结束 如果
+        变量 s : 单精度小数 = 2.5
+        如果 s.到整数() != 2 则
+            返回 92
+        结束 如果
+        如果 s.到文本() != [[2.5]] 则
+            返回 93
+        结束 如果
+        变量 c : 字符 = 'A'
+        如果 c.到整数() != 65 则
+            返回 94
+        结束 如果
+        如果 c.到文本() != [[A]] 则
+            返回 95
+        结束 如果
+        变量 h : 文本 = [[hello]]
+        变量 c2 : 字符 = h.取字符(1)
+        如果 c2.到文本() != [[e]] 则
+            返回 96
+        结束 如果
+        如果 (h ? [[ell]]) == 假 则
+            返回 97
+        结束 如果
+        如果 h ? [[xyz]] 则
+            返回 98
+        结束 如果
+        如果 (h ? [[]]) == 假 则
+            返回 99
+        结束 如果
+        变量 a : 动物 = 创建 猫
+        如果 a.取类名() != [[猫]] 则
+            返回 100
+        结束 如果
+        变量 o : 对象 = 创建 动物
+        如果 o.取类名() != [[动物]] 则
+            返回 101
+        结束 如果
+        如果 a.取地址() == 0 则
+            返回 102
+        结束 如果
+        变量 a2 : 动物 = 创建 猫
+        如果 a.取地址() == a2.取地址() 则
+            返回 103
+        结束 如果
+        控制台.输出行([[SCALAR-OK]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux "$TMP/api3.t" -o "$TMP/api3" >"$TMP/build-api3.log" 2>&1
+python3 tools/check-t-linux-pie.py "$TMP/api3"
+echo "PASS --linux Android PIE with 标量/对象/文本? API"
+"$BIN" build-t --linux-static "$TMP/api3.t" -o "$TMP/api3-static" >"$TMP/build-api3-static.log" 2>&1
+python3 tools/check-t-linux-pie.py --static "$TMP/api3-static"
+set +e
+out=$(qemu-aarch64 "$TMP/api3-static")
+code=$?
+set -e
+[ "$code" = 0 ] && [ "$out" = "SCALAR-OK" ] || { echo "FAIL static api3 run: code=$code out=$out"; exit 1; }
+echo "PASS --linux-static 标量方法/对象取类名取地址/文本? qemu 直跑"
+"$BIN" build-t stdlib-t-linux/控制台.t stdlib-t-linux/文件操作.t \
+    stdlib-t-linux/时间操作.t stdlib-t-linux/工具类.t stdlib-t-linux/基本类型.t \
+    "$TMP/api3.t" -o "$TMP/api3-exec" >"$TMP/build-api3-exec.log" 2>&1
+set +e
+out=$(qemu-aarch64 "$TMP/api3-exec")
+code=$?
+set -e
+[ "$code" = 0 ] && [ "$out" = "SCALAR-OK" ] || { echo "FAIL explicit api3 run: code=$code out=$out"; exit 1; }
+echo "PASS explicit stdlib files 标量方法/对象取类名取地址/文本? qemu 直跑"
+
 # 绳包副本形态：项目 绳包/Linux基本库/源代码/ 五文件，入口在
 # 子目录、cwd 在别处时从入口文件目录向上发现；显式传齐五文件
 # 不重复带入；显式只传控制台.t 时从同目录补齐其余；绳包缺文件
@@ -417,5 +543,12 @@ if [ -n "${ASTER_OLD:-}" ]; then
         exit 1
     fi
     echo "PASS old binary fails api2 check (old-fail/new-pass)"
+    if "$ASTER_OLD" build-t --linux-static "$TMP/api3.t" -o "$TMP/api3-old" >"$TMP/old-api3.log" 2>&1 \
+       && out=$(qemu-aarch64 "$TMP/api3-old" 2>/dev/null) \
+       && [ "$out" = "SCALAR-OK" ]; then
+        echo "FAIL old binary unexpectedly passes api3 check"
+        exit 1
+    fi
+    echo "PASS old binary fails api3 check (old-fail/new-pass)"
 fi
 echo "ALL PASS check-t-linux"
