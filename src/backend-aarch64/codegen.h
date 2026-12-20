@@ -1365,6 +1365,63 @@ struct Codegen {
         recordingScratch=outerRec;   // v0.23.80-dev (P1-8)
         return d;
     }
+    // Linux 多线程 (stdlib-t-linux/多线程.t): __aster_cn_t_clone_thread
+    // (entry: ptr, arg: ptr, stackTop: ptr) -> i32. clone(2) at 220
+    // with CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|
+    // CLONE_SYSVSEM (0x50f00), detached: no tid futex, no TLS switch
+    // (the child inherits TPIDR_EL0; generated code keeps no
+    // thread-local state on the Linux path beyond the shared
+    // exception slot). Entry/arg ride in callee-saved x19/x20 across
+    // the syscall because clone copies the register file into the
+    // child, whose stack is the fresh mmap the caller supplied; the
+    // parent's x19/x20 are parked on its own stack and restored on
+    // the parent path. The child calls entry(arg) and exits with
+    // exit(2) at 93 (this thread only, never exit_group). Answers
+    // the tid in the parent, or -errno. Encodings verified against
+    // llvm-mc (stp/ldp/blr/movz/movk).
+    int cloneThreadInsn(const std::vector<std::unique_ptr<Expr>>& args){
+        usesCallScratch=true;
+        const bool outerRec=recordingScratch;recordingScratch=true;
+        const int live=nextTemp;
+        spillTemps(live);
+        const uint32_t scratchByte=claimScratch(24);++callDepth;
+        for(size_t i=0;i<args.size();++i){
+            int v=gen(*args[i],Ty::Ptr);
+            storeStackOff(v,scratchByte+uint32_t(i)*8u,Ty::Ptr);
+            releaseTemp(v);
+        }
+        --callDepth;
+        std::vector<int> rs(args.size());
+        for(size_t i=0;i<args.size();++i)rs[i]=temp();
+        for(size_t i=0;i<args.size();++i)
+            loadStackOff(rs[i],scratchByte+uint32_t(i)*8u,Ty::Ptr);
+        emit(0xa9bf53f3u);                       // STP X19,X20,[SP,#-16]!
+        emit(0xaa0003e0u|(uint32_t(rs[0])<<16)|19u); // MOV X19, entry
+        emit(0xaa0003e0u|(uint32_t(rs[1])<<16)|20u); // MOV X20, arg
+        emit(0xaa0003e0u|(uint32_t(rs[2])<<16)|1u);  // MOV X1, stackTop
+        for(int i=int(rs.size())-1;i>=0;--i)releaseTemp(rs[i]);
+        emit(0xd281e000u);                       // MOVZ X0,#0x0f00
+        emit(0xf2a000a0u);                       // MOVK X0,#5,LSL#16 (flags 0x50f00)
+        emit(0xd2800002u);                       // MOV X2,#0 (parent_tid)
+        emit(0xd2800003u);                       // MOV X3,#0 (tls)
+        emit(0xd2800004u);                       // MOV X4,#0 (child_tid)
+        emit(0xd2801b88u);                       // MOV X8,#220 (clone)
+        emit(0xd4000001u);                       // SVC #0
+        size_t parentJump=code.size();emit(0);   // CBNZ X0,parent
+        emit(0xaa1403e0u);                       // MOV X0,X20 (arg)
+        emit(0xd63f0260u);                       // BLR X19 (entry)
+        emit(0xd2800000u);                       // MOV X0,#0
+        emit(0xd2800ba8u);                       // MOV X8,#93 (exit)
+        emit(0xd4000001u);                       // SVC #0
+        emit(0x14000000u);                       // B . (unreachable)
+        patchCond(parentJump,cbzCond(0,true,true),code.size());
+        emit(0xa8c153f3u);                       // LDP X19,X20,[SP],#16
+        int d=temp();emit(0x2a0003e0u|uint32_t(d)); // MOV Wd,W0 (tid/-errno)
+        restoreTemps(live);
+        releaseScratch(scratchByte);
+        recordingScratch=outerRec;
+        return d;
+    }
     int gen(const Expr& e,Ty want=Ty::I32){
         RecursionGuard depthGuard(genDepth,g_maxLoweringDepth,"expression codegen");
         // Typed IR (P3.1 follow-up): guard. Every node gen reaches must carry
@@ -1741,6 +1798,19 @@ struct Codegen {
                 // Runtime-gc: __aster_cn_t_mmap is the .t arena's private
                 // spelling of the same intrinsic, so a user function
                 // named mmap cannot shadow the arena's chunk source.
+                if(e.name=="__aster_cn_t_mprotect"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"__aster_cn_t_mprotect expects (addr: ptr, length: i64, prot: i32)"));
+                    if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_mprotect first argument must be ptr"));
+                    if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"__aster_cn_t_mprotect second argument must be i64"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"__aster_cn_t_mprotect third argument must be i32"));
+                    return syscallInsn(226,e.args,std::vector<Ty>{Ty::Ptr,Ty::I64,Ty::I32});
+                }
+                if(e.name=="__aster_cn_t_clone_thread"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"__aster_cn_t_clone_thread expects (entry: ptr, arg: ptr, stackTop: ptr)"));
+                    for(size_t i=0;i<3;++i)
+                        if(!exprIsPtr(*e.args[i]))throw Error(loc(e.line,e.col,"__aster_cn_t_clone_thread arguments must be ptr"));
+                    return cloneThreadInsn(e.args);
+                }
                 if((e.name=="mmap"||e.name=="__aster_cn_t_mmap")&&!functionArities.count(e.name)){
                     if(e.args.size()!=6)throw Error(loc(e.line,e.col,"mmap expects (addr: ptr, length: i64, prot: i32, flags: i32, fd: i32, offset: i64)"));
                     if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"mmap first argument must be ptr"));

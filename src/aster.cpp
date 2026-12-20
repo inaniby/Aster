@@ -13809,7 +13809,7 @@ static int runBuildT(int argc,char**argv){
     bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false,web=false;std::string output;std::vector<std::string> files;
     const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t; found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t;\n           found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
         else if(a=="--so")shared=true;
         else if(a=="--linux")linuxStdlib=true;
         else if(a=="--linux-static"){linuxStdlib=true;staticPie=true;}
@@ -13901,7 +13901,7 @@ static int runBuildT(int argc,char**argv){
         // same directory when present there.
         static const char* kLinuxLibFiles[]={
             "控制台.t","文件操作.t","时间操作.t","工具类.t",
-            "基本类型.t"};
+            "基本类型.t","数据结构.t","多线程.t"};
         auto baseNameOf=[](const std::string& path){
             size_t slash=path.rfind('/');
             return slash==std::string::npos?path
@@ -14004,7 +14004,7 @@ static int runBuildT(int argc,char**argv){
             files.insert(files.begin(),libFiles.begin(),
                          libFiles.end());
             std::cerr<<"aster build-t: note: Linux 基本库 "<<libDir
-                     <<" (控制台.t, 文件操作.t, 时间操作.t, 工具类.t, 基本类型.t)\n";
+                     <<" (控制台.t, 文件操作.t, 时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t)\n";
         }
     }
     aster::TProgram merged=mergeTProgramFiles(files,"build-t");

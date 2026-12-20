@@ -2249,6 +2249,19 @@ static bool semaTypeIsPlaceholder(const Expr& e){
         // literal length like 1048576 is an i32 that widens, exactly as
         // store_i64's value argument does; a ptr or a bool in either i64
         // position is refused.
+        if(e.name=="__aster_cn_t_mprotect"&&!arities.count(e.name)){ // Linux 多线程 stack guard page
+            if(e.args.size()!=3)throw Error(loc(e.line,e.col,"__aster_cn_t_mprotect expects (addr: ptr, length: i64, prot: i32)"));
+            if(typeOf(*e.args[0])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_mprotect first argument must be ptr"));
+            if(typeOf(*e.args[1])==Ty::Ptr||typeOf(*e.args[1])==Ty::Bool)throw Error(loc(e.line,e.col,"__aster_cn_t_mprotect second argument must be i64"));
+            if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_mprotect third argument must be i32"));
+            return Ty::I32;
+        }
+        if(e.name=="__aster_cn_t_clone_thread"&&!arities.count(e.name)){ // Linux 多线程 clone trampoline (codegen cloneThreadInsn)
+            if(e.args.size()!=3)throw Error(loc(e.line,e.col,"__aster_cn_t_clone_thread expects (entry: ptr, arg: ptr, stackTop: ptr)"));
+            for(size_t i=0;i<3;++i)
+                if(typeOf(*e.args[i])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_clone_thread arguments must be ptr"));
+            return Ty::I32;
+        }
         if((e.name=="mmap"||e.name=="__aster_cn_t_mmap")&&!arities.count(e.name)){ // __aster_cn_t_mmap: .t arena private spelling (runtime-gc)
             if(e.args.size()!=6)throw Error(loc(e.line,e.col,"mmap expects (addr: ptr, length: i64, prot: i32, flags: i32, fd: i32, offset: i64)"));
             if(typeOf(*e.args[0])!=Ty::Ptr)throw Error(loc(e.line,e.col,"mmap first argument must be ptr"));

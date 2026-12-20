@@ -20,7 +20,7 @@ cd "$ROOT"
 python3 tools/check-t-linux-pie.py "$TMP/hello"
 echo "PASS build-t --linux Android PIE (ET_DYN + linker64)"
 # gc-sections：hello 只带可达的库方法/原语，.text 应在数 KB 内
-# （不裁时五文件全库约 17 KB text）。
+# （不裁时全库约 17 KB text）。
 hello_text=$(sed -n 's/.*(\([0-9]*\) text bytes.*/\1/p' "$TMP/build.log" | head -1)
 [ -n "$hello_text" ] && [ "$hello_text" -lt 4096 ] || { echo "FAIL hello text bytes not pruned: $hello_text"; exit 1; }
 echo "PASS --linux gc-sections 只带可达原语 (hello text $hello_text B)"
@@ -86,7 +86,7 @@ cat >"$TMP/api.t" <<'EOF'
             返回 12
         结束 如果
         变量 长行 : 文本 = 控制台.读入()
-        变量 期望长行 : 文本 = [[]]
+        变量 期望长行 : 文本 = ""
         变量 i : 整数 = 0
         循环(i < 300)
             期望长行 = 期望长行 + [[x]]
@@ -116,7 +116,7 @@ cat >"$TMP/api.t" <<'EOF'
         如果 文件操作.读入文本文件([[api-test.txt]]) != [[你好，文件！追加]] 则
             返回 20
         结束 如果
-        变量 长内容 : 文本 = [[]]
+        变量 长内容 : 文本 = ""
         i = 0
         循环(i < 1000)
             长内容 = 长内容 + [[y]]
@@ -134,7 +134,7 @@ cat >"$TMP/api.t" <<'EOF'
         如果 文件操作.取文件大小([[api-missing.txt]]) != -1 则
             返回 24
         结束 如果
-        如果 文件操作.读入文本文件([[api-missing.txt]]) != [[]] 则
+        如果 文件操作.读入文本文件([[api-missing.txt]]) != "" 则
             返回 25
         结束 如果
         如果 文件操作.创建目录([[api-dir]]) == 假 则
@@ -287,7 +287,7 @@ cat >"$TMP/api2.t" <<'EOF'
         如果 s.是否为空() 则
             返回 66
         结束 如果
-        变量 空文本 : 文本 = [[]]
+        变量 空文本 : 文本 = ""
         如果 空文本.是否为空() == 假 则
             返回 67
         结束 如果
@@ -344,14 +344,311 @@ set -e
 [ "$code" = 0 ] && [ "$out" = "$API2_EXPECTED" ] || { echo "FAIL explicit api2 run: code=$code out=$out"; exit 1; }
 echo "PASS explicit stdlib files 类型转换/工具/文本方法/格式化输出 qemu 直跑"
 
-# 绳包副本形态：项目 绳包/Linux基本库/源代码/ 五文件，入口在
-# 子目录、cwd 在别处时从入口文件目录向上发现；显式传齐五文件
+# 数据结构模板类 / 线程 全 API 自检（退出码判据）：数组/集合/哈希表
+# 继承实例化与直接具化、扩容、越界默认、集合 = 数组转换、哈希覆盖/
+# 缺键默认/文本键内容比较/扩容重哈希；线程事件覆写在新线程写文件、
+# 方法覆写、未覆写不崩、双线程并发 arena 分配（各自容器 500 成员）。
+# 同一源码三档（--linux 结构校验、--linux-static 与显式库文件
+# ET_EXEC qemu 直跑），工作目录隔离（线程写文件副作用）。
+cat >"$TMP/api3.t" <<'EOF'
+类 整数数组 : 数组模板类<整数>
+结束 类
+类 文本数组 : 数组模板类<文本>
+结束 类
+类 小数数组 : 数组模板类<小数>
+结束 类
+类 整数集合 : 集合模板类<整数>
+结束 类
+类 文本集合 : 集合模板类<文本>
+结束 类
+类 名称表 : 哈希表模板类<文本, 整数>
+结束 类
+类 编号表 : 哈希表模板类<整数, 文本>
+结束 类
+类 小数表 : 哈希表模板类<整数, 小数>
+结束 类
+类 盒子
+    变量 值 : 整数
+结束 类
+类 盒子数组 : 数组模板类<盒子>
+结束 类
+类 逻辑数组 : 数组模板类<逻辑型>
+结束 类
+类 字符数组 : 数组模板类<字符>
+结束 类
+类 长数组 : 数组模板类<长整数>
+结束 类
+类 单精度数组 : 数组模板类<单精度小数>
+结束 类
+类 盒子表 : 哈希表模板类<盒子, 文本>
+结束 类
+类 写文件线程 : 线程
+    变量 完成 : 整数
+    事件 被启动()
+        变量 自己的 : 整数数组 = 创建 整数数组
+        变量 i : 整数 = 0
+        循环(i < 500)
+            自己的.添加成员(i)
+            i = i + 1
+        结束 循环
+        变量 总 : 整数 = 0
+        i = 0
+        循环(i < 自己的.长度)
+            总 = 总 + 自己的.取成员(i)
+            i = i + 1
+        结束 循环
+        文件操作.写出文本文件([[thread-out.txt]], 类型转换.整数到文本(总))
+        完成 = 1
+    结束 事件
+结束 类
+类 方法覆写线程 : 线程
+    方法 被启动()
+        文件操作.写出文本文件([[thread-method.txt]], [[方法覆写]])
+    结束 方法
+结束 类
+类 本对象线程 : 线程
+    事件 本对象:被启动()
+        文件操作.写出文本文件([[thread-self.txt]], [[本对象形]])
+    结束 事件
+结束 类
+类 启动类
+    @静态
+    方法 启动方法() : 整数
+        变量 a : 整数数组 = 创建 整数数组
+        如果 a.长度 != 0 则
+            返回 71
+        结束 如果
+        变量 i : 整数 = 0
+        循环(i < 1000)
+            a.添加成员(i * 2)
+            i = i + 1
+        结束 循环
+        如果 a.长度 != 1000 则
+            返回 72
+        结束 如果
+        如果 a.取成员(0) != 0 或 a.取成员(999) != 1998 或 a.取成员(500) != 1000 则
+            返回 73
+        结束 如果
+        如果 a.取成员(1000) != 0 或 a.取成员(-1) != 0 则
+            返回 74
+        结束 如果
+        变量 b : 数组模板类<整数> = 创建 数组模板类<整数>
+        b.添加成员(42)
+        如果 b.长度 != 1 或 b.取成员(0) != 42 则
+            返回 75
+        结束 如果
+        变量 t : 文本数组 = 创建 文本数组
+        t.添加成员([[你好]])
+        t.添加成员([[结绳]])
+        如果 t.长度 != 2 或 t.取成员(1) != [[结绳]] 或 t.取成员(5) != "" 则
+            返回 76
+        结束 如果
+        变量 d : 小数数组 = 创建 小数数组
+        d.添加成员(1.5)
+        d.添加成员(2.25)
+        如果 d.取成员(0) + d.取成员(1) != 3.75 或 d.取成员(9) != 0.0 则
+            返回 77
+        结束 如果
+        变量 s : 整数集合 = 创建 整数集合
+        如果 s.是否为空() == 假 则
+            返回 78
+        结束 如果
+        s.添加成员(7)
+        如果 s.是否为空() 或 s.长度 != 1 或 s.取成员(0) != 7 则
+            返回 79
+        结束 如果
+        s = {1, 2, 3, 4}
+        如果 s.长度 != 4 或 s.取成员(3) != 4 则
+            返回 80
+        结束 如果
+        变量 原数组 : 整数[] = {9, 8}
+        s = 原数组
+        如果 s.长度 != 2 或 s.取成员(0) != 9 或 s.取成员(1) != 8 则
+            返回 81
+        结束 如果
+        变量 ts : 文本集合 = 创建 文本集合
+        ts.添加成员([[甲]])
+        如果 ts.长度 != 1 或 ts.取成员(0) != [[甲]] 则
+            返回 82
+        结束 如果
+        变量 h : 名称表 = 创建 名称表
+        h.置入([[甲]], 1)
+        h.置入([[乙]], 2)
+        如果 h.取值([[甲]]) != 1 或 h.取值([[乙]]) != 2 则
+            返回 83
+        结束 如果
+        h.置入([[甲]], 10)
+        如果 h.取值([[甲]]) != 10 则
+            返回 84
+        结束 如果
+        如果 h.取值([[丙]]) != 0 则
+            返回 85
+        结束 如果
+        h.置入([[丙]], 3)
+        如果 h.取值([[丙]]) != 3 则
+            返回 86
+        结束 如果
+        变量 键 : 文本 = [[甲]]
+        如果 h.取值(键) != 10 则
+            返回 87
+        结束 如果
+        i = 0
+        循环(i < 200)
+            h.置入([[k]] + 类型转换.整数到文本(i), i)
+            i = i + 1
+        结束 循环
+        变量 哈希总 : 整数 = 0
+        i = 0
+        循环(i < 200)
+            哈希总 = 哈希总 + h.取值([[k]] + 类型转换.整数到文本(i))
+            i = i + 1
+        结束 循环
+        如果 哈希总 != 19900 或 h.取值([[甲]]) != 10 则
+            返回 88
+        结束 如果
+        变量 n : 编号表 = 创建 编号表
+        n.置入(1, [[一]])
+        如果 n.取值(1) != [[一]] 或 n.取值(2) != "" 则
+            返回 89
+        结束 如果
+        变量 f : 小数表 = 创建 小数表
+        f.置入(1, 2.5)
+        如果 f.取值(1) != 2.5 或 f.取值(2) != 0.0 则
+            返回 90
+        结束 如果
+        变量 新表 : 名称表 = 创建 名称表
+        如果 新表.取值([[新键]]) != 0 则
+            返回 95
+        结束 如果
+        变量 盒 : 盒子 = 创建 盒子
+        盒.值 = 42
+        变量 盒组 : 盒子数组 = 创建 盒子数组
+        如果 盒组.长度 != 0 则
+            返回 96
+        结束 如果
+        盒组.添加成员(盒)
+        如果 盒组.取成员(0).值 != 42 则
+            返回 97
+        结束 如果
+        变量 逻辑组 : 逻辑数组 = 创建 逻辑数组
+        逻辑组.添加成员(真)
+        逻辑组.添加成员(假)
+        如果 逻辑组.取成员(0) == 假 则
+            返回 98
+        结束 如果
+        如果 逻辑组.取成员(1) 则
+            返回 99
+        结束 如果
+        变量 字符组 : 字符数组 = 创建 字符数组
+        字符组.添加成员(65)
+        如果 字符组.取成员(0) != 65 则
+            返回 100
+        结束 如果
+        变量 长组 : 长数组 = 创建 长数组
+        长组.添加成员(5000000000)
+        如果 长组.取成员(0) != 5000000000 则
+            返回 101
+        结束 如果
+        变量 单组 : 单精度数组 = 创建 单精度数组
+        单组.添加成员(1.5)
+        如果 单组.取成员(0) != 1.5 则
+            返回 102
+        结束 如果
+        变量 盒表 : 盒子表 = 创建 盒子表
+        盒表.置入(盒, [[盒]])
+        如果 盒表.取值(盒) != [[盒]] 则
+            返回 103
+        结束 如果
+        变量 线程对象 : 写文件线程 = 创建 写文件线程
+        线程对象.启动()
+        变量 主线程的 : 整数数组 = 创建 整数数组
+        i = 0
+        循环(i < 500)
+            主线程的.添加成员(i)
+            i = i + 1
+        结束 循环
+        如果 主线程的.长度 != 500 或 主线程的.取成员(499) != 499 则
+            返回 91
+        结束 如果
+        变量 轮询次数 : 整数 = 0
+        循环(轮询次数 < 100)
+            如果 线程对象.完成 != 0 则
+                退出循环
+            结束 如果
+            时间操作.延时(50)
+            轮询次数 = 轮询次数 + 1
+        结束 循环
+        如果 线程对象.完成 == 0 则
+            返回 92
+        结束 如果
+        如果 文件操作.读入文本文件([[thread-out.txt]]) != [[124750]] 则
+            返回 93
+        结束 如果
+        变量 方法线程 : 方法覆写线程 = 创建 方法覆写线程
+        方法线程.启动()
+        变量 普通线程 : 线程 = 创建 线程
+        普通线程.启动()
+        轮询次数 = 0
+        循环(轮询次数 < 100)
+            如果 文件操作.文件是否存在([[thread-method.txt]]) 则
+                退出循环
+            结束 如果
+            时间操作.延时(50)
+            轮询次数 = 轮询次数 + 1
+        结束 循环
+        如果 文件操作.读入文本文件([[thread-method.txt]]) != [[方法覆写]] 则
+            返回 94
+        结束 如果
+        变量 本对象线程对象 : 本对象线程 = 创建 本对象线程
+        本对象线程对象.启动()
+        轮询次数 = 0
+        循环(轮询次数 < 100)
+            如果 文件操作.文件是否存在([[thread-self.txt]]) 则
+                退出循环
+            结束 如果
+            时间操作.延时(50)
+            轮询次数 = 轮询次数 + 1
+        结束 循环
+        如果 文件操作.读入文本文件([[thread-self.txt]]) != [[本对象形]] 则
+            返回 104
+        结束 如果
+        控制台.输出行([[API3-OK]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux "$TMP/api3.t" -o "$TMP/api3" >"$TMP/build-api3.log" 2>&1
+python3 tools/check-t-linux-pie.py "$TMP/api3"
+echo "PASS --linux Android PIE with 数据结构/多线程 API"
+"$BIN" build-t --linux-static "$TMP/api3.t" -o "$TMP/api3-static" >"$TMP/build-api3-static.log" 2>&1
+python3 tools/check-t-linux-pie.py --static "$TMP/api3-static"
+mkdir "$TMP/run3-static" "$TMP/run3-exec"
+set +e
+out=$(cd "$TMP/run3-static" && qemu-aarch64 "$TMP/api3-static")
+code=$?
+set -e
+[ "$code" = 0 ] && [ "$out" = "API3-OK" ] || { echo "FAIL static api3 run: code=$code out=$out"; exit 1; }
+echo "PASS --linux-static 数据结构模板类/线程 qemu 直跑"
+"$BIN" build-t stdlib-t-linux/控制台.t stdlib-t-linux/文件操作.t \
+    stdlib-t-linux/时间操作.t stdlib-t-linux/工具类.t \
+    stdlib-t-linux/基本类型.t stdlib-t-linux/数据结构.t \
+    stdlib-t-linux/多线程.t "$TMP/api3.t" -o "$TMP/api3-exec" >"$TMP/build-api3-exec.log" 2>&1
+set +e
+out=$(cd "$TMP/run3-exec" && qemu-aarch64 "$TMP/api3-exec")
+code=$?
+set -e
+[ "$code" = 0 ] && [ "$out" = "API3-OK" ] || { echo "FAIL explicit api3 run: code=$code out=$out"; exit 1; }
+echo "PASS explicit stdlib files 数据结构模板类/线程 qemu 直跑"
+
+# 绳包副本形态：项目 绳包/Linux基本库/源代码/ 七文件，入口在
+# 子目录、cwd 在别处时从入口文件目录向上发现；显式传齐七文件
 # 不重复带入；显式只传控制台.t 时从同目录补齐其余；绳包缺文件
 # fail-closed 点名（不回退到编译器 stdlib-t-linux/）。
 case "$BIN" in /*) BIN_ABS=$BIN ;; *) BIN_ABS=$ROOT/$BIN ;; esac
 mkdir -p "$TMP/proj/绳包/Linux基本库/源代码" "$TMP/proj/src"
 cp stdlib-t-linux/控制台.t stdlib-t-linux/文件操作.t stdlib-t-linux/时间操作.t \
    stdlib-t-linux/工具类.t stdlib-t-linux/基本类型.t \
+   stdlib-t-linux/数据结构.t stdlib-t-linux/多线程.t \
    "$TMP/proj/绳包/Linux基本库/源代码/"
 cat >"$TMP/proj/src/main.t" <<'EOF'
 类 启动类
@@ -369,12 +666,13 @@ echo "PASS 绳包/Linux基本库/源代码 发现（入口目录向上）qemu �
 ROPE="$TMP/proj/绳包/Linux基本库/源代码"
 (cd "$TMP" && "$BIN_ABS" build-t --linux-static \
     "$ROPE/控制台.t" "$ROPE/文件操作.t" "$ROPE/时间操作.t" \
-    "$ROPE/工具类.t" "$ROPE/基本类型.t" \
+    "$ROPE/工具类.t" "$ROPE/基本类型.t" "$ROPE/数据结构.t" \
+    "$ROPE/多线程.t" \
     "$TMP/proj/src/main.t" -o "$TMP/proj/hello2") >"$TMP/build-rope2.log" 2>&1 \
   || { cat "$TMP/build-rope2.log"; echo "FAIL explicit rope files build (duplicated?)"; exit 1; }
 out=$(qemu-aarch64 "$TMP/proj/hello2")
 [ "$out" = "绳包:42" ] || { echo "FAIL explicit rope run: $out"; exit 1; }
-echo "PASS 显式传绳包五文件不重复带入"
+echo "PASS 显式传绳包七文件不重复带入"
 (cd "$TMP" && "$BIN_ABS" build-t --linux-static \
     "$ROPE/控制台.t" "$TMP/proj/src/main.t" -o "$TMP/proj/hello3") >"$TMP/build-rope3.log" 2>&1 \
   || { cat "$TMP/build-rope3.log"; echo "FAIL explicit partial rope build"; exit 1; }
@@ -393,6 +691,8 @@ echo "PASS 绳包缺文件 fail-closed 点名"
 "$BIN" build-t --help >"$TMP/help.log" 2>&1
 grep -q "绳包/Linux基本库/源代码" "$TMP/help.log" || { echo "FAIL help text lacks rope form"; exit 1; }
 grep -q "工具类.t" "$TMP/help.log" || { echo "FAIL help text lacks 工具类.t"; exit 1; }
+grep -q "数据结构.t" "$TMP/help.log" || { echo "FAIL help text lacks 数据结构.t"; exit 1; }
+grep -q "多线程.t" "$TMP/help.log" || { echo "FAIL help text lacks 多线程.t"; exit 1; }
 echo "PASS build-t --help 绳包形态"
 
 if [ -n "${ASTER_OLD:-}" ]; then
@@ -417,5 +717,27 @@ if [ -n "${ASTER_OLD:-}" ]; then
         exit 1
     fi
     echo "PASS old binary fails api2 check (old-fail/new-pass)"
+    mkdir "$TMP/run3-old"
+    if "$ASTER_OLD" build-t --linux-static "$TMP/api3.t" -o "$TMP/api3-old" >"$TMP/old-api3.log" 2>&1 \
+       && out=$(cd "$TMP/run3-old" && qemu-aarch64 "$TMP/api3-old" 2>/dev/null) \
+       && [ "$out" = "API3-OK" ]; then
+        echo "FAIL old binary unexpectedly passes api3 check"
+        exit 1
+    fi
+    echo "PASS old binary fails api3 check (old-fail/new-pass)"
+fi
+# Branch-baseline old binary: it already passes the PIE/api/api2
+# legs above, so ASTER_OLD (pre-Linux-PIE) cannot be used for the
+# 数据结构/多线程 old-fail leg. ASTER_OLD_API3 names a baseline
+# binary that must fail only api3 while the new binary passes it.
+if [ -z "${ASTER_OLD:-}" ] && [ -n "${ASTER_OLD_API3:-}" ]; then
+    mkdir "$TMP/run3-old"
+    if "$ASTER_OLD_API3" build-t --linux-static "$TMP/api3.t" -o "$TMP/api3-old" >"$TMP/old-api3.log" 2>&1 \
+       && out=$(cd "$TMP/run3-old" && qemu-aarch64 "$TMP/api3-old" 2>/dev/null) \
+       && [ "$out" = "API3-OK" ]; then
+        echo "FAIL baseline old binary unexpectedly passes api3 check"
+        exit 1
+    fi
+    echo "PASS baseline old binary fails api3 check (old-fail/new-pass)"
 fi
 echo "ALL PASS check-t-linux"
