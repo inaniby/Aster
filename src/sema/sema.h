@@ -2333,7 +2333,8 @@ static bool semaTypeIsPlaceholder(const Expr& e){
         // (accept 202 is seccomp-killed in Android app
         // processes; bionic itself uses accept4),
         // connect 203, getsockname 204, sendto 206,
-        // recvfrom 207, setsockopt 208, kill 129,
+        // recvfrom 207, setsockopt 208, getsockopt 209,
+        // fcntl 25, ppoll 73, kill 129,
         // rt_sigaction 134, getpid 172. Answers are fd / 0 /
         // byte count on success, raw -errno on failure.
         if(e.name=="socket"&&!arities.count(e.name)){
@@ -2405,6 +2406,31 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"setsockopt third argument must be i32"));
             if(typeOf(*e.args[3])!=Ty::Ptr)throw Error(loc(e.line,e.col,"setsockopt fourth argument must be ptr"));
             if(typeOf(*e.args[4])==Ty::Ptr)throw Error(loc(e.line,e.col,"setsockopt fifth argument must be i32"));
+            return Ty::I32;
+        }
+        if(e.name=="getsockopt"&&!arities.count(e.name)){
+            if(e.args.size()!=5)throw Error(loc(e.line,e.col,"getsockopt expects (fd: i32, level: i32, optname: i32, optval: ptr, optlen: ptr)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"getsockopt first argument must be i32"));
+            if(typeOf(*e.args[1])==Ty::Ptr)throw Error(loc(e.line,e.col,"getsockopt second argument must be i32"));
+            if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"getsockopt third argument must be i32"));
+            if(typeOf(*e.args[3])!=Ty::Ptr)throw Error(loc(e.line,e.col,"getsockopt fourth argument must be ptr"));
+            if(typeOf(*e.args[4])!=Ty::Ptr)throw Error(loc(e.line,e.col,"getsockopt fifth argument must be ptr"));
+            return Ty::I32;
+        }
+        if(e.name=="__aster_cn_t_fcntl"&&!arities.count(e.name)){ // Linux 连接竞速清 O_NONBLOCK (fcntl 25)
+            if(e.args.size()!=3)throw Error(loc(e.line,e.col,"__aster_cn_t_fcntl expects (fd: i32, cmd: i32, arg: i64)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_fcntl first argument must be i32"));
+            if(typeOf(*e.args[1])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_fcntl second argument must be i32"));
+            if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_fcntl third argument must be i64"));
+            return Ty::I32;
+        }
+        if(e.name=="__aster_cn_t_ppoll"&&!arities.count(e.name)){ // Linux 连接竞速等待 (ppoll 73)
+            if(e.args.size()!=5)throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll expects (fds: ptr, nfds: i32, timeout: ptr, sigmask: ptr, sigsetsize: i64)"));
+            if(typeOf(*e.args[0])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll first argument must be ptr"));
+            if(typeOf(*e.args[1])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll second argument must be i32"));
+            if(typeOf(*e.args[2])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll third argument must be ptr"));
+            if(typeOf(*e.args[3])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll fourth argument must be ptr"));
+            if(typeOf(*e.args[4])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll fifth argument must be i64"));
             return Ty::I32;
         }
         if(e.name=="kill"&&!arities.count(e.name)){

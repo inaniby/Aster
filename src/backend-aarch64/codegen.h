@@ -1960,7 +1960,8 @@ struct Codegen {
                 // socket 198, bind 200, listen 201, accept4 242
                 // (accept 202 seccomp-killed on Android),
                 // connect 203, getsockname 204, sendto 206,
-                // recvfrom 207, setsockopt 208, kill 129,
+                // recvfrom 207, setsockopt 208, getsockopt 209,
+                // fcntl 25, ppoll 73, kill 129,
                 // rt_sigaction 134, getpid 172.
                 if(e.name=="socket"&&!functionArities.count(e.name)){
                     if(e.args.size()!=3)throw Error(loc(e.line,e.col,"socket expects (domain: i32, type: i32, protocol: i32)"));
@@ -2032,6 +2033,34 @@ struct Codegen {
                     if(!exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"setsockopt fourth argument must be ptr"));
                     if(exprIsPtr(*e.args[4]))throw Error(loc(e.line,e.col,"setsockopt fifth argument must be i32"));
                     return syscallInsn(208,e.args,std::vector<Ty>{Ty::I32,Ty::I32,Ty::I32,Ty::Ptr,Ty::I32});
+                }
+                // getsockopt 209 (SO_ERROR for the connect race),
+                // fcntl 25 (clear O_NONBLOCK on the race winner),
+                // ppoll 73 (wait both connect attempts).
+                if(e.name=="getsockopt"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=5)throw Error(loc(e.line,e.col,"getsockopt expects (fd: i32, level: i32, optname: i32, optval: ptr, optlen: ptr)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"getsockopt first argument must be i32"));
+                    if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"getsockopt second argument must be i32"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"getsockopt third argument must be i32"));
+                    if(!exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"getsockopt fourth argument must be ptr"));
+                    if(!exprIsPtr(*e.args[4]))throw Error(loc(e.line,e.col,"getsockopt fifth argument must be ptr"));
+                    return syscallInsn(209,e.args,std::vector<Ty>{Ty::I32,Ty::I32,Ty::I32,Ty::Ptr,Ty::Ptr});
+                }
+                if(e.name=="__aster_cn_t_fcntl"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"__aster_cn_t_fcntl expects (fd: i32, cmd: i32, arg: i64)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_fcntl first argument must be i32"));
+                    if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"__aster_cn_t_fcntl second argument must be i32"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"__aster_cn_t_fcntl third argument must be i64"));
+                    return syscallInsn(25,e.args,std::vector<Ty>{Ty::I32,Ty::I32,Ty::I64});
+                }
+                if(e.name=="__aster_cn_t_ppoll"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=5)throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll expects (fds: ptr, nfds: i32, timeout: ptr, sigmask: ptr, sigsetsize: i64)"));
+                    if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll first argument must be ptr"));
+                    if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll second argument must be i32"));
+                    if(!exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll third argument must be ptr"));
+                    if(!exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll fourth argument must be ptr"));
+                    if(exprIsPtr(*e.args[4]))throw Error(loc(e.line,e.col,"__aster_cn_t_ppoll fifth argument must be i64"));
+                    return syscallInsn(73,e.args,std::vector<Ty>{Ty::Ptr,Ty::I32,Ty::Ptr,Ty::Ptr,Ty::I64});
                 }
                 if(e.name=="kill"&&!functionArities.count(e.name)){
                     if(e.args.size()!=2)throw Error(loc(e.line,e.col,"kill expects (pid: i32, sig: i32)"));
