@@ -65,6 +65,15 @@ struct TLoweringOptions {
     // TPIDR_EL0 and would otherwise share one slot across the
     // coroutine/await workers. APK lowering leaves this off.
     bool linuxTaskRuntime = false;
+    // build-t only: the output image is loaded by a dynamic linker
+    // (--linux Android PIE with /system/bin/linker64, or a shared
+    // object), so the Linux 动态库 primitives may import
+    // dlopen/dlsym/dlclose/dlerror as undefined symbols for the
+    // linker to bind through PLT + DT_NEEDED libdl.so. Off for
+    // --linux-static / --static-pie / plain ET_EXEC (no interpreter:
+    // 打开 answers an invalid library with a named reason instead
+    // of an unresolvable import) and for APK lowering.
+    bool linuxDlImport = false;
 };
 
 // One P4-bound record produced by lowering: binding (指代类/imports/
@@ -449,6 +458,7 @@ struct TRegisterSnapshot {
     bool valid = false;
     bool strictUnresolved = false;
     bool linuxTaskRuntime = false;
+    bool linuxDlImport = false;
     // Registry entries added, sorted by registry name for
     // hint insertion; classOrderAdds keeps registration order.
     std::vector<TRegisterClass> classes;

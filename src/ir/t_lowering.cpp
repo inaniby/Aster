@@ -883,6 +883,24 @@ void ensureLinuxWriteTextLine(TLoweringContext& ctx,
                               const TNodePos& pos);
 void ensureLinuxFormatBool(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxFormatChar(TLoweringContext& ctx, const TNodePos& pos);
+// 动态库 primitives (stdlib-t-linux/动态库.t): dlopen/dlsym/
+// dlclose/dlerror imports when options.linuxDlImport, named-failure
+// definitions otherwise; typed indirect calls in both shapes.
+void ensureLinuxDlOpen(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxDlSym(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxDlClose(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxDlError(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxTextAddress(TLoweringContext& ctx,
+                            const TNodePos& pos);
+void ensureLinuxCallLong0(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxCallLong1(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxCallLong2(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxCallLong3(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxCallTextToLong(TLoweringContext& ctx,
+                               const TNodePos& pos);
+void ensureLinuxCallText(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxCallDouble(TLoweringContext& ctx,
+                           const TNodePos& pos);
 std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
@@ -5083,7 +5101,10 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             struct LinuxPrim {
                 const char* name;
                 const char* symbol;
-                const char* argTypes[3];
+                // 4 slots: Linux调用长整数函数3 takes the function
+                // address plus three arguments. Shorter entries
+                // value-initialize the tail to nullptr.
+                const char* argTypes[4];
                 size_t arity;
                 void (*ensure)(TLoweringContext&, const TNodePos&);
             };
@@ -5157,6 +5178,47 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                  "__aster_cn_t_linux_char_to_text",
                  {"整数", nullptr, nullptr}, 1,
                  ensureLinuxCharToText},
+                // 动态库 (stdlib-t-linux/动态库.t)
+                {"Linux动态打开", "__aster_cn_t_linux_dl_open",
+                 {"文本", nullptr, nullptr}, 1, ensureLinuxDlOpen},
+                {"Linux动态取符号", "__aster_cn_t_linux_dl_sym",
+                 {"长整数", "文本", nullptr}, 2, ensureLinuxDlSym},
+                {"Linux动态关闭", "__aster_cn_t_linux_dl_close",
+                 {"长整数", nullptr, nullptr}, 1,
+                 ensureLinuxDlClose},
+                {"Linux动态错误", "__aster_cn_t_linux_dl_error",
+                 {nullptr, nullptr, nullptr}, 0, ensureLinuxDlError},
+                {"Linux文本地址", "__aster_cn_t_linux_text_address",
+                 {"文本", nullptr, nullptr}, 1,
+                 ensureLinuxTextAddress},
+                {"Linux调用长整数函数0",
+                 "__aster_cn_t_linux_call_long0",
+                 {"长整数", nullptr, nullptr}, 1,
+                 ensureLinuxCallLong0},
+                {"Linux调用长整数函数1",
+                 "__aster_cn_t_linux_call_long1",
+                 {"长整数", "长整数", nullptr}, 2,
+                 ensureLinuxCallLong1},
+                {"Linux调用长整数函数2",
+                 "__aster_cn_t_linux_call_long2",
+                 {"长整数", "长整数", "长整数"}, 3,
+                 ensureLinuxCallLong2},
+                {"Linux调用长整数函数3",
+                 "__aster_cn_t_linux_call_long3",
+                 {"长整数", "长整数", "长整数", "长整数"}, 4,
+                 ensureLinuxCallLong3},
+                {"Linux以文本调用长整数函数",
+                 "__aster_cn_t_linux_call_text_to_long",
+                 {"长整数", "文本", nullptr}, 2,
+                 ensureLinuxCallTextToLong},
+                {"Linux调用文本函数",
+                 "__aster_cn_t_linux_call_text",
+                 {"长整数", "文本", nullptr}, 2,
+                 ensureLinuxCallText},
+                {"Linux调用小数函数",
+                 "__aster_cn_t_linux_call_double",
+                 {"长整数", "小数", nullptr}, 2,
+                 ensureLinuxCallDouble},
             };
             for (const LinuxPrim& prim : kLinuxPrims) {
                 if (name != prim.name ||
@@ -15818,6 +15880,388 @@ void ensureLinuxThreadStart(TLoweringContext& ctx,
     lxFinish(ctx, fn);
 }
 
+// ---------------------------------------------------------------------------
+// Linux 基本库 动态库 primitives (stdlib-t-linux/动态库.t):
+// dlopen/dlsym/dlclose/dlerror plus typed indirect calls.
+//
+// Route: when the output image is loaded by a dynamic linker
+// (options.linuxDlImport: --linux Android PIE or --so), the four
+// dl entry points are declared external; the executable linker
+// binds undefined function symbols through PLT stubs + GOT
+// JUMP_SLOT relocations and derives DT_NEEDED libdl.so from the
+// same ndkLibraryFor table the shared-object writer uses. The
+// program's own code stays zero-libc; only these imports name
+// libdl, and only when a 动态库 primitive is actually referenced
+// (gc-sections prunes the rest), so a program without 动态库
+// keeps its exact size and zero DT_NEEDED. TPIDR_EL0 is never
+// rewritten by build-t programs (no TLS globals on this path),
+// so the loaded libc's TLS (errno, dlerror buffer) stays intact.
+//
+// Without an interpreter (--linux-static / --static-pie / plain
+// ET_EXEC / APK lowering) there is no dynamic linker to import
+// from: 打开/取符号/关闭 answer 0 and 取错误信息 names the
+// reason, instead of an unresolvable import or a crash. The
+// indirect-call primitives work in both shapes (a 0 address
+// answers 0 / "" / 0.0 rather than branching to null).
+// ---------------------------------------------------------------------------
+namespace {
+E lxLiteralText(TLoweringContext& ctx, const char* text,
+                const TNodePos& pos) {
+    E str = mkExpr(Expr::String, pos);
+    str->name = internString(ctx, text);
+    str->isStringValue = true;
+    return mkCast(std::move(str), tyPtrToElem(Ty::U8), pos);
+}
+// __aster_cn_t_linux_copy_text(char*) -> 文本: arena copy of a
+// NUL-terminated string; null answers "". Internal helper for
+// dlerror / 调用文本函数 results, whose storage the caller does
+// not own.
+void ensureLinuxCopyText(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_copy_text"))
+        return;
+    ensureArena(ctx, pos);
+    ensureStrLength(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_copy_text",
+                             "Linux拷贝文本", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_src", tyPtrToElem(Ty::U8));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_len", Ty::I32,
+        lxCall("__aster_cn_t_str_length",
+               ExprList(lxVar("__aster_cn_t_lx_src", pos)), pos),
+        pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxBin(Expr::Add, lxVar("__aster_cn_t_lx_len", pos),
+                      lxNum(1, pos), pos),
+                pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxLiteralText(ctx, "", pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                lxNum(0, pos), pos));
+    StmtList copy;
+    copy.v.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_i", pos),
+        lxByteAt("__aster_cn_t_lx_src",
+                 lxVar("__aster_cn_t_lx_i", pos), pos),
+        pos));
+    copy.v.push_back(mkAssignStmt(
+        "__aster_cn_t_lx_i",
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+              lxNum(1, pos), pos),
+        pos));
+    fn.body.push_back(lxWhile(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+              lxVar("__aster_cn_t_lx_len", pos), pos),
+        std::move(copy), pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+// let fn: fn(sigParams) -> sigRet = (ptr)addr; — the named
+// fn-pointer local an indirect call branches through (BLR),
+// staged by the signature under AAPCS64 (x0-x7 / d0-d7).
+Stmt lxFnLet(const std::vector<Ty>& sigParams, Ty sigRet,
+             const char* addrVar, const TNodePos& pos) {
+    Stmt let = mkStmt(Stmt::Let, pos);
+    let.name = "__aster_cn_t_lx_fn";
+    let.ty = Ty::Ptr;
+    let.isPtr = true;
+    let.isFunc = true;
+    let.funcSig.params = sigParams;
+    let.funcSig.ret = sigRet;
+    let.expr = mkCast(lxVar(addrVar, pos), Ty::Ptr, pos);
+    return let;
+}
+E lxFnCall(ExprList args, const TNodePos& pos) {
+    return lxCall("__aster_cn_t_lx_fn", std::move(args), pos);
+}
+} // namespace
+
+// Linux动态打开(路径) -> 长整数句柄: dlopen(path, RTLD_NOW=2).
+// Empty/null path answers 0 (never the main-program handle).
+void ensureLinuxDlOpen(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_dl_open"))
+        return;
+    if (ctx.options.linuxDlImport)
+        ensureExternal(ctx, "dlopen",
+                       {tyPtrToElem(Ty::U8), Ty::I32}, Ty::Ptr,
+                       "dlopen");
+    Function fn = lxFunction("__aster_cn_t_linux_dl_open",
+                             "Linux动态打开", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_path", tyPtrToElem(Ty::U8));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_path", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq,
+              lxByteAt("__aster_cn_t_lx_path", lxNum(0, pos), pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    if (ctx.options.linuxDlImport) {
+        fn.body.push_back(returnStmt(
+            mkCast(lxCall("dlopen",
+                          ExprList(lxVar("__aster_cn_t_lx_path", pos),
+                                   lxNum(2, pos)), // RTLD_NOW
+                          pos),
+                   Ty::I64, pos),
+            pos));
+    } else {
+        fn.body.push_back(returnStmt(lxNum(0, pos), pos));
+    }
+    lxFinish(ctx, fn);
+}
+
+// Linux动态取符号(句柄, 名称) -> 长整数地址: dlsym.
+void ensureLinuxDlSym(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_dl_sym"))
+        return;
+    if (ctx.options.linuxDlImport)
+        ensureExternal(ctx, "dlsym",
+                       {Ty::Ptr, tyPtrToElem(Ty::U8)}, Ty::Ptr,
+                       "dlsym");
+    Function fn = lxFunction("__aster_cn_t_linux_dl_sym",
+                             "Linux动态取符号", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_handle", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_name", tyPtrToElem(Ty::U8));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_handle", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_name", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    if (ctx.options.linuxDlImport) {
+        fn.body.push_back(returnStmt(
+            mkCast(lxCall("dlsym",
+                          ExprList(mkCast(lxVar("__aster_cn_t_lx_handle",
+                                                pos),
+                                          Ty::Ptr, pos),
+                                   lxVar("__aster_cn_t_lx_name", pos)),
+                          pos),
+                   Ty::I64, pos),
+            pos));
+    } else {
+        fn.body.push_back(returnStmt(lxNum(0, pos), pos));
+    }
+    lxFinish(ctx, fn);
+}
+
+// Linux动态关闭(句柄) -> 整数 1/0: dlclose == 0.
+void ensureLinuxDlClose(TLoweringContext& ctx,
+                        const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_dl_close"))
+        return;
+    if (ctx.options.linuxDlImport)
+        ensureExternal(ctx, "dlclose", {Ty::Ptr}, Ty::I32,
+                       "dlclose");
+    Function fn = lxFunction("__aster_cn_t_linux_dl_close",
+                             "Linux动态关闭", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_handle", Ty::I64);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_handle", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    if (ctx.options.linuxDlImport) {
+        fn.body.push_back(ifReturn(
+            lxBin(Expr::Eq,
+                  lxCall("dlclose",
+                         ExprList(mkCast(
+                             lxVar("__aster_cn_t_lx_handle", pos),
+                             Ty::Ptr, pos)),
+                         pos),
+                  lxNum(0, pos), pos),
+            lxNum(1, pos), pos));
+    }
+    fn.body.push_back(returnStmt(lxNum(0, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux动态错误() -> 文本: dlerror() copied to the arena (the
+// dlerror buffer is overwritten by the next dl call; reading it
+// also clears it, per POSIX). No error answers "". Without a
+// dynamic linker the reason is named instead.
+void ensureLinuxDlError(TLoweringContext& ctx,
+                        const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_dl_error"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_dl_error",
+                             "Linux动态错误", tyPtrToElem(Ty::U8));
+    if (ctx.options.linuxDlImport) {
+        ensureExternal(ctx, "dlerror", {}, Ty::Ptr, "dlerror");
+        ensureLinuxCopyText(ctx, pos);
+        fn.body.push_back(returnStmt(
+            lxCall("__aster_cn_t_linux_copy_text",
+                   ExprList(mkCast(lxCall("dlerror", ExprList(), pos),
+                                   tyPtrToElem(Ty::U8), pos)),
+                   pos),
+            pos));
+    } else {
+        fn.body.push_back(returnStmt(
+            lxLiteralText(
+                ctx,
+                "静态档无动态链接器:动态库不可用(--linux 档可用)",
+                pos),
+            pos));
+    }
+    lxFinish(ctx, fn);
+}
+
+// Linux文本地址(文本) -> 长整数: the char* itself, so text can
+// ride a 长整数 parameter slot of a multi-argument external call.
+void ensureLinuxTextAddress(TLoweringContext& ctx,
+                            const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_text_address"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_text_address",
+                             "Linux文本地址", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
+    fn.body.push_back(returnStmt(
+        mkCast(lxVar("__aster_cn_t_lx_text", pos), Ty::I64, pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
+namespace {
+// Linux调用长整数函数N(地址, 参数1..N) -> 长整数: indirect
+// call, i64 parameters in x0.. and the i64 result from x0. A
+// C int result only guarantees the low 32 bits (AAPCS64 leaves
+// the upper half of x0 unspecified); documented in 动态库.t.
+void ensureLinuxCallLongImpl(TLoweringContext& ctx,
+                             const TNodePos& pos, int arity) {
+    const std::string symbol =
+        "__aster_cn_t_linux_call_long" + std::to_string(arity);
+    if (ctx.functionNames.count(symbol)) return;
+    Function fn = lxFunction(
+        symbol.c_str(),
+        arity == 0   ? "Linux调用长整数函数0"
+        : arity == 1 ? "Linux调用长整数函数1"
+        : arity == 2 ? "Linux调用长整数函数2"
+                     : "Linux调用长整数函数3",
+        Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_addr", Ty::I64);
+    std::vector<Ty> sigParams;
+    ExprList args;
+    for (int i = 0; i < arity; ++i) {
+        const std::string name =
+            "__aster_cn_t_lx_a" + std::to_string(i + 1);
+        addParam(fn, name, Ty::I64);
+        sigParams.push_back(Ty::I64);
+        args.v.push_back(lxVar(name.c_str(), pos));
+    }
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_addr", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(
+        lxFnLet(sigParams, Ty::I64, "__aster_cn_t_lx_addr", pos));
+    fn.body.push_back(
+        returnStmt(lxFnCall(std::move(args), pos), pos));
+    lxFinish(ctx, fn);
+}
+} // namespace
+
+void ensureLinuxCallLong0(TLoweringContext& ctx,
+                          const TNodePos& pos) {
+    ensureLinuxCallLongImpl(ctx, pos, 0);
+}
+void ensureLinuxCallLong1(TLoweringContext& ctx,
+                          const TNodePos& pos) {
+    ensureLinuxCallLongImpl(ctx, pos, 1);
+}
+void ensureLinuxCallLong2(TLoweringContext& ctx,
+                          const TNodePos& pos) {
+    ensureLinuxCallLongImpl(ctx, pos, 2);
+}
+void ensureLinuxCallLong3(TLoweringContext& ctx,
+                          const TNodePos& pos) {
+    ensureLinuxCallLongImpl(ctx, pos, 3);
+}
+
+// Linux以文本调用长整数函数(地址, 文本) -> 长整数: char* in
+// x0, i64 result (strlen/atol shape).
+void ensureLinuxCallTextToLong(TLoweringContext& ctx,
+                               const TNodePos& pos) {
+    if (ctx.functionNames.count(
+            "__aster_cn_t_linux_call_text_to_long"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_call_text_to_long",
+                             "Linux以文本调用长整数函数", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_addr", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_addr", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(lxFnLet({tyPtrToElem(Ty::U8)}, Ty::I64,
+                              "__aster_cn_t_lx_addr", pos));
+    fn.body.push_back(returnStmt(
+        lxFnCall(ExprList(lxVar("__aster_cn_t_lx_text", pos)), pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux调用文本函数(地址, 文本) -> 文本: char* in, char* out
+// copied to the arena (strdup shape); a null result or a 0
+// address answers "". Freeing the original is the caller's
+// business, per the callee's contract.
+void ensureLinuxCallText(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_call_text"))
+        return;
+    ensureLinuxCopyText(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_call_text",
+                             "Linux调用文本函数",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_addr", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_addr", pos),
+              lxNum(0, pos), pos),
+        lxLiteralText(ctx, "", pos), pos));
+    fn.body.push_back(lxFnLet({tyPtrToElem(Ty::U8)},
+                              tyPtrToElem(Ty::U8),
+                              "__aster_cn_t_lx_addr", pos));
+    fn.body.push_back(returnStmt(
+        lxCall("__aster_cn_t_linux_copy_text",
+               ExprList(lxFnCall(
+                   ExprList(lxVar("__aster_cn_t_lx_text", pos)),
+                   pos)),
+               pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux调用小数函数(地址, 小数) -> 小数: f64 in d0, f64 result
+// from d0 (fabs shape).
+void ensureLinuxCallDouble(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_call_double"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_call_double",
+                             "Linux调用小数函数", Ty::F64);
+    addParam(fn, "__aster_cn_t_lx_addr", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_x", Ty::F64);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_addr", pos),
+              lxNum(0, pos), pos),
+        lxFloat(0, pos), pos));
+    fn.body.push_back(lxFnLet({Ty::F64}, Ty::F64,
+                              "__aster_cn_t_lx_addr", pos));
+    fn.body.push_back(returnStmt(
+        lxFnCall(ExprList(lxVar("__aster_cn_t_lx_x", pos)), pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
 void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos) {
     if (ctx.concatDeclared) return;
     ctx.concatDeclared = true;
@@ -16960,6 +17404,7 @@ TRegisterSnapshot regCapture(TLoweringContext& ctx,
     snap.valid = true;
     snap.strictUnresolved = ctx.options.strictUnresolved;
     snap.linuxTaskRuntime = ctx.options.linuxTaskRuntime;
+    snap.linuxDlImport = ctx.options.linuxDlImport;
     for (size_t i = mark.classOrderSize; i < ctx.classOrder.size();
          ++i)
         snap.classOrderAdds.push_back(ctx.classOrder[i]);
@@ -17099,7 +17544,8 @@ void regApply(TLoweringContext& ctx, TRegisterSnapshot&& snap,
               bool prelude) {
     if (!snap.valid) segFail("register snapshot invalid");
     if (snap.strictUnresolved != ctx.options.strictUnresolved ||
-        snap.linuxTaskRuntime != ctx.options.linuxTaskRuntime)
+        snap.linuxTaskRuntime != ctx.options.linuxTaskRuntime ||
+        snap.linuxDlImport != ctx.options.linuxDlImport)
         segFail("register snapshot options mismatch");
     if (!ctx.program) segFail("register snapshot without program");
     for (auto& rc : snap.classes) {

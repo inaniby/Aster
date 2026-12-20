@@ -211,8 +211,14 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
                    // PT_DYNAMIC / DT_GNU_HASH — so a minimal dynamic
                    // surface (null-only .dynsym, empty .dynstr, empty
                    // .gnu.hash, DT_FLAGS_1 PIE) rides in the header
-                   // page padding. No DT_NEEDED: the code is
-                   // PC-relative and talks to the kernel by syscall.
+                   // page padding. No DT_NEEDED unless pieImports
+                   // names undefined functions for the loader to
+                   // bind (动态库 dlopen imports): then .dynstr
+                   // carries the DT_NEEDED + import names, .dynsym
+                   // the undefined entries, .gnu.hash a chain
+                   // covering them (loaders derive the dynsym count
+                   // from it), and .rela.dyn an eager
+                   // R_AARCH64_JUMP_SLOT per GOT slot.
                    // Address-valued .data fields travel as
                    // R_AARCH64_RELATIVE entries in .rela.dyn
                    // (pieRelocs), applied by the interpreter — or,
@@ -221,11 +227,18 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
                    // prepends, which parses this same PT_DYNAMIC.
                    const std::string& interp,
                    const std::vector<std::pair<uint64_t,uint64_t>>& pieRelocs,
-                   bool dynamicSurface){
+                   bool dynamicSurface,
+                   const std::vector<PieImport>& pieImports,
+                   const std::vector<std::string>& pieNeeded){
     if(pageSize!=4096&&pageSize!=16384)throw Error("internal error: unsupported page size "+std::to_string(pageSize));
     const bool hasInterp=!interp.empty();
     const bool hasDynamic=dynamicSurface||hasInterp;
-    const bool hasRela=!pieRelocs.empty();
+    const bool hasImports=!pieImports.empty();
+    const bool hasRela=!pieRelocs.empty()||hasImports;
+    if(hasImports&&!hasInterp)
+        throw Error("internal error: PIE imports require an interpreter to bind them");
+    if(pieNeeded.empty()!=pieImports.empty())
+        throw Error("internal error: PIE imports and DT_NEEDED must travel together");
     if(hasInterp&&(etype!=3||base!=0||interp[0]!='/'))
         throw Error("internal error: an interpreter requires an ET_DYN image at base 0 with an absolute interpreter path");
     if((hasDynamic||hasRela)&&(etype!=3||base!=0))
@@ -373,24 +386,40 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
     // loaded byte, so no existing address moves however many
     // RELATIVE relocations the program carries.
     const uint64_t relaDynOff=hasRela?alignUp(ehFrameEnd,pageSize):0;
-    const uint64_t relaDynSize=uint64_t(pieRelocs.size())*24;
+    const uint64_t relaDynSize=uint64_t(pieRelocs.size()+pieImports.size())*24;
     const uint64_t relaDynEnd=hasRela?relaDynOff+relaDynSize:ehFrameEnd;
     const uint64_t symOff=alignUp(relaDynEnd,8),symSize=uint64_t(st.syms.size())*sizeof(Sym);
     const uint64_t strOff=symOff+symSize,shstrOff=strOff+st.strtab.size();
     const uint64_t shoff=alignUp(shstrOff+shstr.size(),8);
     const uint16_t phnum=(uint16_t)(1+(hasRodataSection?1:0)+(hasData?1:0)+(hasTlsSection?1:0)+(hasEhFrame?2:0)+(hasDynamic?2:0)+(hasInterp?1:0)+(hasRela?1:0));
     // Header-page layout for the dynamic-PIE surface, right after the
-    // program headers: interp string, empty .dynstr, null-only
-    // .dynsym, empty .gnu.hash (1 bucket, symoffset 1), .dynamic.
-    // The first PT_LOAD already covers the whole header page, so no
-    // segment boundary or relocated address moves.
+    // program headers: interp string, .dynstr, .dynsym, .gnu.hash
+    // (1 bucket, symoffset 1), .dynamic. Without imports that is the
+    // historical minimal surface (1-byte .dynstr, null-only .dynsym,
+    // empty .gnu.hash); with imports the strings, undefined symbols
+    // and hash chain grow in the same header page. The first PT_LOAD
+    // already covers the whole header page, so no segment boundary
+    // or relocated address moves.
+    std::string dynstr(1,'\0');
+    std::vector<uint32_t> neededNameOff,importNameOff;
+    for(const auto& lib:pieNeeded){neededNameOff.push_back(uint32_t(dynstr.size()));dynstr+=lib;dynstr.push_back('\0');}
+    for(const auto& imp:pieImports){importNameOff.push_back(uint32_t(dynstr.size()));dynstr+=imp.name;dynstr.push_back('\0');}
     const uint64_t interpOff=sizeof(Ehdr)+uint64_t(phnum)*sizeof(Phdr);
     const uint64_t interpSize=hasInterp?interp.size()+1:0;
-    const uint64_t dynstrOff=interpOff+interpSize;              // 1 byte: "\0"
-    const uint64_t dynsymOff=alignUp(dynstrOff+1,8);            // 24 bytes: null symbol
-    const uint64_t gnuHashOff=dynsymOff+24;                     // 16 hdr + 8 bloom + 4 bucket
-    const uint64_t dynamicOff=alignUp(gnuHashOff+28,8);         // 7 entries, +4 with .rela.dyn
-    const uint64_t dynamicSize=hasDynamic?(hasRela?11:7)*16:0;
+    const uint64_t dynstrOff=interpOff+interpSize;
+    const uint64_t dynstrSize=dynstr.size();
+    const uint64_t dynsymOff=alignUp(dynstrOff+dynstrSize,8);
+    const uint64_t dynsymSize=uint64_t(1+pieImports.size())*24;
+    const uint64_t gnuHashOff=dynsymOff+dynsymSize;             // 16 hdr + 8 bloom + 4 bucket + chain
+    const uint64_t gnuHashSize=28+uint64_t(pieImports.size())*4;
+    const uint64_t dynamicOff=alignUp(gnuHashOff+gnuHashSize,8);
+    // Entries: GNU_HASH/STRTAB/SYMTAB/STRSZ/SYMENT/FLAGS_1 + DT_NULL,
+    // one DT_NEEDED per library, DT_BIND_NOW+DT_FLAGS with imports,
+    // DT_RELA/RELASZ/RELAENT with .rela.dyn, DT_RELACOUNT when
+    // RELATIVE entries lead it.
+    const uint64_t dynamicEntries=7+pieNeeded.size()+(hasImports?2:0)
+        +(hasRela?3:0)+(!pieRelocs.empty()?1:0);
+    const uint64_t dynamicSize=hasDynamic?dynamicEntries*16:0;
     if(hasDynamic&&dynamicOff+dynamicSize>off)
         throw Error("internal error: dynamic PIE surface does not fit the header page");
     Ehdr h{};initIdent(h,etype);h.entry=base+off+entryOffset;h.phoff=sizeof(Ehdr);h.phentsize=sizeof(Phdr);h.phnum=phnum;
@@ -452,13 +481,13 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
         {Shdr& e=sh[idxInterp];e.name=nameAt(".interp");e.type=1;e.flags=0x2;e.addr=base+interpOff;e.offset=interpOff;e.size=interpSize;e.addralign=1;}
     }
     if(hasDynamic){
-        {Shdr& e=sh[idxDynsym];e.name=nameAt(".dynsym");e.type=11;e.flags=0x2;e.addr=base+dynsymOff;e.offset=dynsymOff;e.size=24;e.link=idxDynstr;e.info=1;e.addralign=8;e.entsize=24;}
-        {Shdr& e=sh[idxDynstr];e.name=nameAt(".dynstr");e.type=3;e.flags=0x2;e.addr=base+dynstrOff;e.offset=dynstrOff;e.size=1;e.addralign=1;}
-        {Shdr& e=sh[idxGnuHash];e.name=nameAt(".gnu.hash");e.type=0x6ffffef6u;e.flags=0x2;e.addr=base+gnuHashOff;e.offset=gnuHashOff;e.size=28;e.link=idxDynsym;e.addralign=8;}
+        {Shdr& e=sh[idxDynsym];e.name=nameAt(".dynsym");e.type=11;e.flags=0x2;e.addr=base+dynsymOff;e.offset=dynsymOff;e.size=dynsymSize;e.link=idxDynstr;e.info=1;e.addralign=8;e.entsize=24;}
+        {Shdr& e=sh[idxDynstr];e.name=nameAt(".dynstr");e.type=3;e.flags=0x2;e.addr=base+dynstrOff;e.offset=dynstrOff;e.size=dynstrSize;e.addralign=1;}
+        {Shdr& e=sh[idxGnuHash];e.name=nameAt(".gnu.hash");e.type=0x6ffffef6u;e.flags=0x2;e.addr=base+gnuHashOff;e.offset=gnuHashOff;e.size=gnuHashSize;e.link=idxDynsym;e.addralign=8;}
         {Shdr& e=sh[idxDynamic];e.name=nameAt(".dynamic");e.type=6;e.flags=0x2;e.addr=base+dynamicOff;e.offset=dynamicOff;e.size=dynamicSize;e.link=idxDynstr;e.addralign=8;e.entsize=16;}
     }
     if(hasRela){
-        {Shdr& e=sh[idxRelaDyn];e.name=nameAt(".rela.dyn");e.type=4;e.flags=0x2;e.addr=base+relaDynOff;e.offset=relaDynOff;e.size=relaDynSize;e.addralign=8;e.entsize=24;}
+        {Shdr& e=sh[idxRelaDyn];e.name=nameAt(".rela.dyn");e.type=4;e.flags=0x2;e.addr=base+relaDynOff;e.offset=relaDynOff;e.size=relaDynSize;e.addralign=8;e.entsize=24;if(hasImports)e.link=idxDynsym;}
     }
     std::ofstream o(path,std::ios::binary);if(!o)throw Error("cannot create output: "+path);
     // v0.23.81-dev: a failed earlier write leaves tellp() at -1, which cast
@@ -475,27 +504,66 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
     if(hasRela)o.write((char*)&rl,sizeof rl);
     if(hasDynamic){
         if(hasInterp){pad(interpOff);o.write(interp.c_str(),(std::streamsize)interpSize);}
-        pad(dynstrOff);o.put('\0');
-        pad(dynsymOff);{const char z[24]={};o.write(z,sizeof z);} // null symbol
+        pad(dynstrOff);o.write(dynstr.data(),(std::streamsize)dynstr.size());
+        pad(dynsymOff);
+        {const char z[24]={};o.write(z,sizeof z);} // null symbol
+        for(size_t i=0;i<pieImports.size();++i){
+            // Undefined GLOBAL FUNC: st_shndx=SHN_UNDEF, value/size 0.
+            const uint32_t nameOff=importNameOff[i];
+            const uint8_t info=0x12,other=0;const uint16_t shndx=0;
+            const uint64_t value=0,size=0;
+            o.write((const char*)&nameOff,4);o.write((const char*)&info,1);
+            o.write((const char*)&other,1);o.write((const char*)&shndx,2);
+            o.write((const char*)&value,8);o.write((const char*)&size,8);
+        }
         pad(gnuHashOff);
-        { // .gnu.hash: nbuckets=1, symoffset=1, bloom_size=1, bloom_shift=6, bloom=0, bucket=0
+        { // .gnu.hash: nbuckets=1, symoffset=1, bloom_size=1,
+          // bloom_shift=6. Without imports bloom=0, bucket=0 (the
+          // historical empty table). With imports bucket[0]=1 and
+          // the chain carries every import's hash, low bit set on
+          // the last — loaders (glibc and bionic alike) derive the
+          // .dynsym count by walking this chain, so a JUMP_SLOT
+          // naming symbol 1..N is only in range if the chain
+          // covers it. The bloom word gets both spec bits per hash.
+            auto gnuHashName=[](const std::string& q)->uint32_t{
+                uint32_t h=5381;for(unsigned char c:q)h=h*33u+c;return h;};
             const uint32_t hdr[4]={1,1,1,6};o.write((const char*)hdr,sizeof hdr);
-            const uint64_t bloom=0;o.write((const char*)&bloom,sizeof bloom);
-            const uint32_t bucket=0;o.write((const char*)&bucket,sizeof bucket);
+            uint64_t bloom=0;
+            for(const auto& imp:pieImports){
+                const uint32_t h=gnuHashName(imp.name);
+                bloom|=1ull<<(h%64);bloom|=1ull<<((h>>6)%64);
+            }
+            o.write((const char*)&bloom,sizeof bloom);
+            const uint32_t bucket=hasImports?1u:0u;
+            o.write((const char*)&bucket,sizeof bucket);
+            for(size_t i=0;i<pieImports.size();++i){
+                uint32_t h=gnuHashName(pieImports[i].name)&~1u;
+                if(i+1==pieImports.size())h|=1u;
+                o.write((const char*)&h,sizeof h);
+            }
         }
         pad(dynamicOff);
-        { // .dynamic: no DT_NEEDED — hash/symtab surface + PIE flag,
-          // plus DT_RELA* when RELATIVE relocations travel along.
+        { // .dynamic: hash/symtab surface + PIE flag; DT_NEEDED +
+          // eager binding with imports; DT_RELA* when relocations
+          // travel along (RELATIVE first, DT_RELACOUNT counts them).
             std::vector<std::pair<int64_t,uint64_t>> dyn={
                 {0x6ffffef5ll,base+gnuHashOff},{5,base+dynstrOff},{6,base+dynsymOff},
-                {10,1},{11,24},{0x6ffffffbll,0x08000000ull}};
+                {10,dynstrSize},{11,24},{0x6ffffffbll,0x08000000ull}};
+            for(uint32_t nameOff:neededNameOff)dyn.push_back({1,nameOff}); // DT_NEEDED
+            if(hasImports){
+                dyn.push_back({24,0});   // DT_BIND_NOW
+                dyn.push_back({30,8});   // DT_FLAGS: DF_BIND_NOW
+            }
             if(hasRela){
                 dyn.push_back({7,base+relaDynOff});
                 dyn.push_back({8,relaDynSize});
                 dyn.push_back({9,24});
-                dyn.push_back({0x6ffffff9ll,uint64_t(pieRelocs.size())}); // DT_RELACOUNT
+                if(!pieRelocs.empty())
+                    dyn.push_back({0x6ffffff9ll,uint64_t(pieRelocs.size())}); // DT_RELACOUNT
             }
             dyn.push_back({0,0});
+            if(dyn.size()*16!=dynamicSize)
+                throw Error("internal error: dynamic entry count mismatch");
             for(const auto& e:dyn){o.write((const char*)&e.first,8);o.write((const char*)&e.second,8);}
         }
     }
@@ -516,6 +584,17 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
             o.write((const char*)&r.first,8);
             o.write((const char*)&info,8);
             o.write((const char*)&r.second,8); // addend = target vaddr
+        }
+        for(size_t i=0;i<pieImports.size();++i){
+            // R_AARCH64_JUMP_SLOT for the import's GOT slot,
+            // naming its undefined .dynsym entry (index i+1,
+            // after the null symbol). Eager binding fills it
+            // before entry; the PLT stub just loads and branches.
+            const uint64_t info=(uint64_t(i+1)<<32)|1026;
+            const int64_t addend=0;
+            o.write((const char*)&pieImports[i].gotVaddr,8);
+            o.write((const char*)&info,8);
+            o.write((const char*)&addend,8);
         }
     }
     pad(symOff);o.write((const char*)st.syms.data(),(std::streamsize)symSize);
@@ -7675,6 +7754,56 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
         while(mergedText.size()%4u!=0)mergedText.push_back(0);
         entryOffset=appendSelfRelocStub(mergedText,base+pageSize+mergedText.size(),entryOffset);
     }
+    // Dynamic PIE imports (interpreter present): an undefined
+    // function symbol referenced by a call (or addressed) is not a
+    // link error — the loader binds it. Each gets a PLT stub
+    // appended to .text (adrp/ldr/br through a GOT slot appended
+    // to .data) and a definition pointing at the stub, so CALL26
+    // and address relocations resolve exactly as for a defined
+    // function; taking the address yields the stub, and calling
+    // through it works. writeElfBytes emits the undefined .dynsym
+    // entries, DT_NEEDED (ndkLibraryFor, the shared-object table:
+    // dlopen/dlsym/dlclose/dlerror -> libdl.so) and eager
+    // JUMP_SLOT relocations for the slots. Without an interpreter
+    // nothing changes: undefined symbols stay the named link error
+    // resolveRelocations has always reported. A program with no
+    // undefined symbols (every syscall-only Linux 基本库 program)
+    // appends nothing and keeps its exact bytes.
+    struct PieStub{std::string name;uint64_t stubOff;uint64_t gotOff;};
+    std::vector<PieStub> pieStubs;
+    std::vector<std::string> pieNeeded;
+    if(!interp.empty()){
+        std::set<std::string> undefined;
+        for(const auto& r:pending){
+            if(r.type!=283&&r.type!=275&&r.type!=277)continue;
+            if(definitions.count(r.symbol))continue;
+            if(hasInitEnd&&r.symbol=="__aster_init_end")continue;
+            if(r.symbol==".text")continue;
+            undefined.insert(r.symbol);
+        }
+        if(!undefined.empty()){
+            while(mergedText.size()%4u!=0)mergedText.push_back(0);
+            while(mergedData.size()%8u!=0)mergedData.push_back(0);
+            if(maxDataAlign<8)maxDataAlign=8;
+            if(maxAlign<8)maxAlign=8;
+            for(const auto& name:undefined){
+                PieStub stub{name,mergedText.size(),mergedData.size()};
+                // adrp x16, GOT page / ldr x16,[x16,#lo12] / br x16;
+                // the first two are patched once dataVaddr is known.
+                for(int k=0;k<3;++k)
+                    for(int b=0;b<4;++b)mergedText.push_back(0);
+                const uint32_t br=0xd61f0200u; // BR X16
+                for(int b=0;b<4;++b)
+                    mergedText[stub.stubOff+8+b]=uint8_t(br>>(b*8));
+                for(int b=0;b<8;++b)mergedData.push_back(0);
+                definitions.emplace(name,Def{stub.stubOff,0,12});
+                pieStubs.push_back(stub);
+                const std::string lib=ndkLibraryFor(name);
+                if(std::find(pieNeeded.begin(),pieNeeded.end(),lib)==pieNeeded.end())
+                    pieNeeded.push_back(lib);
+            }
+        }
+    }
     const uint64_t textVaddr=base+pageSize;
     const bool hasRodata=!mergedRodata.empty();
     const uint64_t rodataFileOff=hasRodata?alignUp(pageSize+mergedText.size(),pageSize):0;
@@ -7708,6 +7837,28 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     // too — the section symbol the object used is not a definition the link
     // carries, but its address is simply where this image's text begins.
     symbolVaddr[".text"]=textVaddr;
+    // PLT stub patching, now that the GOT slots have addresses:
+    // adrp x16, page(got) / ldr x16, [x16, #lo12(got)] / br x16
+    // (already emitted). X16 is the intra-procedure-call scratch
+    // register AAPCS64 reserves for exactly this.
+    std::vector<PieImport> pieImports;
+    for(const auto& stub:pieStubs){
+        const uint64_t gotVaddr=dataVaddr+stub.gotOff;
+        const uint64_t stubVaddr=textVaddr+stub.stubOff;
+        const int64_t pageDelta=(int64_t)((gotVaddr&~uint64_t(0xfff))-(stubVaddr&~uint64_t(0xfff)))>>12;
+        if(pageDelta<-(int64_t(1)<<20)||pageDelta>=(int64_t(1)<<20))
+            throw Error("internal error: PLT stub for '"+stub.name+"' is out of ADRP range of its GOT slot");
+        const uint32_t adrp=0x90000010u
+            |((uint32_t(pageDelta)&3u)<<29)
+            |((uint32_t(pageDelta)>>2&0x7ffffu)<<5);
+        const uint32_t ldr=0xf9400210u
+            |(uint32_t((gotVaddr&0xfff)/8)<<10); // LDR X16,[X16,#lo12]
+        for(int b=0;b<4;++b){
+            mergedText[stub.stubOff+b]=uint8_t(adrp>>(b*8));
+            mergedText[stub.stubOff+4+b]=uint8_t(ldr>>(b*8));
+        }
+        pieImports.push_back({stub.name,gotVaddr});
+    }
     // A static image (ET_EXEC at a fixed base, or a static PIE whose text is
     // PC-relative throughout) may address a function directly — this is what
     // makes `let fp: ptr = f; f(…)` work outside a shared object.
@@ -7723,6 +7874,13 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
         throw Error("address-valued aggregate fields are not supported in a static PIE (no dynamic relocations); use build-elf or build-so");
     std::vector<std::pair<uint64_t,uint64_t>> pieRelocs;
     for(const auto& r:mergedDataRelocs){
+        // An address-valued field naming an import would silently
+        // hold the PLT stub address under a RELATIVE relocation;
+        // the true address needs an ABS64 against the undefined
+        // symbol, which this writer does not emit. Fail closed.
+        for(const auto& imp:pieImports)
+            if(imp.name==r.symbol)
+                throw Error("data relocation references imported symbol '"+r.symbol+"' (address-valued fields cannot name a dynamic import)");
         auto it=symbolVaddr.find(r.symbol);
         if(it==symbolVaddr.end())
             throw Error("data relocation references undefined symbol '"+r.symbol+"'");
@@ -7782,6 +7940,11 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     std::vector<OutSym> outSymbols;outSymbols.reserve(definitions.size()+1);
     for(const auto& d:definitions){
         if(d.first.compare(0,8,"__aster_")==0)continue;
+        // PLT imports are not definitions of this image; their
+        // undefined .dynsym entry is the truthful record.
+        bool isImport=false;
+        for(const auto& imp:pieImports)if(imp.name==d.first)isImport=true;
+        if(isImport)continue;
         outSymbols.push_back({d.first,int(d.second.kind),d.second.off,d.second.size});
         if(d.first=="_start")outSymbols.push_back({std::string("main"),int(d.second.kind),d.second.off,d.second.size});
     }
@@ -7789,9 +7952,14 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     // (text file offset, every segment .align) with the same granularity the
     // symbol addresses above were computed against — a mismatch would put the
     // text at a different address than the relocations/entry point expect.
-    writeElfBytes(output,mergedText,entryOffset,mergedData,mergedBss,base,etype,outSymbols,maxDataAlign,maxBssAlign,mergedRodata,maxRodataAlign,mergedDebugLine,mergedDebugInfo,mergedDebugAbbrev,mergedEhFrame,ehFramePatches,ehFrameTable,mergedTls,tlsVaddr,maxTlsAlign,mergedTbss,pageSize,interp,pieRelocs,dynamicPie);
+    writeElfBytes(output,mergedText,entryOffset,mergedData,mergedBss,base,etype,outSymbols,maxDataAlign,maxBssAlign,mergedRodata,maxRodataAlign,mergedDebugLine,mergedDebugInfo,mergedDebugAbbrev,mergedEhFrame,ehFramePatches,ehFrameTable,mergedTls,tlsVaddr,maxTlsAlign,mergedTbss,pageSize,interp,pieRelocs,dynamicPie,pieImports,pieNeeded);
     size_t callCount=0;for(const auto& r:pending)if(r.type==283)++callCount;
-    std::cout<<"Aster v"<<kVersion<<": linked "<<inputs.size()<<" AArch64 ET_REL object(s), applied "<<pending.size()<<" relocation(s) ("<<callCount<<" CALL26) to ELF64 "<<(etype==2?"ET_EXEC":"ET_DYN")<<(interp.empty()?"":" PIE interp "+interp)<<" ("<<mergedText.size()<<" text bytes, "<<mergedRodata.size()<<" rodata bytes, "<<mergedData.size()<<" data bytes, "<<mergedBss<<" bss bytes): "<<output<<"\n";
+    std::string importNote;
+    if(!pieImports.empty()){
+        importNote=", "+std::to_string(pieImports.size())+" PLT import(s), DT_NEEDED";
+        for(const auto& lib:pieNeeded)importNote+=" "+lib;
+    }
+    std::cout<<"Aster v"<<kVersion<<": linked "<<inputs.size()<<" AArch64 ET_REL object(s), applied "<<pending.size()<<" relocation(s) ("<<callCount<<" CALL26) to ELF64 "<<(etype==2?"ET_EXEC":"ET_DYN")<<(interp.empty()?"":" PIE interp "+interp)<<" ("<<mergedText.size()<<" text bytes, "<<mergedRodata.size()<<" rodata bytes, "<<mergedData.size()<<" data bytes, "<<mergedBss<<" bss bytes"<<importNote<<"): "<<output<<"\n";
 }
 
 } // namespace aster

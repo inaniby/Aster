@@ -14977,6 +14977,11 @@ static int runBuildT(int argc,char**argv){
     }
     aster::TProgram merged=mergeTProgramFiles(files,"build-t");
     aster::TLoweringOptions options;options.strictUnresolved=strict;options.linuxTaskRuntime=true;
+    // 动态库 (stdlib-t-linux/动态库.t): only an image a dynamic
+    // linker loads (--linux PIE with linker64, or --so) can import
+    // dlopen/dlsym/dlclose/dlerror; static/ET_EXEC shapes get the
+    // named-failure primitives instead of unresolvable imports.
+    options.linuxDlImport=shared||(linuxStdlib&&!staticPie);
     aster::TLoweringResult result=aster::tLowerProgram(merged,options);
     for(const auto& note:result.notes)std::cerr<<"aster build-t: note: "<<note<<"\n";
     if(placeholder){
