@@ -406,7 +406,8 @@ public:
             parseTypeRef(field.type);
         }
         if (check(TTokenKind::Assign)) {
-            advance();
+            TToken eq = advance();
+            checkOperandAfter(eq);
             field.hasInit = true;
             field.init = parseExpression();
         }
@@ -448,7 +449,7 @@ public:
         }
         // Body: single-line `= ...` or a block ending in `结束 方法`.
         if (check(TTokenKind::Assign)) {
-            advance(); // =
+            TToken eq = advance(); // =
             if (check(TTokenKind::Ellipsis)) {
                 advance();
                 method.bodyKind = TMethodBodyKind::Placeholder;
@@ -475,6 +476,7 @@ public:
                 method.bodyKind = TMethodBodyKind::SingleCode;
                 match(TTokenKind::Semicolon);
             } else {
+                checkOperandAfter(eq);
                 method.bodyKind = TMethodBodyKind::SingleExpr;
                 method.singleExpr = parseExpression();
                 match(TTokenKind::Semicolon);
@@ -500,7 +502,8 @@ public:
                 parseTypeRef(param.type);
             }
             if (check(TTokenKind::Assign)) {
-                advance();
+                TToken eq = advance();
+                checkOperandAfter(eq);
                 param.hasDefault = true;
                 param.defaultExpr = parseExpression();
             }
@@ -1082,7 +1085,8 @@ public:
         if (check(TTokenKind::Assign) || check(TTokenKind::Swap)) {
             TTokenKind opKind = current().kind;
             std::string_view opText = current().text;
-            advance();
+            TToken opTok = advance();
+            checkOperandAfter(opTok);
             auto e = makeTNode<TExpr>();
             e->kind = opKind == TTokenKind::Swap ? TExprKind::Swap
                                                  : TExprKind::Assign;
@@ -1148,7 +1152,20 @@ public:
             }
             if (prec < minPrec) return lhs;
             std::string_view opText = cur.text;
-            advance();
+            TToken opTok = advance();
+            // Missing-operand guard (2026-12-20): binary
+            // operators are not line-guarded, so `a +` at line
+            // end continues onto the next line -- but when the
+            // next token cannot start an operand (block end
+            // 结束/否则, a declaration/statement keyword, a
+            // closing delimiter, EOF), the old parse swallowed
+            // 结束 as a name operand and reported the error at
+            // the following 类/方法. Name the operator instead,
+            // positioned just after it. A real operand on the
+            // next line (comments in between included) still
+            // parses exactly as before.
+            checkOperandAfter(opTok,
+                              isCast ? "类型名" : "操作数");
             auto e = makeTNode<TExpr>();
             TNodePos lhsPos = lhs->pos;
             e->object = std::move(lhs);
@@ -1171,6 +1188,7 @@ public:
         if (check(TTokenKind::Plus) || check(TTokenKind::Minus) ||
             check(TTokenKind::Bang)) {
             TToken op = advance();
+            checkOperandAfter(op);
             auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Unary;
             e->op = op.text;
@@ -1180,6 +1198,7 @@ public:
         }
         if (isKw("等待")) {
             TToken op = advance();
+            checkOperandAfter(op);
             auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Await;
             e->object = parseUnary();
@@ -1188,6 +1207,7 @@ public:
         }
         if (isKw("创建")) {
             TToken begin = advance(); // 创建
+            checkOperandAfter(begin, "类型名");
             auto e = makeTNode<TExpr>();
             e->kind = TExprKind::Create;
             parseTypeRef(e->type);
@@ -1198,7 +1218,7 @@ public:
                     while (true) {
                         e->args.push_back(parseCallArg());
                         if (!check(TTokenKind::Comma)) break;
-                        advance();
+                        checkArgAfter(advance());
                     }
                 }
                 expect(TTokenKind::RParen, ")");
@@ -1303,7 +1323,7 @@ public:
             while (true) {
                 call->args.push_back(parseCallArg());
                 if (!check(TTokenKind::Comma)) break;
-                advance();
+                checkArgAfter(advance());
             }
         }
         expect(TTokenKind::RParen, ")");
@@ -1458,6 +1478,18 @@ public:
             e->pos.endColumn = prev().column();
             return e;
         }
+        if (tok.kind == TTokenKind::Keyword &&
+            (isStructuralKeywordText(tok.text) ||
+             atMemberDeclShape())) {
+            // A block/declaration keyword is never an operand:
+            // without this, `= 结束 类` swallowed 结束 as a name
+            // and blamed 类. (After an operator,
+            // checkOperandAfter fires first with the operator
+            // position; this covers expression-start slots.)
+            failAtCurrent("TD-F-201",
+                          "期望表达式，遇到“" +
+                              std::string(tok.text) + "”");
+        }
         if (isIdentTok(tok)) {
             advance();
             auto e = makeTNode<TExpr>();
@@ -1581,15 +1613,13 @@ public:
             advance();
             return;
         }
-        failAtCurrent("TD-F-201",
-                      std::string("期望>，遇到“") + describeCurrent() +
-                          "”");
+        failExpected(std::string("期望>，遇到“") +
+                     describeCurrent() + "”");
     }
     void expect(TTokenKind kind, const char* what) {
         if (!check(kind))
-            failAtCurrent("TD-F-201",
-                          std::string("期望") + what + "，遇到“" +
-                              describeCurrent() + "”");
+            failExpected(std::string("期望") + what + "，遇到“" +
+                         describeCurrent() + "”");
         advance();
     }
     bool isKw(const char* kw) const {
@@ -1602,10 +1632,14 @@ public:
     // A name token: an identifier, or a keyword used as a name
     // (`逻辑型` as a type name, `创建` as a method name, ...).
     const TToken& expectName(const char* what) {
-        if (atEnd() || !isIdentTok(current()))
-            failAtCurrent("TD-F-201",
-                          std::string("期望") + what + "，遇到“" +
-                              describeCurrent() + "”");
+        // Block-boundary keywords are not names: `控制台.` at
+        // line end used to swallow the following 结束 as the
+        // member name and blame the next 方法. Other keywords
+        // stay legal names (a parameter may be named 方法).
+        if (atEnd() || !isIdentTok(current()) || isKw("结束") ||
+            isKw("否则") || isKw("是"))
+            failExpected(std::string("期望") + what + "，遇到“" +
+                         describeCurrent() + "”");
         return advance();
     }
     bool isOperatorToken(const TToken& t) const {
@@ -1645,6 +1679,107 @@ public:
         for (unsigned char c : t.text)
             if ((c & 0xC0) != 0x80) ++width;
         return t.column() + (width ? width : 1);
+    }
+    // Keywords that structure blocks/declarations and can never
+    // start an operand (the operand keywords 真/假/空/本对象/
+    // 父对象/创建/等待/返回/退出循环/跳过循环 are excluded,
+    // and so are 方法/属性/事件: they are legitimate names --
+    // stdlib-t-linux 动态库.t has a parameter named 方法 --
+    // so only their declaration shape is rejected, below).
+    static bool isStructuralKeywordText(std::string_view text) {
+        return text == "包名" || text == "类" || text == "继承" ||
+               text == "变量" || text == "常量" ||
+               text == "属性读" || text == "属性写" ||
+               text == "定义事件" || text == "订阅事件" ||
+               text == "假如" || text == "如果" || text == "否则" ||
+               text == "循环" || text == "结束" || text == "为" ||
+               text == "是" || text == "则" || text == "且" ||
+               text == "或" || text == "属于";
+    }
+    // `方法 <name>(` / `事件 <name>(` / `事件 <target>:` at an
+    // operand slot is the next member declaration, not a use
+    // of a variable named 方法/事件 (that use is bare or a
+    // direct call `方法(...)`).
+    bool atMemberDeclShape() const {
+        if (!isKw("方法") && !isKw("事件")) return false;
+        if (!isIdentTok(peek(1))) return false;
+        return peek(2).kind == TTokenKind::LParen ||
+               peek(2).kind == TTokenKind::Colon;
+    }
+    // Can the current token start an operand (parseUnary /
+    // parsePrimary entry shapes)? A structural keyword, a
+    // closing delimiter, another binary operator or EOF cannot.
+    bool canStartOperand() const {
+        if (atEnd()) return false;
+        const TToken& t = current();
+        switch (t.kind) {
+        case TTokenKind::IntLit:
+        case TTokenKind::LongLit:
+        case TTokenKind::FloatLit:
+        case TTokenKind::DoubleLit:
+        case TTokenKind::CharLit:
+        case TTokenKind::StringLit:
+        case TTokenKind::LongStringLit:
+        case TTokenKind::Ident:
+        case TTokenKind::LParen:
+        case TTokenKind::LBrace:
+        case TTokenKind::Plus:
+        case TTokenKind::Minus:
+        case TTokenKind::Bang:
+            return true;
+        case TTokenKind::Keyword:
+            return !isStructuralKeywordText(t.text) &&
+                   !atMemberDeclShape();
+        default:
+            return false;
+        }
+    }
+    // After consuming an operator (binary/assign/unary/等待/
+    // 创建/field-init `=`), a next token that cannot start the
+    // operand means the expression is unfinished: report at
+    // the insertion point just after the operator (its line,
+    // code-point column past the operator, one-column span),
+    // not at the block boundary the parser would otherwise
+    // swallow or blame. `what` is 操作数, or 类型名 for the
+    // cast/属于/创建 type slot.
+    void checkOperandAfter(const TToken& op,
+                           const char* what = "操作数") {
+        if (canStartOperand()) return;
+        unsigned col = tokenEndColumn(op);
+        throw TParseError("TD-F-201",
+                          "表达式没有结束：「" +
+                              std::string(op.text) + "」后缺少" +
+                              what,
+                          op.line(), col, op.line(), col + 1);
+    }
+    // After a call-argument comma, a block boundary / EOF
+    // means the next argument was never written (a following
+    // `,` or `)` is a legal hole and passes).
+    void checkArgAfter(const TToken& comma) {
+        if (!check(TTokenKind::Comma) &&
+            !check(TTokenKind::RParen) && !canStartOperand()) {
+            unsigned col = tokenEndColumn(comma);
+            throw TParseError("TD-F-201",
+                              "表达式没有结束：「,」后缺少参数",
+                              comma.line(), col, comma.line(),
+                              col + 1);
+        }
+    }
+    // 期望X，遇到Y failures at a block boundary (结束/否则/是)
+    // or EOF: the missing token belongs at the end of the
+    // previous token (e.g. an unclosed `(` reports at the end
+    // of the call line, not on the 结束 line). Elsewhere the
+    // offending token itself is the position, as before.
+    [[noreturn]] void failExpected(const std::string& msg) {
+        if (pos_ > 0 &&
+            (atEnd() || isKw("结束") || isKw("否则") ||
+             isKw("是"))) {
+            const TToken& last = prev();
+            unsigned col = tokenEndColumn(last);
+            throw TParseError("TD-F-201", msg, last.line(), col,
+                              last.line(), col + 1);
+        }
+        failAtCurrent("TD-F-201", msg);
     }
     [[noreturn]] void failAt(const TToken& t, const char* code,
                              const std::string& msg) {

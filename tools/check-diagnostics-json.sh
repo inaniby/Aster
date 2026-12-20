@@ -15,7 +15,14 @@
 # names a pre-flag binary that must reject the flag;
 # ASTER_OLD_DIAG optionally names a pre-span/suggestion binary
 # whose syntax JSON must show endLine 0 and no suggestion
-# field (old-fail/new-pass).
+# field (old-fail/new-pass). ASTER_OLD_OPERAND optionally
+# names a pre-missing-operand binary whose JSON for the
+# line-end `+` example must fail the new criteria (error
+# blamed on the following 结束 类 line, suggestion null).
+# A missing operand after an operator reports just after the
+# operator on its own line (表达式没有结束：「+」后缺少操作数);
+# an unclosed bracket before 结束 reports at the end of the
+# previous token, not on the 结束 line.
 # Usage: sh tools/check-diagnostics-json.sh [aster-binary]
 set -eu
 BIN="${1:-build/aster}"
@@ -77,12 +84,13 @@ assert len(errs) == 1, doc
 e = errs[0]
 assert e["code"] == "TD-F-201", e
 assert e["file"] == sys.argv[2], e
-assert e["line"] == 4 and e["column"] > 0, e
+assert e["line"] == 3 and e["column"] > 0, e
 assert e["message"], e
 for k in ("level", "endLine", "endColumn", "suggestion"):
     assert k in e, e
-# real token span: 结束 on line 4, end past its start
-assert e["endLine"] == 4 and e["endColumn"] > e["column"], e
+# unclosed paren: position is the end of line 3 (where `)`
+# belongs), not the 结束 line 4; span past its start
+assert e["endLine"] == 3 and e["endColumn"] > e["column"], e
 assert e["suggestion"] and "补上" in e["suggestion"], e
 print("syntax ok:", e)
 PYEOF
@@ -194,7 +202,7 @@ doc = json.load(open(sys.argv[1]))
 assert doc["success"] is False, doc
 errs = [d for d in doc["diagnostics"] if d["severity"] == "error"]
 assert errs and errs[0]["code"] == "TD-F-201", doc
-assert errs[0]["file"] == sys.argv[2] and errs[0]["line"] == 4, errs
+assert errs[0]["file"] == sys.argv[2] and errs[0]["line"] == 3, errs
 print("lower-t ok:", errs[0])
 PYEOF
 echo "PASS lower-t syntax error JSON"
@@ -214,7 +222,7 @@ doc = json.load(open(sys.argv[1]))
 assert doc["success"] is False, doc
 errs = [d for d in doc["diagnostics"] if d["severity"] == "error"]
 assert errs and errs[0]["code"] == "TD-F-201", doc
-assert errs[0]["file"] == sys.argv[2] and errs[0]["line"] == 4, errs
+assert errs[0]["file"] == sys.argv[2] and errs[0]["line"] == 3, errs
 print("build-t-apk ok:", errs[0])
 PYEOF
 echo "PASS build-t-apk syntax error JSON"
@@ -296,6 +304,164 @@ assert e["suggestion"] and "--linux" in e["suggestion"], e
 print("extstatic ok:", e)
 PYEOF
 echo "PASS named-refusal JSON (suggestion names the alternative)"
+
+# --- missing operand after line-end operator: true position ---
+# The reported case: `= [[Blue]] +` then a comment line then
+# 结束 类. The old parse swallowed 结束 as the operand name
+# and blamed 类 on line 4 with suggestion null; the error
+# belongs just after the `+` on line 2 (column 32, the `+`
+# itself is column 31).
+cat >"$TMP/operand.t" <<'EOF2'
+类 启动类
+    变量 蓝色主题 : 主题资源 = [[Blue]] +
+    // 注释
+结束 类
+EOF2
+set +e
+"$BIN" build-t --linux --diagnostics-json "$TMP/operand.t" \
+    -o "$TMP/operand.out" >"$TMP/operand.stdout" 2>"$TMP/operand.stderr"
+rc=$?
+set -e
+[ "$rc" = 1 ] || { echo "FAIL operand rc=$rc"; cat "$TMP/operand.stderr"; exit 1; }
+json_of "$TMP/operand.stderr" >"$TMP/operand.json"
+python3 - "$TMP/operand.json" "$TMP/operand.t" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+errs = [d for d in doc["diagnostics"] if d["severity"] == "error"]
+assert len(errs) == 1, doc
+e = errs[0]
+assert e["code"] == "TD-F-201", e
+assert e["file"] == sys.argv[2], e
+assert e["line"] == 2 and e["column"] == 32, e
+assert e["endLine"] == 2 and e["endColumn"] == 33, e
+assert "缺少操作数" in e["message"] and "+" in e["message"], e
+assert e["suggestion"] and "删除" in e["suggestion"], e
+print("operand ok:", e)
+PYEOF
+echo "PASS missing operand JSON (line 2 after +, suggestion)"
+# text diagnostic carries the same message
+set +e
+"$BIN" build-t --linux "$TMP/operand.t" -o "$TMP/operand-text.out" \
+    >"$TMP/operand-text.stdout" 2>"$TMP/operand-text.stderr"
+rc=$?
+set -e
+[ "$rc" = 1 ] || { echo "FAIL operand text rc=$rc"; exit 1; }
+grep -q '表达式没有结束：「+」后缺少操作数' "$TMP/operand-text.stderr" || {
+    echo "FAIL operand text message"; cat "$TMP/operand-text.stderr"; exit 1; }
+echo "PASS missing operand text diagnostic (same message)"
+
+# --- missing-operand family + legal cross-line expressions ---
+python3 - "$BIN" "$TMP" <<'PYEOF'
+import json, subprocess, sys
+BIN, TMP = sys.argv[1], sys.argv[2]
+def run(name, src):
+    path = f"{TMP}/{name}.t"
+    open(path, "w").write(src)
+    r = subprocess.run([BIN, "build-t", "--linux",
+                        "--diagnostics-json", path,
+                        "-o", f"{TMP}/{name}.out"],
+                       capture_output=True, text=True)
+    doc = json.loads(r.stderr.strip().splitlines()[-1])
+    errs = [d for d in doc["diagnostics"]
+            if d["severity"] == "error"]
+    return r.returncode, errs
+def body(inner):
+    return ("类 启动类\n    方法 启动方法()\n" + inner +
+            "\n    结束 方法\n结束 类\n")
+# every binary operator family, then 结束 方法: error on the
+# operator line (3), naming the operator, with a suggestion
+for i, op in enumerate(["+", "-", "*", "/", "%", "==", "!=",
+                        "<", ">", "<=", ">=", "&&", "||",
+                        "&", "|", "^", "且", "或", "?"]):
+    rc, errs = run(f"op{i}", body(
+        f"        变量 x : 整数 = 1 {op}"))
+    assert rc == 1 and len(errs) == 1, (op, rc, errs)
+    e = errs[0]
+    assert e["line"] == 3 and "缺少操作数" in e["message"], (op, e)
+    assert op in e["message"] and e["suggestion"], (op, e)
+# assign / unary / cast / comma / dot / else / next-decl / EOF
+cases = [
+    ("assign", body("        变量 x : 整数 ="), 3, "缺少操作数"),
+    ("unary", body("        变量 x : 整数 = -"), 3, "缺少操作数"),
+    ("cast", body("        变量 x : 整数 = a :"), 3, "缺少类型名"),
+    ("comma", body("        控制台.输出行(1,"), 3, "缺少参数"),
+    ("dot", body("        控制台."), 3, "期望成员名"),
+    ("nextdecl", body("        变量 x : 整数 = 1 +\n"
+                      "        变量 y : 整数 = 2"),
+     3, "缺少操作数"),
+    ("eofop", "类 启动类\n    变量 x : 整数 = 1 +",
+     2, "缺少操作数"),
+    ("unclosed", body("        控制台.输出行([[a]]"),
+     3, "期望)"),
+]
+for name, src, line, needle in cases:
+    rc, errs = run(name, src)
+    assert rc == 1 and len(errs) == 1, (name, rc, errs)
+    e = errs[0]
+    assert e["line"] == line and needle in e["message"], (name, e)
+    assert e["suggestion"], (name, e)
+# 否则 must not be swallowed as the operand (was silently OK)
+rc, errs = run("elseop",
+    "类 启动类\n    方法 启动方法()\n"
+    "        如果 真 则\n"
+    "            变量 x : 整数 = 1 +\n"
+    "        否则\n"
+    "            控制台.输出行([[a]])\n"
+    "        结束 如果\n    结束 方法\n结束 类\n")
+assert rc == 1 and errs and errs[0]["line"] == 4, (rc, errs)
+assert "缺少操作数" in errs[0]["message"], errs
+# legal cross-line: operand on the next line, comment between,
+# and operator leading the next line all still build
+for name, src in [
+    ("crossline", body(
+        "        变量 x : 文本 = [[a]] +\n"
+        "        // 注释\n"
+        "            [[b]]\n"
+        "        控制台.输出行(x)")),
+    ("crossline2", body(
+        "        变量 x : 文本 = [[a]]\n"
+        "            + [[b]]\n"
+        "        控制台.输出行(x)")),
+    ("kwparam",
+     "类 启动类\n"
+     "    方法 取值(方法: 长整数): 长整数\n"
+     "        返回 方法 + 1\n"
+     "    结束 方法\n"
+     "    方法 启动方法()\n"
+     "        控制台.输出行(取值(1))\n"
+     "    结束 方法\n结束 类\n"),
+]:
+    rc, errs = run(name, src)
+    assert rc == 0 and not errs, (name, rc, errs)
+print("missing-operand family ok")
+PYEOF
+echo "PASS missing-operand family (ops/assign/unary/cast/comma/dot/else/EOF, cross-line legal)"
+
+# --- old-fail leg: pre-fix binary blames 结束 类, no suggestion ---
+if [ -n "${ASTER_OLD_OPERAND:-}" ]; then
+    set +e
+    "$ASTER_OLD_OPERAND" build-t --linux --diagnostics-json \
+        "$TMP/operand.t" -o "$TMP/oldoperand.out" \
+        >"$TMP/oldoperand.stdout" 2>"$TMP/oldoperand.stderr"
+    rc=$?
+    set -e
+    [ "$rc" = 1 ] || { echo "FAIL old-operand rc=$rc"; cat "$TMP/oldoperand.stderr"; exit 1; }
+    json_of "$TMP/oldoperand.stderr" >"$TMP/oldoperand.json"
+    python3 - "$TMP/oldoperand.json" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+errs = [d for d in doc["diagnostics"] if d["severity"] == "error"]
+assert len(errs) == 1, doc
+e = errs[0]
+# old shape fails every new criterion: line 4 (the 类 of
+# 结束 类), no 缺少操作数, suggestion null
+assert e["line"] == 4, e
+assert "缺少操作数" not in e["message"], e
+assert e["suggestion"] is None, e
+print("old-operand ok (blames 结束 类, no suggestion):", e)
+PYEOF
+    echo "PASS old binary fails missing-operand criteria (old-fail/new-pass)"
+fi
 
 # --- old-fail leg: pre-span/suggestion binary ---
 if [ -n "${ASTER_OLD_DIAG:-}" ]; then

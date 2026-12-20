@@ -284,6 +284,29 @@ std::string diagSuggestionFor(const DiagEntry& d) {
                    "」，或检查上一行是否缺少「" + want + "」。";
         }
     }
+    // Unfinished expression: 表达式没有结束：「+」后缺少操作数
+    // (t_parser checkOperandAfter). The fix is deleting the
+    // trailing operator or supplying the missing value/type.
+    if (diagContains(msg, "后缺少操作数") ||
+        diagContains(msg, "后缺少类型名") ||
+        diagContains(msg, "后缺少参数")) {
+        std::string op;
+        size_t open = msg.find("「");
+        size_t close = open == std::string::npos
+                           ? std::string::npos
+                           : msg.find("」", open + 3);
+        if (open != std::string::npos &&
+            close != std::string::npos)
+            op = msg.substr(open + 3, close - (open + 3));
+        bool typeSlot = diagContains(msg, "后缺少类型名");
+        bool argSlot = diagContains(msg, "后缺少参数");
+        const char* fill =
+            typeSlot ? "类型名。" : argSlot ? "参数。" : "要运算的值。";
+        if (!op.empty())
+            return "删除行尾的「" + op + "」，或在「" + op +
+                   "」后补上" + fill;
+        return std::string("删除该运算符，或在其后补上") + fill;
+    }
     {
         size_t at = msg.find("缺少");
         if (at != std::string::npos &&
