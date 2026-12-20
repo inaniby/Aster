@@ -45,7 +45,17 @@ struct PieImport { std::string name; uint64_t gotVaddr=0;
     // R_AARCH64_GLOB_DAT (1025) naming an undefined OBJECT
     // entry of `size` bytes, instead of a JUMP_SLOT naming
     // a FUNC.
-    bool object=false; uint64_t size=0; };
+    bool object=false; uint64_t size=0;
+    // Thread-local descriptor (gotVaddr is the 16-byte
+    // TLSDESC pair in .data, relocation R_AARCH64_TLSDESC
+    // 1031): tls=1 is an imported __thread variable
+    // (@外部变量 线程局部=真) naming an undefined STT_TLS
+    // entry; tls=2 is one of this image's own thread-locals,
+    // a defined STT_TLS entry whose st_value is tlsOffset
+    // (the offset inside the PT_TLS block) in section kind
+    // tlsKind (4=.tdata, 5=.tbss). A defined entry needs no
+    // DT_NEEDED of its own.
+    int tls=0; uint64_t tlsOffset=0; int tlsKind=0; };
 // The internal global-initializer symbol that _start calls, and the symbol each object's
 // initializer uses to chain to the next object's initializer in link order (resolution is done
 // by linkObjects; a trailing RET is synthesized as __aster_init_end).
@@ -207,6 +217,11 @@ struct SoDynSpec {
     bool relaxGot=false;
     std::vector<std::string> importFuncs;          // undefined functions, called through .plt
     std::vector<std::string> importObjects;        // undefined objects, addressed through .got
+    // Undefined thread-locals (@外部变量 线程局部=真): a
+    // 16-byte TLSDESC descriptor pair in .got plus an
+    // R_AARCH64_TLSDESC naming an undefined STT_TLS entry,
+    // addressed through gatTlsSymbol(name).
+    std::vector<std::string> importTlsObjects;
     std::vector<std::string> funcAddrRefs;         // defined functions referenced by address (callback tables)
     std::vector<uint8_t> data;
     // P5c: address-valued .data fields (offset is into `data`).
@@ -470,7 +485,13 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   // slot gets a GOT slot + R_AARCH64_GLOB_DAT
                   // instead of a PLT stub. Empty (default)
                   // keeps bytes identical.
-                  const std::map<std::string,uint64_t>& importObjectSizes={});
+                  const std::map<std::string,uint64_t>& importObjectSizes={},
+                  // @外部变量 线程局部=真 imports: C symbol ->
+                  // declared size. Its descriptor slot gets a
+                  // 16-byte TLSDESC pair + R_AARCH64_TLSDESC
+                  // naming an undefined STT_TLS entry instead
+                  // of a GLOB_DAT. Empty keeps bytes identical.
+                  const std::map<std::string,uint64_t>& importTlsSizes={});
 
 // Outcome of one gc-sections pass, for callers that must fail closed
 // when pruning was requested but skipped (build-t-apk): a skipped pass

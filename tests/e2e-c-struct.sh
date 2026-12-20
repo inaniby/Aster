@@ -25,11 +25,19 @@ OUT=${OUT:-tmp-c-struct}
 mkdir -p "$OUT"
 trap 'rm -rf "$OUT"' EXIT HUP INT TERM
 
-printf '%s\n' '[1/4] Build Aster compiler strictly'
-$CXX -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$OUT/aster"
+# ASTER_BIN: reuse an already-built compiler (the single-TU build
+# below no longer links the whole compiler; CMake is canonical).
+if [ -n "${ASTER_BIN:-}" ]; then
+    ASTER="$ASTER_BIN"
+    printf '%s\n' '[1/4] Reuse Aster compiler from ASTER_BIN'
+else
+    printf '%s\n' '[1/4] Build Aster compiler strictly'
+    $CXX -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror src/aster.cpp -o "$OUT/aster"
+    ASTER="$OUT/aster"
+fi
 
 printf '%s\n' '[2/4] Aster compiles its half: a relocatable object, no C involved'
-"$OUT/aster" build-obj examples/c_struct_abi.ast -o "$OUT/c_struct_abi.o"
+"$ASTER" build-obj examples/c_struct_abi.ast -o "$OUT/c_struct_abi.o"
 
 printf '%s\n' '[3/4] Link the two halves'
 # v0.23.77-dev (audit): -static when the toolchain has it (cross gcc + qemu-user),

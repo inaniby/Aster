@@ -237,7 +237,12 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
     const bool hasRela=!pieRelocs.empty()||hasImports;
     if(hasImports&&!hasInterp)
         throw Error("internal error: PIE imports require an interpreter to bind them");
-    if(pieNeeded.empty()!=pieImports.empty())
+    // DT_NEEDED travels with undefined imports; a defined
+    // thread-local descriptor (tls=2, this image's own TLS
+    // block) binds against itself and needs no library.
+    bool hasUndefinedImport=false;
+    for(const auto& imp:pieImports)if(imp.tls!=2)hasUndefinedImport=true;
+    if(pieNeeded.empty()==hasUndefinedImport)
         throw Error("internal error: PIE imports and DT_NEEDED must travel together");
     if(hasInterp&&(etype!=3||base!=0||interp[0]!='/'))
         throw Error("internal error: an interpreter requires an ET_DYN image at base 0 with an absolute interpreter path");
@@ -510,10 +515,18 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
         for(size_t i=0;i<pieImports.size();++i){
             // Undefined GLOBAL FUNC (0x12), or OBJECT (0x11) with
             // the declared size for an @外部变量 data import:
-            // st_shndx=SHN_UNDEF, value 0.
+            // st_shndx=SHN_UNDEF, value 0. A thread-local is
+            // STT_TLS (0x16): undefined for an import, defined
+            // in .tdata/.tbss with st_value = block offset for
+            // this image's own variable (the form the .so
+            // writer emits and bionic's TLSDESC resolver
+            // answers).
             const uint32_t nameOff=importNameOff[i];
-            const uint8_t info=pieImports[i].object?0x11:0x12,other=0;const uint16_t shndx=0;
-            const uint64_t value=0,size=pieImports[i].object?pieImports[i].size:0;
+            const uint8_t info=pieImports[i].tls?0x16:(pieImports[i].object?0x11:0x12),other=0;
+            const uint16_t shndx=pieImports[i].tls==2
+                ?(pieImports[i].tlsKind==5?(idxTbss?idxTbss:idxTdata):(idxTdata?idxTdata:idxTbss)):0;
+            const uint64_t value=pieImports[i].tls==2?pieImports[i].tlsOffset:0;
+            const uint64_t size=(pieImports[i].object||pieImports[i].tls)?pieImports[i].size:0;
             o.write((const char*)&nameOff,4);o.write((const char*)&info,1);
             o.write((const char*)&other,1);o.write((const char*)&shndx,2);
             o.write((const char*)&value,8);o.write((const char*)&size,8);
@@ -589,11 +602,13 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
         }
         for(size_t i=0;i<pieImports.size();++i){
             // R_AARCH64_JUMP_SLOT (1026) for a function import's
-            // GOT slot, or R_AARCH64_GLOB_DAT (1025) for an
-            // @外部变量 data import's GOT slot, naming its
-            // undefined .dynsym entry (index i+1, after the null
-            // symbol). Eager binding fills both before entry.
-            const uint64_t info=(uint64_t(i+1)<<32)|(pieImports[i].object?1025:1026);
+            // GOT slot, R_AARCH64_GLOB_DAT (1025) for an
+            // @外部变量 data import's GOT slot, or
+            // R_AARCH64_TLSDESC (1031) for a thread-local's
+            // descriptor pair, naming its .dynsym entry (index
+            // i+1, after the null symbol). Eager binding fills
+            // all three before entry.
+            const uint64_t info=(uint64_t(i+1)<<32)|(pieImports[i].tls?1031:(pieImports[i].object?1025:1026));
             const int64_t addend=0;
             o.write((const char*)&pieImports[i].gotVaddr,8);
             o.write((const char*)&info,8);
@@ -4307,7 +4322,16 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
             if(globalExported[i])nDefExp++;
         }
     }
-    const size_t nIF=spec.importFuncs.size(),nIO=spec.importObjects.size(),nFunc=spec.funcAddrRefs.size();
+    const size_t nIF=spec.importFuncs.size(),nIO=spec.importObjects.size(),nIT=spec.importTlsObjects.size(),nFunc=spec.funcAddrRefs.size();
+    // A name cannot be both a function/object import and a
+    // thread-local import: one .dynsym entry cannot carry two
+    // types, and the descriptor would bind the wrong one.
+    for(const auto& n:spec.importTlsObjects){
+        for(const auto& m:spec.importFuncs)
+            if(n==m)throw Error("symbol '"+n+"' is imported both as a function and as a thread-local");
+        for(const auto& m:spec.importObjects)
+            if(n==m)throw Error("symbol '"+n+"' is imported both as an object and as a thread-local");
+    }
     // GOT relaxation (see SoDynSpec::relaxGot): hidden defined
     // globals and hidden address-taken functions lose their slot.
     // A plain global spelled __aster_tls_* is excluded: its GAT
@@ -4397,6 +4421,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         for(const auto& g:globals)taken.insert(g.name);
         for(const auto& n:spec.importFuncs)taken.insert(n);
         for(const auto& n:spec.importObjects)taken.insert(n);
+        for(const auto& n:spec.importTlsObjects)taken.insert(n);
         for(size_t i=0;i<nTls;++i){
             std::string name=tlsGlobals[i].name;
             if(taken.count(name))name="__aster_tls_"+name;
@@ -4429,6 +4454,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     uint32_t nextDyn=gnuSymOffset+(uint32_t)gnuDefs.size();
     for(size_t i=0;i<nIF;++i)if(importSeen.insert(spec.importFuncs[i]).second)dynIndex[spec.importFuncs[i]]=nextDyn++;
     for(size_t i=0;i<nIO;++i)if(importSeen.insert(spec.importObjects[i]).second)dynIndex[spec.importObjects[i]]=nextDyn++;
+    for(size_t i=0;i<nIT;++i)if(importSeen.insert(spec.importTlsObjects[i]).second)dynIndex[spec.importTlsObjects[i]]=nextDyn++;
     const size_t nDynImp=importSeen.size();
     const bool hasInit=spec.initOffset>=0;
     // Calls to an imported function are retargeted at that function's PLT stub before resolution.
@@ -5483,12 +5509,13 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         }
         uint32_t o=(uint32_t)dynstr.size();dynstr+=s;dynstr.push_back('\0');return o;
     };
-    std::vector<uint32_t> expName(nExp),glName(nDef),tlsName(nTls),ifName(nIF),ioName(nIO);
+    std::vector<uint32_t> expName(nExp),glName(nDef),tlsName(nTls),ifName(nIF),ioName(nIO),itName(nIT);
     for(size_t i=0;i<nExp;++i)expName[i]=addDynStr(spec.exports[i].name);
     for(size_t i=0;i<nDef;++i)if(globalExported[i])glName[i]=addDynStr(globals[i].name);
     for(size_t i=0;i<nTls;++i)if(tlsExported[i])tlsName[i]=addDynStr(tlsDynName[i]);
     for(size_t i=0;i<nIF;++i)ifName[i]=addDynStr(spec.importFuncs[i]);
     for(size_t i=0;i<nIO;++i)ioName[i]=addDynStr(spec.importObjects[i]);
+    for(size_t i=0;i<nIT;++i)itName[i]=addDynStr(spec.importTlsObjects[i]);
     const uint32_t sonameOff=spec.soname.empty()?0:addDynStr(spec.soname);
     std::vector<uint32_t> neededOff;for(const auto& n:spec.needed)neededOff.push_back(addDynStr(n));
     // v0.23.51-dev: symbol-versioning string pool. The default version name and the libc
@@ -5584,7 +5611,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // thread-local. They go last: DT_RELACOUNT below counts the run of
     // RELATIVE entries the loader may apply in one pass, and that only
     // holds while nothing else is interleaved.
-    const uint64_t nRelaDyn=nRel+nIO+nTls+nDataRelImport;  // + one R_AARCH64_GLOB_DAT per data import
+    const uint64_t nRelaDyn=nRel+nIO+nTls+nIT+nDataRelImport;  // + one R_AARCH64_GLOB_DAT per data import, one TLSDESC per thread-local import
     const uint64_t relaDynOff=alignUp(gnuHashOff+gnuHashSize,8),relaDynSize=nRelaDyn*sizeof(Rela);
     // Compact (size-next): the relocation tables ship APS2-packed
     // (DT_ANDROID_RELA, bionic packed relocations, API 23+;
@@ -5624,7 +5651,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // P5 device rounds 1-3: one 16-byte TLSDESC descriptor pair per
     // thread-local, after every other GOT slot, so no existing slot
     // moves. The loader fills {resolver, arg}.
-    const uint64_t gotVaddr=gotPltVaddr+gotPltSize,gotSize=8*(nGotGlobals+nIO+nGotFunc+2*nTls);
+    const uint64_t gotVaddr=gotPltVaddr+gotPltSize,gotSize=8*(nGotGlobals+nIO+nGotFunc+2*nTls+2*nIT);
     const uint64_t dynOff=alignUp(gotVaddr+gotSize,8);
 
     // ---- .dynamic ----------------------------------------------------------------------------
@@ -5883,6 +5910,18 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
         relas.push_back(rm);
         gatAddr[gatTlsSymbol(tlsGlobals[i].name)]=slot;
     }
+    // Imported thread-locals (@外部变量 线程局部=真): descriptor
+    // pairs appended after our own, one R_AARCH64_TLSDESC each
+    // naming the undefined STT_TLS entry. The loader's resolver
+    // answers the defining module's per-thread offset.
+    for(size_t i=0;i<nIT;++i){
+        const uint64_t slot=gotVaddr+8*(nGotGlobals+nIO+nGotFunc+2*nTls+2*i);
+        Rela rm{};rm.offset=slot;
+        rm.info=(uint64_t(dynIndex.at(spec.importTlsObjects[i]))<<32)|kRelTlsDesc;
+        rm.addend=0;
+        relas.push_back(rm);
+        gatAddr[gatTlsSymbol(spec.importTlsObjects[i])]=slot;
+    }
     std::vector<uint8_t> plt((size_t)pltSize,0);
     for(size_t i=0;i<nIF;++i){
         const uint64_t slot=gotPltVaddr+8*(3+i);
@@ -5991,6 +6030,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     // (a function's address), and re-typing the shared slot OBJECT here
     // would undo the de-duplication.
     for(size_t i=0;i<nIO;++i){if(importFuncSet.count(spec.importObjects[i]))continue;Sym& sym=dynsym[dynIndex.at(spec.importObjects[i])];sym.name=ioName[i];sym.info=0x11;sym.shndx=0;sym.value=0;sym.size=0;}
+    for(size_t i=0;i<nIT;++i){Sym& sym=dynsym[dynIndex.at(spec.importTlsObjects[i])];sym.name=itName[i];sym.info=0x16;sym.shndx=0;sym.value=0;sym.size=0;}
 
     // v0.23.51-dev: .gnu.version — one 16-bit version index per .dynsym entry. The null
     // symbol is VER_NDX_LOCAL (0); every defined symbol (export or global) belongs to the
@@ -6011,6 +6051,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
     for(size_t j=0;j<gnuDefs.size();++j)gnuVersion[(gnuSymOffset+(uint32_t)j)*2]=2;
     for(size_t i=0;i<nIF;++i)gnuVersion[dynIndex.at(spec.importFuncs[i])*2]=1;
     for(size_t i=0;i<nIO;++i)gnuVersion[dynIndex.at(spec.importObjects[i])*2]=1;
+    for(size_t i=0;i<nIT;++i)gnuVersion[dynIndex.at(spec.importTlsObjects[i])*2]=1;
     }
     // v0.23.51-dev: the two version tables, laid out little-endian as in writeSharedObject:
     // BASE (VER_FLG_BASE, hash 0) at index 1, "aster" at index 2, verneed aux at 3 —
@@ -7226,7 +7267,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     // from these two sizes — an object's own .tbss offsets already sit past its
     // .tdata, so nothing here is added twice.
     spec.tls=mergedTls;spec.tbssSize=mergedTbss;
-    std::unordered_set<std::string_view> defFuncs,defObjs,impF,impO,funcAddrSeen;
+    std::unordered_set<std::string_view> defFuncs,defObjs,impF,impO,impT,funcAddrSeen;
     for(const auto& d:definitions){
         if(d.second.kind==0){defFuncs.insert(d.first);spec.exports.push_back({d.first,d.second.off,d.second.size});}
         else{defObjs.insert(d.first);spec.globals.push_back({d.first,int(d.second.kind),d.second.off,d.second.size});}
@@ -7257,6 +7298,15 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
             // Without this the link-so .so carried an UND OBJECT duplicate of
             // every such function and a GLOB_DAT self-reference to it.
             if(defFuncs.count(base)){ if(funcAddrSeen.insert(base).second) spec.funcAddrRefs.emplace_back(base); continue; }
+            // An undefined __aster_tls_<name> slot is an
+            // imported thread-local (@外部变量 线程局部=真):
+            // TLSDESC descriptor + undefined STT_TLS, never a
+            // GLOB_DAT object (the loader would bind the
+            // descriptor address itself as the variable).
+            if(src.compare(0,12,"__aster_tls_")==0){
+                if(impT.insert(base).second)spec.importTlsObjects.emplace_back(base);
+                continue;
+            }
             if(impO.insert(base).second)spec.importObjects.emplace_back(base);
         }
     }
@@ -7313,6 +7363,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
         };
         for (const auto& s : spec.importFuncs) addNeeded(libraryFor(s));
         for (const auto& s : spec.importObjects) addNeeded(libraryFor(s));
+        for (const auto& s : spec.importTlsObjects) addNeeded(libraryFor(s));
     }
     for(const auto& f:debugLineFixups)dbgPatchAddress(mergedDebugLine,f.first,pageSize+f.second);
     spec.debugLine=mergedDebugLine;
@@ -7504,7 +7555,8 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   const std::vector<std::string>& gcWeak,
                   const std::string& interp,bool dynamicPie,
                   const std::map<std::string,std::string>& importLibraries,
-                  const std::map<std::string,uint64_t>& importObjectSizes){
+                  const std::map<std::string,uint64_t>& importObjectSizes,
+                  const std::map<std::string,uint64_t>& importTlsSizes){
     if(base%pageSize)throw Error("internal error: link base must be page aligned");
     if((!interp.empty()||dynamicPie)&&(etype!=3||base!=0))
         throw Error("internal error: a dynamic PIE requires an ET_DYN link at base 0");
@@ -7782,7 +7834,8 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     // resolveRelocations has always reported. A program with no
     // undefined symbols (every syscall-only Linux 基本库 program)
     // appends nothing and keeps its exact bytes.
-    struct PieStub{std::string name;uint64_t stubOff;uint64_t gotOff;bool object=false;uint64_t size=0;};
+    struct PieStub{std::string name;uint64_t stubOff;uint64_t gotOff;bool object=false;uint64_t size=0;
+        int tls=0;uint64_t tlsDefOff=0;int tlsKind=0;};
     std::vector<PieStub> pieStubs;
     std::vector<std::string> pieNeeded;
     if(!interp.empty()){
@@ -7810,6 +7863,45 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                 // work here.)
                 const bool gatName=name.compare(0,12,"__aster_gat_")==0;
                 const std::string base=gatName?name.substr(12):name;
+                // Thread-local descriptor: codegen addresses a
+                // thread-local through __aster_gat___aster_tls_
+                // <name> in this shape. Our own variable is
+                // defined as __aster_tls_<name> (kind 4/5) and
+                // gets a defined STT_TLS descriptor; an imported
+                // one (@外部变量 线程局部=真, in importTlsSizes)
+                // gets an undefined STT_TLS descriptor plus its
+                // DT_NEEDED. Anything else naming that slot is a
+                // compiler bug, refused by name instead of
+                // becoming a PLT stub the loader cannot bind.
+                if(gatName&&base.compare(0,12,"__aster_tls_")==0){
+                    const std::string tlsName=base.substr(12);
+                    auto defIt=definitions.find(base);
+                    if(defIt!=definitions.end()&&defIt->second.kind!=4&&defIt->second.kind!=5)
+                        defIt=definitions.end();
+                    auto tlsIt=importTlsSizes.find(tlsName);
+                    if(defIt==definitions.end()&&tlsIt==importTlsSizes.end())
+                        throw Error("internal error: thread-local descriptor for '"+tlsName+"' is neither defined in this link nor declared as an imported thread-local");
+                    while(mergedData.size()%8u!=0)mergedData.push_back(0);
+                    PieStub stub{tlsName,0,mergedData.size(),false,0};
+                    if(defIt!=definitions.end()){
+                        stub.name=base;
+                        stub.tls=2;stub.tlsDefOff=defIt->second.off;
+                        stub.tlsKind=int(defIt->second.kind);stub.size=defIt->second.size;
+                    }else{
+                        stub.tls=1;stub.size=tlsIt->second;
+                    }
+                    for(int b=0;b<16;++b)mergedData.push_back(0);
+                    definitions.emplace(name,Def{stub.gotOff,1,16});
+                    pieStubs.push_back(stub);
+                    if(stub.tls==1){
+                        auto libIt=importLibraries.find(tlsName);
+                        const std::string lib=libIt!=importLibraries.end()
+                            ?libIt->second:ndkLibraryFor(tlsName);
+                        if(std::find(pieNeeded.begin(),pieNeeded.end(),lib)==pieNeeded.end())
+                            pieNeeded.push_back(lib);
+                    }
+                    continue;
+                }
                 auto objIt=gatName?importObjectSizes.find(base)
                                    :importObjectSizes.end();
                 if(objIt!=importObjectSizes.end()){
@@ -7901,6 +7993,19 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     std::vector<PieImport> pieImports;
     for(const auto& stub:pieStubs){
         const uint64_t gotVaddr=dataVaddr+stub.gotOff;
+        if(stub.tls){
+            PieImport imp;imp.name=stub.name;imp.gotVaddr=gotVaddr;
+            imp.size=stub.size;imp.tls=stub.tls;imp.tlsKind=stub.tlsKind;
+            // Defined: st_value is the offset inside the
+            // PT_TLS block. Kind 4 offsets already are; kind 5
+            // offsets are inside the .tbss tail, which starts
+            // at tbssVaddr inside the block.
+            if(stub.tls==2)
+                imp.tlsOffset=stub.tlsKind==5
+                    ?(tbssVaddr-tlsVaddr)+stub.tlsDefOff:stub.tlsDefOff;
+            pieImports.push_back(imp);
+            continue;
+        }
         if(stub.object){pieImports.push_back({stub.name,gotVaddr,true,stub.size});continue;}
         const uint64_t stubVaddr=textVaddr+stub.stubOff;
         const int64_t pageDelta=(int64_t)((gotVaddr&~uint64_t(0xfff))-(stubVaddr&~uint64_t(0xfff)))>>12;

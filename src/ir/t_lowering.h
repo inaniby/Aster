@@ -415,6 +415,8 @@ struct TRegisterField {
     bool isStatic = false, isConst = false, hidden = false;
     std::string typeName;
     std::string globalName;
+    bool externalVar = false, externalText = false;
+    bool externalBool = false, externalTls = false;
     int declClass = -1, declMember = -1;  // -1: codeMember
 };
 struct TRegisterProp {
