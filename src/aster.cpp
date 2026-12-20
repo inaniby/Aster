@@ -3366,6 +3366,100 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     FlatStrMap<const FuncSig*> returnReturnFuncSigMap;
     FlatStrMap<std::vector<ParamSig>> paramFuncSigMap;
     bool needInit=false;for(const auto& g:globals)if(!g.external&&g.runtimeInit)needInit=true;
+    // 信号回调备用栈 (sigaltstack): the clone_thread trampoline
+    // installs a per-thread alternate signal stack only when
+    // signal registration is reachable from the entry. The
+    // ten-file Linux library lowering defines the registration
+    // primitive whether or not the program registers, so
+    // presence alone would grow every thread program's
+    // trampoline; reachability (the sysArgsReachable shape in
+    // the build-t driver) keeps non-registering programs
+    // byte-identical. The bit rides the tables fingerprint
+    // below, so a cached thread_start body cannot outlive an
+    // edit that adds registration. Programs without both the
+    // registration primitive and a clone_thread caller (the
+    // APK template among them) skip the walk entirely.
+    bool sigAltstackTrampoline=false;
+    {
+        bool hasRegister=false,hasClone=false;
+        for(const auto& f:functions){
+            if(f.name=="__aster_cn_t_linux_sig_register")
+                hasRegister=true;
+            else if(f.name=="__aster_cn_t_linux_thread_start"||
+                    f.name=="lx_spawn")
+                hasClone=true;
+        }
+        if(hasRegister&&hasClone){
+            std::map<std::string,const Function*> byName;
+            for(const auto& fn:functions)
+                if(!fn.external)byName.emplace(fn.name,&fn);
+            std::map<std::string,const Global*> byGlobal;
+            for(const auto& global:globals)
+                byGlobal.emplace(global.name,&global);
+            std::set<std::string> seen;
+            std::vector<std::string> work;
+            auto push=[&](const std::string& name){
+                if((byName.count(name)||byGlobal.count(name))&&
+                   seen.insert(name).second)
+                    work.push_back(name);
+            };
+            for(const char* root:{"main","_start",
+                                  "ANativeActivity_onCreate",
+                                  "JNI_OnLoad"})
+                push(root);
+            for(const auto& fn:functions)
+                if(!fn.external&&
+                   fn.name.rfind("Java_",0)==0)
+                    push(fn.name);
+            std::function<void(const Expr*)> walkExpr=
+                [&](const Expr* e){
+                    if(!e)return;
+                    if(!e->name.empty())push(e->name);
+                    walkExpr(e->a.get());
+                    walkExpr(e->b.get());
+                    for(const auto& arg:e->args)
+                        walkExpr(arg.get());
+                };
+            std::function<void(const std::vector<Stmt>&)> walkBody=
+                [&](const std::vector<Stmt>& body){
+                    for(const auto& stmt:body){
+                        walkExpr(stmt.expr.get());
+                        walkExpr(stmt.idx.get());
+                        walkBody(stmt.thenBody);
+                        walkBody(stmt.elseBody);
+                        walkBody(stmt.forInit);
+                        walkBody(stmt.forStep);
+                        for(const auto& caseExpr:stmt.caseExprs)
+                            walkExpr(caseExpr.get());
+                        for(const auto& caseBody:stmt.caseBodies)
+                            walkBody(caseBody);
+                    }
+                };
+            for(const auto& global:globals){
+                walkExpr(global.initExpr.get());
+                walkBody(global.runtimeInitStatements);
+            }
+            while(!work.empty()&&!sigAltstackTrampoline){
+                const std::string name=work.back();
+                work.pop_back();
+                if(name=="__aster_cn_t_linux_sig_register"){
+                    sigAltstackTrampoline=true;
+                    break;
+                }
+                const auto fnIt=byName.find(name);
+                if(fnIt!=byName.end())walkBody(fnIt->second->body);
+                const auto globalIt=byGlobal.find(name);
+                if(globalIt!=byGlobal.end()){
+                    for(const auto& reloc:
+                        globalIt->second->dataRelocs)
+                        push(reloc.symbol);
+                    walkExpr(globalIt->second->initExpr.get());
+                    walkBody(
+                        globalIt->second->runtimeInitStatements);
+                }
+            }
+        }
+    }
     std::vector<const Function*> order;
     std::vector<size_t> orderIndex;
     if(sharedObject){for(size_t i=0;i<functions.size();i++)if(!functions[i].external){order.push_back(&functions[i]);orderIndex.push_back(i);}}
@@ -3534,6 +3628,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                 tw.boolean(sharedObject);tw.boolean(chainTail);
                 tw.boolean(boundsCheck);tw.boolean(debugLine);
                 tw.boolean(compactFrames);tw.boolean(needInit);
+                tw.boolean(sigAltstackTrampoline);
                 cacheSer(tw,g_structs);
                 cacheSer(tw,g_structIndex);
                 cacheSer(tw,g_enums);
@@ -3689,7 +3784,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
                     try{
                         Sema localSema(arities,globalNames,externFunctions,arrayGlobals,constGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,globalReturnFuncSigMap,returnFuncSigMap,returnReturnFuncSigMap,paramFuncSigMap);
                         localSema.check(*f);
-                        Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+                        Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);cg.sigAltstackTrampoline=sigAltstackTrampoline;
                         CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
                         cf.preservesRa=!cg.isMain;
                         out[i]=std::move(cf);
@@ -3723,7 +3818,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             if (!f->sourceFile.empty()) cnSetDiagnosticFile(f->sourceFile);
             try {
             sema->check(*f);
-            Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+            Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);cg.sigAltstackTrampoline=sigAltstackTrampoline;
             CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
             cf.preservesRa=!cg.isMain;
             (*fnCache->entries)[keys[i]]=cf;
@@ -3744,7 +3839,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         if (!f->sourceFile.empty()) cnSetDiagnosticFile(f->sourceFile);
         try {
         sema->check(*f);
-        Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);
+        Codegen cg(f->name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,needInit&&f->name=="main",kInitSymbol,boundsCheck,debugLine,compactFrames);cg.sigAltstackTrampoline=sigAltstackTrampoline;
         CompiledFunction cf;cf.name=f->name;cf.code=cg.run(*f);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
         cf.preservesRa=!cg.isMain;out.push_back(std::move(cf));
         } catch (...) {
@@ -3807,7 +3902,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
             fnCache->misses++;
             validateInit();
             sema->check(init);
-            Codegen cg(init.name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
+            Codegen cg(init.name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);cg.sigAltstackTrampoline=sigAltstackTrampoline;
             CompiledFunction cf;cf.name=init.name;cf.code=cg.run(init);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
             cf.preservesRa=!cg.isMain;
             (*fnCache->entries)[key]=cf;
@@ -3816,7 +3911,7 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
         }
         validateInit();
         sema->check(init);   // the synthetic initializer is type-checked too
-        Codegen cg(init.name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);
+        Codegen cg(init.name,arities,globalNames,externFunctions,arrayGlobals,boolGlobals,arrayLengths,arrayDims,globalTypeMap,argTypeMap,returnTypeMap,globalFuncSigMap,tlsGlobalNames,sharedObject,false,kInitSymbol,boundsCheck,debugLine,compactFrames);cg.sigAltstackTrampoline=sigAltstackTrampoline;
         CompiledFunction cf;cf.name=init.name;cf.code=cg.run(init);cf.relocs=std::move(cg.relocations);cf.lineRows=std::move(cg.lineRows);cf.debugVars=std::move(cg.debugVars);cf.frameBytes=cg.frameBytesUsed;cf.frameWords=cg.frameWordsUsed;
         cf.preservesRa=!cg.isMain;
         out.push_back(std::move(cf));

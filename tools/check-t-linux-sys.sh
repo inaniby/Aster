@@ -1,7 +1,8 @@
 #!/bin/sh
 # Linux 基本库 系统操作 check: 命令行参数 / 环境变量 (含存在性
 # 与多线程并发) / 进程 (shell 形 + argv 形执行程序/PATH 查找) /
-# 目录遍历 (排序快照) / 信号处理回调 (stdlib-t-linux/系统操作.t
+# 目录遍历 (排序快照多槽 LRU) / 信号处理回调 + 备用信号栈
+# (栈溢出主/子线程) / 文本+标量拼接 (stdlib-t-linux/系统操作.t
 # + 文件操作.t 目录条目 + 网络操作.t 信号).
 # The probe self-checks every API and answers distinct exit codes
 # per failure; it runs under qemu-aarch64 as a --linux-static
@@ -502,7 +503,16 @@ cat >"$TMP/env-thread.t" <<'EOF'
         t1.启动()
         t2.启动()
         t3.启动()
-        时间操作.延时(1000)
+        // 轮询等四线程写完终值（固定延时在主机高负载下
+        // 会误判未完成）；上限 10 秒，超时走下方断言失败。
+        变量 轮询次数 : 整数 = 0
+        循环(轮询次数 < 100)
+            如果 环境.取环境变量([[ASTER_THREAD_0]]) == [[199]] 且 环境.取环境变量([[ASTER_THREAD_1]]) == [[199]] 且 环境.取环境变量([[ASTER_THREAD_2]]) == [[199]] 且 环境.取环境变量([[ASTER_THREAD_3]]) == [[199]] 则
+                退出循环
+            结束 如果
+            时间操作.延时(100)
+            轮询次数 = 轮询次数 + 1
+        结束 循环
         如果 t0.失败 != 0 或 t1.失败 != 0 或 t2.失败 != 0 或 t3.失败 != 0 则
             返回 41
         结束 如果
@@ -581,6 +591,200 @@ out=$(cd "$TMP" && qemu-aarch64 "$TMP/extra-probe")
 [ "$out" = "EXTRA-OK" ] || { echo "FAIL path/dir-extra: $out"; exit 1; }
 echo "PASS PATH 默认/空段/找不到 + 目录快照 40 条目扩容排序"
 
+# 目录快照多槽：两目录交替取条目互不覆盖，各自与个数
+# 一致（快照后新增文件不反映，直到该路径下一次取个数
+# 重扫）；9 个目录轮转超过 8 槽，被淘汰者重扫仍正确。
+mkdir -p "$TMP/slot-a" "$TMP/slot-b"
+printf 'a' >"$TMP/slot-a/a1.txt"
+printf 'b' >"$TMP/slot-b/b1.txt"
+i=0
+while [ "$i" -lt 9 ]; do
+    mkdir -p "$TMP/slot-d$i"
+    printf 'x' >"$TMP/slot-d$i/f$i.txt"
+    i=$((i + 1))
+done
+cat >"$TMP/dir-slots.t" <<'EOF'
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        如果 文件操作.取目录条目个数([[slot-a]]) != 1 则
+            返回 11
+        结束 如果
+        如果 文件操作.取目录条目个数([[slot-b]]) != 1 则
+            返回 12
+        结束 如果
+        如果 文件操作.写出文本文件([[slot-a/a2.txt]], [[x]]) == 假 则
+            返回 13
+        结束 如果
+        // 交替读两目录：各自读自己的快照，a2 不反映
+        如果 文件操作.取目录条目([[slot-a]], 0) != [[a1.txt]] 则
+            返回 14
+        结束 如果
+        如果 文件操作.取目录条目([[slot-b]], 0) != [[b1.txt]] 则
+            返回 15
+        结束 如果
+        如果 文件操作.取目录条目([[slot-a]], 1) != "" 则
+            返回 16
+        结束 如果
+        如果 文件操作.取目录条目([[slot-b]], 1) != "" 则
+            返回 17
+        结束 如果
+        // 取个数重扫刷新该槽，另一槽不受影响
+        如果 文件操作.取目录条目个数([[slot-a]]) != 2 则
+            返回 18
+        结束 如果
+        如果 文件操作.取目录条目([[slot-a]], 1) != [[a2.txt]] 则
+            返回 19
+        结束 如果
+        如果 文件操作.取目录条目([[slot-b]], 0) != [[b1.txt]] 则
+            返回 20
+        结束 如果
+        // 9 目录轮转（8 槽 LRU）：淘汰后条目重扫仍正确
+        变量 i : 整数 = 0
+        循环(i < 9)
+            如果 文件操作.取目录条目个数([[slot-d]] + 类型转换.整数到文本(i)) != 1 则
+                返回 30 + i
+            结束 如果
+            i = i + 1
+        结束 循环
+        i = 0
+        循环(i < 9)
+            如果 文件操作.取目录条目([[slot-d]] + 类型转换.整数到文本(i), 0) != [[f]] + 类型转换.整数到文本(i) + [[.txt]] 则
+                返回 40 + i
+            结束 如果
+            i = i + 1
+        结束 循环
+        控制台.输出行([[DIR-SLOTS-OK]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux-static "$TMP/dir-slots.t" \
+    -o "$TMP/dir-slots" >"$TMP/build-dir-slots.log" 2>&1
+out=$(cd "$TMP" && qemu-aarch64 "$TMP/dir-slots")
+[ "$out" = "DIR-SLOTS-OK" ] || { echo "FAIL dir slots: $out"; exit 1; }
+echo "PASS 目录快照多槽 (两目录交替/重扫刷新/9 目录 LRU 淘汰重扫)"
+
+# 文本+标量拼接：整数/长整数/小数/单精度小数/逻辑型/
+# 字符先转文本再拼接（反序同），标量赋文本变量同路。
+# 此前整数位当文本指针段错误，逻辑型/小数编译被拒。
+cat >"$TMP/concat.t" <<'EOF'
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        变量 文 : 文本 = [[值=]]
+        变量 整数值 : 整数 = -42
+        变量 长值 : 长整数 = 1234567890123
+        变量 小数值 : 小数 = 1.5
+        变量 单值 : 单精度小数 = 2.5
+        变量 逻辑值 : 逻辑型 = 真
+        变量 假值 : 逻辑型 = 假
+        变量 字符值 : 字符 = '甲'
+        控制台.输出行(文 + 整数值)
+        控制台.输出行(文 + 长值)
+        控制台.输出行(文 + 小数值)
+        控制台.输出行(文 + 单值)
+        控制台.输出行(文 + 逻辑值)
+        控制台.输出行(文 + 假值)
+        控制台.输出行(文 + 字符值)
+        控制台.输出行(整数值 + [[!]])
+        变量 赋值文本 : 文本 = 整数值
+        控制台.输出行(赋值文本)
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux-static "$TMP/concat.t" \
+    -o "$TMP/concat-probe" >"$TMP/build-concat.log" 2>&1
+out=$(qemu-aarch64 "$TMP/concat-probe")
+expected='值=-42
+值=1234567890123
+值=1.5
+值=2.5
+值=真
+值=假
+值=甲
+-42!
+-42'
+[ "$out" = "$expected" ] || { echo "FAIL text+scalar concat: $out"; exit 1; }
+echo "PASS 文本+标量拼接 (整数/长整数/小数/单精度/逻辑型/字符/赋值)"
+
+# 备用信号栈：深递归栈溢出 SIGSEGV，处理器在备用栈
+# 执行并以约定退出码结束（主线程注册线程 + 注册后
+# 启动的子线程各一探针）。无备用栈时处理器在耗尽的
+# 栈上再 fault，进程被 SIGSEGV 杀死（退出码 139）。
+cat >"$TMP/overflow.t" <<'EOF'
+类 溢出处理器 : 信号处理器
+    变量 次数 : 整数
+    事件 被触发(信号号 : 整数)
+        次数 = 次数 + 1
+        进程.退出(42)
+    结束 事件
+结束 类
+类 启动类
+    @静态
+    方法 递归(深度 : 整数): 整数
+        返回 启动类.递归(深度 + 1) + 深度
+    结束 方法
+    @静态
+    方法 启动方法(): 整数
+        变量 处理器 : 溢出处理器 = 创建 溢出处理器
+        如果 信号.注册处理(11, 处理器) == 假 则
+            返回 11
+        结束 如果
+        返回 启动类.递归(0)
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux-static "$TMP/overflow.t" \
+    -o "$TMP/overflow-probe" >"$TMP/build-overflow.log" 2>&1
+set +e
+qemu-aarch64 "$TMP/overflow-probe" >/dev/null 2>&1
+code=$?
+set -e
+[ "$code" = 42 ] || { echo "FAIL sigaltstack main-thread overflow exit code: $code"; exit 1; }
+echo "PASS 备用信号栈 主线程栈溢出处理器退出码 42"
+cat >"$TMP/overflow-thread.t" <<'EOF'
+类 溢出处理器 : 信号处理器
+    变量 次数 : 整数
+    事件 被触发(信号号 : 整数)
+        次数 = 次数 + 1
+        进程.退出(43)
+    结束 事件
+结束 类
+类 递归线程 : 线程
+    事件 被启动()
+        变量 结果 : 整数 = 递归线程.递归(0)
+        控制台.输出行([[不应到达]])
+    结束 事件
+    @静态
+    方法 递归(深度 : 整数): 整数
+        返回 递归线程.递归(深度 + 1) + 深度
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        变量 处理器 : 溢出处理器 = 创建 溢出处理器
+        如果 信号.注册处理(11, 处理器) == 假 则
+            返回 11
+        结束 如果
+        变量 t : 递归线程 = 创建 递归线程
+        t.启动()
+        时间操作.延时(5000)
+        返回 12
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux-static "$TMP/overflow-thread.t" \
+    -o "$TMP/overflow-thread" >"$TMP/build-overflow-thread.log" 2>&1
+set +e
+qemu-aarch64 "$TMP/overflow-thread" >/dev/null 2>&1
+code=$?
+set -e
+[ "$code" = 43 ] || { echo "FAIL sigaltstack child-thread overflow exit code: $code"; exit 1; }
+echo "PASS 备用信号栈 子线程栈溢出处理器退出码 43"
+
 # 无新 API 的 hello 不增大：gc-sections 裁掉全部系统原语，
 # text 仍在数 KB 内。
 "$BIN" build-t --linux-static examples/t-linux/main.t \
@@ -590,33 +794,109 @@ hello_text=$(sed -n 's/.*(\([0-9]*\) text bytes.*/\1/p' "$TMP/build-hello.log" |
 out=$(qemu-aarch64 "$TMP/hello")
 [ "$out" = "你好，结绳！" ] || { echo "FAIL hello stdout: $out"; exit 1; }
 echo "PASS hello 不带系统原语 (text $hello_text B, $(wc -c <"$TMP/hello") B total)"
+# --linux 档 hello 同样只比字节（解释器为 Android linker，
+# qemu 直跑不了），旧败腿段与旧二进制逐字节比对。
+"$BIN" build-t --linux examples/t-linux/main.t \
+    -o "$TMP/hello-linux" >"$TMP/build-hello-linux.log" 2>&1
+echo "PASS hello --linux 档构建 ($(wc -c <"$TMP/hello-linux") B)"
 
-# 旧败腿：旧二进制编探针必须失败（无 Linux取参数个数 等
-# 原语），且旧 hello 与新 hello 逐字节一致（无新 API 不增大）。
+# 旧败腿：新探针（目录多槽/文本拼接/备用信号栈）在旧
+# 二进制上必须失败或崩，且旧 hello 两档与新 hello 逐
+# 字节一致（无新 API 不增大）。系统/信号探针是上一轮
+# 特性：ASTER_OLD 早于该轮时编不过（旧败），已含该轮
+# 时（如 6caa610）能编能跑，两者都记录不判失败。
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t stdlib-t-linux/控制台.t \
         stdlib-t-linux/文件操作.t stdlib-t-linux/系统操作.t \
         "$TMP/probe.t" -o "$TMP/probe-old" \
         >"$TMP/build-old.log" 2>&1; then
-        echo "FAIL old binary unexpectedly built the sys probe"
-        exit 1
+        echo "PASS old binary already builds sys probe (旧已含系统操作)"
+    else
+        echo "PASS old binary fails sys probe (旧败腿)"
     fi
-    echo "PASS old binary fails sys probe (旧败腿)"
     if "$ASTER_OLD" build-t stdlib-t-linux/控制台.t \
         stdlib-t-linux/时间操作.t stdlib-t-linux/网络操作.t \
         "$TMP/signal.t" -o "$TMP/signal-old" \
         >"$TMP/build-signal-old.log" 2>&1; then
-        echo "FAIL old binary unexpectedly built the signal probe"
-        exit 1
+        echo "PASS old binary already builds signal probe (旧已含信号回调)"
+    else
+        echo "PASS old binary fails signal probe (旧败腿)"
     fi
-    echo "PASS old binary fails signal probe (旧败腿)"
+    # 目录多槽旧败腿：旧单槽下 slot-a 快照被 slot-b 覆盖，
+    # 交替读 a 时重扫看到 a2.txt，探针以非零码失败。
+    rm -f "$TMP/slot-a/a2.txt"
+    if "$ASTER_OLD" build-t stdlib-t-linux/控制台.t \
+        stdlib-t-linux/工具类.t stdlib-t-linux/文件操作.t \
+        "$TMP/dir-slots.t" -o "$TMP/dir-slots-old" \
+        >"$TMP/build-dir-slots-old.log" 2>&1; then
+        set +e
+        (cd "$TMP" && qemu-aarch64 "$TMP/dir-slots-old") \
+            >/dev/null 2>&1
+        code=$?
+        set -e
+        [ "$code" != 0 ] || { echo "FAIL old binary unexpectedly passed dir-slots probe"; exit 1; }
+        echo "PASS old binary fails dir-slots probe (旧败腿, exit $code)"
+    else
+        echo "PASS old binary fails dir-slots probe build (旧败腿)"
+    fi
+    # 文本+标量拼接旧败腿：旧二进制或编译拒绝（逻辑型/
+    # 小数 cast），或运行段错误；不得输出期望文本退出 0。
+    if "$ASTER_OLD" build-t stdlib-t-linux/控制台.t \
+        "$TMP/concat.t" -o "$TMP/concat-old" \
+        >"$TMP/build-concat-old.log" 2>&1; then
+        set +e
+        out=$(qemu-aarch64 "$TMP/concat-old" 2>/dev/null)
+        code=$?
+        set -e
+        if [ "$code" = 0 ] && [ "$out" = "$expected" ]; then
+            echo "FAIL old binary unexpectedly passed concat probe"
+            exit 1
+        fi
+        echo "PASS old binary fails concat probe run (旧败腿, exit $code)"
+    else
+        echo "PASS old binary fails concat probe build (旧败腿)"
+    fi
+    # 备用信号栈旧败腿：旧二进制无 sigaltstack/SA_ONSTACK，
+    # 栈溢出处理器在耗尽栈上再 fault，退出码不是 42。
+    if "$ASTER_OLD" build-t stdlib-t-linux/控制台.t \
+        stdlib-t-linux/时间操作.t stdlib-t-linux/系统操作.t \
+        stdlib-t-linux/网络操作.t \
+        "$TMP/overflow.t" -o "$TMP/overflow-old" \
+        >"$TMP/build-overflow-old.log" 2>&1; then
+        set +e
+        qemu-aarch64 "$TMP/overflow-old" >/dev/null 2>&1
+        code=$?
+        set -e
+        [ "$code" != 42 ] || { echo "FAIL old binary unexpectedly passed overflow probe"; exit 1; }
+        echo "PASS old binary fails overflow probe (旧败腿, exit $code)"
+    else
+        echo "PASS old binary fails overflow probe build (旧败腿)"
+    fi
     "$ASTER_OLD" build-t --linux-static examples/t-linux/main.t \
         -o "$TMP/hello-old" >"$TMP/build-hello-old.log" 2>&1
     if ! cmp -s "$TMP/hello" "$TMP/hello-old"; then
         echo "FAIL hello bytes changed: new $(wc -c <"$TMP/hello") B, old $(wc -c <"$TMP/hello-old") B"
         exit 1
     fi
-    echo "PASS hello 逐字节不变 ($(wc -c <"$TMP/hello") B)"
+    echo "PASS hello --linux-static 逐字节不变 ($(wc -c <"$TMP/hello") B)"
+    "$ASTER_OLD" build-t --linux examples/t-linux/main.t \
+        -o "$TMP/hello-linux-old" \
+        >"$TMP/build-hello-linux-old.log" 2>&1
+    if ! cmp -s "$TMP/hello-linux" "$TMP/hello-linux-old"; then
+        echo "FAIL hello --linux bytes changed: new $(wc -c <"$TMP/hello-linux") B, old $(wc -c <"$TMP/hello-linux-old") B"
+        exit 1
+    fi
+    echo "PASS hello --linux 逐字节不变 ($(wc -c <"$TMP/hello-linux") B)"
+    # 只用线程不注册信号的程序逐字节不变：备用栈跳板
+    # 序列只在注册可达时发射（compileProgram 可达性）。
+    "$ASTER_OLD" build-t --linux-static "$TMP/env-thread.t" \
+        -o "$TMP/env-thread-old" \
+        >"$TMP/build-env-thread-old.log" 2>&1
+    if ! cmp -s "$TMP/env-thread" "$TMP/env-thread-old"; then
+        echo "FAIL thread-only bytes changed: new $(wc -c <"$TMP/env-thread") B, old $(wc -c <"$TMP/env-thread-old") B"
+        exit 1
+    fi
+    echo "PASS 线程-only 程序逐字节不变 ($(wc -c <"$TMP/env-thread") B)"
 fi
 
 echo "PASS check-t-linux-sys"

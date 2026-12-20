@@ -2429,6 +2429,12 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(!e.args.empty())throw Error(loc(e.line,e.col,"__aster_cn_t_rt_sigreturn expects no arguments"));
             return Ty::I32;
         }
+        if(e.name=="__aster_cn_t_sigaltstack"&&!arities.count(e.name)){ // Linux 信号回调备用栈 (sigaltstack 132)
+            if(e.args.size()!=2)throw Error(loc(e.line,e.col,"__aster_cn_t_sigaltstack expects (ss: ptr, oss: ptr)"));
+            if(typeOf(*e.args[0])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_sigaltstack first argument must be ptr"));
+            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_sigaltstack second argument must be ptr"));
+            return Ty::I32;
+        }
         if(e.name=="__aster_cn_t_futex"&&!arities.count(e.name)){ // Linux coroutine scheduler futex
             if(e.args.size()!=4)throw Error(loc(e.line,e.col,"__aster_cn_t_futex expects (uaddr: ptr, op: i32, val: i32, timeout: ptr)"));
             if(typeOf(*e.args[0])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_futex first argument must be ptr"));
