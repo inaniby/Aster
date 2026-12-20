@@ -113,7 +113,7 @@ assert len(errs) == 1, doc
 e = errs[0]
 assert e["file"] == sys.argv[2], e
 assert e["line"] == 3 and e["column"] > 0, e
-assert "type mismatch" in e["message"], e
+assert "类型不匹配" in e["message"], e
 assert e["suggestion"] and "整数" in e["suggestion"], e
 print("type ok:", e)
 PYEOF
@@ -299,7 +299,7 @@ doc = json.load(open(sys.argv[1]))
 errs = [d for d in doc["diagnostics"] if d["severity"] == "error"]
 assert len(errs) == 1, doc
 e = errs[0]
-assert "dynamic linker" in e["message"], e
+assert "动态链接器" in e["message"], e
 assert e["suggestion"] and "--linux" in e["suggestion"], e
 print("extstatic ok:", e)
 PYEOF

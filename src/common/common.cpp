@@ -160,8 +160,10 @@ thread_local long g_diagSpanCol = 0;
 thread_local long g_diagSpanEndLine = 0;
 thread_local long g_diagSpanEndCol = 0;
 thread_local std::string g_diagSpanSuggestion;
+thread_local std::string g_diagSpanFile;
 } // namespace
 
+void diagNoteFile(const std::string& path) { g_diagSpanFile = path; }
 void diagNoteSpan(long line, long col, long endLine, long endCol,
                   std::string suggestion) {
     g_diagSpanLine = line;
@@ -194,7 +196,8 @@ DiagEntry diagFromException(const std::string& msg) {
                 d.line = (long)L;
                 d.col = (long)C;
                 d.message = diagnostic.substr(0, at);
-                d.file = !g_diagFile.empty() ? g_diagFile : g_srcFile;
+                d.file = !g_diagSpanFile.empty() ? g_diagSpanFile
+                         : !g_diagFile.empty() ? g_diagFile : g_srcFile;
                 if (g_diagSpanLine == d.line &&
                     g_diagSpanCol == d.col) {
                     d.endLine = g_diagSpanEndLine;
@@ -348,7 +351,89 @@ std::string diagSuggestionFor(const DiagEntry& d) {
     if (diagContains(msg, "unknown variable") ||
         diagContains(msg, "call to undeclared function"))
         return "检查名字拼写，或先声明再使用。";
+    // Broader coverage (2026-12-21): common producer shapes that
+    // previously emitted suggestion=null.
+    if (diagContains(msg, "duplicate") || diagContains(msg, "重复") ||
+        diagContains(msg, "already defined") ||
+        diagContains(msg, "redefinition"))
+        return "同名定义重复；删掉其中一处，或改名区分。";
+    if (diagContains(msg, "placeholder") || diagContains(msg, "占位"))
+        return "该 API 无真实现（占位）；换用基本库已有方法，或补依赖库后重试。";
+    if (diagContains(msg, "unresolved external") ||
+        diagContains(msg, "undefined function symbol") ||
+        diagContains(msg, "undefined symbol"))
+        return "外部符号无定义；确认依赖库已通过 --dependency 传入，或该方法在基本库中存在。";
+    if (diagContains(msg, "argument count") ||
+        diagContains(msg, "wrong number of arguments") ||
+        diagContains(msg, "参数个数"))
+        return "参数个数不对；对照方法签名增删参数。";
+    if (diagContains(msg, "return type") || diagContains(msg, "返回值"))
+        return "返回值与声明不一致；改返回值或改方法声明的返回类型。";
+    if (diagContains(msg, "not a .t file") || diagContains(msg, "不是 .t"))
+        return "输入须是 .t 文件；检查文件后缀与路径。";
+    if (diagContains(msg, "--package") || diagContains(msg, "package name"))
+        return "包名须是点分标识符，如 com.example.app。";
+    if (diagContains(msg, "--icon") || diagContains(msg, "icon"))
+        return "图标须是存在的 PNG 文件；检查 --icon 路径。";
+    if (diagContains(msg, "--define"))
+        return "--define 形如 NAME 或 NAME=VALUE，名字须是标识符。";
+    if (diagContains(msg, "cannot read") || diagContains(msg, "cannot open") ||
+        diagContains(msg, "no such file") || diagContains(msg, "not found"))
+        return "检查文件路径是否存在、拼写是否正确，绳包/依赖是否已加载。";
+    if (diagContains(msg, "usage:") || diagContains(msg, "unknown option") ||
+        diagContains(msg, "requires an argument") ||
+        diagContains(msg, "requires NAME"))
+        return "参数用法错误；加 --help 查看该命令用法。";
+    if (diagContains(msg, "index out of") || diagContains(msg, "越界"))
+        return "下标越界；先检查长度/个数再取成员。";
+    if (diagContains(msg, "division by zero") || diagContains(msg, "除以零"))
+        return "除数不能为零；先判零再除。";
+    if (diagContains(msg, "not supported") || diagContains(msg, "unsupported"))
+        return "该形态暂不支持；查看对应基本库 README 偏差表是否有替代写法。";
+    if (d.code.rfind("TD-F-", 0) == 0)
+        return "对照报错位置检查语法与名字拼写；基本库符号须确认绳包已加载。";
+    if (d.level == "error")
+        return "对照报错位置与上方文本诊断修改；不确定时加 --help 查看用法。";
     return "";
+}
+
+std::string diagMessageZh(const std::string& msg) {
+    auto rep = [](std::string m, const char* from, const char* to) {
+        size_t at = 0;
+        while ((at = m.find(from, at)) != std::string::npos) {
+            m.replace(at, std::string(from).size(), to);
+            at += std::string(to).size();
+        }
+        return m;
+    };
+    std::string m = msg;
+    m = rep(m, "type mismatch", "类型不匹配");
+    m = rep(m, "unresolved type", "未解析的类型");
+    m = rep(m, "unresolved call", "未解析的调用");
+    m = rep(m, "unresolved name", "未解析的名字");
+    m = rep(m, "unresolved field", "未解析的字段");
+    m = rep(m, "unresolved external", "未解析的外部符号");
+    m = rep(m, "expected ", "期望 ");
+    m = rep(m, ", got ", "，实际是 ");
+    m = rep(m, "unknown variable", "未知变量");
+    m = rep(m, "call to undeclared function", "调用未声明的函数");
+    m = rep(m, "duplicate", "重复定义");
+    m = rep(m, "already defined", "已定义");
+    m = rep(m, "cannot read", "无法读取");
+    m = rep(m, "cannot open", "无法打开");
+    m = rep(m, "not found", "未找到");
+    m = rep(m, "not supported", "暂不支持");
+    m = rep(m, "unsupported", "不支持");
+    m = rep(m, "placeholder", "占位");
+    m = rep(m, "cross-file reference, placeholder lowered",
+            "跨文件引用，已按占位降级");
+    m = rep(m, "command failed with exit code 2", "命令以退出码 2 失败");
+    m = rep(m, "needs a dynamic linker", "需要动态链接器");
+    m = rep(m, "return type", "返回类型");
+    m = rep(m, "argument count", "参数个数");
+    m = rep(m, "index out of range", "下标越界");
+    m = rep(m, "division by zero", "除以零");
+    return m;
 }
 
 void cnLoadDiagnosticLines(const std::string& path) {

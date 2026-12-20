@@ -134,10 +134,15 @@ DiagEntry diagFromException(const std::string& msg);
 // Zero-width or inverted ends are dropped (unknown span).
 void diagNoteSpan(long line, long col, long endLine, long endCol,
                   std::string suggestion = "");
+// Source file for the next span-noted diagnostic (lowering).
+void diagNoteFile(const std::string& path);
 
 // Suggestion for one entry: the producer's own when set, else
 // a rule derived from the code/message shape, else "".
 std::string diagSuggestionFor(const DiagEntry& d);
+// Chinese rendering of common English diagnostic messages
+// (JSON message field; unknown shapes pass through unchanged).
+std::string diagMessageZh(const std::string& msg);
 
 void cnLoadDiagnosticLines(const std::string& path);
 

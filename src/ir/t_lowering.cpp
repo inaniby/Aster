@@ -40,7 +40,9 @@ namespace {
 // Small helpers
 // ---------------------------------------------------------------------------
 
+thread_local std::string g_tLowerFile;
 [[noreturn]] void fail(const TNodePos& pos, const std::string& msg) {
+    diagNoteFile(g_tLowerFile);
     // Structured-diagnostics span side channel: the JSON form
     // gains endLine/endColumn, the text stays byte-identical.
     diagNoteSpan(pos.line, pos.column, pos.endLine, pos.endColumn);
@@ -7704,17 +7706,21 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
     case TStmtKind::Return: {
         // @异步方法 返回 is handled by the R6 state-machine
         // transform, which never routes a Return through here.
+        // Return semantics (2026-12-21): a value-returning
+        // method must 返回 a value; a void method must not
+        // 返回 one. Previously both silently lowered (zero /
+        // discarded), hiding real bugs.
         if (!stmt.expr) {
+            if (!ctx.frame.returnTypeName.empty())
+                fail(stmt.pos, "方法声明返回「" +
+                                   ctx.frame.returnTypeName +
+                                   "」，返回语句缺少返回值");
             out.push_back(mkStmt(Stmt::Return, stmt.pos));
             return out;
         }
-        if (ctx.frame.returnTypeName.empty()) {
-            Stmt expr = mkStmt(Stmt::Expr, stmt.pos);
-            expr.expr = lowerExpr(ctx, stmt.expr);
-            out.push_back(std::move(expr));
-            out.push_back(mkStmt(Stmt::Return, stmt.pos));
-            return out;
-        }
+        if (ctx.frame.returnTypeName.empty())
+            fail(stmt.pos, "方法无返回值，返回语句不能带值；"
+                           "删掉返回值或给方法声明返回类型");
         if (stmt.expr->kind == TExprKind::Name &&
             ctx.frame.arrayLocalInfo.count(stmt.expr->name)) {
             const auto& info = ctx.frame.arrayLocalInfo[stmt.expr->name];
@@ -11232,7 +11238,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                    const std::map<std::string, std::string>& subst,
                    bool isTemplate) {
     if (ctx.classes.count(registryName)) return;
-    if (!cls.sourceFile.empty()) ctx.currentFile = cls.sourceFile;
+    if (!cls.sourceFile.empty()) ctx.currentFile = cls.sourceFile; g_tLowerFile = ctx.currentFile;
     if (annSkipsDecl(cls.annotations)) {
         ctx.note("class '" + cls.name + "' skipped by @编译条件");
         return;
@@ -13889,7 +13895,7 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
     it->second.bodiesLowered = true;
     segNoteClass(ctx, owner);
     if (it->second.decl && !it->second.decl->sourceFile.empty())
-        ctx.currentFile = it->second.decl->sourceFile;
+        ctx.currentFile = it->second.decl->sourceFile; g_tLowerFile = ctx.currentFile;
     TClassInfo cls = it->second;
     if (!cls.isGenericTemplate &&
         cls.baseName.find('<') != std::string::npos)
@@ -27308,7 +27314,7 @@ void lowerConstructorInternal(TLoweringContext& ctx,
     it->second.ctorLowered = true;
     segNoteClass(ctx, owner);
     if (it->second.decl && !it->second.decl->sourceFile.empty())
-        ctx.currentFile = it->second.decl->sourceFile;
+        ctx.currentFile = it->second.decl->sourceFile; g_tLowerFile = ctx.currentFile;
     TClassInfo cls = it->second;
     if (cls.isGenericTemplate || cls.isProxy ||
         !cls.valueTypeName.empty() || cls.noCreate || cls.sid < 0)
@@ -28533,7 +28539,7 @@ void regApply(TLoweringContext& ctx, TRegisterSnapshot&& snap,
     ctx.nextEmbeddedPair += snap.nextEmbeddedPairDelta;
     ctx.nextSynthetic += snap.nextSyntheticDelta;
     ctx.globalBaseClass = std::move(snap.globalBaseClassAfter);
-    ctx.currentFile = std::move(snap.currentFileAfter);
+    ctx.currentFile = std::move(snap.currentFileAfter); g_tLowerFile = ctx.currentFile;
     if (prelude) {
         r.functions = std::move(snap.functions);
         r.globals = std::move(snap.globals);
@@ -28957,7 +28963,7 @@ void segApply(TLoweringContext& ctx, SegDriver& driver,
         .count();
     for (const auto& name : seg.instantiationAdds)
         ctx.instantiationQueue.push_back(name);
-    ctx.currentFile = seg.currentFileAfter;
+    ctx.currentFile = seg.currentFileAfter; g_tLowerFile = ctx.currentFile;
     auto applyT5 = segNow();
     driver.applyDeltaMs += std::chrono::duration<double,
         std::milli>(applyT5 - applyT4).count();
@@ -29232,7 +29238,7 @@ TLoweringResult lowerProgramImpl(const TProgram& program,
     // through the same annotation table as class annotations, with
     // the package as owner; undecided/unknown ones fail loudly.
     if (!program.packageAnnotations.empty()) {
-        ctx.currentFile = program.sourceFile;
+        ctx.currentFile = program.sourceFile; g_tLowerFile = ctx.currentFile;
         checkAnnotations(ctx, program.packageAnnotations,
                          program.packageName, "");
     }

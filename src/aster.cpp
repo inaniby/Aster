@@ -88,7 +88,8 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "cli/cli.h"
 #include "ir/ir.h"  // P2: Cn* types + g_cn* registry externs (namespace aster)
 #include "parser/t_frontend/t_frontend.h"  // P3: .t frontend (diagnose-t)
-#include "parser/t_frontend/t_lexer.h"  // TParseError (structured diagnostics)
+#include "parser/t_frontend/t_lexer.h"
+#include "parser/t_frontend/t_parser.h"  // parseTProgram (--define)  // TParseError (structured diagnostics)
 #include "ir/t_lowering.h"  // P3: .t lowering (lower-t / build-t)
 #include "backend-web/t_web.h"  // build-t --web: .t webpage -> single-file HTML
 #include "parser/t_frontend/t_code_a.h"
@@ -11434,7 +11435,7 @@ static std::string diagEntryJson(const DiagEntry& d) {
     std::ostringstream o;
     o << "{\"severity\": " << pkgJsonQuote(d.level)
       << ", \"level\": " << pkgJsonQuote(d.level)
-      << ", \"message\": " << pkgJsonQuote(d.message)
+      << ", \"message\": " << pkgJsonQuote(diagMessageZh(d.message))
       << ", \"file\": " << pkgJsonQuote(d.file)
       << ", \"line\": " << d.line
       << ", \"column\": " << d.col
@@ -13781,6 +13782,61 @@ static int daemonStatusCommand(const std::string& projectDir, const std::string&
 // to their definitions (per-class sourceFile provenance is kept for
 // diagnostics). References to classes outside the program remain
 // TD-F-301 notes; @code blocks remain scheme-A placeholders (P7).
+
+// --define NAME[=VALUE] (repeatable, build-t/build-t-apk/lower-t):
+// build-time constants exposed as 构建定义.NAME. VALUE typing:
+// integer -> 整数, decimal -> 小数, 真/假/true/false -> 逻辑型,
+// otherwise 文本 (long-text literal, raw). No VALUE means 真.
+// Duplicate names: last wins. Invalid names fail closed.
+static std::vector<std::pair<std::string,std::string>> g_tDefines;
+static bool tDefineAdd(const std::string& spec,std::string& err){
+    size_t eq=spec.find('=');
+    std::string name=eq==std::string::npos?spec:spec.substr(0,eq);
+    std::string value=eq==std::string::npos?std::string("真"):spec.substr(eq+1);
+    if(name.empty()){err="--define requires NAME[=VALUE]";return false;}
+    for(size_t i=0;i<name.size();){
+        unsigned char c=name[i];
+        if(c<0x80){
+            if(!(std::isalpha(c)||c=='_'||(i&&std::isdigit(c)))){
+                err="--define invalid name '"+name+"'";return false;}
+            ++i;
+        }else{ // UTF-8 identifier bytes (Chinese names allowed)
+            size_t n=(c&0xE0)==0xC0?2:(c&0xF0)==0xE0?3:(c&0xF8)==0xF0?4:0;
+            if(!n||i+n>name.size()){err="--define invalid name '"+name+"'";return false;}
+            i+=n;
+        }
+    }
+    if(value.find("]]")!=std::string::npos){
+        err="--define value for '"+name+"' must not contain ]]";return false;}
+    for(auto& kv:g_tDefines)if(kv.first==name){kv.second=value;return true;}
+    g_tDefines.emplace_back(name,value);
+    return true;
+}
+static void tDefinesAppend(aster::TProgram& merged){
+    if(g_tDefines.empty())return;
+    for(const auto& cls:merged.classes)
+        if(cls.name=="构建定义")
+            throw Error("--define: program already defines class 构建定义; rename it or drop --define");
+    std::string src="类 构建定义\n";
+    for(const auto& kv:g_tDefines){
+        const std::string& v=kv.second;
+        auto isInt=[&]{size_t i=(v.size()&&v[0]=='-')?1:0;
+            if(i>=v.size())return false;
+            for(;i<v.size();++i)if(!std::isdigit((unsigned char)v[i]))return false;
+            return true;};
+        auto isDec=[&]{char* e=nullptr;std::strtod(v.c_str(),&e);
+            return e&&*e=='\0'&&v.find('.')!=std::string::npos;};
+        src+="    @静态\n    常量 "+kv.first+" : ";
+        if(v=="真"||v=="true")src+="逻辑型 = 真\n";
+        else if(v=="假"||v=="false")src+="逻辑型 = 假\n";
+        else if(isInt())src+="整数 = "+v+"\n";
+        else if(isDec())src+="小数 = "+v+"\n";
+        else src+="文本 = [["+v+"]]\n";
+    }
+    src+="结束 类\n";
+    aster::TProgram prog=aster::tfrontend::parseTProgram(src,"<--define>");
+    for(auto& cls:prog.classes)merged.classes.push_back(std::move(cls));
+}
 static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
                                           const char* cmd){
     for(const auto& file:files)
@@ -13827,6 +13883,7 @@ static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
             merged.packageAnnotations.push_back(std::move(ann));
         for(auto& cls:program.classes)merged.classes.push_back(std::move(cls));
     }
+    tDefinesAppend(merged);
     return merged;
 }
 // External-symbol classes in a lowering result: @code placeholders
@@ -13985,6 +14042,11 @@ static int runLowerT(int argc,char**argv){
         if(a=="-h"||a=="--help"){std::cout<<"aster lower-t: lower .t (Tiecode) files to classic AST and print the lowering summary.\nusage: aster lower-t [--dump] [--diagnostics-json] <file.t>...\n       aster lower-t --program [--dump] [--diagnostics-json] <file.t>...  (one program, cross-file resolution)\n";return 0;}
         else if(a=="--dump")dump=true;
         else if(a=="--program")program=true;
+        else if(a=="--define"||a.rfind("--define=",0)==0){
+            std::string v,err;
+            if(a=="--define"){if(i+1>=argc){std::cerr<<"aster lower-t: --define requires NAME[=VALUE]\n";return 2;}v=argv[++i];}
+            else v=a.substr(9);
+            if(!tDefineAdd(v,err)){std::cerr<<"aster lower-t: "<<err<<"\n";return 2;}}
         else if(a.rfind("--",0)==0){std::cerr<<"aster lower-t: usage: aster lower-t [--program] [--dump] <file.t>...\n";return 2;}
         else files.push_back(a);}
     if(files.empty()){std::cerr<<"aster lower-t: usage: aster lower-t [--program] [--dump] <file.t>...\n";return 2;}
@@ -15118,7 +15180,7 @@ fn td_task_group_cancel_all(group: ptr) : void {
 )LXRT";
 static int runBuildT(int argc,char**argv){
     bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false,web=false;std::string output;std::vector<std::string> files;
-    const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so] [--strict] [--placeholder-externals] [--diagnostics-json] <file.t>... -o <output>";
+    const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so] [--strict] [--placeholder-externals] [--define NAME[=VALUE]]... [--diagnostics-json] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t,\n           系统操作.t, 网络操作.t, 动态库.t;\n           found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n  --diagnostics-json  structured diagnostics: one JSON line\n           (last stderr line) {success, diagnostics[{severity,\n           message, file, line, column, endLine, endColumn,\n           code}]}; stdout and artifact bytes unchanged\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
         else if(a=="--so")shared=true;
@@ -15128,6 +15190,11 @@ static int runBuildT(int argc,char**argv){
         else if(a=="--web")web=true;
         else if(a=="--strict")strict=true;
         else if(a=="--placeholder-externals")placeholder=true;
+        else if(a=="--define"||a.rfind("--define=",0)==0){
+            std::string v,err;
+            if(a=="--define"){if(i+1>=argc){std::cerr<<"aster build-t: --define requires NAME[=VALUE]\n";return 2;}v=argv[++i];}
+            else v=a.substr(9);
+            if(!tDefineAdd(v,err)){std::cerr<<"aster build-t: "<<err<<"\n";return 2;}}
         else if(a=="-o"){if(i+1>=argc){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}output=argv[++i];}
         else if(a.rfind("--",0)==0){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}
         else files.push_back(a);}
@@ -31324,8 +31391,9 @@ static int runBuildTApk(int argc,char**argv){
     std::string mappingPath;
     bool noMapping=false;
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
+    std::string iconPath;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--anti-tamper|--no-anti-tamper] [--mapping <path>|--no-mapping] [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--anti-tamper|--no-anti-tamper] [--mapping <path>|--no-mapping] [--icon <png>] [--define NAME[=VALUE]]... [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -31371,6 +31439,13 @@ static int runBuildTApk(int argc,char**argv){
         else if(a=="--no-anti-tamper")antiTamperOverride=-1;
         else if(a=="--mapping"){if(!need(mappingPath))return usage();}
         else if(a=="--no-mapping")noMapping=true;
+        else if(a=="--icon"){if(!need(iconPath))return usage();}
+        else if(a.rfind("--icon=",0)==0)iconPath=a.substr(7);
+        else if(a=="--define"||a.rfind("--define=",0)==0){
+            std::string v,err;
+            if(a=="--define"){if(!need(v))return usage();}
+            else v=a.substr(9);
+            if(!tDefineAdd(v,err)){std::cerr<<"aster build-t-apk: "<<err<<"\n";return 2;}}
         else if(a=="--no-cache")noCache=true;
         else if(a=="--cache-dir"){if(!need(cacheDir))return usage();}
         else if(a=="-o"){if(!need(output))return usage();}
@@ -31434,6 +31509,8 @@ static int runBuildTApk(int argc,char**argv){
     tapkCache.dir=cacheDir;
     if(tapkCache.enabled)
         tapkCache.compilerHash=tapkCache.selfHashMemoised();
+    for(const auto& kv:g_tDefines)
+            tapkCache.compilerHash+="|define:"+kv.first+"="+kv.second;
     // Resident daemon: attach the parent store's memory layers
     // and record what this build used for the parent refresh.
     if(g_resident&&tapkCache.enabled){
@@ -31965,6 +32042,7 @@ static int runBuildTApk(int argc,char**argv){
             for(auto& cls:program.classes)
                 merged.classes.push_back(std::move(cls));
         }
+        tDefinesAppend(merged);
     }else{
         merged=mergeTProgramFiles(files,"build-t-apk");
     }
@@ -33398,6 +33476,14 @@ static int runBuildTApk(int argc,char**argv){
     decl.carrierKind=carrierKind;decl.hasCode=true;decl.debuggable=debuggable;
     decl.extractNativeLibs=compress;
     aster::manifest::consumeRecords(decl,manifestRecords);
+    // --icon PNG: launcher icon override. Wins over a declared
+    // appIcon; manifest points at drawable/ic_launcher and the
+    // packager embeds these bytes instead of the built-in PNG.
+    std::vector<uint8_t> cliIconBytes;
+    if(!iconPath.empty()){
+        cliIconBytes=loadIconBytes(iconPath,"aster build-t-apk: --icon");
+        decl.icon="@drawable/ic_launcher";
+    }
     // Declared app resources (@安卓资源.XML etc.): compile and
     // package them for real -- assign ids (packaging table rule:
     // drawable=1, string=2 built-ins, then resource types in
@@ -42586,6 +42672,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         kw.str(extras.signSchemes);
         kw.boolean(extras.omitIcon);
         kw.boolean(extras.omitArsc);
+        kw.bytes(cliIconBytes);
         kw.bytes(soBytes);
         kw.u32(static_cast<uint32_t>(extras.dexFiles.size()));
         for(const auto& dex:extras.dexFiles)kw.bytes(dex);
@@ -42645,7 +42732,7 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     if(!packageLoaded){
         int rc=buildApk(output,packageName,soName,"arm64-v8a",soBytes,minSdk,targetSdk,
                         label,versionCode,versionName,{},key,true,false,debuggable,
-                        4096,{},true,false,{},extras);
+                        4096,cliIconBytes,true,false,{},extras);
         if(rc!=0)return rc;
         apkBytes=p4ReadBytes(output);
         if(!packageKey.empty()&&!apkBytes.empty())
