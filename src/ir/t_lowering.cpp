@@ -216,6 +216,18 @@ bool isNumericTypeName(std::string_view name) {
 bool isStringTypeName(std::string_view name) {
     return name == "文本" || name == "字符串" || name == "String";
 }
+// Scalar proxy classes (整数/长整数/小数/单精度小数/逻辑型/字符
+// and friends, @指代类("int") etc.): the receiver is the scalar
+// value itself, passed at its scalar Ty -- not cast to a pointer.
+// The old ptr-this shape made 本对象 inside such a method a Ptr
+// variable, so returning it (or casting it) at the scalar type
+// was rejected by the backend and no scalar method body could
+// read its own value (Linux 基本库 probe 2026-12-20). 文本/对象
+// keep the pointer receiver (their value already is one).
+bool scalarReceiverTy(std::string_view className, Ty& ty) {
+    if (!isBuiltinScalar(className, ty)) return false;
+    return ty.k != Ty::Ptr && !ty.isString && ty.k != Ty::Void;
+}
 
 // Classic-AST node builders (line/col stamped from the .t node).
 E mkExpr(Expr::Kind kind, const TNodePos& pos) {
@@ -860,6 +872,12 @@ void ensureLinuxHashGet(TLoweringContext& ctx, const TNodePos& pos,
                         int keyKind, int valKind);
 void ensureLinuxThreadStart(TLoweringContext& ctx,
                             const TNodePos& pos);
+void ensureLinuxObjectClassName(TLoweringContext& ctx,
+                                const TNodePos& pos);
+void ensureLinuxObjectAddress(TLoweringContext& ctx,
+                              const TNodePos& pos);
+void ensureLinuxCharToText(TLoweringContext& ctx,
+                           const TNodePos& pos);
 std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
@@ -2117,6 +2135,19 @@ bool isSubclassOf(TLoweringContext& ctx, std::string_view sub,
     std::string_view cur =
         ctx.classes.count(sub) ? sub : baseTypeNameView(sub);
     const std::string_view baseName = baseTypeNameView(base);
+    // Implicit 对象 base (Linux 基本库 shape): 对象 declared
+    // without @全局基础类 still roots every struct class for
+    // 取类名/取地址 dispatch (findMethod fallback below), so it
+    // is a supertype of them here too. Programs with a real
+    // @全局基础类 (Android JVM_基本类型) keep the chain walk.
+    if (baseName == "对象" && cur != "对象" &&
+        ctx.globalBaseClass.empty()) {
+        auto subCls = ctx.classes.find(cur);
+        auto objCls = ctx.classes.find("对象");
+        if (subCls != ctx.classes.end() && subCls->second.sid >= 0 &&
+            objCls != ctx.classes.end())
+            return true;
+    }
     SeenSet seen;
     while (!cur.empty() && !chainSeen(seen, cur)) {
         seen.push_back(cur);
@@ -2188,6 +2219,27 @@ const TMethodInfo* findMethod(TLoweringContext& ctx,
                 fallback = global;
                 chain.owned.push_back(std::move(globalOwner));
                 fallbackOwner = chain.owned.back();
+            }
+        }
+    }
+    if (!fallback && ctx.globalBaseClass.empty() &&
+        baseTypeNameView(className) != "对象") {
+        // Implicit 对象 base: a struct class with no declared
+        // base still answers 对象 methods (取类名/取地址 in the
+        // Linux 基本库, where 对象 is not @全局基础类 so the
+        // methods stay out of every vtable). Scalar/text proxy
+        // receivers are excluded: their receiver value is not an
+        // object pointer the 对象 body could read.
+        auto recvCls = ctx.classes.find(baseTypeNameView(className));
+        if (recvCls != ctx.classes.end() &&
+            recvCls->second.sid >= 0 &&
+            ctx.classes.count("对象")) {
+            std::string objectOwner;
+            const TMethodInfo* objectMethod = findMethod(
+                ctx, "对象", name, arity, &objectOwner);
+            if (objectMethod) {
+                if (ownerOut) *ownerOut = objectOwner;
+                return objectMethod;
             }
         }
     }
@@ -3356,10 +3408,15 @@ std::string paramTypeNameOf(TLoweringContext& ctx, const TParam& param) {
 // receivers go through i64 (the backend rejects float->ptr
 // casts); the placeholder code leaf traps and ignores `this`
 // today, P7 inline semantics use #this at its scalar type.
-E castProxyScalarReceiver(E receiver, Ty scalar, const TNodePos& pos) {
-    if (tyIsFloat(scalar))
-        receiver = mkCast(std::move(receiver), Ty::I64, pos);
-    return mkCast(std::move(receiver), Ty::Ptr, pos);
+// The receiver crosses at its scalar Ty (see scalarReceiverTy);
+// a receiver already at that type needs no cast (same-type casts
+// are rejected downstream), a merely numeric one converts.
+E castProxyScalarReceiver(TLoweringContext& ctx, E receiver,
+                          const std::string& receiverType,
+                          const std::string& owner,
+                          const TNodePos& pos) {
+    return convertValue(ctx, std::move(receiver), receiverType,
+                        owner, pos);
 }
 E castReceiverToOwner(TLoweringContext& ctx, const std::string& owner,
                       const std::string& receiverType, E receiver,
@@ -3370,17 +3427,14 @@ E castReceiverToOwner(TLoweringContext& ctx, const std::string& owner,
         return mkCast(std::move(receiver),
                       Ty::ptrTo(ownerCls->second.sid), pos);
     if (ownerCls != ctx.classes.end() && ownerCls->second.sid < 0) {
-        // Proxy scalar owner (文本.长度, P6 fifth segment): same
-        // ptr-this cast as callMethod, noted there by method;
-        // property sites note by owner.
+        // Scalar proxy owner: receiver crosses at its scalar Ty,
+        // same as callMethod.
         Ty scalar;
-        if (isBuiltinScalar(baseTypeNameView(receiverType), scalar)) {
-            ctx.note("proxy scalar receiver '" + receiverType +
-                     "' cast to ptr for '" + owner +
-                     "' property placeholder call (P7 #this)");
-            return castProxyScalarReceiver(std::move(receiver), scalar,
-                                           pos);
-        }
+        if (scalarReceiverTy(baseTypeNameView(owner), scalar))
+            return castProxyScalarReceiver(ctx, std::move(receiver),
+                                           receiverType, owner, pos);
+        if (isStringTypeName(baseTypeNameView(receiverType)))
+            return mkCast(std::move(receiver), Ty::Ptr, pos);
     }
     return receiver;
 }
@@ -4065,22 +4119,30 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
             receiver = mkCast(std::move(receiver),
                               Ty::ptrTo(owner->second.sid), pos);
         else if (owner != ctx.classes.end() && owner->second.sid < 0) {
-            // P6 fifth segment: proxy scalar classes (文本/整数
-            // from JVM_基本类型, @指代类 String/int) have a ptr
-            // `this`, but the receiver value is the builtin
-            // scalar (string ptr / i32). Cast to ptr for the
-            // placeholder call; the code leaf traps today and
-            // P7 inline semantics use #this at its scalar type.
+            // Scalar proxy owner (整数/小数/...): the receiver
+            // crosses at its scalar Ty so 本对象 in the body is
+            // the value itself. 文本/对象 keep the pointer.
             Ty scalar;
-            if (isBuiltinScalar(baseTypeNameView(receiverType), scalar)) {
-                receiver = castProxyScalarReceiver(std::move(receiver),
-                                                   scalar, pos);
-                ctx.note("proxy scalar receiver '" + receiverType +
-                         "' cast to ptr for '" + method.owner + "." +
-                         (method.decl ? method.decl->name
-                                      : method.name) +
-                         "' placeholder call (P7 #this)");
-            }
+            if (scalarReceiverTy(baseTypeNameView(method.owner),
+                                 scalar))
+                receiver = castProxyScalarReceiver(
+                    ctx, std::move(receiver), receiverType,
+                    method.owner, pos);
+            else if (baseTypeNameView(method.owner) == "对象" ||
+                     baseTypeNameView(method.owner) == "变体型")
+                // 对象 method on a scalar/text/struct receiver
+                // (global-base 是否相等/到文本, implicit-base
+                // 取类名): cross into the object slot properly
+                // (box scalar, text-to-object, struct upcast)
+                // instead of passing the raw scalar bits where a
+                // ptr `this` is expected.
+                receiver = convertValue(ctx, std::move(receiver),
+                                        receiverType, method.owner,
+                                        pos);
+            else if (isStringTypeName(
+                         baseTypeNameView(receiverType)))
+                // 文本 receiver: string value into the ptr `this`.
+                receiver = mkCast(std::move(receiver), Ty::Ptr, pos);
         }
         call->args.push_back(std::move(receiver));
     } else if (ctx.frame.isStatic) {
@@ -4092,13 +4154,30 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
                  (method.decl ? method.decl->name : method.name) +
                  "' from static context in '" + ctx.frame.className +
                  "'; null receiver placeholder");
-        call->args.push_back(mkCast(mkNum(0, pos), Ty::Ptr, pos));
+        Ty scalar;
+        if (owner != ctx.classes.end() && owner->second.sid < 0 &&
+            scalarReceiverTy(baseTypeNameView(method.owner), scalar))
+            call->args.push_back(convertValue(ctx, mkNum(0, pos),
+                                              "整数", method.owner,
+                                              pos));
+        else
+            call->args.push_back(mkCast(mkNum(0, pos), Ty::Ptr, pos));
     } else {
         // Bare instance call inside a method: receiver is 本对象.
         E self = mkVar(selfVarName(ctx), pos);
         if (owner != ctx.classes.end() && owner->second.sid >= 0 &&
             ctx.frame.className != method.owner)
             self = mkCast(std::move(self), Ty::ptrTo(owner->second.sid), pos);
+        else if (owner != ctx.classes.end() &&
+                 owner->second.sid < 0 &&
+                 ctx.frame.className != method.owner &&
+                 (baseTypeNameView(method.owner) == "对象" ||
+                  baseTypeNameView(method.owner) == "变体型"))
+            // Bare 对象-method call from a scalar/text method:
+            // same object-slot crossing as the receiver form.
+            self = convertValue(ctx, std::move(self),
+                                ctx.frame.className, method.owner,
+                                pos);
         call->args.push_back(std::move(self));
     }
     for (auto& v : values) call->args.push_back(std::move(v));
@@ -4676,6 +4755,18 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                  "__aster_cn_t_linux_format_double",
                  {"文本", "小数", nullptr}, 2,
                  ensureLinuxFormatDouble},
+                {"Linux对象类名",
+                 "__aster_cn_t_linux_object_class_name",
+                 {"对象", nullptr, nullptr}, 1,
+                 ensureLinuxObjectClassName},
+                {"Linux对象地址",
+                 "__aster_cn_t_linux_object_address",
+                 {"对象", nullptr, nullptr}, 1,
+                 ensureLinuxObjectAddress},
+                {"Linux字符到文本",
+                 "__aster_cn_t_linux_char_to_text",
+                 {"整数", nullptr, nullptr}, 1,
+                 ensureLinuxCharToText},
             };
             for (const LinuxPrim& prim : kLinuxPrims) {
                 if (name != prim.name ||
@@ -4693,6 +4784,8 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                     if (std::string(prim.argTypes[i]) == "文本")
                         arg = mkCast(std::move(arg),
                                      tyPtrToElem(Ty::U8), e->pos);
+                    else if (std::string(prim.argTypes[i]) == "对象")
+                        arg = mkCast(std::move(arg), Ty::Ptr, e->pos);
                     call->args.push_back(std::move(arg));
                 }
                 return call;
@@ -5059,7 +5152,11 @@ E lowerBinaryExpr(TLoweringContext& ctx, const TExprPtr& e,
         isNumericTypeName(baseTypeNameView(leftType)) ||
         isStringTypeName(baseTypeNameView(leftType)) || leftType == "空" ||
         leftType.empty() || valueTypedLeft;
-    if (!builtinLeft) {
+    if (!builtinLeft || op == "?") {
+        // `?` has no builtin semantics on any left type, so an
+        // overload on a builtin left (文本.?(包含) in the Linux
+        // 基本库) still dispatches; other operators keep the
+        // builtin-wins rule above.
         if (const TMethodInfo* method = findOperator(ctx, leftType, op)) {
             TMethodInfo copy = *method;
             TCallArg arg;
@@ -8893,9 +8990,16 @@ Function makeFunction(TLoweringContext& ctx, const std::string& symbol,
     fn.returnBool = fn.retType == Ty::Bool;
     if (!isStatic) {
         auto owner = ctx.classes.find(ownerClass);
+        Ty scalar;
         Ty receiver = (owner != ctx.classes.end() && owner->second.sid >= 0)
                           ? Ty::ptrTo(owner->second.sid)
-                          : Ty::Ptr;
+                          : (owner != ctx.classes.end() &&
+                                     owner->second.sid < 0 &&
+                                     scalarReceiverTy(
+                                         baseTypeNameView(ownerClass),
+                                         scalar)
+                                 ? scalar
+                                 : Ty::Ptr);
         addParam(fn, "__aster_cn_this", receiver);
     }
     for (const auto& param : params)
@@ -11142,6 +11246,24 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
         auto slots = effectiveMethods(ctx, owner);
         StructDef table;
         table.name = "__aster_cn_class_vtable_" + hexPart(owner);
+        // Class-name metadata for 对象.取类名 (Linux 基本库):
+        // when 对象 declares 取类名, every vtable carries the
+        // class name as its first field, so the polymorphic
+        // answer is read off the receiver's actual vptr with no
+        // lookup table rooting every class. Programs without
+        // that declaration (Android JVM_基本类型 对象 has
+        // 取类信息 instead) keep the old layout byte for byte.
+        bool classNameSlot = false;
+        if (auto objCls = ctx.classes.find("对象");
+            objCls != ctx.classes.end() &&
+            objCls->second.methods.count("取类名"))
+            classNameSlot = true;
+        if (classNameSlot) {
+            StructField field{};
+            field.name = "__aster_cn_class_name";
+            field.ty = Ty::Ptr;
+            table.fields.push_back(std::move(field));
+        }
         for (const auto& slot : slots) {
             StructField field{};
             field.name = "__aster_cn_slot_" + hexPart(slot.first);
@@ -11199,8 +11321,11 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
         // when the class itself is reachable. init=1 forces .data
         // placement so the relocation slots exist in the file.
         value.rawData.assign(table.size, 0);
-        value.init = slots.empty() ? 0 : 1;
-        size_t slotIndex = 0;
+        value.init = (slots.empty() && !classNameSlot) ? 0 : 1;
+        size_t slotIndex = classNameSlot ? 1 : 0;
+        if (classNameSlot)
+            value.dataRelocs.push_back(
+                {table.fields[0].offset, internString(ctx, owner), 0});
         for (const auto& slot : slots) {
             std::string thunkName = "__aster_cn_class_thunk_" +
                                     hexPart(owner) + "_" +
@@ -13126,6 +13251,141 @@ void ensureLinuxTextLength(TLoweringContext& ctx,
     addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
     fn.body.push_back(returnStmt(
         lxStrLenCall("__aster_cn_t_lx_text", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux对象类名(对象) -> 文本: the receiver's actual class name,
+// read off its vptr (vtable first field, emitted only when 对象
+// declares 取类名). Null object / null vptr answers "".
+void ensureLinuxObjectClassName(TLoweringContext& ctx,
+                                const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_object_class_name"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_object_class_name",
+                             "Linux对象类名", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_obj", Ty::Ptr);
+    E empty = mkExpr(Expr::String, pos);
+    empty->name = internString(ctx, "");
+    empty->isStringValue = true;
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_obj", pos),
+              lxNum(0, pos), pos),
+        mkCast(std::move(empty), tyPtrToElem(Ty::U8), pos), pos));
+    // vptr = ((ptr*)obj)[0]
+    E vptrRead = mkExpr(Expr::Index, pos);
+    vptrRead->a = mkCast(lxVar("__aster_cn_t_lx_obj", pos),
+                         tyPtrToElem(Ty::Ptr), pos);
+    vptrRead->b = lxNum(0, pos);
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_vptr", Ty::Ptr,
+                                std::move(vptrRead), pos));
+    E empty2 = mkExpr(Expr::String, pos);
+    empty2->name = internString(ctx, "");
+    empty2->isStringValue = true;
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_vptr", pos),
+              lxNum(0, pos), pos),
+        mkCast(std::move(empty2), tyPtrToElem(Ty::U8), pos), pos));
+    // name = ((char**)vptr)[0]
+    E nameRead = mkExpr(Expr::Index, pos);
+    nameRead->a = mkCast(lxVar("__aster_cn_t_lx_vptr", pos),
+                         tyPtrToElem(tyPtrToElem(Ty::U8)), pos);
+    nameRead->b = lxNum(0, pos);
+    fn.body.push_back(returnStmt(std::move(nameRead), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux对象地址(对象) -> 长整数: the object pointer as an
+// integer (the original 取地址 truncated to 整数; aarch64
+// pointers need the wide form, documented deviation).
+void ensureLinuxObjectAddress(TLoweringContext& ctx,
+                              const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_object_address"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_object_address",
+                             "Linux对象地址", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_obj", Ty::Ptr);
+    fn.body.push_back(returnStmt(
+        mkCast(lxVar("__aster_cn_t_lx_obj", pos), Ty::I64, pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux字符到文本(整数) -> 文本: one 字符 (U16 code unit) as
+// UTF-8 text in an arena buffer. Code unit 0 answers "" (the
+// 文本 representation is NUL-terminated); a lone surrogate is
+// encoded as its 3-byte form (WTF-8), documented in the library.
+void ensureLinuxCharToText(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_char_to_text"))
+        return;
+    ensureArena(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_char_to_text",
+                             "Linux字符到文本", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_cp", Ty::I32);
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(8, pos), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    auto cp = [&]() { return lxVar("__aster_cn_t_lx_cp", pos); };
+    auto shr = [&](int64_t n) {
+        return lxBin(Expr::Shr, cp(), lxNum(n, pos), pos);
+    };
+    auto andMask = [&](E v, int64_t mask) {
+        return lxBin(Expr::BitAnd, std::move(v), lxNum(mask, pos),
+                     pos);
+    };
+    auto orTag = [&](E v, int64_t tag) {
+        return lxBin(Expr::BitOr, std::move(v), lxNum(tag, pos), pos);
+    };
+    // 1-byte form: cp < 0x80 (cp == 0 stores the terminator).
+    {
+        StmtList body;
+        body.v.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                     lxNum(0, pos), cp(), pos));
+        body.v.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                     lxNum(1, pos), lxNum(0, pos),
+                                     pos));
+        body.v.push_back(returnStmt(
+            lxVar("__aster_cn_t_lx_buf", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Lt, cp(), lxNum(0x80, pos), pos),
+            std::move(body), pos));
+    }
+    // 2-byte form: cp < 0x800.
+    {
+        StmtList body;
+        body.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxNum(0, pos),
+            orTag(andMask(shr(6), 0x1F), 0xC0), pos));
+        body.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxNum(1, pos),
+            orTag(andMask(cp(), 0x3F), 0x80), pos));
+        body.v.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                     lxNum(2, pos), lxNum(0, pos),
+                                     pos));
+        body.v.push_back(returnStmt(
+            lxVar("__aster_cn_t_lx_buf", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Lt, cp(), lxNum(0x800, pos), pos),
+            std::move(body), pos));
+    }
+    // 3-byte form: the rest of the BMP.
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxNum(0, pos),
+        orTag(andMask(shr(12), 0x0F), 0xE0), pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxNum(1, pos),
+        orTag(andMask(shr(6), 0x3F), 0x80), pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxNum(2, pos),
+        orTag(andMask(cp(), 0x3F), 0x80), pos));
+    fn.body.push_back(lxByteStore("__aster_cn_t_lx_buf", lxNum(3, pos),
+                                  lxNum(0, pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
     lxFinish(ctx, fn);
 }
 

@@ -350,7 +350,7 @@ echo "PASS explicit stdlib files 类型转换/工具/文本方法/格式化输�
 # 方法覆写、未覆写不崩、双线程并发 arena 分配（各自容器 500 成员）。
 # 同一源码三档（--linux 结构校验、--linux-static 与显式库文件
 # ET_EXEC qemu 直跑），工作目录隔离（线程写文件副作用）。
-cat >"$TMP/api3.t" <<'EOF'
+cat >"$TMP/api3a.t" <<'EOF'
 类 整数数组 : 数组模板类<整数>
 结束 类
 类 文本数组 : 数组模板类<文本>
@@ -617,28 +617,155 @@ cat >"$TMP/api3.t" <<'EOF'
     结束 方法
 结束 类
 EOF
-"$BIN" build-t --linux "$TMP/api3.t" -o "$TMP/api3" >"$TMP/build-api3.log" 2>&1
-python3 tools/check-t-linux-pie.py "$TMP/api3"
+"$BIN" build-t --linux "$TMP/api3a.t" -o "$TMP/api3a" >"$TMP/build-api3a.log" 2>&1
+python3 tools/check-t-linux-pie.py "$TMP/api3a"
 echo "PASS --linux Android PIE with 数据结构/多线程 API"
-"$BIN" build-t --linux-static "$TMP/api3.t" -o "$TMP/api3-static" >"$TMP/build-api3-static.log" 2>&1
-python3 tools/check-t-linux-pie.py --static "$TMP/api3-static"
-mkdir "$TMP/run3-static" "$TMP/run3-exec"
+"$BIN" build-t --linux-static "$TMP/api3a.t" -o "$TMP/api3a-static" >"$TMP/build-api3a-static.log" 2>&1
+python3 tools/check-t-linux-pie.py --static "$TMP/api3a-static"
+mkdir "$TMP/run3a-static" "$TMP/run3a-exec"
 set +e
-out=$(cd "$TMP/run3-static" && qemu-aarch64 "$TMP/api3-static")
+out=$(cd "$TMP/run3a-static" && qemu-aarch64 "$TMP/api3a-static")
 code=$?
 set -e
-[ "$code" = 0 ] && [ "$out" = "API3-OK" ] || { echo "FAIL static api3 run: code=$code out=$out"; exit 1; }
+[ "$code" = 0 ] && [ "$out" = "API3-OK" ] || { echo "FAIL static api3a run: code=$code out=$out"; exit 1; }
 echo "PASS --linux-static 数据结构模板类/线程 qemu 直跑"
 "$BIN" build-t stdlib-t-linux/控制台.t stdlib-t-linux/文件操作.t \
     stdlib-t-linux/时间操作.t stdlib-t-linux/工具类.t \
     stdlib-t-linux/基本类型.t stdlib-t-linux/数据结构.t \
-    stdlib-t-linux/多线程.t "$TMP/api3.t" -o "$TMP/api3-exec" >"$TMP/build-api3-exec.log" 2>&1
+    stdlib-t-linux/多线程.t "$TMP/api3a.t" -o "$TMP/api3a-exec" >"$TMP/build-api3a-exec.log" 2>&1
 set +e
-out=$(cd "$TMP/run3-exec" && qemu-aarch64 "$TMP/api3-exec")
+out=$(cd "$TMP/run3a-exec" && qemu-aarch64 "$TMP/api3a-exec")
 code=$?
 set -e
-[ "$code" = 0 ] && [ "$out" = "API3-OK" ] || { echo "FAIL explicit api3 run: code=$code out=$out"; exit 1; }
+[ "$code" = 0 ] && [ "$out" = "API3-OK" ] || { echo "FAIL explicit api3a run: code=$code out=$out"; exit 1; }
 echo "PASS explicit stdlib files 数据结构模板类/线程 qemu 直跑"
+
+# 标量基本类型方法 / 对象.取类名·取地址 / 文本 ? 包含运算符
+# 自检（退出码判据 81..103 + SCALAR-OK 全文判据）：逻辑型
+# 到整数/到文本（真/假）、整数 到文本/到逻辑值、长整数 到文本、
+# 小数/单精度小数 到整数（截断）/到文本、字符 到整数/到文本、
+# 文本 ? 子串包含（空针恒真）、对象 取类名 多态（动物变量装
+# 猫得“猫”、对象变量装动物得“动物”）与 取地址 非零且互异。
+cat >"$TMP/api3b.t" <<'EOF'
+类 动物
+    方法 叫(): 文本
+        返回 [[叫]]
+    结束 方法
+结束 类
+类 猫 : 动物
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        变量 b : 逻辑型 = 真
+        如果 b.到整数() != 1 则
+            返回 81
+        结束 如果
+        变量 f : 逻辑型 = 假
+        如果 f.到整数() != 0 则
+            返回 82
+        结束 如果
+        如果 b.到文本() != [[真]] 则
+            返回 83
+        结束 如果
+        如果 f.到文本() != [[假]] 则
+            返回 84
+        结束 如果
+        变量 n : 整数 = -42
+        如果 n.到文本() != [[-42]] 则
+            返回 85
+        结束 如果
+        如果 n.到逻辑值() == 假 则
+            返回 86
+        结束 如果
+        变量 z : 整数 = 0
+        如果 z.到逻辑值() 则
+            返回 87
+        结束 如果
+        变量 big : 长整数 = -9223372036854775807
+        如果 big.到文本() != [[-9223372036854775807]] 则
+            返回 88
+        结束 如果
+        变量 d : 小数 = -2.75
+        如果 d.到整数() != -2 则
+            返回 89
+        结束 如果
+        如果 d.到文本() != [[-2.75]] 则
+            返回 90
+        结束 如果
+        变量 g : 小数 = 3.14159265
+        如果 g.到文本() != [[3.141593]] 则
+            返回 91
+        结束 如果
+        变量 s : 单精度小数 = 2.5
+        如果 s.到整数() != 2 则
+            返回 92
+        结束 如果
+        如果 s.到文本() != [[2.5]] 则
+            返回 93
+        结束 如果
+        变量 c : 字符 = 'A'
+        如果 c.到整数() != 65 则
+            返回 94
+        结束 如果
+        如果 c.到文本() != [[A]] 则
+            返回 95
+        结束 如果
+        变量 h : 文本 = [[hello]]
+        变量 c2 : 字符 = h.取字符(1)
+        如果 c2.到文本() != [[e]] 则
+            返回 96
+        结束 如果
+        如果 (h ? [[ell]]) == 假 则
+            返回 97
+        结束 如果
+        如果 h ? [[xyz]] 则
+            返回 98
+        结束 如果
+        如果 (h ? [[]]) == 假 则
+            返回 99
+        结束 如果
+        变量 a : 动物 = 创建 猫
+        如果 a.取类名() != [[猫]] 则
+            返回 100
+        结束 如果
+        变量 o : 对象 = 创建 动物
+        如果 o.取类名() != [[动物]] 则
+            返回 101
+        结束 如果
+        如果 a.取地址() == 0 则
+            返回 102
+        结束 如果
+        变量 a2 : 动物 = 创建 猫
+        如果 a.取地址() == a2.取地址() 则
+            返回 103
+        结束 如果
+        控制台.输出行([[SCALAR-OK]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux "$TMP/api3b.t" -o "$TMP/api3b" >"$TMP/build-api3b.log" 2>&1
+python3 tools/check-t-linux-pie.py "$TMP/api3b"
+echo "PASS --linux Android PIE with 标量/对象/文本? API"
+"$BIN" build-t --linux-static "$TMP/api3b.t" -o "$TMP/api3b-static" >"$TMP/build-api3b-static.log" 2>&1
+python3 tools/check-t-linux-pie.py --static "$TMP/api3b-static"
+set +e
+out=$(qemu-aarch64 "$TMP/api3b-static")
+code=$?
+set -e
+[ "$code" = 0 ] && [ "$out" = "SCALAR-OK" ] || { echo "FAIL static api3b run: code=$code out=$out"; exit 1; }
+echo "PASS --linux-static 标量方法/对象取类名取地址/文本? qemu 直跑"
+"$BIN" build-t stdlib-t-linux/控制台.t stdlib-t-linux/文件操作.t \
+    stdlib-t-linux/时间操作.t stdlib-t-linux/工具类.t \
+    stdlib-t-linux/基本类型.t stdlib-t-linux/数据结构.t \
+    stdlib-t-linux/多线程.t "$TMP/api3b.t" -o "$TMP/api3b-exec" >"$TMP/build-api3b-exec.log" 2>&1
+set +e
+out=$(qemu-aarch64 "$TMP/api3b-exec")
+code=$?
+set -e
+[ "$code" = 0 ] && [ "$out" = "SCALAR-OK" ] || { echo "FAIL explicit api3b run: code=$code out=$out"; exit 1; }
+echo "PASS explicit stdlib files 标量方法/对象取类名取地址/文本? qemu 直跑"
 
 # 绳包副本形态：项目 绳包/Linux基本库/源代码/ 七文件，入口在
 # 子目录、cwd 在别处时从入口文件目录向上发现；显式传齐七文件
@@ -717,27 +844,41 @@ if [ -n "${ASTER_OLD:-}" ]; then
         exit 1
     fi
     echo "PASS old binary fails api2 check (old-fail/new-pass)"
-    mkdir "$TMP/run3-old"
-    if "$ASTER_OLD" build-t --linux-static "$TMP/api3.t" -o "$TMP/api3-old" >"$TMP/old-api3.log" 2>&1 \
-       && out=$(cd "$TMP/run3-old" && qemu-aarch64 "$TMP/api3-old" 2>/dev/null) \
+    mkdir "$TMP/run3a-old"
+    if "$ASTER_OLD" build-t --linux-static "$TMP/api3a.t" -o "$TMP/api3a-old" >"$TMP/old-api3a.log" 2>&1 \
+       && out=$(cd "$TMP/run3a-old" && qemu-aarch64 "$TMP/api3a-old" 2>/dev/null) \
        && [ "$out" = "API3-OK" ]; then
-        echo "FAIL old binary unexpectedly passes api3 check"
+        echo "FAIL old binary unexpectedly passes api3a check"
         exit 1
     fi
-    echo "PASS old binary fails api3 check (old-fail/new-pass)"
+    echo "PASS old binary fails api3a check (old-fail/new-pass)"
+    if "$ASTER_OLD" build-t --linux-static "$TMP/api3b.t" -o "$TMP/api3b-old" >"$TMP/old-api3b.log" 2>&1 \
+       && out=$(qemu-aarch64 "$TMP/api3b-old" 2>/dev/null) \
+       && [ "$out" = "SCALAR-OK" ]; then
+        echo "FAIL old binary unexpectedly passes api3b check"
+        exit 1
+    fi
+    echo "PASS old binary fails api3b check (old-fail/new-pass)"
 fi
 # Branch-baseline old binary: it already passes the PIE/api/api2
 # legs above, so ASTER_OLD (pre-Linux-PIE) cannot be used for the
-# 数据结构/多线程 old-fail leg. ASTER_OLD_API3 names a baseline
-# binary that must fail only api3 while the new binary passes it.
+# api3a/api3b old-fail legs. ASTER_OLD_API3 names a baseline
+# binary that must fail api3a/api3b while the new binary passes them.
 if [ -z "${ASTER_OLD:-}" ] && [ -n "${ASTER_OLD_API3:-}" ]; then
-    mkdir "$TMP/run3-old"
-    if "$ASTER_OLD_API3" build-t --linux-static "$TMP/api3.t" -o "$TMP/api3-old" >"$TMP/old-api3.log" 2>&1 \
-       && out=$(cd "$TMP/run3-old" && qemu-aarch64 "$TMP/api3-old" 2>/dev/null) \
+    mkdir "$TMP/run3a-old"
+    if "$ASTER_OLD_API3" build-t --linux-static "$TMP/api3a.t" -o "$TMP/api3a-old" >"$TMP/old-api3a.log" 2>&1 \
+       && out=$(cd "$TMP/run3a-old" && qemu-aarch64 "$TMP/api3a-old" 2>/dev/null) \
        && [ "$out" = "API3-OK" ]; then
-        echo "FAIL baseline old binary unexpectedly passes api3 check"
+        echo "FAIL baseline old binary unexpectedly passes api3a check"
         exit 1
     fi
-    echo "PASS baseline old binary fails api3 check (old-fail/new-pass)"
+    echo "PASS baseline old binary fails api3a check (old-fail/new-pass)"
+    if "$ASTER_OLD_API3" build-t --linux-static "$TMP/api3b.t" -o "$TMP/api3b-old" >"$TMP/old-api3b.log" 2>&1 \
+       && out=$(qemu-aarch64 "$TMP/api3b-old" 2>/dev/null) \
+       && [ "$out" = "SCALAR-OK" ]; then
+        echo "FAIL baseline old binary unexpectedly passes api3b check"
+        exit 1
+    fi
+    echo "PASS baseline old binary fails api3b check (old-fail/new-pass)"
 fi
 echo "ALL PASS check-t-linux"

@@ -23308,11 +23308,34 @@ static E p7GlueCall(const P7LeafGlue& glue, const Function& fn) {
                 param == "__aster_cn_vtable_object")
                 selfName = param;
         E self;
+        Ty selfTy = Ty::Ptr;
         if (!selfName.empty()) {
             self = E(new Expr(Expr::Var));
             self->name = selfName;
+            for (size_t i = 0; i < fn.params.size(); ++i)
+                if (fn.params[i] == selfName &&
+                    i < fn.paramTypes.size())
+                    selfTy = fn.paramTypes[i];
         } else {
             self = E(new Expr(Expr::Num, 0));
+        }
+        // Scalar proxy self (小数/单精度小数 method): the value
+        // crosses as its bits in the pointer slot; a float->ptr
+        // cast is rejected downstream and float->i64 would
+        // truncate the value instead of carrying it.
+        if (selfTy.k == Ty::Bool) {
+            // bool->ptr is rejected downstream; go through i32.
+            E inner(new Expr(Expr::Cast));
+            inner->ty = Ty::I32;
+            inner->a = std::move(self);
+            self = std::move(inner);
+        }
+        if (selfTy.k == Ty::F32 || selfTy.k == Ty::F64) {
+            E bits(new Expr(Expr::Call));
+            bits->name = selfTy.k == Ty::F32 ? "td_rt_f32_bits"
+                                             : "td_rt_f64_bits";
+            bits->args.push_back(std::move(self));
+            self = std::move(bits);
         }
         E cast(new Expr(Expr::Cast));
         cast->ty = Ty::Ptr;
@@ -23323,6 +23346,29 @@ static E p7GlueCall(const P7LeafGlue& glue, const Function& fn) {
         E arg(new Expr(Expr::Var));
         arg->name = glue.captureNames[i];
         Ty want = p7TyOfDesc(glue.captureDescs[i]);
+        // Scalar self captured by a leaf (#this in a 逻辑型/小数
+        // method): the capture variable is the scalar value, so
+        // crossing into a ptr slot goes through i32 / float bits
+        // like the self argument above.
+        Ty captureTy = Ty::Ptr;
+        for (size_t pi = 0; pi < fn.params.size(); ++pi)
+            if (fn.params[pi] == glue.captureNames[i] &&
+                pi < fn.paramTypes.size())
+                captureTy = fn.paramTypes[pi];
+        if (want.k == Ty::Ptr && captureTy.k == Ty::Bool) {
+            E inner(new Expr(Expr::Cast));
+            inner->ty = Ty::I32;
+            inner->a = std::move(arg);
+            arg = std::move(inner);
+        } else if (want.k == Ty::Ptr &&
+                   (captureTy.k == Ty::F32 ||
+                    captureTy.k == Ty::F64)) {
+            E bits(new Expr(Expr::Call));
+            bits->name = captureTy.k == Ty::F32 ? "td_rt_f32_bits"
+                                                : "td_rt_f64_bits";
+            bits->args.push_back(std::move(arg));
+            arg = std::move(bits);
+        }
         if (want == Ty::Bool) {
             // bool->bool cast is rejected; go through i32.
             E inner(new Expr(Expr::Cast));
@@ -25015,6 +25061,23 @@ static std::vector<P7Peer> p7DerivePeers(
                         pi2 < glueTys.size() &&
                         (!(fn.paramTypes[pi2] == glueTys[pi2]) ||
                          fn.paramTypes[pi2].ew != glueTys[pi2].ew)) {
+                        // Scalar self/param into the ptr glue slot:
+                        // bool goes through i32, float as its bits
+                        // (bool->ptr / float->ptr casts are rejected
+                        // downstream).
+                        if (glueTys[pi2].k == Ty::Ptr &&
+                            paramTy.k == Ty::Bool)
+                            arg = mkCastTo(std::move(arg), Ty::I32);
+                        else if (glueTys[pi2].k == Ty::Ptr &&
+                                 (paramTy.k == Ty::F32 ||
+                                  paramTy.k == Ty::F64)) {
+                            E bits(new Expr(Expr::Call));
+                            bits->name = paramTy.k == Ty::F32
+                                             ? "td_rt_f32_bits"
+                                             : "td_rt_f64_bits";
+                            bits->args.push_back(std::move(arg));
+                            arg = std::move(bits);
+                        }
                         arg = mkCastTo(std::move(arg),
                                        glueTys[pi2]);
                     }
