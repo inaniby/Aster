@@ -200,6 +200,13 @@ struct Codegen {
     SlotTable<bool> slotIsFunc;
     SlotTable<Ty> slotElemTypes;                       // frame slot -> element type of a local array
     bool shared=false;
+    // 信号回调备用栈: compileProgram sets this when signal
+    // registration is reachable from the entry (the ten-file
+    // library lowering defines the registration primitive
+    // whether or not the program registers, so presence
+    // alone must not grow the clone_thread trampoline of a
+    // thread program that never registers).
+    bool sigAltstackTrampoline=false;
     bool injectInit=false;
     std::string initSymbol;
     int callDepth=0;
@@ -1408,6 +1415,61 @@ struct Codegen {
         emit(0xd2801b88u);                       // MOV X8,#220 (clone)
         emit(0xd4000001u);                       // SVC #0
         size_t parentJump=code.size();emit(0);   // CBNZ X0,parent
+        // 信号回调备用栈 (sigaltstack): when the program registers
+        // a signal handler, lowering defines the wanted flag
+        // global; a fresh thread then installs its own 64 KiB
+        // alternate signal stack (16 KiB guard below it) before
+        // entry runs, so a stack-overflow SIGSEGV/SIGBUS in this
+        // thread reaches the SA_ONSTACK handler instead of
+        // faulting again on the exhausted stack. The flag is
+        // set by the first 注册处理, so threads started before
+        // any registration run without one; programs whose
+        // entry never reaches registration do not emit this
+        // sequence at all (compileProgram reachability), so
+        // their bytes stay identical. Any failure
+        // (mmap/sigaltstack) skips silently —
+        // the handler then runs on the normal stack, as before.
+        // x19/x20 (entry/arg) are the only live registers here;
+        // the sequence uses x9-x12 and 32 bytes of child stack.
+        // Encodings verified against llvm-mc-18.
+        if(sigAltstackTrampoline&&globals.count("__aster_cn_t_linux_sig_altstack_wanted")){
+            const std::string target=shared?gatSymbol("__aster_cn_t_linux_sig_altstack_wanted"):std::string("__aster_cn_t_linux_sig_altstack_wanted");
+            size_t adrp=code.size();emit(0x90000009u);relocations.push_back({uint64_t(adrp)*4,target,kRelAdrp}); // ADRP X9,wanted
+            size_t add=code.size();emit(0x91000129u);relocations.push_back({uint64_t(add)*4,target,kRelAddLo});   // ADD X9,X9,:lo12:wanted
+            if(shared)emit(0xf9400129u);         // LDR X9,[X9] (GOT)
+            emit(0xb9400129u);                   // LDR W9,[X9]
+            size_t skipFlag=code.size();emit(0); // CBZ W9,skip
+            emit(0xd2800000u);                   // MOV X0,#0
+            emit(0xd2a00021u);                   // MOV X1,#65536
+            emit(0xf2880001u);                   // MOVK X1,#16384 (81920 total)
+            emit(0xd2800062u);                   // MOV X2,#3 (PROT_READ|WRITE)
+            emit(0xd2800443u);                   // MOV X3,#34 (MAP_PRIVATE|ANONYMOUS)
+            emit(0x92800004u);                   // MOV X4,#-1
+            emit(0xd2800005u);                   // MOV X5,#0
+            emit(0xd2801bc8u);                   // MOV X8,#222 (mmap)
+            emit(0xd4000001u);                   // SVC #0
+            emit(0xaa0003eau);                   // MOV X10,X0
+            emit(0xf100015fu);                   // CMP X10,#0
+            size_t skipMap=code.size();emit(0);  // B.LT skip (-errno)
+            emit(0xaa0a03e0u);                   // MOV X0,X10
+            emit(0xd2880001u);                   // MOV X1,#16384
+            emit(0xd2800002u);                   // MOV X2,#0 (PROT_NONE guard)
+            emit(0xd2801c48u);                   // MOV X8,#226 (mprotect)
+            emit(0xd4000001u);                   // SVC #0
+            emit(0xd10083ffu);                   // SUB SP,SP,#32
+            emit(0x9140114bu);                   // ADD X11,X10,#16384
+            emit(0xf90003ebu);                   // STR X11,[SP] (ss_sp)
+            emit(0xb9000bffu);                   // STR WZR,[SP,#8] (ss_flags)
+            emit(0xd2a0002cu);                   // MOV X12,#65536
+            emit(0xf9000becu);                   // STR X12,[SP,#16] (ss_size)
+            emit(0x910003e0u);                   // MOV X0,SP
+            emit(0xd2800001u);                   // MOV X1,#0
+            emit(0xd2801088u);                   // MOV X8,#132 (sigaltstack)
+            emit(0xd4000001u);                   // SVC #0
+            emit(0x910083ffu);                   // ADD SP,SP,#32
+            patchCond(skipFlag,cbzCond(9,false,false),code.size());
+            patchCond(skipMap,11,code.size());   // 11 = LT
+        }
         emit(0xaa1403e0u);                       // MOV X0,X20 (arg)
         emit(0xd63f0260u);                       // BLR X19 (entry)
         emit(0xd2800000u);                       // MOV X0,#0
@@ -1979,6 +2041,12 @@ struct Codegen {
                 if(e.name=="__aster_cn_t_rt_sigreturn"&&!functionArities.count(e.name)){
                     if(!e.args.empty())throw Error(loc(e.line,e.col,"__aster_cn_t_rt_sigreturn expects no arguments"));
                     return syscallInsn(139,e.args,std::vector<Ty>{});
+                }
+                if(e.name=="__aster_cn_t_sigaltstack"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=2)throw Error(loc(e.line,e.col,"__aster_cn_t_sigaltstack expects (ss: ptr, oss: ptr)"));
+                    if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_sigaltstack first argument must be ptr"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"__aster_cn_t_sigaltstack second argument must be ptr"));
+                    return syscallInsn(132,e.args,std::vector<Ty>{Ty::Ptr,Ty::Ptr});
                 }
                 if(e.name=="__aster_cn_t_futex"&&!functionArities.count(e.name)){
                     if(e.args.size()!=4)throw Error(loc(e.line,e.col,"__aster_cn_t_futex expects (uaddr: ptr, op: i32, val: i32, timeout: ptr)"));

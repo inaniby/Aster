@@ -51,6 +51,7 @@ enum class TImplicitActionKind {
     UnboxScalar,         // 对象 -> numeric/bool/char (aux = kind code)
     Upcast,              // subclass -> base class / 对象
     NumericCast,         // numeric/bool/char -> numeric/bool/char
+    ScalarToText,        // numeric/bool/char -> 文本 (aux = kind code)
     ScalarToPtr,         // scalar -> non-对象 class slot (placeholder)
     PlaceholderCast,     // unresolved source -> target (placeholder)
     ValueTypeIdentity,   // value-typed class from its value type
@@ -116,6 +117,7 @@ inline const char* tImplicitActionKindName(TImplicitActionKind kind) {
     case TImplicitActionKind::UnboxScalar: return "unbox-scalar";
     case TImplicitActionKind::Upcast: return "upcast";
     case TImplicitActionKind::NumericCast: return "numeric-cast";
+    case TImplicitActionKind::ScalarToText: return "scalar-to-text";
     case TImplicitActionKind::ScalarToPtr: return "scalar-to-ptr";
     case TImplicitActionKind::PlaceholderCast: return "placeholder-cast";
     case TImplicitActionKind::ValueTypeIdentity:
