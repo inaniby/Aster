@@ -1,29 +1,162 @@
 #!/bin/sh
-# Linux 基本库 网络操作 (TCP/UDP socket + 信号) check.
+# Linux 基本库 网络操作 (TCP/UDP socket + 信号 + DNS 域名解析 +
+# UDP 源地址 + 字节缓冲二进制收发) check.
 # --linux-static form (static PIE, qemu-aarch64 direct run): the
 # built-in library list in src/aster.cpp auto-prepends the
 # ten-file library, 网络操作.t included.
 # The probe is single-process loopback: listen on port 0, connect
-# via localhost, echo round-trip, UDP datagram round-trip, signal
-# ignore + kill-self + signal-0 probe. Failure = distinct exit
-# code; success prints NET-OK.
-# ASTER_OLD_NET optionally names a baseline binary (pre-network)
-# that must fail this check while the new binary passes.
+# via localhost and via a DNS name, echo round-trip, UDP datagram
+# round-trip with source address/port/length read back, binary
+# (NUL-containing) TCP/UDP transfer through 字节缓冲, signal
+# ignore + kill-self + signal-0 probe. DNS is served by a local
+# fake DNS server (python3, UDP on 127.0.0.1, ephemeral port):
+# test.example -> A 127.0.0.1, alias.example -> CNAME + A,
+# retry.example -> wrong-id reply first then the A answer,
+# anything else -> NXDOMAIN. No external network is touched.
+# Failure = distinct exit code; success prints NET-OK.
+# ASTER_OLD_NET optionally names a baseline binary (pre-network
+# or pre-DNS) that must fail this check while the new binary
+# passes; with it, hello (--linux and --linux-static) must also
+# stay byte-identical between the two binaries.
 # Usage: sh tools/check-t-linux-net.sh [aster-binary]
 set -eu
 BIN="${1:-build-linux/aster}"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 TMP=$(mktemp -d /tmp/check-t-linux-net.XXXXXX)
-trap 'rm -rf "$TMP"' EXIT
+DNS_PID=""
+trap 'rm -rf "$TMP"; [ -n "$DNS_PID" ] && kill "$DNS_PID" 2>/dev/null || true' EXIT
 cd "$ROOT"
 
-cat >"$TMP/net.t" <<'EOF'
+cat >"$TMP/fake-dns.py" <<'PYEOF'
+import socket, struct, sys
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("127.0.0.1", 0))
+sock.settimeout(60)
+port = sock.getsockname()[1]
+print(port, flush=True)
+def reply(data, addr):
+    # Some sandboxed environments refuse sendto with an explicit
+    # destination (EPERM) while allowing a connected socket --
+    # the same restriction the library's UDP send path falls
+    # back around. Connect, send, then rebind the same port so
+    # the next query (a fresh source port each resolve) is not
+    # peer-filtered and replies keep the server source port.
+    global sock
+    try:
+        sock.sendto(data, addr)
+    except PermissionError:
+        sock.connect(addr)
+        sock.send(data)
+        sock.close()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", port))
+        sock.settimeout(60)
+seen = {}
+def qname(data):
+    labels, i = [], 12
+    while data[i]:
+        labels.append(data[i + 1:i + 1 + data[i]].decode())
+        i += data[i] + 1
+    return ".".join(labels), i + 1
+while True:
+    try:
+        data, addr = sock.recvfrom(2048)
+    except socket.timeout:
+        break
+    name, qend = qname(data)
+    question = data[12:qend + 4]
+    seen[name] = seen.get(name, 0) + 1
+    if name == "retry.example" and seen[name] == 1:
+        # Wrong transaction id: the resolver must skip this and
+        # keep waiting; the retry attempt gets the real answer.
+        bad = struct.pack(">H", struct.unpack(">H", data[:2])[0] ^ 0xFFFF)
+        reply(bad + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0)
+                    + question
+                    + b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4)
+                    + socket.inet_aton("10.9.8.7"), addr)
+        continue
+    if name in ("test.example", "retry.example"):
+        answers = (b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4)
+                   + socket.inet_aton("127.0.0.1"))
+        reply(data[:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0)
+                    + question + answers, addr)
+    elif name == "alias.example":
+        target = b"\x04test\x07example\x00"
+        answers = (b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, 60, len(target))
+                   + target
+                   + b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4)
+                   + socket.inet_aton("127.0.0.1"))
+        reply(data[:2] + struct.pack(">HHHHH", 0x8180, 1, 2, 0, 0)
+                    + question + answers, addr)
+    else:
+        reply(data[:2] + struct.pack(">HHHHH", 0x8183, 1, 0, 0, 0)
+                    + question, addr)
+PYEOF
+python3 "$TMP/fake-dns.py" >"$TMP/dns-port" &
+DNS_PID=$!
+i=0
+while [ ! -s "$TMP/dns-port" ] && [ "$i" -lt 50 ]; do
+    sleep 0.1; i=$((i + 1))
+done
+DNS_PORT=$(cat "$TMP/dns-port")
+[ -n "$DNS_PORT" ] || { echo "FAIL fake DNS did not start"; exit 1; }
+
+cat >"$TMP/net.t" <<EOF
 类 启动类
     @静态
     方法 启动方法(): 整数
         // 信号常量
         如果 信号.中断信号 != 2 或 信号.终止信号 != 15 或 信号.管道信号 != 13 或 信号.用户信号1 != 10 则
             返回 11
+        结束 如果
+        // DNS：显式设置假 DNS 服务器后解析
+        如果 域名解析.设置域名服务器([[127.0.0.1]], $DNS_PORT) == 假 则
+            返回 50
+        结束 如果
+        如果 域名解析.取域名服务器() != [[127.0.0.1:$DNS_PORT]] 则
+            返回 51
+        结束 如果
+        如果 域名解析.解析主机([[test.example]]) != [[127.0.0.1]] 则
+            返回 52
+        结束 如果
+        如果 域名解析.取解析错误() != "" 则
+            返回 53
+        结束 如果
+        // CNAME + A 混合应答跳过 CNAME 取 A
+        如果 域名解析.解析主机([[alias.example]]) != [[127.0.0.1]] 则
+            返回 54
+        结束 如果
+        // 错事务 ID 的应答先到，须跳过等真应答（重试轮）
+        如果 域名解析.解析主机([[retry.example]]) != [[127.0.0.1]] 则
+            返回 55
+        结束 如果
+        // NXDOMAIN 具名失败
+        如果 域名解析.解析主机([[nx.example]]) != "" 则
+            返回 56
+        结束 如果
+        如果 域名解析.取解析错误().查找文本([[不存在]]) < 0 则
+            返回 57
+        结束 如果
+        // 主机名无效具名失败，不发查询
+        如果 域名解析.解析主机([[bad..name]]) != "" 则
+            返回 58
+        结束 如果
+        如果 域名解析.取解析错误().查找文本([[主机名无效]]) < 0 则
+            返回 59
+        结束 如果
+        // localhost / 点分直通，不查服务器
+        如果 域名解析.解析主机([[localhost]]) != [[127.0.0.1]] 则
+            返回 60
+        结束 如果
+        如果 域名解析.解析主机([[10.0.0.9]]) != [[10.0.0.9]] 则
+            返回 61
+        结束 如果
+        // 无效服务器设置被拒且不改变原设置
+        如果 域名解析.设置域名服务器([[999.1.1.1]], 53) 则
+            返回 62
+        结束 如果
+        如果 域名解析.取域名服务器() != [[127.0.0.1:$DNS_PORT]] 则
+            返回 63
         结束 如果
         // TCP 回环 echo：监听端口 0 自动分配
         变量 服务器 : 网络服务器 = 网络服务器.监听端口(0)
@@ -54,14 +187,32 @@ cat >"$TMP/net.t" <<'EOF'
         如果 客户端.接收文本(1024) != [[echo-ok]] 则
             返回 19
         结束 如果
-        // 点分 IPv4 形再连一次
-        变量 客户端二 : 网络连接 = 网络连接.连接服务器([[127.0.0.1]], 端口)
+        // 域名连接（假 DNS 解析到 127.0.0.1）
+        变量 客户端二 : 网络连接 = 网络连接.连接服务器([[test.example]], 端口)
         如果 客户端二.是否有效() == 假 则
             返回 20
         结束 如果
         变量 连接二 : 网络连接 = 服务器.接受连接()
         如果 连接二.是否有效() == 假 则
             返回 21
+        结束 如果
+        // TCP 二进制：含空字节整段往返
+        变量 发送缓冲 : 字节缓冲 = 字节缓冲.创建(5)
+        如果 发送缓冲.长度 != 5 或 发送缓冲.置字节(0, 65) == 假 或 发送缓冲.置字节(1, 0) == 假 或 发送缓冲.置字节(2, 66) == 假 或 发送缓冲.置字节(3, 0) == 假 或 发送缓冲.置字节(4, 67) == 假 则
+            返回 64
+        结束 如果
+        如果 发送缓冲.置字节(5, 68) 或 发送缓冲.取字节(5) != -1 或 发送缓冲.取字节(-1) != -1 则
+            返回 65
+        结束 如果
+        如果 客户端二.发送字节(发送缓冲) == 假 则
+            返回 66
+        结束 如果
+        变量 接收缓冲 : 字节缓冲 = 字节缓冲.创建(16)
+        如果 连接二.接收字节数据(接收缓冲) != 5 则
+            返回 67
+        结束 如果
+        如果 接收缓冲.取字节(0) != 65 或 接收缓冲.取字节(1) != 0 或 接收缓冲.取字节(2) != 66 或 接收缓冲.取字节(3) != 0 或 接收缓冲.取字节(4) != 67 则
+            返回 68
         结束 如果
         客户端二.关闭()
         连接二.关闭()
@@ -82,12 +233,12 @@ cat >"$TMP/net.t" <<'EOF'
         如果 服务器.是否有效() 则
             返回 25
         结束 如果
-        // 失败形：坏点分、域名（无 DNS 偏差）、已关闭端口、坏端口
+        // 失败形：坏点分、NXDOMAIN 域名、已关闭端口、坏端口
         变量 坏一 : 网络连接 = 网络连接.连接服务器([[999.1.1.1]], 端口)
         如果 坏一.是否有效() 则
             返回 26
         结束 如果
-        变量 坏二 : 网络连接 = 网络连接.连接服务器([[example.com]], 80)
+        变量 坏二 : 网络连接 = 网络连接.连接服务器([[nx.example]], 80)
         如果 坏二.是否有效() 则
             返回 27
         结束 如果
@@ -99,7 +250,7 @@ cat >"$TMP/net.t" <<'EOF'
         如果 坏服务器.是否有效() 则
             返回 29
         结束 如果
-        // UDP 回环
+        // UDP 回环 + 源地址/源端口/接收长度
         变量 甲 : 数据报套接字 = 数据报套接字.创建()
         变量 乙 : 数据报套接字 = 数据报套接字.创建()
         如果 甲.是否有效() == 假 或 乙.是否有效() == 假 则
@@ -108,9 +259,17 @@ cat >"$TMP/net.t" <<'EOF'
         如果 乙.绑定端口(0) == 假 则
             返回 31
         结束 如果
+        如果 甲.绑定端口(0) == 假 则
+            返回 69
+        结束 如果
         变量 数据报端口 : 整数 = 乙.取本地端口()
-        如果 数据报端口 <= 0 则
+        变量 甲端口 : 整数 = 甲.取本地端口()
+        如果 数据报端口 <= 0 或 甲端口 <= 0 则
             返回 32
+        结束 如果
+        // 尚无接收：源记录为空/-1
+        如果 乙.取源地址() != "" 或 乙.取源端口() != -1 或 乙.取接收长度() != -1 则
+            返回 70
         结束 如果
         如果 甲.发送到([[localhost]], 数据报端口, [[数据报你好]]) == 假 则
             返回 33
@@ -118,23 +277,84 @@ cat >"$TMP/net.t" <<'EOF'
         如果 乙.接收(1024) != [[数据报你好]] 则
             返回 34
         结束 如果
-        如果 甲.发送到([[127.0.0.1]], 数据报端口, [[second]]) == 假 则
+        如果 乙.取源地址() != [[127.0.0.1]] 或 乙.取源端口() != 甲端口 则
+            返回 71
+        结束 如果
+        如果 乙.取接收长度() != 15 则
+            返回 72
+        结束 如果
+        // 按源地址回包
+        如果 乙.发送到(乙.取源地址(), 乙.取源端口(), [[回包]]) == 假 则
+            返回 73
+        结束 如果
+        如果 甲.接收(1024) != [[回包]] 则
+            返回 74
+        结束 如果
+        如果 甲.取源端口() != 数据报端口 则
+            返回 75
+        结束 如果
+        // 域名发送到
+        如果 甲.发送到([[test.example]], 数据报端口, [[second]]) == 假 则
             返回 35
         结束 如果
         如果 乙.接收(1024) != [[second]] 则
             返回 36
         结束 如果
-        // 空文本发零长数据报，接收为空（不阻塞即证明已投递）
+        // 空文本发零长数据报，接收为空且长度记录为 0
         如果 甲.发送到([[127.0.0.1]], 数据报端口, "") == 假 则
             返回 37
         结束 如果
         如果 乙.接收(1024) != "" 则
             返回 38
         结束 如果
+        如果 乙.取接收长度() != 0 或 乙.取源端口() != 甲端口 则
+            返回 76
+        结束 如果
+        // UDP 二进制：含空字节数据报，文本接收截断但长度
+        // 记录真实字节数；字节缓冲接收整段不截断
+        如果 甲.发送字节到([[127.0.0.1]], 数据报端口, 发送缓冲) == 假 则
+            返回 77
+        结束 如果
+        如果 乙.接收(1024) != [[A]] 则
+            返回 78
+        结束 如果
+        如果 乙.取接收长度() != 5 则
+            返回 79
+        结束 如果
+        如果 甲.发送字节到([[test.example]], 数据报端口, 发送缓冲) == 假 则
+            返回 80
+        结束 如果
+        变量 数据报缓冲 : 字节缓冲 = 字节缓冲.创建(16)
+        如果 乙.接收字节数据(数据报缓冲) != 5 则
+            返回 81
+        结束 如果
+        如果 数据报缓冲.取字节(0) != 65 或 数据报缓冲.取字节(1) != 0 或 数据报缓冲.取字节(2) != 66 或 数据报缓冲.取字节(3) != 0 或 数据报缓冲.取字节(4) != 67 则
+            返回 82
+        结束 如果
+        如果 乙.取源地址() != [[127.0.0.1]] 或 乙.取源端口() != 甲端口 或 乙.取接收长度() != 5 则
+            返回 83
+        结束 如果
         甲.关闭()
         乙.关闭()
         如果 甲.是否有效() 则
             返回 39
+        结束 如果
+        // DNS 超时具名失败（discard 端口无人应答，两次尝试）
+        如果 域名解析.设置域名服务器([[127.0.0.1]], 9) == 假 则
+            返回 84
+        结束 如果
+        如果 域名解析.解析主机([[test.example]]) != "" 则
+            返回 85
+        结束 如果
+        如果 域名解析.取解析错误().查找文本([[超时]]) < 0 则
+            返回 86
+        结束 如果
+        // 清除显式服务器，恢复 resolv.conf 形态
+        如果 域名解析.设置域名服务器("", 0) == 假 则
+            返回 87
+        结束 如果
+        如果 域名解析.取域名服务器() != "" 则
+            返回 88
         结束 如果
         // 信号：探活、忽略后 kill 自身存活、恢复默认
         变量 进程号 : 整数 = 信号.取当前进程号()
@@ -167,13 +387,13 @@ EOF
     >"$TMP/build.log" 2>&1 || {
     cat "$TMP/build.log"; echo "FAIL net probe build"; exit 1; }
 set +e
-out=$(timeout 20 qemu-aarch64 "$TMP/net" 2>"$TMP/err")
+out=$(timeout 30 qemu-aarch64 "$TMP/net" 2>"$TMP/err")
 code=$?
 set -e
 [ "$code" = 0 ] && [ "$out" = "NET-OK" ] || {
     echo "FAIL net probe: code=$code out=$out err=$(cat "$TMP/err")"
     exit 1; }
-echo "PASS 网络操作 TCP/UDP/信号 --linux-static qemu 回环 (NET-OK)"
+echo "PASS 网络操作 TCP/UDP/信号/DNS/源地址/二进制 --linux-static qemu 回环+假DNS (NET-OK)"
 # accept4(242) 不是 accept(202)：Android app seccomp 对 accept
 # 发 SIGSYS（真机 NX789J 实测）。mov x8,#imm 编码扫描兜底。
 python3 - "$TMP/net" <<'PYEOF'
@@ -197,16 +417,27 @@ hello_text=$(sed -n 's/.*(\([0-9]*\) text bytes.*/\1/p' \
     echo "FAIL hello text bytes grew: $hello_text"; exit 1; }
 echo "PASS hello 不带网络原语 (text $hello_text B)"
 
-# 旧败腿：基线二进制（无网络原语/类）必须失败本检查。
+# 旧败腿：基线二进制（无 DNS/源地址/字节缓冲）必须失败本
+# 检查；hello 两档产物须与基线逐字节一致。
 if [ -n "${ASTER_OLD_NET:-}" ]; then
     if "$ASTER_OLD_NET" build-t stdlib-t-linux/控制台.t \
         stdlib-t-linux/网络操作.t "$TMP/net.t" -o "$TMP/net-old" \
         >"$TMP/old-build.log" 2>&1 \
-       && out=$(timeout 20 qemu-aarch64 "$TMP/net-old" 2>/dev/null) \
+       && out=$(timeout 30 qemu-aarch64 "$TMP/net-old" 2>/dev/null) \
        && [ "$out" = "NET-OK" ]; then
         echo "FAIL baseline old binary unexpectedly passes net check"
         exit 1
     fi
     echo "PASS baseline old binary fails net check (old-fail/new-pass)"
+    for form in --linux --linux-static; do
+        "$ASTER_OLD_NET" build-t $form examples/t-linux/main.t \
+            -o "$TMP/hello-old" >"$TMP/hello-old.log" 2>&1
+        "$BIN" build-t $form examples/t-linux/main.t \
+            -o "$TMP/hello-new" >"$TMP/hello-new.log" 2>&1
+        cmp "$TMP/hello-old" "$TMP/hello-new" || {
+            echo "FAIL hello $form not byte-identical to baseline"
+            exit 1; }
+        echo "PASS hello $form byte-identical to baseline"
+    done
 fi
 echo "ALL PASS check-t-linux-net"

@@ -918,6 +918,40 @@ void ensureLinuxUdpCreate(TLoweringContext& ctx,
                           const TNodePos& pos);
 void ensureLinuxUdpBind(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxUdpSend(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxResolveIpv4(TLoweringContext& ctx,
+                            const TNodePos& pos);
+void ensureLinuxFormatIpv4(TLoweringContext& ctx,
+                           const TNodePos& pos);
+void ensureLinuxDnsResolveText(TLoweringContext& ctx,
+                               const TNodePos& pos);
+void ensureLinuxDnsErrorText(TLoweringContext& ctx,
+                             const TNodePos& pos);
+void ensureLinuxDnsSetServer(TLoweringContext& ctx,
+                             const TNodePos& pos);
+void ensureLinuxDnsGetServer(TLoweringContext& ctx,
+                             const TNodePos& pos);
+void ensureLinuxUdpRecvText(TLoweringContext& ctx,
+                            const TNodePos& pos);
+void ensureLinuxUdpSourceAddr(TLoweringContext& ctx,
+                              const TNodePos& pos);
+void ensureLinuxUdpSourcePort(TLoweringContext& ctx,
+                              const TNodePos& pos);
+void ensureLinuxUdpRecvLength(TLoweringContext& ctx,
+                              const TNodePos& pos);
+void ensureLinuxNetRecvBytes(TLoweringContext& ctx,
+                             const TNodePos& pos);
+void ensureLinuxUdpRecvBytes(TLoweringContext& ctx,
+                             const TNodePos& pos);
+void ensureLinuxNetSendBytes(TLoweringContext& ctx,
+                             const TNodePos& pos);
+void ensureLinuxUdpSendBytes(TLoweringContext& ctx,
+                             const TNodePos& pos);
+void ensureLinuxByteBufferCreate(TLoweringContext& ctx,
+                                 const TNodePos& pos);
+void ensureLinuxByteBufferSet(TLoweringContext& ctx,
+                              const TNodePos& pos);
+void ensureLinuxByteBufferGet(TLoweringContext& ctx,
+                              const TNodePos& pos);
 void ensureLinuxSigKill(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxSigAction(TLoweringContext& ctx,
                           const TNodePos& pos);
@@ -5148,10 +5182,10 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             struct LinuxPrim {
                 const char* name;
                 const char* symbol;
-                // 4 slots: Linux调用长整数函数3 takes the function
-                // address plus three arguments. Shorter entries
+                // 5 slots: Linux数据报发送字节到 takes fd, host,
+                // port, buffer, length. Shorter entries
                 // value-initialize the tail to nullptr.
-                const char* argTypes[4];
+                const char* argTypes[5];
                 size_t arity;
                 void (*ensure)(TLoweringContext&, const TNodePos&);
             };
@@ -5308,9 +5342,9 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                  "__aster_cn_t_linux_udp_send",
                  {"整数", "文本", "整数", "文本"}, 4,
                  ensureLinuxUdpSend},
-                {"Linux数据报接收", "__aster_cn_t_linux_net_recv",
+                {"Linux数据报接收", "__aster_cn_t_linux_udp_recv",
                  {"整数", "整数", nullptr, nullptr}, 2,
-                 ensureLinuxNetRecv},
+                 ensureLinuxUdpRecvText},
                 {"Linux发送信号", "__aster_cn_t_linux_sig_kill",
                  {"整数", "整数", nullptr, nullptr}, 2,
                  ensureLinuxSigKill},
@@ -5318,6 +5352,61 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                  "__aster_cn_t_linux_sig_action",
                  {"整数", "整数", nullptr, nullptr}, 2,
                  ensureLinuxSigAction},
+                {"Linux解析主机", "__aster_cn_t_linux_dns_resolve",
+                 {"文本", nullptr, nullptr, nullptr}, 1,
+                 ensureLinuxDnsResolveText},
+                {"Linux取解析错误",
+                 "__aster_cn_t_linux_dns_error_text",
+                 {nullptr, nullptr, nullptr, nullptr}, 0,
+                 ensureLinuxDnsErrorText},
+                {"Linux设置域名服务器",
+                 "__aster_cn_t_linux_dns_set_server",
+                 {"文本", "整数", nullptr, nullptr}, 2,
+                 ensureLinuxDnsSetServer},
+                {"Linux取域名服务器",
+                 "__aster_cn_t_linux_dns_get_server",
+                 {nullptr, nullptr, nullptr, nullptr}, 0,
+                 ensureLinuxDnsGetServer},
+                {"Linux数据报取源地址",
+                 "__aster_cn_t_linux_udp_src_addr",
+                 {"整数", nullptr, nullptr, nullptr}, 1,
+                 ensureLinuxUdpSourceAddr},
+                {"Linux数据报取源端口",
+                 "__aster_cn_t_linux_udp_src_port",
+                 {"整数", nullptr, nullptr, nullptr}, 1,
+                 ensureLinuxUdpSourcePort},
+                {"Linux数据报取接收长度",
+                 "__aster_cn_t_linux_udp_recv_len",
+                 {"整数", nullptr, nullptr, nullptr}, 1,
+                 ensureLinuxUdpRecvLength},
+                {"Linux网络接收字节",
+                 "__aster_cn_t_linux_net_recv_bytes",
+                 {"整数", "文本", "整数", nullptr}, 3,
+                 ensureLinuxNetRecvBytes},
+                {"Linux数据报接收字节",
+                 "__aster_cn_t_linux_udp_recv_bytes",
+                 {"整数", "文本", "整数", nullptr}, 3,
+                 ensureLinuxUdpRecvBytes},
+                {"Linux网络发送字节",
+                 "__aster_cn_t_linux_net_send_bytes",
+                 {"整数", "文本", "整数", nullptr}, 3,
+                 ensureLinuxNetSendBytes},
+                {"Linux数据报发送字节到",
+                 "__aster_cn_t_linux_udp_send_bytes",
+                 {"整数", "文本", "整数", "文本", "整数"}, 5,
+                 ensureLinuxUdpSendBytes},
+                {"Linux创建字节缓冲",
+                 "__aster_cn_t_linux_byte_buffer",
+                 {"整数", nullptr, nullptr, nullptr}, 1,
+                 ensureLinuxByteBufferCreate},
+                {"Linux字节缓冲置字节",
+                 "__aster_cn_t_linux_byte_set",
+                 {"文本", "整数", "整数", "整数"}, 4,
+                 ensureLinuxByteBufferSet},
+                {"Linux字节缓冲取字节",
+                 "__aster_cn_t_linux_byte_get",
+                 {"文本", "整数", "整数", nullptr}, 3,
+                 ensureLinuxByteBufferGet},
                 // 动态库 (stdlib-t-linux/动态库.t)
                 {"Linux动态打开", "__aster_cn_t_linux_dl_open",
                  {"文本", nullptr, nullptr}, 1, ensureLinuxDlOpen},
@@ -14733,11 +14822,12 @@ void ensureLinuxDelayMs(TLoweringContext& ctx, const TNodePos& pos) {
 // kill / rt_sigaction (ignore/default only) / getpid, all over the raw
 // socket/bind/listen/accept/connect/getsockname/sendto/recvfrom/
 // setsockopt/kill/rt_sigaction/getpid syscall intrinsics plus the
-// arena, zero libc. Host names are IPv4 dotted quads or "localhost"
-// only — there is no DNS resolver without libc (documented deviation
-// in 网络操作.t). Text is NUL-terminated UTF-8, so a received chunk
-// containing NUL bytes reads back truncated at the first NUL (the
-// 文本 representation limit). Sends use MSG_NOSIGNAL so a closed peer
+// arena, zero libc. Host names are IPv4 dotted quads, "localhost",
+// or DNS names resolved by the zero-libc resolver below. Text is
+// NUL-terminated UTF-8, so a received chunk containing NUL bytes
+// reads back truncated at the first NUL (the 文本 representation
+// limit); 字节缓冲 transfer is binary-safe. Sends use MSG_NOSIGNAL
+// so a closed peer
 // answers failure instead of killing the process with SIGPIPE.
 // ---------------------------------------------------------------------------
 namespace {
@@ -14947,7 +15037,7 @@ void ensureLinuxNetConnect(TLoweringContext& ctx,
     if (ctx.functionNames.count("__aster_cn_t_linux_net_connect"))
         return;
     ensureArena(ctx, pos);
-    ensureLinuxParseIpv4(ctx, pos);
+    ensureLinuxResolveIpv4(ctx, pos);
     ensureLinuxSockaddr(ctx, pos);
     Function fn = lxFunction("__aster_cn_t_linux_net_connect",
                              "Linux网络连接服务器", Ty::I32);
@@ -14957,7 +15047,7 @@ void ensureLinuxNetConnect(TLoweringContext& ctx,
     lxDeclareNetBuf(fn, 32, -1, pos);
     fn.body.push_back(ifReturn(
         lxBin(Expr::Eq,
-              lxCall("__aster_cn_t_linux_parse_ipv4",
+              lxCall("__aster_cn_t_linux_resolve_ipv4",
                      ExprList(lxVar("__aster_cn_t_lx_host", pos),
                               lxBufPlus(16, pos)),
                      pos),
@@ -15384,7 +15474,7 @@ void ensureLinuxUdpSend(TLoweringContext& ctx,
         return;
     ensureArena(ctx, pos);
     ensureStrLength(ctx, pos);
-    ensureLinuxParseIpv4(ctx, pos);
+    ensureLinuxResolveIpv4(ctx, pos);
     ensureLinuxSockaddr(ctx, pos);
     Function fn = lxFunction("__aster_cn_t_linux_udp_send",
                              "Linux数据报发送到", Ty::I32);
@@ -15404,7 +15494,7 @@ void ensureLinuxUdpSend(TLoweringContext& ctx,
     lxDeclareNetBuf(fn, 32, 0, pos);
     fn.body.push_back(ifReturn(
         lxBin(Expr::Eq,
-              lxCall("__aster_cn_t_linux_parse_ipv4",
+              lxCall("__aster_cn_t_linux_resolve_ipv4",
                      ExprList(lxVar("__aster_cn_t_lx_host", pos),
                               lxBufPlus(16, pos)),
                      pos),
@@ -15449,10 +15539,16 @@ void ensureLinuxUdpSend(TLoweringContext& ctx,
         lxNum(1, pos), pos));
     // EPERM fallback: some sandboxed environments refuse sendto
     // with an explicit destination while allowing a connected
-    // socket. connect + send + disconnect (AF_UNSPEC) delivers
-    // the same datagram and restores the unconnected state, so
-    // later receives are not peer-filtered. On plain Linux the
-    // sendto above succeeds and this path never runs.
+    // socket. connect + send delivers the same datagram. The
+    // socket is deliberately left connected to that peer: in
+    // the same sandbox an AF_UNSPEC disconnect breaks later
+    // receives on the socket entirely (measured 2026-12-20,
+    // host python and qemu guest alike), while a connected
+    // socket still receives the peer's replies and the next
+    // send to another peer re-runs this fallback. The cost is
+    // receive peer-filtering to the last sent-to peer, in that
+    // sandbox only: on plain Linux and Android the sendto
+    // above succeeds and this path never runs.
     fn.body.push_back(ifReturn(
         lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_n", pos),
               lxNum(-1, pos), pos),
@@ -15488,11 +15584,2028 @@ void ensureLinuxUdpSend(TLoweringContext& ctx,
         fn.body.push_back(
             lxWhile(lxNum(1, pos), std::move(loop), pos));
     }
-    // Disconnect: family AF_UNSPEC (0) in the same buffer.
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_n", pos),
+              lxVar("__aster_cn_t_lx_len", pos), pos),
+        lxNum(1, pos), pos));
+    fn.body.push_back(returnStmt(lxNum(0, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// ---------------------------------------------------------------------------
+// DNS resolution + UDP source address / binary-safe transfer
+// (stdlib-t-linux/网络操作.t 域名解析/字节缓冲): zero-libc DNS
+// A-record queries over UDP. Server source order: an explicitly
+// set server (域名解析.设置域名服务器) wins; otherwise the
+// nameserver lines of /etc/resolv.conf (up to three, port 53).
+// There is deliberately no public-DNS fallback: where to send
+// queries is a privacy choice the library does not make.
+// Android has no /etc/resolv.conf and no net.dns* properties
+// (device-verified 2026-12-20, NX789J: both absent, DNS lives
+// in netd/bionic), so on Android a domain resolves only after
+// 设置域名服务器, and otherwise fails with the named error
+// 无可用域名服务器. localhost and dotted quads never query.
+// Failure is named through a process-global error code read by
+// Linux取解析错误: 0 无错误, 1 主机名无效, 2 无可用域名服务器,
+// 3 查询超时, 4 域名不存在 (NXDOMAIN), 5 服务器返回错误,
+// 6 无 A 记录, 7 网络错误, 8 响应无效. Each server is tried
+// twice with a 2 s receive timeout (SO_RCVTIMEO); mismatched-id
+// or non-response packets are skipped within an attempt. Only
+// A records are read (CNAME answers are skipped over; a reply
+// with no A record is error 6, the TC bit gets no TCP retry).
+// UDP receives record the source of the most recent datagram
+// (fd, address, port, byte length) in globals, read back by
+// Linux数据报取源地址/取源端口/取接收长度 with an fd check so a
+// stale record from another socket answers empty/-1; concurrent
+// receives on several sockets race on that record (documented).
+// Binary transfer rides 字节缓冲: explicit lengths everywhere,
+// so NUL bytes survive both directions.
+// ---------------------------------------------------------------------------
+namespace {
+void ensureLinuxDnsState(TLoweringContext& ctx) {
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_dns_error", Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_dns_server_set",
+                       Ty::I32);
+    for (int k = 0; k < 4; ++k)
+        addPrimitiveGlobal(
+            ctx,
+            "__aster_cn_t_linux_dns_server_ip" + std::to_string(k),
+            Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_dns_server_port",
+                       Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_dns_counter",
+                       Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_udp_src_valid",
+                       Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_udp_src_fd", Ty::I32);
+    for (int k = 0; k < 4; ++k)
+        addPrimitiveGlobal(
+            ctx, "__aster_cn_t_linux_udp_src_ip" + std::to_string(k),
+            Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_udp_src_portno",
+                       Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_udp_src_len",
+                       Ty::I32);
+}
+Stmt lxDnsErrorReturn(int64_t code, int64_t value,
+                      const TNodePos& pos) {
+    StmtList body;
+    body.v.push_back(mkAssignStmt("__aster_cn_t_linux_dns_error",
+                                  lxNum(code, pos), pos));
+    body.v.push_back(returnStmt(lxNum(value, pos), pos));
+    // A bare block: an if with a constant-true condition.
+    return lxIf(lxNum(1, pos), std::move(body), pos);
+}
+} // namespace
+
+// __aster_cn_t_linux_format_ipv4(buf, ip) -> 整数 length: dotted
+// quad text at buf, NUL-terminated; ip is 4 network-order bytes.
+void ensureLinuxFormatIpv4(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_format_ipv4"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_format_ipv4",
+                             "Linux格式化IPv4", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_ip", tyPtrToElem(Ty::U8));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_o", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_part", Ty::I32,
+                                lxNum(0, pos), pos));
+    StmtList parts;
+    parts.v.push_back(mkLetStmt(
+        "__aster_cn_t_lx_v", Ty::I32,
+        lxByteAt("__aster_cn_t_lx_ip",
+                 lxVar("__aster_cn_t_lx_part", pos), pos),
+        pos));
+    parts.v.push_back(mkLetStmt("__aster_cn_t_lx_div", Ty::I32,
+                                lxNum(100, pos), pos));
+    parts.v.push_back(mkLetStmt("__aster_cn_t_lx_started", Ty::I32,
+                                lxNum(0, pos), pos));
+    {
+        StmtList digits;
+        digits.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_d", Ty::I32,
+            lxBin(Expr::Div, lxVar("__aster_cn_t_lx_v", pos),
+                  lxVar("__aster_cn_t_lx_div", pos), pos),
+            pos));
+        StmtList emit;
+        emit.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_o", pos),
+            lxBin(Expr::Add, lxNum(48, pos),
+                  lxVar("__aster_cn_t_lx_d", pos), pos),
+            pos));
+        emit.v.push_back(lxAddAssign("__aster_cn_t_lx_o",
+                                     lxNum(1, pos), pos));
+        emit.v.push_back(mkAssignStmt("__aster_cn_t_lx_started",
+                                      lxNum(1, pos), pos));
+        digits.v.push_back(lxIf(
+            lxBin(Expr::Or,
+                  lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_d", pos),
+                        lxNum(0, pos), pos),
+                  lxBin(Expr::Ne,
+                        lxVar("__aster_cn_t_lx_started", pos),
+                        lxNum(0, pos), pos),
+                  pos),
+            std::move(emit), pos));
+        digits.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_v",
+            lxBin(Expr::Mod, lxVar("__aster_cn_t_lx_v", pos),
+                  lxVar("__aster_cn_t_lx_div", pos), pos),
+            pos));
+        digits.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_div",
+            lxBin(Expr::Div, lxVar("__aster_cn_t_lx_div", pos),
+                  lxNum(10, pos), pos),
+            pos));
+        parts.v.push_back(lxWhile(
+            lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_div", pos),
+                  lxNum(0, pos), pos),
+            std::move(digits), pos));
+    }
+    {
+        StmtList zero;
+        zero.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_o", pos),
+            lxNum(48, pos), pos));
+        zero.v.push_back(
+            lxAddAssign("__aster_cn_t_lx_o", lxNum(1, pos), pos));
+        parts.v.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_started", pos),
+                  lxNum(0, pos), pos),
+            std::move(zero), pos));
+    }
+    parts.v.push_back(
+        lxAddAssign("__aster_cn_t_lx_part", lxNum(1, pos), pos));
+    {
+        StmtList dot;
+        dot.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_o", pos),
+            lxNum(46, pos), pos));
+        dot.v.push_back(
+            lxAddAssign("__aster_cn_t_lx_o", lxNum(1, pos), pos));
+        parts.v.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_part", pos),
+                  lxNum(4, pos), pos),
+            std::move(dot), pos));
+    }
+    fn.body.push_back(lxWhile(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_part", pos),
+              lxNum(4, pos), pos),
+        std::move(parts), pos));
     fn.body.push_back(lxByteStore("__aster_cn_t_lx_buf",
-                                  lxNum(0, pos), lxNum(0, pos),
+                                  lxVar("__aster_cn_t_lx_o", pos),
+                                  lxNum(0, pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_o", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// __aster_cn_t_linux_resolve_ipv4(host, out) -> 整数 1/0: out
+// receives 4 network-order bytes. localhost / dotted quad answer
+// locally; anything else goes through the DNS query above.
+void ensureLinuxResolveIpv4(TLoweringContext& ctx,
+                            const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_resolve_ipv4"))
+        return;
+    ensureArena(ctx, pos);
+    ensureStrLength(ctx, pos);
+    ensureLinuxParseIpv4(ctx, pos);
+    ensureLinuxSockaddr(ctx, pos);
+    ensureLinuxDnsState(ctx);
+    Function fn = lxFunction("__aster_cn_t_linux_resolve_ipv4",
+                             "Linux解析主机地址", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_host", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_out", tyPtrToElem(Ty::U8));
+    auto byte = [&](E index) {
+        return lxByteAt("__aster_cn_t_lx_buf", std::move(index), pos);
+    };
+    auto hostByte = [&](E index) {
+        return lxByteAt("__aster_cn_t_lx_host", std::move(index),
+                        pos);
+    };
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_host", pos),
+              lxNum(0, pos), pos),
+        StmtList(lxDnsErrorReturn(1, 0, pos)), pos));
+    {
+        StmtList ok;
+        ok.v.push_back(mkAssignStmt("__aster_cn_t_linux_dns_error",
+                                    lxNum(0, pos), pos));
+        ok.v.push_back(returnStmt(lxNum(1, pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ne,
+                  lxCall("__aster_cn_t_linux_parse_ipv4",
+                         ExprList(lxVar("__aster_cn_t_lx_host", pos),
+                                  lxVar("__aster_cn_t_lx_out", pos)),
+                         pos),
+                  lxNum(0, pos), pos),
+            std::move(ok), pos));
+    }
+    // Hostname shape: 1..253 bytes, labels of 1..63 letters /
+    // digits / '-' / '_', no leading/trailing '-' in a label, one
+    // trailing dot allowed and stripped.
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_len", Ty::I32,
+        lxCall("__aster_cn_t_str_length",
+               ExprList(lxVar("__aster_cn_t_lx_host", pos)), pos),
+        pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Or,
+              lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_len", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_len", pos),
+                    lxNum(253, pos), pos),
+              pos),
+        StmtList(lxDnsErrorReturn(1, 0, pos)), pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Eq,
+              hostByte(lxBin(Expr::Sub,
+                             lxVar("__aster_cn_t_lx_len", pos),
+                             lxNum(1, pos), pos)),
+              lxNum(46, pos), pos),
+        StmtList(lxAddAssign("__aster_cn_t_lx_len", lxNum(-1, pos),
+                             pos)),
+        pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_len", pos),
+              lxNum(0, pos), pos),
+        StmtList(lxDnsErrorReturn(1, 0, pos)), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_label", Ty::I32,
+                                lxNum(0, pos), pos));
+    {
+        StmtList scan;
+        scan.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_c", Ty::I32,
+            hostByte(lxVar("__aster_cn_t_lx_i", pos)), pos));
+        scan.v.push_back(mkLetStmt("__aster_cn_t_lx_ok", Ty::I32,
+                                   lxNum(0, pos), pos));
+        auto range = [&](int64_t lo, int64_t hi) {
+            return lxBin(Expr::And,
+                         lxBin(Expr::Ge,
+                               lxVar("__aster_cn_t_lx_c", pos),
+                               lxNum(lo, pos), pos),
+                         lxBin(Expr::Le,
+                               lxVar("__aster_cn_t_lx_c", pos),
+                               lxNum(hi, pos), pos),
+                         pos);
+        };
+        for (auto [lo, hi] :
+             {std::pair<int64_t, int64_t>{48, 57}, {65, 90}, {97, 122}})
+            scan.v.push_back(lxIf(
+                range(lo, hi),
+                StmtList(mkAssignStmt("__aster_cn_t_lx_ok",
+                                      lxNum(1, pos), pos)),
+                pos));
+        scan.v.push_back(lxIf(
+            lxBin(Expr::Or,
+                  lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_c", pos),
+                        lxNum(45, pos), pos),
+                  lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_c", pos),
+                        lxNum(95, pos), pos),
+                  pos),
+            StmtList(mkAssignStmt("__aster_cn_t_lx_ok",
+                                  lxNum(1, pos), pos)),
+            pos));
+        StmtList dot;
+        dot.v.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_label", pos),
+                  lxNum(0, pos), pos),
+            StmtList(lxDnsErrorReturn(1, 0, pos)), pos));
+        dot.v.push_back(lxIf(
+            lxBin(Expr::Eq,
+                  hostByte(lxBin(Expr::Sub,
+                                 lxVar("__aster_cn_t_lx_i", pos),
+                                 lxNum(1, pos), pos)),
+                  lxNum(45, pos), pos),
+            StmtList(lxDnsErrorReturn(1, 0, pos)), pos));
+        dot.v.push_back(mkAssignStmt("__aster_cn_t_lx_label",
+                                     lxNum(0, pos), pos));
+        StmtList chr;
+        chr.v.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_ok", pos),
+                  lxNum(0, pos), pos),
+            StmtList(lxDnsErrorReturn(1, 0, pos)), pos));
+        chr.v.push_back(lxIf(
+            lxBin(Expr::And,
+                  lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_label", pos),
+                        lxNum(0, pos), pos),
+                  lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_c", pos),
+                        lxNum(45, pos), pos),
+                  pos),
+            StmtList(lxDnsErrorReturn(1, 0, pos)), pos));
+        chr.v.push_back(
+            lxAddAssign("__aster_cn_t_lx_label", lxNum(1, pos), pos));
+        chr.v.push_back(lxIf(
+            lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_label", pos),
+                  lxNum(63, pos), pos),
+            StmtList(lxDnsErrorReturn(1, 0, pos)), pos));
+        scan.v.push_back(mkIfStmt(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_c", pos),
+                  lxNum(46, pos), pos),
+            std::move(dot), std::move(chr), pos));
+        scan.v.push_back(
+            lxAddAssign("__aster_cn_t_lx_i", lxNum(1, pos), pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxVar("__aster_cn_t_lx_len", pos), pos),
+            std::move(scan), pos));
+    }
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Or,
+              lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_label", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Eq,
+                    hostByte(lxBin(Expr::Sub,
+                                   lxVar("__aster_cn_t_lx_len", pos),
+                                   lxNum(1, pos), pos)),
+                    lxNum(45, pos), pos),
+              pos),
+        StmtList(lxDnsErrorReturn(1, 0, pos)), pos));
+    // Scratch layout (8192 bytes): sockaddr 0, query 32,
+    // response 1024 (2048), resolv.conf 3072 (4096), server IPs
+    // 7200 (3*4), server ports i32 at 7252, token 7300,
+    // timeval i64 at 7400.
+    lxDeclareNetBuf(fn, 8192, 0, pos);
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_servers", Ty::I32,
+                                lxNum(0, pos), pos));
+    {
+        StmtList explicitServer;
+        for (int k = 0; k < 4; ++k)
+            explicitServer.v.push_back(lxByteStore(
+                "__aster_cn_t_lx_buf", lxNum(7200 + k, pos),
+                lxVar(("__aster_cn_t_linux_dns_server_ip" +
+                       std::to_string(k))
+                          .c_str(),
+                      pos),
+                pos));
+        explicitServer.v.push_back(lxFieldStore(
+            "__aster_cn_t_lx_buf", Ty::I32, 7252 / 4,
+            lxVar("__aster_cn_t_linux_dns_server_port", pos), pos));
+        explicitServer.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_servers", lxNum(1, pos), pos));
+        StmtList fromFile;
+        fromFile.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_fd", Ty::I32,
+            lxCall("openat",
+                   ExprList(lxNum(-100, pos),
+                            lxLiteralText(ctx, "/etc/resolv.conf",
+                                          pos),
+                            lxNum(0, pos), lxNum(0, pos)),
+                   pos),
+            pos));
+        StmtList readAll;
+        readAll.v.push_back(mkLetStmt("__aster_cn_t_lx_total",
+                                      Ty::I32, lxNum(0, pos), pos));
+        {
+            StmtList loop;
+            loop.v.push_back(mkLetStmt(
+                "__aster_cn_t_lx_rn", Ty::I32,
+                lxCall("read",
+                       ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                                lxBin(Expr::Add, lxBufPlus(3072, pos),
+                                      lxVar("__aster_cn_t_lx_total",
+                                            pos),
+                                      pos),
+                                lxBin(Expr::Sub, lxNum(4095, pos),
+                                      lxVar("__aster_cn_t_lx_total",
+                                            pos),
+                                      pos)),
+                       pos),
+                pos));
+            loop.v.push_back(lxIf(
+                lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_rn", pos),
+                      lxNum(-4, pos), pos),
+                StmtList(lxContinue(pos)), pos));
+            loop.v.push_back(lxIf(
+                lxBin(Expr::Le, lxVar("__aster_cn_t_lx_rn", pos),
+                      lxNum(0, pos), pos),
+                StmtList(lxBreak(pos)), pos));
+            loop.v.push_back(lxAddAssign(
+                "__aster_cn_t_lx_total",
+                lxVar("__aster_cn_t_lx_rn", pos), pos));
+            readAll.v.push_back(lxWhile(
+                lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_total", pos),
+                      lxNum(4095, pos), pos),
+                std::move(loop), pos));
+        }
+        readAll.v.push_back(mkExprStmt(
+            lxCall("close",
+                   ExprList(lxVar("__aster_cn_t_lx_fd", pos)), pos),
+            pos));
+        readAll.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf",
+            lxBin(Expr::Add, lxNum(3072, pos),
+                  lxVar("__aster_cn_t_lx_total", pos), pos),
+            lxNum(0, pos), pos));
+        readAll.v.push_back(mkAssignStmt("__aster_cn_t_lx_i",
+                                         lxNum(0, pos), pos));
+        {
+            // One line per pass: optional indent, the literal
+            // "nameserver", blanks, a dotted-quad token.
+            StmtList line;
+            auto at = [&](E index) {
+                return byte(lxBin(Expr::Add, lxNum(3072, pos),
+                                  std::move(index), pos));
+            };
+            auto blank = [&](E value) {
+                return lxBin(Expr::Or,
+                             lxBin(Expr::Eq, std::move(value),
+                                   lxNum(32, pos), pos),
+                             lxBin(Expr::Eq,
+                                   at(lxVar("__aster_cn_t_lx_i",
+                                            pos)),
+                                   lxNum(9, pos), pos),
+                             pos);
+            };
+            line.v.push_back(lxWhile(
+                lxBin(Expr::And,
+                      lxBin(Expr::Lt,
+                            lxVar("__aster_cn_t_lx_i", pos),
+                            lxVar("__aster_cn_t_lx_total", pos), pos),
+                      blank(at(lxVar("__aster_cn_t_lx_i", pos))),
+                      pos),
+                StmtList(lxAddAssign("__aster_cn_t_lx_i",
+                                     lxNum(1, pos), pos)),
+                pos));
+            line.v.push_back(mkLetStmt("__aster_cn_t_lx_match",
+                                       Ty::I32, lxNum(1, pos), pos));
+            const char* keyword = "nameserver";
+            for (int k = 0; k < 10; ++k)
+                line.v.push_back(lxIf(
+                    lxBin(Expr::Ne,
+                          at(lxBin(Expr::Add,
+                                   lxVar("__aster_cn_t_lx_i", pos),
+                                   lxNum(k, pos), pos)),
+                          lxNum(static_cast<unsigned char>(
+                                    keyword[k]),
+                                pos),
+                          pos),
+                    StmtList(mkAssignStmt("__aster_cn_t_lx_match",
+                                          lxNum(0, pos), pos)),
+                    pos));
+            StmtList take;
+            take.v.push_back(
+                lxAddAssign("__aster_cn_t_lx_i", lxNum(10, pos), pos));
+            take.v.push_back(lxWhile(
+                lxBin(Expr::And,
+                      lxBin(Expr::Lt,
+                            lxVar("__aster_cn_t_lx_i", pos),
+                            lxVar("__aster_cn_t_lx_total", pos), pos),
+                      blank(at(lxVar("__aster_cn_t_lx_i", pos))),
+                      pos),
+                StmtList(lxAddAssign("__aster_cn_t_lx_i",
+                                     lxNum(1, pos), pos)),
+                pos));
+            take.v.push_back(mkLetStmt("__aster_cn_t_lx_t", Ty::I32,
+                                       lxNum(0, pos), pos));
+            {
+                StmtList copy;
+                copy.v.push_back(lxByteStore(
+                    "__aster_cn_t_lx_buf",
+                    lxBin(Expr::Add, lxNum(7300, pos),
+                          lxVar("__aster_cn_t_lx_t", pos), pos),
+                    at(lxVar("__aster_cn_t_lx_i", pos)), pos));
+                copy.v.push_back(lxAddAssign("__aster_cn_t_lx_t",
+                                             lxNum(1, pos), pos));
+                copy.v.push_back(lxAddAssign("__aster_cn_t_lx_i",
+                                             lxNum(1, pos), pos));
+                auto tokenChar = [&]() {
+                    E c = at(lxVar("__aster_cn_t_lx_i", pos));
+                    return lxBin(
+                        Expr::Or,
+                        lxBin(Expr::And,
+                              lxBin(Expr::Ge, std::move(c),
+                                    lxNum(48, pos), pos),
+                              lxBin(Expr::Le,
+                                    at(lxVar("__aster_cn_t_lx_i",
+                                             pos)),
+                                    lxNum(57, pos), pos),
+                              pos),
+                        lxBin(Expr::Eq,
+                              at(lxVar("__aster_cn_t_lx_i", pos)),
+                              lxNum(46, pos), pos),
+                        pos);
+                };
+                take.v.push_back(lxWhile(
+                    lxBin(Expr::And,
+                          lxBin(Expr::And,
+                                lxBin(Expr::Lt,
+                                      lxVar("__aster_cn_t_lx_i",
+                                            pos),
+                                      lxVar("__aster_cn_t_lx_total",
+                                            pos),
+                                      pos),
+                                lxBin(Expr::Lt,
+                                      lxVar("__aster_cn_t_lx_t",
+                                            pos),
+                                      lxNum(63, pos), pos),
+                                pos),
+                          tokenChar(), pos),
+                    std::move(copy), pos));
+            }
+            take.v.push_back(lxByteStore(
+                "__aster_cn_t_lx_buf",
+                lxBin(Expr::Add, lxNum(7300, pos),
+                      lxVar("__aster_cn_t_lx_t", pos), pos),
+                lxNum(0, pos), pos));
+            {
+                StmtList keep;
+                keep.v.push_back(mkLetStmt(
+                    "__aster_cn_t_lx_slot", Ty::I32,
+                    lxBin(Expr::Add, lxNum(7252 / 4, pos),
+                          lxVar("__aster_cn_t_lx_servers", pos), pos),
+                    pos));
+                Stmt store = mkStmt(Stmt::FieldAssign, pos);
+                E access = mkExpr(Expr::Index, pos);
+                access->a = mkCast(lxVar("__aster_cn_t_lx_buf", pos),
+                                   tyPtrToElem(Ty::I32), pos);
+                access->b = lxVar("__aster_cn_t_lx_slot", pos);
+                store.idx = std::move(access);
+                store.expr = lxNum(53, pos);
+                keep.v.push_back(std::move(store));
+                keep.v.push_back(lxAddAssign(
+                    "__aster_cn_t_lx_servers", lxNum(1, pos), pos));
+                take.v.push_back(lxIf(
+                    lxBin(Expr::Ne,
+                          lxCall(
+                              "__aster_cn_t_linux_parse_ipv4",
+                              ExprList(
+                                  lxBufPlus(7300, pos),
+                                  lxBin(Expr::Add,
+                                        lxBufPlus(7200, pos),
+                                        lxBin(Expr::Mul,
+                                              lxVar(
+                                                  "__aster_cn_t_lx_servers",
+                                                  pos),
+                                              lxNum(4, pos), pos),
+                                        pos)),
+                              pos),
+                          lxNum(0, pos), pos),
+                    std::move(keep), pos));
+            }
+            line.v.push_back(lxIf(
+                lxBin(Expr::And,
+                      lxBin(Expr::Ne,
+                            lxVar("__aster_cn_t_lx_match", pos),
+                            lxNum(0, pos), pos),
+                      lxBin(Expr::Or,
+                            lxBin(Expr::Eq,
+                                  at(lxBin(Expr::Add,
+                                           lxVar(
+                                               "__aster_cn_t_lx_i",
+                                               pos),
+                                           lxNum(10, pos), pos)),
+                                  lxNum(32, pos), pos),
+                            lxBin(Expr::Eq,
+                                  at(lxBin(Expr::Add,
+                                           lxVar(
+                                               "__aster_cn_t_lx_i",
+                                               pos),
+                                           lxNum(10, pos), pos)),
+                                  lxNum(9, pos), pos),
+                            pos),
+                      pos),
+                std::move(take), pos));
+            line.v.push_back(lxWhile(
+                lxBin(Expr::And,
+                      lxBin(Expr::Lt,
+                            lxVar("__aster_cn_t_lx_i", pos),
+                            lxVar("__aster_cn_t_lx_total", pos), pos),
+                      lxBin(Expr::Ne,
+                            at(lxVar("__aster_cn_t_lx_i", pos)),
+                            lxNum(10, pos), pos),
+                      pos),
+                StmtList(lxAddAssign("__aster_cn_t_lx_i",
+                                     lxNum(1, pos), pos)),
+                pos));
+            line.v.push_back(lxIf(
+                lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                      lxVar("__aster_cn_t_lx_total", pos), pos),
+                StmtList(lxAddAssign("__aster_cn_t_lx_i",
+                                     lxNum(1, pos), pos)),
+                pos));
+            readAll.v.push_back(lxWhile(
+                lxBin(Expr::And,
+                      lxBin(Expr::Lt,
+                            lxVar("__aster_cn_t_lx_i", pos),
+                            lxVar("__aster_cn_t_lx_total", pos), pos),
+                      lxBin(Expr::Lt,
+                            lxVar("__aster_cn_t_lx_servers", pos),
+                            lxNum(3, pos), pos),
+                      pos),
+                std::move(line), pos));
+        }
+        fromFile.v.push_back(lxIf(
+            lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_fd", pos),
+                  lxNum(0, pos), pos),
+            std::move(readAll), pos));
+        fn.body.push_back(mkIfStmt(
+            lxBin(Expr::Ne,
+                  lxVar("__aster_cn_t_linux_dns_server_set", pos),
+                  lxNum(0, pos), pos),
+            std::move(explicitServer), std::move(fromFile), pos));
+    }
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_servers", pos),
+              lxNum(0, pos), pos),
+        StmtList(lxDnsErrorReturn(2, 0, pos)), pos));
+    // Scratch locals the nested loops assign into.
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_n", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_sc", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_j", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_bad", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_guard", Ty::I32,
+                                lxNum(0, pos), pos));
+    // Query packet at buf+32: id, RD flag, one A/IN question.
+    fn.body.push_back(lxAddAssign("__aster_cn_t_linux_dns_counter",
+                                  lxNum(1, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_id", Ty::I32,
+        lxBin(Expr::BitAnd,
+              lxBin(Expr::BitXor,
+                    lxCall("getpid", ExprList(), pos),
+                    lxBin(Expr::Mul,
+                          lxVar("__aster_cn_t_linux_dns_counter",
+                                pos),
+                          lxNum(40503, pos), pos),
+                    pos),
+              lxNum(65535, pos), pos),
+        pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxNum(32, pos),
+        lxBin(Expr::Div, lxVar("__aster_cn_t_lx_id", pos),
+              lxNum(256, pos), pos),
+        pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxNum(33, pos),
+        lxBin(Expr::Mod, lxVar("__aster_cn_t_lx_id", pos),
+              lxNum(256, pos), pos),
+        pos));
+    fn.body.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                  lxNum(34, pos), lxNum(1, pos),
                                   pos));
+    for (int k = 35; k < 44; ++k)
+        fn.body.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxNum(k, pos),
+            lxNum(k == 37 ? 1 : 0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_p", Ty::I32,
+                                lxNum(44, pos), pos));
+    fn.body.push_back(mkAssignStmt("__aster_cn_t_lx_i",
+                                   lxNum(0, pos), pos));
+    {
+        StmtList label;
+        label.v.push_back(mkLetStmt("__aster_cn_t_lx_start", Ty::I32,
+                                    lxVar("__aster_cn_t_lx_i", pos),
+                                    pos));
+        label.v.push_back(lxWhile(
+            lxBin(Expr::And,
+                  lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                        lxVar("__aster_cn_t_lx_len", pos), pos),
+                  lxBin(Expr::Ne,
+                        hostByte(lxVar("__aster_cn_t_lx_i", pos)),
+                        lxNum(46, pos), pos),
+                  pos),
+            StmtList(lxAddAssign("__aster_cn_t_lx_i",
+                                 lxNum(1, pos), pos)),
+            pos));
+        label.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_p", pos),
+            lxBin(Expr::Sub, lxVar("__aster_cn_t_lx_i", pos),
+                  lxVar("__aster_cn_t_lx_start", pos), pos),
+            pos));
+        label.v.push_back(
+            lxAddAssign("__aster_cn_t_lx_p", lxNum(1, pos), pos));
+        label.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_j", lxVar("__aster_cn_t_lx_start", pos),
+            pos));
+        {
+            StmtList copy;
+            copy.v.push_back(lxByteStore(
+                "__aster_cn_t_lx_buf",
+                lxVar("__aster_cn_t_lx_p", pos),
+                hostByte(lxVar("__aster_cn_t_lx_j", pos)), pos));
+            copy.v.push_back(lxAddAssign("__aster_cn_t_lx_p",
+                                         lxNum(1, pos), pos));
+            copy.v.push_back(lxAddAssign("__aster_cn_t_lx_j",
+                                         lxNum(1, pos), pos));
+            label.v.push_back(lxWhile(
+                lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_j", pos),
+                      lxVar("__aster_cn_t_lx_i", pos), pos),
+                std::move(copy), pos));
+        }
+        label.v.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxVar("__aster_cn_t_lx_len", pos), pos),
+            StmtList(lxAddAssign("__aster_cn_t_lx_i",
+                                 lxNum(1, pos), pos)),
+            pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxVar("__aster_cn_t_lx_len", pos), pos),
+            std::move(label), pos));
+    }
+    fn.body.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                  lxVar("__aster_cn_t_lx_p", pos),
+                                  lxNum(0, pos), pos));
+    fn.body.push_back(
+        lxAddAssign("__aster_cn_t_lx_p", lxNum(1, pos), pos));
+    fn.body.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                  lxVar("__aster_cn_t_lx_p", pos),
+                                  lxNum(0, pos), pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf",
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_p", pos),
+              lxNum(1, pos), pos),
+        lxNum(1, pos), pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf",
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_p", pos),
+              lxNum(2, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf",
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_p", pos),
+              lxNum(3, pos), pos),
+        lxNum(1, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_qlen", Ty::I32,
+        lxBin(Expr::Sub,
+              lxBin(Expr::Add, lxVar("__aster_cn_t_lx_p", pos),
+                    lxNum(4, pos), pos),
+              lxNum(32, pos), pos),
+        pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_sfd", Ty::I32,
+        lxCall("socket",
+               ExprList(lxNum(2, pos), lxNum(2, pos), lxNum(0, pos)),
+               pos),
+        pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_sfd", pos),
+              lxNum(0, pos), pos),
+        StmtList(lxDnsErrorReturn(7, 0, pos)), pos));
+    // SO_RCVTIMEO (SOL_SOCKET=1, optname=20), timeval {2, 0}.
+    fn.body.push_back(lxFieldStore("__aster_cn_t_lx_buf", Ty::I64,
+                                   7400 / 8, lxNum(2, pos), pos));
+    fn.body.push_back(lxFieldStore("__aster_cn_t_lx_buf", Ty::I64,
+                                   7400 / 8 + 1, lxNum(0, pos), pos));
     fn.body.push_back(mkExprStmt(
+        lxCall("setsockopt",
+               ExprList(lxVar("__aster_cn_t_lx_sfd", pos),
+                        lxNum(1, pos), lxNum(20, pos),
+                        lxBufPlus(7400, pos), lxNum(16, pos)),
+               pos),
+        pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_last", Ty::I32,
+                                lxNum(3, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_server", Ty::I32,
+                                lxNum(0, pos), pos));
+    // Response name skip over __aster_cn_t_lx_p, bounded by
+    // __aster_cn_t_lx_n at base 1024; sets __aster_cn_t_lx_bad.
+    auto skipName = [&]() {
+        StmtList body;
+        body.v.push_back(mkAssignStmt("__aster_cn_t_lx_guard",
+                                      lxNum(0, pos), pos));
+        StmtList loop;
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_p", pos),
+                  lxBin(Expr::Add, lxNum(1024, pos),
+                        lxVar("__aster_cn_t_lx_n", pos), pos),
+                  pos),
+            StmtList(mkAssignStmt("__aster_cn_t_lx_bad",
+                                  lxNum(1, pos), pos),
+                     lxBreak(pos)),
+            pos));
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_sc",
+            byte(lxVar("__aster_cn_t_lx_p", pos)), pos));
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_sc", pos),
+                  lxNum(0, pos), pos),
+            StmtList(lxAddAssign("__aster_cn_t_lx_p",
+                                 lxNum(1, pos), pos),
+                     lxBreak(pos)),
+            pos));
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Eq,
+                  lxBin(Expr::BitAnd,
+                        lxVar("__aster_cn_t_lx_sc", pos),
+                        lxNum(192, pos), pos),
+                  lxNum(192, pos), pos),
+            StmtList(lxAddAssign("__aster_cn_t_lx_p",
+                                 lxNum(2, pos), pos),
+                     lxBreak(pos)),
+            pos));
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Ne,
+                  lxBin(Expr::BitAnd,
+                        lxVar("__aster_cn_t_lx_sc", pos),
+                        lxNum(192, pos), pos),
+                  lxNum(0, pos), pos),
+            StmtList(mkAssignStmt("__aster_cn_t_lx_bad",
+                                  lxNum(1, pos), pos),
+                     lxBreak(pos)),
+            pos));
+        loop.v.push_back(lxAddAssign(
+            "__aster_cn_t_lx_p",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_sc", pos),
+                  lxNum(1, pos), pos),
+            pos));
+        loop.v.push_back(lxAddAssign("__aster_cn_t_lx_guard",
+                                     lxNum(1, pos), pos));
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_guard", pos),
+                  lxNum(128, pos), pos),
+            StmtList(mkAssignStmt("__aster_cn_t_lx_bad",
+                                  lxNum(1, pos), pos),
+                     lxBreak(pos)),
+            pos));
+        body.v.push_back(lxWhile(lxNum(1, pos), std::move(loop),
+                                 pos));
+        return body;
+    };
+    {
+        StmtList perServer;
+        // sockaddr for this server into buf+0.
+        perServer.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_pslot", Ty::I32,
+            lxBin(Expr::Add, lxNum(7252 / 4, pos),
+                  lxVar("__aster_cn_t_lx_server", pos), pos),
+            pos));
+        {
+            E port = mkExpr(Expr::Index, pos);
+            port->a = mkCast(lxVar("__aster_cn_t_lx_buf", pos),
+                             tyPtrToElem(Ty::I32), pos);
+            port->b = lxVar("__aster_cn_t_lx_pslot", pos);
+            perServer.v.push_back(mkExprStmt(
+                lxCall("__aster_cn_t_linux_sockaddr",
+                       ExprList(lxVar("__aster_cn_t_lx_buf", pos),
+                                std::move(port),
+                                lxBin(Expr::Add,
+                                      lxBufPlus(7200, pos),
+                                      lxBin(Expr::Mul,
+                                            lxVar(
+                                                "__aster_cn_t_lx_server",
+                                                pos),
+                                            lxNum(4, pos), pos),
+                                      pos)),
+                       pos),
+                pos));
+        }
+        perServer.v.push_back(mkLetStmt("__aster_cn_t_lx_attempt",
+                                        Ty::I32, lxNum(0, pos),
+                                        pos));
+        perServer.v.push_back(mkLetStmt("__aster_cn_t_lx_done",
+                                        Ty::I32, lxNum(0, pos),
+                                        pos));
+        StmtList attempt;
+        attempt.v.push_back(lxAddAssign("__aster_cn_t_lx_attempt",
+                                        lxNum(1, pos), pos));
+        attempt.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_n",
+            lxCall("sendto",
+                   ExprList(lxVar("__aster_cn_t_lx_sfd", pos),
+                            lxBufPlus(32, pos),
+                            lxVar("__aster_cn_t_lx_qlen", pos),
+                            lxNum(0, pos),
+                            lxVar("__aster_cn_t_lx_buf", pos),
+                            lxNum(16, pos)),
+                   pos),
+            pos));
+        {
+            // EPERM fallback, same as the UDP send path: some
+            // sandboxed environments refuse sendto with an
+            // explicit destination while allowing a connected
+            // socket. connect + send delivers the same query;
+            // the socket stays connected to this server for
+            // the receive below (an AF_UNSPEC disconnect breaks
+            // later receives in that sandbox, measured
+            // 2026-12-20), and a later attempt or server
+            // re-runs this fallback to re-connect. On plain
+            // Linux and Android the sendto above succeeds and
+            // this path never runs.
+            StmtList fallback;
+            fallback.v.push_back(mkAssignStmt(
+                "__aster_cn_t_lx_sc",
+                lxCall("connect",
+                       ExprList(lxVar("__aster_cn_t_lx_sfd", pos),
+                                lxVar("__aster_cn_t_lx_buf", pos),
+                                lxNum(16, pos)),
+                       pos),
+                pos));
+            StmtList resend;
+            resend.v.push_back(mkAssignStmt(
+                "__aster_cn_t_lx_n",
+                lxCall("sendto",
+                       ExprList(lxVar("__aster_cn_t_lx_sfd", pos),
+                                lxBufPlus(32, pos),
+                                lxVar("__aster_cn_t_lx_qlen", pos),
+                                lxNum(0, pos), lxNull(pos),
+                                lxNum(0, pos)),
+                       pos),
+                pos));
+            fallback.v.push_back(lxIf(
+                lxBin(Expr::Eq,
+                      lxVar("__aster_cn_t_lx_sc", pos),
+                      lxNum(0, pos), pos),
+                std::move(resend), pos));
+            attempt.v.push_back(lxIf(
+                lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_n", pos),
+                      lxNum(-1, pos), pos),
+                std::move(fallback), pos));
+        }
+        {
+            StmtList sendFail;
+            sendFail.v.push_back(mkAssignStmt(
+                "__aster_cn_t_lx_last", lxNum(7, pos), pos));
+            sendFail.v.push_back(lxContinue(pos));
+            attempt.v.push_back(lxIf(
+                lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_n", pos),
+                      lxVar("__aster_cn_t_lx_qlen", pos), pos),
+                std::move(sendFail), pos));
+        }
+        attempt.v.push_back(mkLetStmt("__aster_cn_t_lx_tries",
+                                      Ty::I32, lxNum(0, pos), pos));
+        StmtList recvLoop;
+        recvLoop.v.push_back(
+            lxAddAssign("__aster_cn_t_lx_tries", lxNum(1, pos), pos));
+        recvLoop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_n",
+            lxCall("recvfrom",
+                   ExprList(lxVar("__aster_cn_t_lx_sfd", pos),
+                            lxBufPlus(1024, pos), lxNum(2048, pos),
+                            lxNum(0, pos), lxNull(pos),
+                            lxNull(pos)),
+                   pos),
+            pos));
+        recvLoop.v.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_n", pos),
+                  lxNum(-4, pos), pos),
+            StmtList(lxAddAssign("__aster_cn_t_lx_tries",
+                                 lxNum(-1, pos), pos),
+                     lxContinue(pos)),
+            pos));
+        recvLoop.v.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_n", pos),
+                  lxNum(0, pos), pos),
+            StmtList(lxBreak(pos)), pos));
+        recvLoop.v.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_n", pos),
+                  lxNum(12, pos), pos),
+            StmtList(lxContinue(pos)), pos));
+        recvLoop.v.push_back(lxIf(
+            lxBin(Expr::Or,
+                  lxBin(Expr::Ne, byte(lxNum(1024, pos)),
+                        lxBin(Expr::Div,
+                              lxVar("__aster_cn_t_lx_id", pos),
+                              lxNum(256, pos), pos),
+                        pos),
+                  lxBin(Expr::Ne, byte(lxNum(1025, pos)),
+                        lxBin(Expr::Mod,
+                              lxVar("__aster_cn_t_lx_id", pos),
+                              lxNum(256, pos), pos),
+                        pos),
+                  pos),
+            StmtList(lxContinue(pos)), pos));
+        recvLoop.v.push_back(lxIf(
+            lxBin(Expr::Eq,
+                  lxBin(Expr::BitAnd, byte(lxNum(1026, pos)),
+                        lxNum(128, pos), pos),
+                  lxNum(0, pos), pos),
+            StmtList(lxContinue(pos)), pos));
+        // A real response: rcode decides.
+        recvLoop.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_rcode", Ty::I32,
+            lxBin(Expr::BitAnd, byte(lxNum(1027, pos)),
+                  lxNum(15, pos), pos),
+            pos));
+        {
+            StmtList nx;
+            nx.v.push_back(mkExprStmt(
+                lxCall("close",
+                       ExprList(lxVar("__aster_cn_t_lx_sfd", pos)),
+                       pos),
+                pos));
+            nx.v.push_back(lxDnsErrorReturn(4, 0, pos));
+            recvLoop.v.push_back(lxIf(
+                lxBin(Expr::Eq,
+                      lxVar("__aster_cn_t_lx_rcode", pos),
+                      lxNum(3, pos), pos),
+                std::move(nx), pos));
+        }
+        {
+            StmtList other;
+            other.v.push_back(mkAssignStmt(
+                "__aster_cn_t_lx_last", lxNum(5, pos), pos));
+            other.v.push_back(mkAssignStmt(
+                "__aster_cn_t_lx_done", lxNum(1, pos), pos));
+            other.v.push_back(lxBreak(pos));
+            recvLoop.v.push_back(lxIf(
+                lxBin(Expr::Ne,
+                      lxVar("__aster_cn_t_lx_rcode", pos),
+                      lxNum(0, pos), pos),
+                std::move(other), pos));
+        }
+        // Walk questions, then answers, for the first A record.
+        recvLoop.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_qd", Ty::I32,
+            lxBin(Expr::Add,
+                  lxBin(Expr::Mul, byte(lxNum(1028, pos)),
+                        lxNum(256, pos), pos),
+                  byte(lxNum(1029, pos)), pos),
+            pos));
+        recvLoop.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_an", Ty::I32,
+            lxBin(Expr::Add,
+                  lxBin(Expr::Mul, byte(lxNum(1030, pos)),
+                        lxNum(256, pos), pos),
+                  byte(lxNum(1031, pos)), pos),
+            pos));
+        recvLoop.v.push_back(mkAssignStmt("__aster_cn_t_lx_p",
+                                          lxNum(1036, pos), pos));
+        recvLoop.v.push_back(mkAssignStmt("__aster_cn_t_lx_bad",
+                                          lxNum(0, pos), pos));
+        recvLoop.v.push_back(mkLetStmt("__aster_cn_t_lx_qi", Ty::I32,
+                                       lxNum(0, pos), pos));
+        {
+            StmtList questions;
+            for (Stmt& s : skipName().v)
+                questions.v.push_back(std::move(s));
+            questions.v.push_back(lxAddAssign(
+                "__aster_cn_t_lx_p", lxNum(4, pos), pos));
+            questions.v.push_back(lxIf(
+                lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_p", pos),
+                      lxBin(Expr::Add, lxNum(1024, pos),
+                            lxVar("__aster_cn_t_lx_n", pos), pos),
+                      pos),
+                StmtList(mkAssignStmt("__aster_cn_t_lx_bad",
+                                      lxNum(1, pos), pos)),
+                pos));
+            questions.v.push_back(lxAddAssign(
+                "__aster_cn_t_lx_qi", lxNum(1, pos), pos));
+            recvLoop.v.push_back(lxWhile(
+                lxBin(Expr::And,
+                      lxBin(Expr::Lt,
+                            lxVar("__aster_cn_t_lx_qi", pos),
+                            lxVar("__aster_cn_t_lx_qd", pos), pos),
+                      lxBin(Expr::Eq,
+                            lxVar("__aster_cn_t_lx_bad", pos),
+                            lxNum(0, pos), pos),
+                      pos),
+                std::move(questions), pos));
+        }
+        recvLoop.v.push_back(mkLetStmt("__aster_cn_t_lx_ai", Ty::I32,
+                                       lxNum(0, pos), pos));
+        {
+            StmtList answers;
+            for (Stmt& s : skipName().v)
+                answers.v.push_back(std::move(s));
+            StmtList record;
+            record.v.push_back(mkLetStmt(
+                "__aster_cn_t_lx_type", Ty::I32,
+                lxBin(Expr::Add,
+                      lxBin(Expr::Mul,
+                            byte(lxVar("__aster_cn_t_lx_p", pos)),
+                            lxNum(256, pos), pos),
+                      byte(lxBin(Expr::Add,
+                                 lxVar("__aster_cn_t_lx_p", pos),
+                                 lxNum(1, pos), pos)),
+                      pos),
+                pos));
+            record.v.push_back(mkLetStmt(
+                "__aster_cn_t_lx_class", Ty::I32,
+                lxBin(Expr::Add,
+                      lxBin(Expr::Mul,
+                            byte(lxBin(Expr::Add,
+                                       lxVar("__aster_cn_t_lx_p",
+                                             pos),
+                                       lxNum(2, pos), pos)),
+                            lxNum(256, pos), pos),
+                      byte(lxBin(Expr::Add,
+                                 lxVar("__aster_cn_t_lx_p", pos),
+                                 lxNum(3, pos), pos)),
+                      pos),
+                pos));
+            record.v.push_back(mkLetStmt(
+                "__aster_cn_t_lx_rdlen", Ty::I32,
+                lxBin(Expr::Add,
+                      lxBin(Expr::Mul,
+                            byte(lxBin(Expr::Add,
+                                       lxVar("__aster_cn_t_lx_p",
+                                             pos),
+                                       lxNum(8, pos), pos)),
+                            lxNum(256, pos), pos),
+                      byte(lxBin(Expr::Add,
+                                 lxVar("__aster_cn_t_lx_p", pos),
+                                 lxNum(9, pos), pos)),
+                      pos),
+                pos));
+            {
+                StmtList found;
+                for (int k = 0; k < 4; ++k) {
+                    Stmt store = mkStmt(Stmt::FieldAssign, pos);
+                    E access = mkExpr(Expr::Index, pos);
+                    access->a = lxVar("__aster_cn_t_lx_out", pos);
+                    access->b = lxNum(k, pos);
+                    store.idx = std::move(access);
+                    store.expr = byte(lxBin(
+                        Expr::Add,
+                        lxBin(Expr::Add,
+                              lxVar("__aster_cn_t_lx_p", pos),
+                              lxNum(10, pos), pos),
+                        lxNum(k, pos), pos));
+                    found.v.push_back(std::move(store));
+                }
+                found.v.push_back(mkExprStmt(
+                    lxCall("close",
+                           ExprList(
+                               lxVar("__aster_cn_t_lx_sfd", pos)),
+                           pos),
+                    pos));
+                found.v.push_back(mkAssignStmt(
+                    "__aster_cn_t_linux_dns_error", lxNum(0, pos),
+                    pos));
+                found.v.push_back(returnStmt(lxNum(1, pos), pos));
+                record.v.push_back(lxIf(
+                    lxBin(Expr::And,
+                          lxBin(Expr::And,
+                                lxBin(Expr::Eq,
+                                      lxVar("__aster_cn_t_lx_type",
+                                            pos),
+                                      lxNum(1, pos), pos),
+                                lxBin(Expr::Eq,
+                                      lxVar("__aster_cn_t_lx_class",
+                                            pos),
+                                      lxNum(1, pos), pos),
+                                pos),
+                          lxBin(Expr::And,
+                                lxBin(Expr::Eq,
+                                      lxVar("__aster_cn_t_lx_rdlen",
+                                            pos),
+                                      lxNum(4, pos), pos),
+                                lxBin(Expr::Le,
+                                      lxBin(Expr::Add,
+                                            lxVar(
+                                                "__aster_cn_t_lx_p",
+                                                pos),
+                                            lxNum(14, pos), pos),
+                                      lxBin(Expr::Add,
+                                            lxNum(1024, pos),
+                                            lxVar(
+                                                "__aster_cn_t_lx_n",
+                                                pos),
+                                            pos),
+                                      pos),
+                                pos),
+                          pos),
+                    std::move(found), pos));
+            }
+            record.v.push_back(lxAddAssign(
+                "__aster_cn_t_lx_p",
+                lxBin(Expr::Add, lxNum(10, pos),
+                      lxVar("__aster_cn_t_lx_rdlen", pos), pos),
+                pos));
+            record.v.push_back(lxIf(
+                lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_p", pos),
+                      lxBin(Expr::Add, lxNum(1024, pos),
+                            lxVar("__aster_cn_t_lx_n", pos), pos),
+                      pos),
+                StmtList(mkAssignStmt("__aster_cn_t_lx_bad",
+                                      lxNum(1, pos), pos)),
+                pos));
+            answers.v.push_back(lxIf(
+                lxBin(Expr::And,
+                      lxBin(Expr::Eq,
+                            lxVar("__aster_cn_t_lx_bad", pos),
+                            lxNum(0, pos), pos),
+                      lxBin(Expr::Le,
+                            lxBin(Expr::Add,
+                                  lxVar("__aster_cn_t_lx_p", pos),
+                                  lxNum(10, pos), pos),
+                            lxBin(Expr::Add, lxNum(1024, pos),
+                                  lxVar("__aster_cn_t_lx_n", pos),
+                                  pos),
+                            pos),
+                      pos),
+                std::move(record), pos));
+            answers.v.push_back(lxIf(
+                lxBin(Expr::Gt,
+                      lxBin(Expr::Add,
+                            lxVar("__aster_cn_t_lx_p", pos),
+                            lxNum(10, pos), pos),
+                      lxBin(Expr::Add, lxNum(1024, pos),
+                            lxVar("__aster_cn_t_lx_n", pos), pos),
+                      pos),
+                StmtList(mkAssignStmt("__aster_cn_t_lx_bad",
+                                      lxNum(1, pos), pos)),
+                pos));
+            answers.v.push_back(lxAddAssign(
+                "__aster_cn_t_lx_ai", lxNum(1, pos), pos));
+            recvLoop.v.push_back(lxWhile(
+                lxBin(Expr::And,
+                      lxBin(Expr::Lt,
+                            lxVar("__aster_cn_t_lx_ai", pos),
+                            lxVar("__aster_cn_t_lx_an", pos), pos),
+                      lxBin(Expr::Eq,
+                            lxVar("__aster_cn_t_lx_bad", pos),
+                            lxNum(0, pos), pos),
+                      pos),
+                std::move(answers), pos));
+        }
+        {
+            StmtList noA;
+            noA.v.push_back(mkIfStmt(
+                lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_bad", pos),
+                      lxNum(0, pos), pos),
+                StmtList(mkAssignStmt("__aster_cn_t_lx_last",
+                                      lxNum(8, pos), pos)),
+                StmtList(mkAssignStmt("__aster_cn_t_lx_last",
+                                      lxNum(6, pos), pos)),
+                pos));
+            noA.v.push_back(mkAssignStmt("__aster_cn_t_lx_done",
+                                         lxNum(1, pos), pos));
+            noA.v.push_back(lxBreak(pos));
+            for (Stmt& s : noA.v) recvLoop.v.push_back(std::move(s));
+        }
+        attempt.v.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_tries", pos),
+                  lxNum(4, pos), pos),
+            std::move(recvLoop), pos));
+        perServer.v.push_back(lxWhile(
+            lxBin(Expr::And,
+                  lxBin(Expr::Lt,
+                        lxVar("__aster_cn_t_lx_attempt", pos),
+                        lxNum(2, pos), pos),
+                  lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_done", pos),
+                        lxNum(0, pos), pos),
+                  pos),
+            std::move(attempt), pos));
+        perServer.v.push_back(lxAddAssign(
+            "__aster_cn_t_lx_server", lxNum(1, pos), pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_server", pos),
+                  lxVar("__aster_cn_t_lx_servers", pos), pos),
+            std::move(perServer), pos));
+    }
+    fn.body.push_back(mkExprStmt(
+        lxCall("close", ExprList(lxVar("__aster_cn_t_lx_sfd", pos)),
+               pos),
+        pos));
+    fn.body.push_back(mkAssignStmt("__aster_cn_t_linux_dns_error",
+                                   lxVar("__aster_cn_t_lx_last", pos),
+                                   pos));
+    fn.body.push_back(returnStmt(lxNum(0, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux解析主机(主机) -> 文本: dotted quad, or the empty text on
+// failure (Linux取解析错误 names it).
+void ensureLinuxDnsResolveText(TLoweringContext& ctx,
+                               const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_dns_resolve"))
+        return;
+    ensureArena(ctx, pos);
+    ensureLinuxResolveIpv4(ctx, pos);
+    ensureLinuxFormatIpv4(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_dns_resolve",
+                             "Linux解析主机", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_host", tyPtrToElem(Ty::U8));
+    lxDeclareNetBuf(fn, 32, 0, pos);
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Eq,
+              lxCall("__aster_cn_t_linux_resolve_ipv4",
+                     ExprList(lxVar("__aster_cn_t_lx_host", pos),
+                              lxBufPlus(16, pos)),
+                     pos),
+              lxNum(0, pos), pos),
+        StmtList(lxByteStore("__aster_cn_t_lx_buf", lxNum(0, pos),
+                             lxNum(0, pos), pos),
+                 returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos)),
+        pos));
+    fn.body.push_back(mkExprStmt(
+        lxCall("__aster_cn_t_linux_format_ipv4",
+               ExprList(lxVar("__aster_cn_t_lx_buf", pos),
+                        lxBufPlus(16, pos)),
+               pos),
+        pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux取解析错误() -> 文本: the named reason of the most recent
+// resolution (empty when it succeeded).
+void ensureLinuxDnsErrorText(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_dns_error_text"))
+        return;
+    ensureLinuxDnsState(ctx);
+    Function fn = lxFunction("__aster_cn_t_linux_dns_error_text",
+                             "Linux取解析错误",
+                             tyPtrToElem(Ty::U8));
+    const char* texts[] = {
+        "",
+        "主机名无效",
+        "无可用域名服务器（/etc/resolv.conf 无 nameserver 且未设置域名服务器）",
+        "域名查询超时",
+        "域名不存在",
+        "域名服务器返回错误",
+        "域名无 A 记录",
+        "域名查询网络错误",
+        "域名服务器响应无效",
+    };
+    for (int code = 1; code <= 8; ++code)
+        fn.body.push_back(ifReturn(
+            lxBin(Expr::Eq,
+                  lxVar("__aster_cn_t_linux_dns_error", pos),
+                  lxNum(code, pos), pos),
+            lxLiteralText(ctx, texts[code], pos), pos));
+    fn.body.push_back(returnStmt(lxLiteralText(ctx, texts[0], pos),
+                                 pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux设置域名服务器(主机, 端口) -> 整数 1/0: host is a dotted
+// quad or localhost, port 0 means 53; an empty host clears the
+// explicit server and restores /etc/resolv.conf.
+void ensureLinuxDnsSetServer(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_dns_set_server"))
+        return;
+    ensureArena(ctx, pos);
+    ensureLinuxParseIpv4(ctx, pos);
+    ensureLinuxDnsState(ctx);
+    Function fn = lxFunction("__aster_cn_t_linux_dns_set_server",
+                             "Linux设置域名服务器", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_host", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_port", Ty::I32);
+    {
+        StmtList clear;
+        clear.v.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_dns_server_set", lxNum(0, pos), pos));
+        clear.v.push_back(returnStmt(lxNum(1, pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Or,
+                  lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_host", pos),
+                        lxNum(0, pos), pos),
+                  lxBin(Expr::Eq,
+                        lxByteAt("__aster_cn_t_lx_host",
+                                 lxNum(0, pos), pos),
+                        lxNum(0, pos), pos),
+                  pos),
+            std::move(clear), pos));
+    }
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_port", pos),
+              lxNum(0, pos), pos),
+        StmtList(mkAssignStmt("__aster_cn_t_lx_port", lxNum(53, pos),
+                              pos)),
+        pos));
+    lxCheckPort(fn, "__aster_cn_t_lx_port", 0, pos);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_port", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    lxDeclareNetBuf(fn, 32, 0, pos);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq,
+              lxCall("__aster_cn_t_linux_parse_ipv4",
+                     ExprList(lxVar("__aster_cn_t_lx_host", pos),
+                              lxVar("__aster_cn_t_lx_buf", pos)),
+                     pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    for (int k = 0; k < 4; ++k)
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_dns_server_ip" + std::to_string(k),
+            lxByteAt("__aster_cn_t_lx_buf", lxNum(k, pos), pos), pos));
+    fn.body.push_back(mkAssignStmt(
+        "__aster_cn_t_linux_dns_server_port",
+        lxVar("__aster_cn_t_lx_port", pos), pos));
+    fn.body.push_back(mkAssignStmt(
+        "__aster_cn_t_linux_dns_server_set", lxNum(1, pos), pos));
+    fn.body.push_back(returnStmt(lxNum(1, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux取域名服务器() -> 文本: "a.b.c.d:port" of the explicit
+// server, or the empty text when /etc/resolv.conf is in use.
+void ensureLinuxDnsGetServer(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_dns_get_server"))
+        return;
+    ensureArena(ctx, pos);
+    ensureLinuxFormatIpv4(ctx, pos);
+    ensureLinuxDnsState(ctx);
+    Function fn = lxFunction("__aster_cn_t_linux_dns_get_server",
+                             "Linux取域名服务器",
+                             tyPtrToElem(Ty::U8));
+    lxDeclareNetBuf(fn, 48, 0, pos);
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Eq,
+              lxVar("__aster_cn_t_linux_dns_server_set", pos),
+              lxNum(0, pos), pos),
+        StmtList(lxByteStore("__aster_cn_t_lx_buf", lxNum(0, pos),
+                             lxNum(0, pos), pos),
+                 returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos)),
+        pos));
+    for (int k = 0; k < 4; ++k)
+        fn.body.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxNum(32 + k, pos),
+            lxVar(("__aster_cn_t_linux_dns_server_ip" +
+                   std::to_string(k))
+                      .c_str(),
+                  pos),
+            pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_o", Ty::I32,
+        lxCall("__aster_cn_t_linux_format_ipv4",
+               ExprList(lxVar("__aster_cn_t_lx_buf", pos),
+                        lxBufPlus(32, pos)),
+               pos),
+        pos));
+    fn.body.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                  lxVar("__aster_cn_t_lx_o", pos),
+                                  lxNum(58, pos), pos));
+    fn.body.push_back(
+        lxAddAssign("__aster_cn_t_lx_o", lxNum(1, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_v", Ty::I32,
+        lxVar("__aster_cn_t_linux_dns_server_port", pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_div", Ty::I32,
+                                lxNum(10000, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_started", Ty::I32,
+                                lxNum(0, pos), pos));
+    {
+        StmtList digits;
+        digits.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_d", Ty::I32,
+            lxBin(Expr::Div, lxVar("__aster_cn_t_lx_v", pos),
+                  lxVar("__aster_cn_t_lx_div", pos), pos),
+            pos));
+        StmtList emit;
+        emit.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_o", pos),
+            lxBin(Expr::Add, lxNum(48, pos),
+                  lxVar("__aster_cn_t_lx_d", pos), pos),
+            pos));
+        emit.v.push_back(
+            lxAddAssign("__aster_cn_t_lx_o", lxNum(1, pos), pos));
+        emit.v.push_back(mkAssignStmt("__aster_cn_t_lx_started",
+                                      lxNum(1, pos), pos));
+        digits.v.push_back(lxIf(
+            lxBin(Expr::Or,
+                  lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_d", pos),
+                        lxNum(0, pos), pos),
+                  lxBin(Expr::Ne,
+                        lxVar("__aster_cn_t_lx_started", pos),
+                        lxNum(0, pos), pos),
+                  pos),
+            std::move(emit), pos));
+        digits.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_v",
+            lxBin(Expr::Mod, lxVar("__aster_cn_t_lx_v", pos),
+                  lxVar("__aster_cn_t_lx_div", pos), pos),
+            pos));
+        digits.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_div",
+            lxBin(Expr::Div, lxVar("__aster_cn_t_lx_div", pos),
+                  lxNum(10, pos), pos),
+            pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_div", pos),
+                  lxNum(0, pos), pos),
+            std::move(digits), pos));
+    }
+    fn.body.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                  lxVar("__aster_cn_t_lx_o", pos),
+                                  lxNum(0, pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+namespace {
+// Record (or clear) the UDP source globals after a recvfrom on
+// fd into the sockaddr scratch at buf+addrOff; n is the byte
+// count local. Statements only; the caller owns the locals.
+StmtList lxCaptureUdpSource(int64_t addrOff, const TNodePos& pos) {
+    StmtList body;
+    StmtList ok;
+    ok.v.push_back(mkAssignStmt("__aster_cn_t_linux_udp_src_valid",
+                                lxNum(1, pos), pos));
+    ok.v.push_back(mkAssignStmt("__aster_cn_t_linux_udp_src_fd",
+                                lxVar("__aster_cn_t_lx_fd", pos),
+                                pos));
+    ok.v.push_back(mkAssignStmt("__aster_cn_t_linux_udp_src_len",
+                                lxVar("__aster_cn_t_lx_n", pos),
+                                pos));
+    ok.v.push_back(mkAssignStmt(
+        "__aster_cn_t_linux_udp_src_portno",
+        lxBin(Expr::Add,
+              lxBin(Expr::Mul,
+                    lxByteAt("__aster_cn_t_lx_buf",
+                             lxNum(addrOff + 2, pos), pos),
+                    lxNum(256, pos), pos),
+              lxByteAt("__aster_cn_t_lx_buf",
+                       lxNum(addrOff + 3, pos), pos),
+              pos),
+        pos));
+    for (int k = 0; k < 4; ++k)
+        ok.v.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_udp_src_ip" + std::to_string(k),
+            lxByteAt("__aster_cn_t_lx_buf",
+                     lxNum(addrOff + 4 + k, pos), pos),
+            pos));
+    body.v.push_back(mkIfStmt(
+        lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(0, pos), pos),
+        std::move(ok),
+        StmtList(mkAssignStmt("__aster_cn_t_linux_udp_src_valid",
+                              lxNum(0, pos), pos)),
+        pos));
+    return body;
+}
+} // namespace
+
+// Linux数据报接收(fd, 最大长度) -> 文本: like Linux网络接收文本
+// but the datagram source is recorded for 取源地址/取源端口/
+// 取接收长度. The text still ends at the first NUL byte; the
+// recorded length is the true datagram size.
+void ensureLinuxUdpRecvText(TLoweringContext& ctx,
+                            const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_udp_recv"))
+        return;
+    ensureArena(ctx, pos);
+    ensureLinuxDnsState(ctx);
+    Function fn = lxFunction("__aster_cn_t_linux_udp_recv",
+                             "Linux数据报接收",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_fd", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_max", Ty::I32);
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_cap", Ty::I32,
+                                lxVar("__aster_cn_t_lx_max", pos),
+                                pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_cap", pos),
+              lxNum(0, pos), pos),
+        StmtList(mkAssignStmt("__aster_cn_t_lx_cap", lxNum(0, pos),
+                              pos)),
+        pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_cap", pos),
+              lxNum(16777216, pos), pos),
+        StmtList(mkAssignStmt("__aster_cn_t_lx_cap",
+                              lxNum(16777216, pos), pos)),
+        pos));
+    // Payload buffer, then a 32-byte sockaddr scratch behind it:
+    // one allocation, addr at buf+cap+1 rounded by the caller
+    // layout below (cap+16 keeps the i32 addrlen aligned enough
+    // for the kernel; the arena is 16-byte aligned).
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxBin(Expr::Add, lxVar("__aster_cn_t_lx_cap", pos),
+                      lxNum(64, pos), pos),
+                pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_addr", tyPtrToElem(Ty::U8),
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_buf", pos),
+              lxBin(Expr::Add, lxVar("__aster_cn_t_lx_cap", pos),
+                    lxNum(16, pos), pos),
+              pos),
+        pos));
+    {
+        auto empty = [&]() {
+            StmtList list;
+            list.v.push_back(mkAssignStmt(
+                "__aster_cn_t_linux_udp_src_valid", lxNum(0, pos),
+                pos));
+            list.v.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                         lxNum(0, pos),
+                                         lxNum(0, pos), pos));
+            list.v.push_back(
+                returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+            return list;
+        };
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_fd", pos),
+                  lxNum(0, pos), pos),
+            empty(), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_cap", pos),
+                  lxNum(0, pos), pos),
+            empty(), pos));
+    }
+    // addrlen (i32) at addr+16.
+    {
+        Stmt store = mkStmt(Stmt::FieldAssign, pos);
+        E access = mkExpr(Expr::Index, pos);
+        access->a = mkCast(lxVar("__aster_cn_t_lx_addr", pos),
+                           tyPtrToElem(Ty::I32), pos);
+        access->b = lxNum(4, pos);
+        store.idx = std::move(access);
+        store.expr = lxNum(16, pos);
+        fn.body.push_back(std::move(store));
+    }
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_n", Ty::I32,
+                                lxNum(-1, pos), pos));
+    {
+        StmtList loop;
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_n",
+            lxCall("recvfrom",
+                   ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                            lxVar("__aster_cn_t_lx_buf", pos),
+                            lxVar("__aster_cn_t_lx_cap", pos),
+                            lxNum(0, pos),
+                            lxVar("__aster_cn_t_lx_addr", pos),
+                            lxBin(Expr::Add,
+                                  lxVar("__aster_cn_t_lx_addr", pos),
+                                  lxNum(16, pos), pos)),
+                   pos),
+            pos));
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_n", pos),
+                  lxNum(-4, pos), pos),
+            StmtList(lxBreak(pos)), pos));
+        fn.body.push_back(
+            lxWhile(lxNum(1, pos), std::move(loop), pos));
+    }
+    // Capture from addr (== buf+cap+16): the byte offsets are
+    // dynamic, so read through the addr local directly.
+    {
+        StmtList ok;
+        ok.v.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_udp_src_valid", lxNum(1, pos), pos));
+        ok.v.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_udp_src_fd",
+            lxVar("__aster_cn_t_lx_fd", pos), pos));
+        ok.v.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_udp_src_len",
+            lxVar("__aster_cn_t_lx_n", pos), pos));
+        ok.v.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_udp_src_portno",
+            lxBin(Expr::Add,
+                  lxBin(Expr::Mul,
+                        lxByteAt("__aster_cn_t_lx_addr",
+                                 lxNum(2, pos), pos),
+                        lxNum(256, pos), pos),
+                  lxByteAt("__aster_cn_t_lx_addr", lxNum(3, pos),
+                           pos),
+                  pos),
+            pos));
+        for (int k = 0; k < 4; ++k)
+            ok.v.push_back(mkAssignStmt(
+                "__aster_cn_t_linux_udp_src_ip" + std::to_string(k),
+                lxByteAt("__aster_cn_t_lx_addr", lxNum(4 + k, pos),
+                         pos),
+                pos));
+        fn.body.push_back(mkIfStmt(
+            lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_n", pos),
+                  lxNum(0, pos), pos),
+            std::move(ok),
+            StmtList(mkAssignStmt(
+                "__aster_cn_t_linux_udp_src_valid", lxNum(0, pos),
+                pos)),
+            pos));
+    }
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(0, pos), pos),
+        StmtList(mkAssignStmt("__aster_cn_t_lx_n", lxNum(0, pos),
+                              pos)),
+        pos));
+    fn.body.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                  lxVar("__aster_cn_t_lx_n", pos),
+                                  lxNum(0, pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux数据报取源地址(fd) -> 文本 / 取源端口 / 取接收长度: the
+// recorded source of the most recent datagram received on fd;
+// empty / -1 when the record belongs to another socket or no
+// receive has happened.
+void ensureLinuxUdpSourceAddr(TLoweringContext& ctx,
+                              const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_udp_src_addr"))
+        return;
+    ensureArena(ctx, pos);
+    ensureLinuxFormatIpv4(ctx, pos);
+    ensureLinuxDnsState(ctx);
+    Function fn = lxFunction("__aster_cn_t_linux_udp_src_addr",
+                             "Linux数据报取源地址",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_fd", Ty::I32);
+    lxDeclareNetBuf(fn, 32, 0, pos);
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Or,
+              lxBin(Expr::Eq,
+                    lxVar("__aster_cn_t_linux_udp_src_valid", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Ne,
+                    lxVar("__aster_cn_t_linux_udp_src_fd", pos),
+                    lxVar("__aster_cn_t_lx_fd", pos), pos),
+              pos),
+        StmtList(lxByteStore("__aster_cn_t_lx_buf", lxNum(0, pos),
+                             lxNum(0, pos), pos),
+                 returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos)),
+        pos));
+    for (int k = 0; k < 4; ++k)
+        fn.body.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxNum(16 + k, pos),
+            lxVar(("__aster_cn_t_linux_udp_src_ip" +
+                   std::to_string(k))
+                      .c_str(),
+                  pos),
+            pos));
+    fn.body.push_back(mkExprStmt(
+        lxCall("__aster_cn_t_linux_format_ipv4",
+               ExprList(lxVar("__aster_cn_t_lx_buf", pos),
+                        lxBufPlus(16, pos)),
+               pos),
+        pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+void ensureLinuxUdpSourcePort(TLoweringContext& ctx,
+                              const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_udp_src_port"))
+        return;
+    ensureLinuxDnsState(ctx);
+    Function fn = lxFunction("__aster_cn_t_linux_udp_src_port",
+                             "Linux数据报取源端口", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_fd", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Eq,
+                    lxVar("__aster_cn_t_linux_udp_src_valid", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Ne,
+                    lxVar("__aster_cn_t_linux_udp_src_fd", pos),
+                    lxVar("__aster_cn_t_lx_fd", pos), pos),
+              pos),
+        lxNum(-1, pos), pos));
+    fn.body.push_back(returnStmt(
+        lxVar("__aster_cn_t_linux_udp_src_portno", pos), pos));
+    lxFinish(ctx, fn);
+}
+void ensureLinuxUdpRecvLength(TLoweringContext& ctx,
+                              const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_udp_recv_len"))
+        return;
+    ensureLinuxDnsState(ctx);
+    Function fn = lxFunction("__aster_cn_t_linux_udp_recv_len",
+                             "Linux数据报取接收长度", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_fd", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Eq,
+                    lxVar("__aster_cn_t_linux_udp_src_valid", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Ne,
+                    lxVar("__aster_cn_t_linux_udp_src_fd", pos),
+                    lxVar("__aster_cn_t_lx_fd", pos), pos),
+              pos),
+        lxNum(-1, pos), pos));
+    fn.body.push_back(returnStmt(
+        lxVar("__aster_cn_t_linux_udp_src_len", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+namespace {
+// Shared body for the byte-buffer receives: one recvfrom into
+// the caller's buffer, explicit length, EINTR retried; answers
+// the byte count, 0 on an orderly TCP close, -1 on error. The
+// UDP form also records the datagram source.
+void ensureLinuxRecvBytesImpl(TLoweringContext& ctx,
+                              const TNodePos& pos, const char* symbol,
+                              const char* source, bool capture) {
+    if (ctx.functionNames.count(symbol)) return;
+    ensureArena(ctx, pos);
+    if (capture) ensureLinuxDnsState(ctx);
+    Function fn = lxFunction(symbol, source, Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_fd", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_data", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_len", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_fd", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Or,
+                    lxBin(Expr::Eq,
+                          lxVar("__aster_cn_t_lx_data", pos),
+                          lxNum(0, pos), pos),
+                    lxBin(Expr::Le,
+                          lxVar("__aster_cn_t_lx_len", pos),
+                          lxNum(0, pos), pos),
+                    pos),
+              pos),
+        lxNum(-1, pos), pos));
+    if (capture) {
+        lxDeclareNetBuf(fn, 32, -1, pos);
+        fn.body.push_back(lxFieldStore("__aster_cn_t_lx_buf",
+                                       Ty::I32, 4, lxNum(16, pos),
+                                       pos));
+    }
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_n", Ty::I32,
+                                lxNum(-1, pos), pos));
+    StmtList loop;
+    loop.v.push_back(mkAssignStmt(
+        "__aster_cn_t_lx_n",
+        lxCall("recvfrom",
+               ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                        lxVar("__aster_cn_t_lx_data", pos),
+                        lxVar("__aster_cn_t_lx_len", pos),
+                        lxNum(0, pos),
+                        capture ? lxVar("__aster_cn_t_lx_buf", pos)
+                                : lxNull(pos),
+                        capture ? lxBufPlus(16, pos) : lxNull(pos)),
+               pos),
+        pos));
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(-4, pos), pos),
+        StmtList(lxBreak(pos)), pos));
+    fn.body.push_back(lxWhile(lxNum(1, pos), std::move(loop), pos));
+    if (capture)
+        for (Stmt& s : lxCaptureUdpSource(0, pos).v)
+            fn.body.push_back(std::move(s));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_n", pos), pos));
+    lxFinish(ctx, fn);
+}
+} // namespace
+
+// Linux网络接收字节(fd, 缓冲, 长度) -> 整数: TCP chunk into a
+// byte buffer (binary-safe); 0 = peer closed, -1 = error.
+void ensureLinuxNetRecvBytes(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    ensureLinuxRecvBytesImpl(ctx, pos,
+                             "__aster_cn_t_linux_net_recv_bytes",
+                             "Linux网络接收字节", false);
+}
+// Linux数据报接收字节(fd, 缓冲, 长度) -> 整数: one datagram
+// into a byte buffer, source recorded; -1 = error.
+void ensureLinuxUdpRecvBytes(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    ensureLinuxRecvBytesImpl(ctx, pos,
+                             "__aster_cn_t_linux_udp_recv_bytes",
+                             "Linux数据报接收字节", true);
+}
+
+// Linux网络发送字节(fd, 缓冲, 长度) -> 整数 1/0: whole buffer,
+// partial sends looped, MSG_NOSIGNAL; length 0 answers 1.
+void ensureLinuxNetSendBytes(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_net_send_bytes"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_net_send_bytes",
+                             "Linux网络发送字节", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_fd", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_data", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_len", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_fd", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Or,
+                    lxBin(Expr::Eq,
+                          lxVar("__aster_cn_t_lx_data", pos),
+                          lxNum(0, pos), pos),
+                    lxBin(Expr::Lt,
+                          lxVar("__aster_cn_t_lx_len", pos),
+                          lxNum(0, pos), pos),
+                    pos),
+              pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_off", Ty::I32,
+                                lxNum(0, pos), pos));
+    StmtList loop;
+    loop.v.push_back(mkLetStmt(
+        "__aster_cn_t_lx_n", Ty::I32,
+        lxCall("sendto",
+               ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                        lxBin(Expr::Add,
+                              lxVar("__aster_cn_t_lx_data", pos),
+                              lxVar("__aster_cn_t_lx_off", pos), pos),
+                        lxBin(Expr::Sub,
+                              lxVar("__aster_cn_t_lx_len", pos),
+                              lxVar("__aster_cn_t_lx_off", pos), pos),
+                        lxNum(16384, pos), lxNull(pos),
+                        lxNum(0, pos)),
+               pos),
+        pos));
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(-4, pos), pos),
+        StmtList(lxContinue(pos)), pos));
+    loop.v.push_back(ifReturn(
+        lxBin(Expr::Le, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    loop.v.push_back(lxAddAssign("__aster_cn_t_lx_off",
+                                 lxVar("__aster_cn_t_lx_n", pos),
+                                 pos));
+    fn.body.push_back(lxWhile(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_off", pos),
+              lxVar("__aster_cn_t_lx_len", pos), pos),
+        std::move(loop), pos));
+    fn.body.push_back(returnStmt(lxNum(1, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux数据报发送字节到(fd, 主机, 端口, 缓冲, 长度) -> 整数 1/0:
+// one datagram of explicit length (binary-safe, host resolved
+// like 发送到, same EPERM connect fallback).
+void ensureLinuxUdpSendBytes(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_udp_send_bytes"))
+        return;
+    ensureArena(ctx, pos);
+    ensureLinuxResolveIpv4(ctx, pos);
+    ensureLinuxSockaddr(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_udp_send_bytes",
+                             "Linux数据报发送字节到", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_fd", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_host", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_port", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_data", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_len", Ty::I32);
+    lxCheckPort(fn, "__aster_cn_t_lx_port", 0, pos);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_fd", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Or,
+                    lxBin(Expr::Eq,
+                          lxVar("__aster_cn_t_lx_data", pos),
+                          lxNum(0, pos), pos),
+                    lxBin(Expr::Lt,
+                          lxVar("__aster_cn_t_lx_len", pos),
+                          lxNum(0, pos), pos),
+                    pos),
+              pos),
+        lxNum(0, pos), pos));
+    lxDeclareNetBuf(fn, 32, 0, pos);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq,
+              lxCall("__aster_cn_t_linux_resolve_ipv4",
+                     ExprList(lxVar("__aster_cn_t_lx_host", pos),
+                              lxBufPlus(16, pos)),
+                     pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkExprStmt(
+        lxSockaddrCall(lxVar("__aster_cn_t_lx_port", pos),
+                       lxBufPlus(16, pos), pos),
+        pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_n", Ty::I32,
+                                lxNum(-1, pos), pos));
+    {
+        StmtList loop;
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_n",
+            lxCall("sendto",
+                   ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                            lxVar("__aster_cn_t_lx_data", pos),
+                            lxVar("__aster_cn_t_lx_len", pos),
+                            lxNum(16384, pos),
+                            lxVar("__aster_cn_t_lx_buf", pos),
+                            lxNum(16, pos)),
+                   pos),
+            pos));
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_n", pos),
+                  lxNum(-4, pos), pos),
+            StmtList(lxBreak(pos)), pos));
+        fn.body.push_back(
+            lxWhile(lxNum(1, pos), std::move(loop), pos));
+    }
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_n", pos),
+              lxVar("__aster_cn_t_lx_len", pos), pos),
+        lxNum(1, pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(-1, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_r", Ty::I32,
         lxCall("connect",
                ExprList(lxVar("__aster_cn_t_lx_fd", pos),
                         lxVar("__aster_cn_t_lx_buf", pos),
@@ -15500,10 +17613,157 @@ void ensureLinuxUdpSend(TLoweringContext& ctx,
                pos),
         pos));
     fn.body.push_back(ifReturn(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_r", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    {
+        StmtList loop;
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_n",
+            lxCall("sendto",
+                   ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                            lxVar("__aster_cn_t_lx_data", pos),
+                            lxVar("__aster_cn_t_lx_len", pos),
+                            lxNum(16384, pos), lxNull(pos),
+                            lxNum(0, pos)),
+                   pos),
+            pos));
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_n", pos),
+                  lxNum(-4, pos), pos),
+            StmtList(lxBreak(pos)), pos));
+        fn.body.push_back(
+            lxWhile(lxNum(1, pos), std::move(loop), pos));
+    }
+    fn.body.push_back(ifReturn(
         lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_n", pos),
               lxVar("__aster_cn_t_lx_len", pos), pos),
         lxNum(1, pos), pos));
     fn.body.push_back(returnStmt(lxNum(0, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux创建字节缓冲(长度) -> 文本: zeroed arena buffer of the
+// given length (plus a NUL guard byte); invalid lengths answer
+// a 1-byte empty buffer. The .t 字节缓冲 class carries the
+// length alongside, which is what makes it binary-safe.
+void ensureLinuxByteBufferCreate(TLoweringContext& ctx,
+                                 const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_byte_buffer"))
+        return;
+    ensureArena(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_byte_buffer",
+                             "Linux创建字节缓冲",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_len", Ty::I32);
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Or,
+              lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_len", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_len", pos),
+                    lxNum(16777216, pos), pos),
+              pos),
+        StmtList(mkAssignStmt("__aster_cn_t_lx_len", lxNum(0, pos),
+                              pos)),
+        pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxBin(Expr::Add, lxVar("__aster_cn_t_lx_len", pos),
+                      lxNum(1, pos), pos),
+                pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                lxNum(0, pos), pos));
+    {
+        StmtList zero;
+        zero.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_i", pos),
+            lxNum(0, pos), pos));
+        zero.v.push_back(
+            lxAddAssign("__aster_cn_t_lx_i", lxNum(1, pos), pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Le, lxVar("__aster_cn_t_lx_i", pos),
+                  lxVar("__aster_cn_t_lx_len", pos), pos),
+            std::move(zero), pos));
+    }
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux字节缓冲置字节(缓冲, 长度, 索引, 字节) -> 整数 1/0 and
+// Linux字节缓冲取字节(缓冲, 长度, 索引) -> 整数 byte or -1:
+// bounds come from the explicit length, never strlen, so NUL
+// bytes are ordinary data.
+void ensureLinuxByteBufferSet(TLoweringContext& ctx,
+                              const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_byte_set"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_byte_set",
+                             "Linux字节缓冲置字节", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_data", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_len", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_index", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_byte", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_data", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Or,
+                    lxBin(Expr::Lt,
+                          lxVar("__aster_cn_t_lx_index", pos),
+                          lxNum(0, pos), pos),
+                    lxBin(Expr::Ge,
+                          lxVar("__aster_cn_t_lx_index", pos),
+                          lxVar("__aster_cn_t_lx_len", pos), pos),
+                    pos),
+              pos),
+        lxNum(0, pos), pos));
+    {
+        Stmt store = mkStmt(Stmt::FieldAssign, pos);
+        E access = mkExpr(Expr::Index, pos);
+        access->a = lxVar("__aster_cn_t_lx_data", pos);
+        access->b = lxVar("__aster_cn_t_lx_index", pos);
+        store.idx = std::move(access);
+        store.expr = lxBin(Expr::BitAnd,
+                           lxVar("__aster_cn_t_lx_byte", pos),
+                           lxNum(255, pos), pos);
+        fn.body.push_back(std::move(store));
+    }
+    fn.body.push_back(returnStmt(lxNum(1, pos), pos));
+    lxFinish(ctx, fn);
+}
+void ensureLinuxByteBufferGet(TLoweringContext& ctx,
+                              const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_byte_get"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_byte_get",
+                             "Linux字节缓冲取字节", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_data", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_len", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_index", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_data", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Or,
+                    lxBin(Expr::Lt,
+                          lxVar("__aster_cn_t_lx_index", pos),
+                          lxNum(0, pos), pos),
+                    lxBin(Expr::Ge,
+                          lxVar("__aster_cn_t_lx_index", pos),
+                          lxVar("__aster_cn_t_lx_len", pos), pos),
+                    pos),
+              pos),
+        lxNum(-1, pos), pos));
+    fn.body.push_back(returnStmt(
+        lxByteAt("__aster_cn_t_lx_data",
+                 lxVar("__aster_cn_t_lx_index", pos), pos),
+        pos));
     lxFinish(ctx, fn);
 }
 
