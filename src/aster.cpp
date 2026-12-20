@@ -15186,128 +15186,226 @@ static int runBuildT(int argc,char**argv){
     }
     bool hasMain=false;
     for(const auto& fn:result.functions)if(fn.name=="main"&&!fn.external)hasMain=true;
-    if(!shared&&!hasMain){
-        // Linux entry convention (结绳 Linux template shape):
-        // 类 启动类 with 方法 启动方法() — synthesize main that
-        // instantiates 启动类 (unless @静态) and calls it. A 整数
-        // return becomes the exit code; void exits 0.
-        bool entryStatic=false,entryInt=false,hasEntry=false;
-        for(const auto& cls:merged.classes){
-            if(cls.name!="启动类")continue;
-            for(const auto& member:cls.members){
-                if(member.kind!=aster::TMemberKind::Method)continue;
-                const auto& method=member.method;
-                if(method.name!="启动方法")continue;
-                if(!method.params.empty())
-                    throw Error("build-t: 启动类.启动方法 must take no parameters");
-                hasEntry=true;
-                for(const auto& ann:method.annotations)
-                    if(ann.name=="静态")entryStatic=true;
-                if(method.hasReturnType){
-                    if(method.returnType.name=="整数"||
-                       method.returnType.name=="整型"||
-                       method.returnType.name=="int")entryInt=true;
-                    else if(method.returnType.name!="空"&&
-                            method.returnType.name!="void")
-                        throw Error("build-t: 启动类.启动方法 return type must be void or 整数");
-                }
+    // Linux entry convention (结绳 Linux template shape):
+    // 类 启动类 with 方法 启动方法() — synthesize main that
+    // instantiates 启动类 (unless @静态) and calls it. A 整数
+    // return becomes the exit code; void exits 0. A program
+    // whose lowering already produced a main (user main) keeps
+    // it as the entry; see the setter wrapping below.
+    bool entryStatic=false,entryInt=false,hasEntry=false;
+    if(!hasMain)for(const auto& cls:merged.classes){
+        if(cls.name!="启动类")continue;
+        for(const auto& member:cls.members){
+            if(member.kind!=aster::TMemberKind::Method)continue;
+            const auto& method=member.method;
+            if(method.name!="启动方法")continue;
+            if(!method.params.empty())
+                throw Error("build-t: 启动类.启动方法 must take no parameters");
+            hasEntry=true;
+            for(const auto& ann:method.annotations)
+                if(ann.name=="静态")entryStatic=true;
+            if(method.hasReturnType){
+                if(method.returnType.name=="整数"||
+                   method.returnType.name=="整型"||
+                   method.returnType.name=="int")entryInt=true;
+                else if(method.returnType.name!="空"&&
+                        method.returnType.name!="void")
+                    throw Error("build-t: 启动类.启动方法 return type must be void or 整数");
             }
+        }
+    }
+    // Linux 系统操作 (命令行/环境/进程.执行命令/执行程序): when a
+    // primitive that reads argc/argv/envp is reachable from the
+    // entry, main takes (argc, argv, envp) — codegen reads them
+    // off the initial stack for a main with parameters — and
+    // hands them to the setter before the entry runs.
+    // Reachability, not mere definition: the ten-file library
+    // lowering defines every primitive its methods reference, so
+    // a hello that never touches 命令行/环境/执行命令/执行程序
+    // must stay parameterless and byte-identical to before
+    // (gc-sections then prunes the setter and its state).
+    auto sysArgsReachable=[&](const std::vector<std::string>& roots){
+        static const char* kSysArgPrims[]={
+            "__aster_cn_t_linux_arg_count",
+            "__aster_cn_t_linux_arg_at",
+            "__aster_cn_t_linux_env_get",
+            "__aster_cn_t_linux_env_set",
+            "__aster_cn_t_linux_env_delete",
+            "__aster_cn_t_linux_env_exists",
+            "__aster_cn_t_linux_exec_command",
+            "__aster_cn_t_linux_exec_program"};
+        std::map<std::string,const Function*> byName;
+        for(const auto& fn:result.functions)
+            if(!fn.external)byName.emplace(fn.name,&fn);
+        std::map<std::string,const Global*> byGlobal;
+        for(const auto& global:result.globals)
+            byGlobal.emplace(global.name,&global);
+        std::set<std::string> seen;
+        std::vector<std::string> work;
+        // A name may be a function or a global (class-info
+        // tables carry method addresses in dataRelocs — the
+        // event-handler path, e.g. 线程.被启动 / 信号处理器.被触发
+        // overrides). Only reachable globals are followed, so
+        // library class tables the entry never instantiates do
+        // not drag their methods in.
+        auto push=[&](const std::string& name){
+            if((byName.count(name)||byGlobal.count(name))&&
+               seen.insert(name).second)
+                work.push_back(name);
+        };
+        for(const auto& root:roots)push(root);
+        std::function<void(const Expr*)> walkExpr=
+            [&](const Expr* e){
+                if(!e)return;
+                if(!e->name.empty())push(e->name);
+                walkExpr(e->a.get());
+                walkExpr(e->b.get());
+                for(const auto& arg:e->args)
+                    walkExpr(arg.get());
+            };
+        std::function<void(const std::vector<Stmt>&)> walkBody=
+            [&](const std::vector<Stmt>& body){
+                for(const auto& stmt:body){
+                    walkExpr(stmt.expr.get());
+                    walkExpr(stmt.idx.get());
+                    walkBody(stmt.thenBody);
+                    walkBody(stmt.elseBody);
+                    walkBody(stmt.forInit);
+                    walkBody(stmt.forStep);
+                    for(const auto& caseExpr:stmt.caseExprs)
+                        walkExpr(caseExpr.get());
+                    for(const auto& caseBody:stmt.caseBodies)
+                        walkBody(caseBody);
+                }
+            };
+        // Static initializers run before the entry; a sys
+        // primitive reached only from one still needs the
+        // setter to have run first.
+        for(const auto& global:result.globals){
+            walkExpr(global.initExpr.get());
+            walkBody(global.runtimeInitStatements);
+        }
+        while(!work.empty()){
+            const std::string name=work.back();
+            work.pop_back();
+            for(const char* prim:kSysArgPrims)
+                if(name==prim)return true;
+            const auto fnIt=byName.find(name);
+            if(fnIt!=byName.end())walkBody(fnIt->second->body);
+            const auto globalIt=byGlobal.find(name);
+            if(globalIt!=byGlobal.end()){
+                for(const auto& reloc:
+                    globalIt->second->dataRelocs)
+                    push(reloc.symbol);
+                walkExpr(globalIt->second->initExpr.get());
+                walkBody(
+                    globalIt->second->runtimeInitStatements);
+            }
+        }
+        return false;
+    };
+    bool wantsSysArgs=false;
+    if(!shared&&hasMain)
+        wantsSysArgs=sysArgsReachable({"main"});
+    else if(!shared&&hasEntry){
+        std::vector<std::string> roots={
+            "__aster_cn_method_"+
+            aster::cnMangleSymbolPart("启动类")+"_"+
+            aster::cnMangleSymbolPart("启动方法")};
+        if(!entryStatic)
+            roots.push_back("__aster_cn_new_class_"+
+                            aster::cnMangleSymbolPart("启动类"));
+        wantsSysArgs=sysArgsReachable(roots);
+    }
+    if(!shared&&hasMain&&wantsSysArgs){
+        // User main + 命令行/环境/执行命令/执行程序: wrap the
+        // entry so the setter runs first, exactly as the
+        // synthesized 启动类 main does. The user main is renamed
+        // (references included, so a recursive call still reaches
+        // the user function, not the wrapper) and a fresh main
+        // takes (argc, argv, envp), calls the setter, then the
+        // user main with as many of the three as it declared.
+        // Programs whose user main never reaches a sys primitive
+        // are untouched, byte for byte.
+        size_t userParams=0;
+        for(auto& fn:result.functions)
+            if(fn.name=="main"&&!fn.external){
+                userParams=fn.params.size();
+                fn.name="__aster_cn_t_user_main";
+            }
+        if(userParams>3)
+            throw Error("build-t: user main takes more than (argc, argv, envp); cannot wrap it for 命令行/环境");
+        std::function<void(Expr*)> renameExpr;
+        renameExpr=[&](Expr* e){
+            if(!e)return;
+            if(e->name=="main")e->name="__aster_cn_t_user_main";
+            renameExpr(e->a.get());
+            renameExpr(e->b.get());
+            for(auto& arg:e->args)renameExpr(arg.get());
+        };
+        std::function<void(std::vector<Stmt>&)> renameBody;
+        renameBody=[&](std::vector<Stmt>& body){
+            for(auto& stmt:body){
+                renameExpr(stmt.expr.get());
+                renameExpr(stmt.idx.get());
+                renameBody(stmt.thenBody);
+                renameBody(stmt.elseBody);
+                renameBody(stmt.forInit);
+                renameBody(stmt.forStep);
+                for(auto& caseExpr:stmt.caseExprs)
+                    renameExpr(caseExpr.get());
+                for(auto& caseBody:stmt.caseBodies)
+                    renameBody(caseBody);
+            }
+        };
+        for(auto& fn:result.functions)renameBody(fn.body);
+        for(auto& global:result.globals){
+            renameExpr(global.initExpr.get());
+            renameBody(global.runtimeInitStatements);
+            for(auto& reloc:global.dataRelocs)
+                if(reloc.symbol=="main")
+                    reloc.symbol="__aster_cn_t_user_main";
         }
         Function mainFn;mainFn.name="main";mainFn.retType=Ty::I32;
-        // Linux 系统操作 (命令行/环境/进程.执行命令): when a
-        // primitive that reads argc/argv/envp is reachable from
-        // the entry, main takes (argc, argv, envp) — codegen
-        // reads them off the initial stack for a main with
-        // parameters — and hands them to the setter before the
-        // entry runs. Reachability, not mere definition: the
-        // ten-file library lowering defines every primitive its
-        // methods reference, so a hello that never touches
-        // 命令行/环境/执行命令 must stay parameterless and
-        // byte-identical to before (gc-sections then prunes the
-        // setter and its state with the rest).
-        bool wantsSysArgs=false;
-        if(hasEntry){
-            static const char* kSysArgPrims[]={
-                "__aster_cn_t_linux_arg_count",
-                "__aster_cn_t_linux_arg_at",
-                "__aster_cn_t_linux_env_get",
-                "__aster_cn_t_linux_env_set",
-                "__aster_cn_t_linux_env_delete",
-                "__aster_cn_t_linux_exec_command"};
-            std::map<std::string,const Function*> byName;
-            for(const auto& fn:result.functions)
-                if(!fn.external)byName.emplace(fn.name,&fn);
-            std::map<std::string,const Global*> byGlobal;
-            for(const auto& global:result.globals)
-                byGlobal.emplace(global.name,&global);
-            std::set<std::string> seen;
-            std::vector<std::string> work;
-            // A name may be a function or a global (class-info
-            // tables carry method addresses in dataRelocs — the
-            // event-handler path, e.g. 线程.被启动 overrides).
-            // Only reachable globals are followed, so library
-            // class tables the entry never instantiates do not
-            // drag their methods in.
-            auto push=[&](const std::string& name){
-                if((byName.count(name)||byGlobal.count(name))&&
-                   seen.insert(name).second)
-                    work.push_back(name);
-            };
-            push("__aster_cn_method_"+
-                 aster::cnMangleSymbolPart("启动类")+"_"+
-                 aster::cnMangleSymbolPart("启动方法"));
-            if(!entryStatic)
-                push("__aster_cn_new_class_"+
-                     aster::cnMangleSymbolPart("启动类"));
-            std::function<void(const Expr*)> walkExpr=
-                [&](const Expr* e){
-                    if(!e)return;
-                    if(!e->name.empty())push(e->name);
-                    walkExpr(e->a.get());
-                    walkExpr(e->b.get());
-                    for(const auto& arg:e->args)
-                        walkExpr(arg.get());
-                };
-            std::function<void(const std::vector<Stmt>&)> walkBody=
-                [&](const std::vector<Stmt>& body){
-                    for(const auto& stmt:body){
-                        walkExpr(stmt.expr.get());
-                        walkExpr(stmt.idx.get());
-                        walkBody(stmt.thenBody);
-                        walkBody(stmt.elseBody);
-                        walkBody(stmt.forInit);
-                        walkBody(stmt.forStep);
-                        for(const auto& caseExpr:stmt.caseExprs)
-                            walkExpr(caseExpr.get());
-                        for(const auto& caseBody:stmt.caseBodies)
-                            walkBody(caseBody);
-                    }
-                };
-            // Static initializers run before the entry; a sys
-            // primitive reached only from one still needs the
-            // setter to have run first.
-            for(const auto& global:result.globals){
-                walkExpr(global.initExpr.get());
-                walkBody(global.runtimeInitStatements);
-            }
-            while(!work.empty()&&!wantsSysArgs){
-                const std::string name=work.back();
-                work.pop_back();
-                for(const char* prim:kSysArgPrims)
-                    if(name==prim)wantsSysArgs=true;
-                const auto fnIt=byName.find(name);
-                if(fnIt!=byName.end())walkBody(fnIt->second->body);
-                const auto globalIt=byGlobal.find(name);
-                if(globalIt!=byGlobal.end()){
-                    for(const auto& reloc:
-                        globalIt->second->dataRelocs)
-                        push(reloc.symbol);
-                    walkExpr(globalIt->second->initExpr.get());
-                    walkBody(
-                        globalIt->second->runtimeInitStatements);
-                }
-            }
+        const char* names[3]={"__aster_cn_t_argc",
+                              "__aster_cn_t_argv",
+                              "__aster_cn_t_envp"};
+        const Ty types[3]={Ty::I32,Ty::Ptr,Ty::Ptr};
+        for(int i=0;i<3;++i){
+            mainFn.params.push_back(names[i]);
+            mainFn.paramTypes.push_back(types[i]);
+            mainFn.paramPtr.push_back(types[i].k==Ty::Ptr);
+            mainFn.paramBool.push_back(false);
+            mainFn.paramDims.emplace_back();
+            mainFn.paramFuncSig.emplace_back();
+            mainFn.paramIsFunc.push_back(false);
+            mainFn.paramReturnFuncSig.emplace_back();
+            mainFn.paramReturnIsFunc.push_back(false);
         }
+        E setArgs(new Expr(Expr::Call));
+        setArgs->name="__aster_cn_t_linux_sys_set_args";
+        setArgs->sourceName="Linux系统参数";
+        for(int i=0;i<3;++i){
+            E arg(new Expr(Expr::Var));
+            arg->name=names[i];
+            setArgs->args.push_back(std::move(arg));
+        }
+        Stmt invoke(Stmt::Expr);invoke.expr=std::move(setArgs);
+        mainFn.body.push_back(std::move(invoke));
+        E call(new Expr(Expr::Call));
+        call->name="__aster_cn_t_user_main";
+        call->sourceName="main";
+        for(size_t i=0;i<userParams;++i){
+            E arg(new Expr(Expr::Var));
+            arg->name=names[i];
+            call->args.push_back(std::move(arg));
+        }
+        Stmt ret(Stmt::Return);ret.expr=std::move(call);
+        mainFn.body.push_back(std::move(ret));
+        result.functions.push_back(std::move(mainFn));
+        std::cerr<<"aster build-t: note: user main wrapped for 命令行/环境 setter\n";
+    }else if(!shared&&!hasMain){
+        Function mainFn;mainFn.name="main";mainFn.retType=Ty::I32;
         if(wantsSysArgs){
             const char* names[3]={"__aster_cn_t_argc",
                                   "__aster_cn_t_argv",
