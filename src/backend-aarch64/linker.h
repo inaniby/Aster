@@ -33,6 +33,13 @@ struct Sym{uint32_t name;uint8_t info,other;uint16_t shndx;uint64_t value,size;}
 // offset inside the .tbss tail, and the caller supplies tbssBlockOff (the
 // tail's offset inside the block) so the value becomes the block offset.
 struct OutSym { std::string name; int kind; uint64_t off; uint64_t size; };
+// One undefined function import of a dynamic PIE executable
+// (linkObjects, interpreter present): the call sites branch to a
+// PLT stub the linker appends, the stub loads through this GOT
+// slot, and the loader fills the slot from an
+// R_AARCH64_JUMP_SLOT relocation naming the undefined .dynsym
+// entry. gotVaddr is the slot's link-time virtual address.
+struct PieImport { std::string name; uint64_t gotVaddr=0; };
 // The internal global-initializer symbol that _start calls, and the symbol each object's
 // initializer uses to chain to the next object's initializer in link order (resolution is done
 // by linkObjects; a trailing RET is synthesized as __aster_init_end).
@@ -348,7 +355,18 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
                    // Emit the PT_PHDR/PT_DYNAMIC surface even with no
                    // interpreter (static PIE). Default off: bytes
                    // identical for every pre-existing caller.
-                   bool dynamicSurface=false);
+                   bool dynamicSurface=false,
+                   // Undefined function imports (dynamic PIE with an
+                   // interpreter only): each becomes an undefined
+                   // GLOBAL FUNC .dynsym entry plus an
+                   // R_AARCH64_JUMP_SLOT relocation for its GOT
+                   // slot, bound eagerly (DT_BIND_NOW) so no lazy
+                   // PLT resolver is needed. pieNeeded names the
+                   // DT_NEEDED libraries providing them, in order.
+                   // Empty (default) keeps bytes identical: no
+                   // DT_NEEDED, null-only .dynsym as before.
+                   const std::vector<PieImport>& pieImports={},
+                   const std::vector<std::string>& pieNeeded={});
 
 void writeObject(const std::string& path,const std::vector<CompiledFunction>& funcs,const std::vector<Global>& globals,bool pic=false,
                  const DebugLineBlob& debugLine=DebugLineBlob{},const DebugInfoBlob& debugInfo=DebugInfoBlob{},
