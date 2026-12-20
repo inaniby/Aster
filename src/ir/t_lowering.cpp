@@ -22395,9 +22395,18 @@ void ensureLinuxSigState(TLoweringContext& ctx,
         // Alternate signal stack for the calling thread
         // (sigaltstack + SA_ONSTACK at registration): 64 KiB
         // usable over a 16 KiB PROT_NONE guard, mmap'd once
-        // per thread. The current stack is queried first, so
-        // repeat registrations (or a stack the host runtime
-        // already installed) do not leak a mapping each time.
+        // per thread. The current stack is queried first: an
+        // existing stack of at least 64 KiB (ours from an
+        // earlier registration, or a large host one) is kept,
+        // so repeat registrations do not leak a mapping each
+        // time. A smaller host stack is replaced — bionic
+        // pre-installs a 32 KiB alternate stack on the main
+        // thread, and on NX789J the .t handler segfaulted
+        // running on that host stack while the same handler
+        // exited cleanly on our own 64 KiB stack (measured
+        // 2026-12-20; whether the host stack is too small
+        // for the handler chain or otherwise unusable was
+        // not distinguished).
         // Answers 1 when a usable stack is in place, 0 on any
         // failure — registration proceeds either way and the
         // handler then runs on the normal stack.
@@ -22434,13 +22443,20 @@ void ensureLinuxSigState(TLoweringContext& ctx,
                               lxFieldAt("__aster_cn_t_lx_buf",
                                         Ty::I64, 0, pos),
                               lxNum(0, pos), pos),
-                        lxBin(Expr::Eq,
-                              lxBin(Expr::BitAnd,
+                        lxBin(Expr::And,
+                              lxBin(Expr::Eq,
+                                    lxBin(Expr::BitAnd,
+                                          lxFieldAt(
+                                              "__aster_cn_t_lx_buf",
+                                              Ty::I32, 2, pos),
+                                          lxNum(2, pos), pos),
+                                    lxNum(0, pos), pos),
+                              lxBin(Expr::Ge,
                                     lxFieldAt(
                                         "__aster_cn_t_lx_buf",
-                                        Ty::I32, 2, pos),
-                                    lxNum(2, pos), pos),
-                              lxNum(0, pos), pos),
+                                        Ty::I64, 2, pos),
+                                    lxNum(65536, pos), pos),
+                              pos),
                         pos),
                   pos),
             lxNum(1, pos), pos));
