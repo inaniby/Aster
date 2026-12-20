@@ -214,7 +214,10 @@ struct Codegen {
     // library lowering defines the registration primitive
     // whether or not the program registers, so presence
     // alone must not grow the clone_thread trampoline of a
-    // thread program that never registers).
+    // thread program that never registers), or when the
+    // build-t driver forces it for the coroutine runtime TU
+    // from the main TU's reachability (lx_spawn lives there,
+    // the registration primitive does not).
     bool sigAltstackTrampoline=false;
     bool injectInit=false;
     std::string initSymbol;
@@ -1428,30 +1431,55 @@ struct Codegen {
         emit(0xd2801b88u);                       // MOV X8,#220 (clone)
         emit(0xd4000001u);                       // SVC #0
         size_t parentJump=code.size();emit(0);   // CBNZ X0,parent
-        // 信号回调备用栈 (sigaltstack): when the program registers
-        // a signal handler, lowering defines the wanted flag
-        // global; a fresh thread then installs its own 64 KiB
-        // alternate signal stack (16 KiB guard below it) before
-        // entry runs, so a stack-overflow SIGSEGV/SIGBUS in this
-        // thread reaches the SA_ONSTACK handler instead of
-        // faulting again on the exhausted stack. The flag is
-        // set by the first 注册处理, so threads started before
-        // any registration run without one; programs whose
-        // entry never reaches registration do not emit this
-        // sequence at all (compileProgram reachability), so
-        // their bytes stay identical. Any failure
-        // (mmap/sigaltstack) skips silently —
-        // the handler then runs on the normal stack, as before.
+        // 信号回调备用栈 (sigaltstack): when signal registration
+        // is reachable in the program (compileProgram
+        // reachability; the coroutine runtime TU is forced by
+        // the build-t driver from the main TU's reachability),
+        // every thread created through this trampoline --
+        // 线程.启动 and lx_spawn (coroutine resume pool, await
+        // pool, timer, dedicated resume) -- installs its own
+        // 64 KiB alternate signal stack (16 KiB guard below it)
+        // before entry runs, regardless of whether any
+        // 注册处理 has happened yet, so a stack-overflow
+        // SIGSEGV/SIGBUS in this thread reaches the SA_ONSTACK
+        // handler instead of faulting again on the exhausted
+        // stack. Programs whose entry never reaches
+        // registration do not emit this sequence at all, so
+        // their bytes stay identical. The current stack is
+        // queried first, mirroring the registration-time
+        // install: an existing stack of at least 64 KiB is
+        // kept, a smaller one is replaced with our own
+        // (bionic pre-installs 32 KiB on the main thread; a
+        // CLONE_VM child normally starts with the alternate
+        // stack cleared by the kernel, so the query usually
+        // answers disabled and the install path runs). Any
+        // failure (mmap/sigaltstack) skips silently -- the
+        // handler then runs on the normal stack, as before.
         // x19/x20 (entry/arg) are the only live registers here;
-        // the sequence uses x9-x12 and 32 bytes of child stack.
-        // Encodings verified against llvm-mc-18.
-        if(sigAltstackTrampoline&&globals.count("__aster_cn_t_linux_sig_altstack_wanted")){
-            const std::string target=shared?gatSymbol("__aster_cn_t_linux_sig_altstack_wanted"):std::string("__aster_cn_t_linux_sig_altstack_wanted");
-            size_t adrp=code.size();emit(0x90000009u);relocations.push_back({uint64_t(adrp)*4,target,kRelAdrp}); // ADRP X9,wanted
-            size_t add=code.size();emit(0x91000129u);relocations.push_back({uint64_t(add)*4,target,kRelAddLo});   // ADD X9,X9,:lo12:wanted
-            if(shared)emit(0xf9400129u);         // LDR X9,[X9] (GOT)
-            emit(0xb9400129u);                   // LDR W9,[X9]
-            size_t skipFlag=code.size();emit(0); // CBZ W9,skip
+        // the sequence uses x9-x12 and 32 bytes of child stack
+        // for struct sigaltstack (ss_sp +0, ss_flags +8,
+        // ss_size +16; SS_DISABLE 2). Encodings verified
+        // against llvm-mc-18 (full sequence assembled and
+        // disassembled).
+        if(sigAltstackTrampoline){
+            emit(0xd10083ffu);                   // SUB SP,SP,#32
+            emit(0xd2800000u);                   // MOV X0,#0
+            emit(0x910003e1u);                   // MOV X1,SP (&old)
+            emit(0xd2801088u);                   // MOV X8,#132 (sigaltstack)
+            emit(0xd4000001u);                   // SVC #0
+            size_t installQuery=code.size();emit(0); // CBNZ X0,install
+            emit(0xf94003e9u);                   // LDR X9,[SP] (ss_sp)
+            size_t installSp=code.size();emit(0);    // CBZ X9,install
+            emit(0xb9400be9u);                   // LDR W9,[SP,#8] (ss_flags)
+            emit(0x121f0129u);                   // AND W9,W9,#2 (SS_DISABLE)
+            size_t installFlags=code.size();emit(0); // CBNZ W9,install
+            emit(0xf9400be9u);                   // LDR X9,[SP,#16] (ss_size)
+            emit(0xd2a0002cu);                   // MOV X12,#65536
+            emit(0xeb0c013fu);                   // CMP X9,X12
+            size_t skipReuse=code.size();emit(0);    // B.HS done (reuse >=64KiB)
+            patchCond(installQuery,cbzCond(0,true,true),code.size());
+            patchCond(installSp,cbzCond(9,true,false),code.size());
+            patchCond(installFlags,cbzCond(9,false,true),code.size());
             emit(0xd2800000u);                   // MOV X0,#0
             emit(0xd2a00021u);                   // MOV X1,#65536
             emit(0xf2880001u);                   // MOVK X1,#16384 (81920 total)
@@ -1463,13 +1491,12 @@ struct Codegen {
             emit(0xd4000001u);                   // SVC #0
             emit(0xaa0003eau);                   // MOV X10,X0
             emit(0xf100015fu);                   // CMP X10,#0
-            size_t skipMap=code.size();emit(0);  // B.LT skip (-errno)
+            size_t skipMap=code.size();emit(0);  // B.LT done (-errno)
             emit(0xaa0a03e0u);                   // MOV X0,X10
             emit(0xd2880001u);                   // MOV X1,#16384
             emit(0xd2800002u);                   // MOV X2,#0 (PROT_NONE guard)
             emit(0xd2801c48u);                   // MOV X8,#226 (mprotect)
             emit(0xd4000001u);                   // SVC #0
-            emit(0xd10083ffu);                   // SUB SP,SP,#32
             emit(0x9140114bu);                   // ADD X11,X10,#16384
             emit(0xf90003ebu);                   // STR X11,[SP] (ss_sp)
             emit(0xb9000bffu);                   // STR WZR,[SP,#8] (ss_flags)
@@ -1479,9 +1506,9 @@ struct Codegen {
             emit(0xd2800001u);                   // MOV X1,#0
             emit(0xd2801088u);                   // MOV X8,#132 (sigaltstack)
             emit(0xd4000001u);                   // SVC #0
-            emit(0x910083ffu);                   // ADD SP,SP,#32
-            patchCond(skipFlag,cbzCond(9,false,false),code.size());
+            patchCond(skipReuse,2,code.size());  // 2 = HS (unsigned >=)
             patchCond(skipMap,11,code.size());   // 11 = LT
+            emit(0x910083ffu);                   // ADD SP,SP,#32
         }
         emit(0xaa1403e0u);                       // MOV X0,X20 (arg)
         emit(0xd63f0260u);                       // BLR X19 (entry)

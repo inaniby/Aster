@@ -3332,7 +3332,97 @@ static std::string fnContentHash(const Function& fn) {
     return w.finishHash();
 }
 namespace {
-std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functions,std::vector<Global>& globals,bool sharedObject=false,bool chainTail=true,bool boundsCheck=false,bool debugLine=false,bool compactFrames=false,FnCodegenCache* fnCache=nullptr,bool externalVarGat=false){
+// 信号回调备用栈 gate: is signal registration
+// (__aster_cn_t_linux_sig_register, defined by the ten-file
+// Linux library lowering whether or not the program
+// registers) reachable from an entry root? Presence alone
+// must not grow the clone_thread trampoline of a thread
+// program that never registers, so compileProgram keys the
+// trampoline sequence off this walk (the sysArgsReachable
+// shape in the build-t driver). The build-t driver also
+// runs it on the main TU to force the sequence in the
+// coroutine runtime TU, whose lx_spawn is a clone_thread
+// caller but which defines no registration primitive --
+// without the force, pool/timer/dedicated threads would
+// never install an alternate stack. Programs without the
+// registration primitive skip the walk entirely.
+bool sigRegistrationReachable(
+        const std::vector<Function>& functions,
+        const std::vector<Global>& globals){
+    bool hasRegister=false;
+    for(const auto& f:functions)
+        if(f.name=="__aster_cn_t_linux_sig_register")
+            hasRegister=true;
+    if(!hasRegister)return false;
+    std::map<std::string,const Function*> byName;
+    for(const auto& fn:functions)
+        if(!fn.external)byName.emplace(fn.name,&fn);
+    std::map<std::string,const Global*> byGlobal;
+    for(const auto& global:globals)
+        byGlobal.emplace(global.name,&global);
+    std::set<std::string> seen;
+    std::vector<std::string> work;
+    auto push=[&](const std::string& name){
+        if((byName.count(name)||byGlobal.count(name))&&
+           seen.insert(name).second)
+            work.push_back(name);
+    };
+    for(const char* root:{"main","_start",
+                          "ANativeActivity_onCreate",
+                          "JNI_OnLoad"})
+        push(root);
+    for(const auto& fn:functions)
+        if(!fn.external&&
+           fn.name.rfind("Java_",0)==0)
+            push(fn.name);
+    std::function<void(const Expr*)> walkExpr=
+        [&](const Expr* e){
+            if(!e)return;
+            if(!e->name.empty())push(e->name);
+            walkExpr(e->a.get());
+            walkExpr(e->b.get());
+            for(const auto& arg:e->args)
+                walkExpr(arg.get());
+        };
+    std::function<void(const std::vector<Stmt>&)> walkBody=
+        [&](const std::vector<Stmt>& body){
+            for(const auto& stmt:body){
+                walkExpr(stmt.expr.get());
+                walkExpr(stmt.idx.get());
+                walkBody(stmt.thenBody);
+                walkBody(stmt.elseBody);
+                walkBody(stmt.forInit);
+                walkBody(stmt.forStep);
+                for(const auto& caseExpr:stmt.caseExprs)
+                    walkExpr(caseExpr.get());
+                for(const auto& caseBody:stmt.caseBodies)
+                    walkBody(caseBody);
+            }
+        };
+    for(const auto& global:globals){
+        walkExpr(global.initExpr.get());
+        walkBody(global.runtimeInitStatements);
+    }
+    while(!work.empty()){
+        const std::string name=work.back();
+        work.pop_back();
+        if(name=="__aster_cn_t_linux_sig_register")
+            return true;
+        const auto fnIt=byName.find(name);
+        if(fnIt!=byName.end())walkBody(fnIt->second->body);
+        const auto globalIt=byGlobal.find(name);
+        if(globalIt!=byGlobal.end()){
+            for(const auto& reloc:
+                globalIt->second->dataRelocs)
+                push(reloc.symbol);
+            walkExpr(globalIt->second->initExpr.get());
+            walkBody(
+                globalIt->second->runtimeInitStatements);
+        }
+    }
+    return false;
+}
+std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functions,std::vector<Global>& globals,bool sharedObject=false,bool chainTail=true,bool boundsCheck=false,bool debugLine=false,bool compactFrames=false,FnCodegenCache* fnCache=nullptr,bool externalVarGat=false,bool sigAltstackForce=false){
     // Phase 4: signature tables + Sema are built lazily on the
     // first codegen miss. A hot / string-edit build hits every
     // function (and the synthetic initializer) in the codegen
@@ -3368,98 +3458,28 @@ std::vector<CompiledFunction> compileProgram(const std::vector<Function>& functi
     FlatStrMap<std::vector<ParamSig>> paramFuncSigMap;
     bool needInit=false;for(const auto& g:globals)if(!g.external&&g.runtimeInit)needInit=true;
     // 信号回调备用栈 (sigaltstack): the clone_thread trampoline
-    // installs a per-thread alternate signal stack only when
-    // signal registration is reachable from the entry. The
-    // ten-file Linux library lowering defines the registration
-    // primitive whether or not the program registers, so
-    // presence alone would grow every thread program's
-    // trampoline; reachability (the sysArgsReachable shape in
-    // the build-t driver) keeps non-registering programs
-    // byte-identical. The bit rides the tables fingerprint
-    // below, so a cached thread_start body cannot outlive an
-    // edit that adds registration. Programs without both the
-    // registration primitive and a clone_thread caller (the
-    // APK template among them) skip the walk entirely.
-    bool sigAltstackTrampoline=false;
-    {
-        bool hasRegister=false,hasClone=false;
-        for(const auto& f:functions){
-            if(f.name=="__aster_cn_t_linux_sig_register")
-                hasRegister=true;
-            else if(f.name=="__aster_cn_t_linux_thread_start"||
-                    f.name=="lx_spawn")
+    // installs a per-thread alternate signal stack at spawn
+    // only when signal registration is reachable from the
+    // entry (sigRegistrationReachable above), or when the
+    // caller forces it for a TU that spawns threads but
+    // defines no registration primitive (the Linux coroutine
+    // runtime TU; the build-t driver derives the force from
+    // the main TU). Reachability keeps non-registering
+    // programs byte-identical. The bit rides the tables
+    // fingerprint below, so a cached thread_start/lx_spawn
+    // body cannot outlive an edit that adds registration.
+    // Programs without a clone_thread caller (the APK
+    // template among them) skip the walk entirely.
+    bool sigAltstackTrampoline=sigAltstackForce;
+    if(!sigAltstackTrampoline){
+        bool hasClone=false;
+        for(const auto& f:functions)
+            if(f.name=="__aster_cn_t_linux_thread_start"||
+               f.name=="lx_spawn")
                 hasClone=true;
-        }
-        if(hasRegister&&hasClone){
-            std::map<std::string,const Function*> byName;
-            for(const auto& fn:functions)
-                if(!fn.external)byName.emplace(fn.name,&fn);
-            std::map<std::string,const Global*> byGlobal;
-            for(const auto& global:globals)
-                byGlobal.emplace(global.name,&global);
-            std::set<std::string> seen;
-            std::vector<std::string> work;
-            auto push=[&](const std::string& name){
-                if((byName.count(name)||byGlobal.count(name))&&
-                   seen.insert(name).second)
-                    work.push_back(name);
-            };
-            for(const char* root:{"main","_start",
-                                  "ANativeActivity_onCreate",
-                                  "JNI_OnLoad"})
-                push(root);
-            for(const auto& fn:functions)
-                if(!fn.external&&
-                   fn.name.rfind("Java_",0)==0)
-                    push(fn.name);
-            std::function<void(const Expr*)> walkExpr=
-                [&](const Expr* e){
-                    if(!e)return;
-                    if(!e->name.empty())push(e->name);
-                    walkExpr(e->a.get());
-                    walkExpr(e->b.get());
-                    for(const auto& arg:e->args)
-                        walkExpr(arg.get());
-                };
-            std::function<void(const std::vector<Stmt>&)> walkBody=
-                [&](const std::vector<Stmt>& body){
-                    for(const auto& stmt:body){
-                        walkExpr(stmt.expr.get());
-                        walkExpr(stmt.idx.get());
-                        walkBody(stmt.thenBody);
-                        walkBody(stmt.elseBody);
-                        walkBody(stmt.forInit);
-                        walkBody(stmt.forStep);
-                        for(const auto& caseExpr:stmt.caseExprs)
-                            walkExpr(caseExpr.get());
-                        for(const auto& caseBody:stmt.caseBodies)
-                            walkBody(caseBody);
-                    }
-                };
-            for(const auto& global:globals){
-                walkExpr(global.initExpr.get());
-                walkBody(global.runtimeInitStatements);
-            }
-            while(!work.empty()&&!sigAltstackTrampoline){
-                const std::string name=work.back();
-                work.pop_back();
-                if(name=="__aster_cn_t_linux_sig_register"){
-                    sigAltstackTrampoline=true;
-                    break;
-                }
-                const auto fnIt=byName.find(name);
-                if(fnIt!=byName.end())walkBody(fnIt->second->body);
-                const auto globalIt=byGlobal.find(name);
-                if(globalIt!=byGlobal.end()){
-                    for(const auto& reloc:
-                        globalIt->second->dataRelocs)
-                        push(reloc.symbol);
-                    walkExpr(globalIt->second->initExpr.get());
-                    walkBody(
-                        globalIt->second->runtimeInitStatements);
-                }
-            }
-        }
+        if(hasClone)
+            sigAltstackTrampoline=
+                sigRegistrationReachable(functions,globals);
     }
     std::vector<const Function*> order;
     std::vector<size_t> orderIndex;
@@ -15608,6 +15628,12 @@ static int runBuildT(int argc,char**argv){
         }
         result.functions.push_back(std::move(mainFn));
     }
+    // 信号回调备用栈: the coroutine runtime TU below spawns
+    // pool/timer/dedicated threads through lx_spawn but
+    // defines no registration primitive, so its trampoline
+    // gate comes from this TU's registration reachability.
+    const bool sigAltstackForRuntime=
+        sigRegistrationReachable(result.functions,result.globals);
     auto funcs=compileProgram(result.functions,result.globals,shared,!shared,false,false,false,nullptr,
                               linuxStdlib&&!staticPie&&!shared);
     if(funcs.empty())throw Error("build-t produced no functions");
@@ -15644,7 +15670,8 @@ static int runBuildT(int argc,char**argv){
             runtimeParser.parse();
             auto runtimeFuncs=compileProgram(
                 runtimeParser.functions,runtimeParser.globals,
-                shared,!shared,false,false,false);
+                shared,!shared,false,false,false,nullptr,false,
+                sigAltstackForRuntime);
             if(runtimeFuncs.empty())
                 throw Error("build-t: Linux task runtime produced no functions");
             writeObject(tempRuntime,runtimeFuncs,
