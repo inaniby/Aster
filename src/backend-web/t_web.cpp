@@ -274,6 +274,14 @@ std::vector<TTableEntry> parseLayoutText(const std::string& text,
     return entries;
 }
 
+struct HandlerInfo {
+    std::string target; // field/local name, "" = self (bare form)
+    std::string eventName;
+    std::string methodName; // __事件_<target>_<event>
+    int paramCount = 0;
+    TNodePos pos;
+};
+
 struct ClassModel {
     const TClassDecl* decl = nullptr;
     bool isEntry = false;
@@ -282,6 +290,10 @@ struct ClassModel {
     std::set<std::string> methods;
     std::set<std::string> staticMethods;
     std::set<std::string> staticFields;
+    std::set<std::string> properties;
+    // 定义事件 name -> declared parameter count.
+    std::map<std::string, int> events;
+    std::vector<HandlerInfo> handlers; // 事件 blocks of this class
     std::string baseName; // user-class base, "" otherwise
 };
 
@@ -317,6 +329,12 @@ struct Emitter {
     std::string stmts(const std::vector<TStmtPtr>& body, int indent);
     std::string stmt(const TStmtPtr& s, int indent);
     std::string args(const std::vector<TCallArg>& list, const TNodePos& pos);
+    // Static type name of a receiver expression when known
+    // (local/field/本对象/创建/field chain); "" when unknown.
+    std::string receiverType(const TExprPtr& e);
+    bool isDomHandler(const HandlerInfo& h) const;
+    std::string subscribeStmt(const TStmtPtr& s, int indent,
+                              bool unsubscribe);
 };
 
 std::string pad(int indent) { return std::string(indent * 2, ' '); }
@@ -329,6 +347,139 @@ std::string Emitter::args(const std::vector<TCallArg>& list,
             fail(pos, "empty call argument hole is not supported in --web");
         if (i) out += ", ";
         out += expr(list[i].expr);
+    }
+    return out;
+}
+
+std::string Emitter::receiverType(const TExprPtr& e) {
+    if (!e) return "";
+    switch (e->kind) {
+    case TExprKind::This:
+        return curClass ? curClass->decl->name : "";
+    case TExprKind::Name: {
+        auto lt = localTypes.find(e->name);
+        if (lt != localTypes.end() && locals.count(e->name))
+            return lt->second;
+        if (curClass) {
+            auto ft = curClass->fieldTypes.find(e->name);
+            if (ft != curClass->fieldTypes.end()) return ft->second;
+        }
+        return "";
+    }
+    case TExprKind::Field: {
+        std::string recv = receiverType(e->object);
+        auto it = classes.find(recv);
+        if (it == classes.end()) return "";
+        auto ft = it->second.fieldTypes.find(e->name);
+        return ft == it->second.fieldTypes.end() ? "" : ft->second;
+    }
+    case TExprKind::Create:
+        return baseTypeName(e->type);
+    default:
+        return "";
+    }
+}
+
+bool Emitter::isDomHandler(const HandlerInfo& h) const {
+    if (!curClass) return false;
+    if (curClass->componentFields.count(h.target)) return true;
+    return (h.target.empty() || h.target == curClass->decl->name) &&
+           h.eventName == "创建完毕" && curClass->isEntry;
+}
+
+// 订阅事件 / 取消订阅事件 statement: register (or remove) this
+// class's 事件 handlers for the named target. DOM component
+// handlers and 创建完毕 subscribe automatically and are skipped.
+std::string Emitter::subscribeStmt(const TStmtPtr& s, int indent,
+                                   bool unsubscribe) {
+    std::string p = pad(indent);
+    const char* verb = unsubscribe ? "取消订阅事件" : "订阅事件";
+    if (!curClass)
+        fail(s->pos, std::string(verb) + " outside a class in --web");
+    std::vector<const HandlerInfo*> selected;
+    std::string targetExpr;
+    std::string targetType;
+    if (s->subscribeTargets.empty()) {
+        for (const auto& h : curClass->handlers)
+            if (!isDomHandler(h)) selected.push_back(&h);
+        if (selected.empty()) {
+            if (curClass->handlers.empty())
+                fail(s->pos, std::string(verb) +
+                                 "() but class '" + curClass->decl->name +
+                                 "' declares no 事件 handler");
+            return ""; // only auto-subscribed DOM/创建完毕 handlers
+        }
+    } else {
+        const std::string& target = s->subscribeTargets[0];
+        for (const auto& h : curClass->handlers)
+            if (h.target == target) selected.push_back(&h);
+        if (selected.empty())
+            fail(s->pos, std::string(verb) + " " + target +
+                             ": no 事件 " + target +
+                             ":... handler in class '" +
+                             curClass->decl->name + "'");
+        if (target == "本对象" || target == curClass->decl->name) {
+            targetExpr = "this";
+            targetType = curClass->decl->name;
+        } else if (locals.count(target)) {
+            targetExpr = target;
+            auto lt = localTypes.find(target);
+            targetType = lt == localTypes.end() ? "" : lt->second;
+        } else if (curClass->fieldTypes.count(target)) {
+            if (curClass->componentFields.count(target))
+                fail(s->pos, std::string(verb) + " " + target +
+                                 ": component events subscribe "
+                                 "automatically in --web");
+            targetExpr = curClass->staticFields.count(target)
+                             ? curClass->decl->name + "." + target
+                             : "this." + target;
+            targetType = curClass->fieldTypes.at(target);
+        } else {
+            fail(s->pos, std::string(verb) + " target '" + target +
+                             "' is not a local variable or field");
+        }
+    }
+    std::string out;
+    for (const HandlerInfo* h : selected) {
+        std::string recv = targetExpr;
+        std::string recvType = targetType;
+        if (s->subscribeTargets.empty()) {
+            if (h->target.empty() ||
+                h->target == curClass->decl->name) {
+                recv = "this";
+                recvType = curClass->decl->name;
+            } else if (curClass->fieldTypes.count(h->target)) {
+                recv = "this." + h->target;
+                recvType = curClass->fieldTypes.at(h->target);
+            } else {
+                fail(h->pos, std::string(verb) +
+                                 "() cannot resolve handler target '" +
+                                 h->target +
+                                 "' (not a field; use " + verb + " " +
+                                 h->target + " where that variable "
+                                 "is in scope)");
+            }
+        }
+        auto cls = classes.find(recvType);
+        if (cls != classes.end()) {
+            auto ev = cls->second.events.find(h->eventName);
+            if (ev == cls->second.events.end())
+                fail(h->pos, "event '" + h->eventName +
+                                 "' is not declared （定义事件） in '" +
+                                 recvType + "'");
+            if (ev->second != h->paramCount)
+                fail(h->pos, "handler for event '" + h->eventName +
+                                 "' takes " +
+                                 std::to_string(h->paramCount) +
+                                 " parameters but its 定义事件 in '" +
+                                 recvType + "' declares " +
+                                 std::to_string(ev->second));
+        }
+        std::string callback = "(this.__回调_" + h->methodName +
+                               " ?" "?= (...__参数) => this." +
+                               h->methodName + "(...__参数))";
+        out += p + (unsubscribe ? "__事件取消(" : "__事件订阅(") + recv +
+               ", " + jsString(h->eventName) + ", " + callback + ");\n";
     }
     return out;
 }
@@ -393,6 +544,17 @@ std::string Emitter::expr(const TExprPtr& e) {
                                  "' used from a @静态 method");
             return "this." + e->name;
         }
+        if (curClass && (curClass->methods.count(e->name) ||
+                         curClass->events.count(e->name))) {
+            // Method/event reference as a value: bound closure.
+            if (curClass->staticMethods.count(e->name))
+                return "((...__参数) => " + curClass->decl->name + "." +
+                       e->name + "(...__参数))";
+            if (inStatic)
+                fail(e->pos, "instance method '" + e->name +
+                                 "' referenced from a @静态 method");
+            return "((...__参数) => this." + e->name + "(...__参数))";
+        }
         if (classes.count(e->name)) return e->name;
         fail(e->pos, "unknown name '" + e->name +
                          "' (not a local, field, or class in --web subset)");
@@ -411,6 +573,31 @@ std::string Emitter::expr(const TExprPtr& e) {
         if (e->object->kind == TExprKind::Name &&
             e->object->name == "控制台")
             fail(e->pos, "控制台." + e->name + " is a method; call it");
+        if (e->name == "异常信息" && receiverType(e->object) == "异常")
+            return "__异常信息(" + expr(e->object) + ")";
+        {
+            std::string recvType = receiverType(e->object);
+            auto cls = classes.find(recvType);
+            if (cls != classes.end() &&
+                !cls->second.fieldTypes.count(e->name) &&
+                !cls->second.properties.count(e->name) &&
+                (cls->second.methods.count(e->name) ||
+                 cls->second.events.count(e->name))) {
+                if (e->object->kind != TExprKind::Name &&
+                    e->object->kind != TExprKind::Field &&
+                    e->object->kind != TExprKind::This)
+                    fail(e->pos, "method reference '" + e->name +
+                                     "' needs a variable/field receiver "
+                                     "in --web");
+                return "((...__参数) => " + expr(e->object) + "." +
+                       e->name + "(...__参数))";
+            }
+            if (e->object->kind == TExprKind::Name &&
+                classes.count(e->object->name) &&
+                classes[e->object->name].staticMethods.count(e->name))
+                return "((...__参数) => " + e->object->name + "." +
+                       e->name + "(...__参数))";
+        }
         if (e->name == "长度" && e->object->kind == TExprKind::Name) {
             auto lt = localTypes.find(e->object->name);
             if (lt != localTypes.end() &&
@@ -427,6 +614,19 @@ std::string Emitter::expr(const TExprPtr& e) {
             if (n == "弹出提示") return "alert(" + args(e->args, e->pos) + ")";
             if (locals.count(n))
                 return n + "(" + args(e->args, e->pos) + ")";
+            if (curClass && curClass->events.count(n)) {
+                if (inStatic)
+                    fail(e->pos, "event '" + n +
+                                     "' triggered from a @静态 method");
+                return "this." + n + "(" + args(e->args, e->pos) + ")";
+            }
+            if (curClass && curClass->fieldTypes.count(n) &&
+                curClass->fieldTypes.at(n) == "闭包") {
+                if (inStatic)
+                    fail(e->pos, "closure field '" + n +
+                                     "' called from a @静态 method");
+                return "this." + n + "(" + args(e->args, e->pos) + ")";
+            }
             if (curClass && curClass->methods.count(n)) {
                 if (curClass->staticMethods.count(n))
                     return curClass->decl->name + "." + n + "(" +
@@ -501,6 +701,42 @@ std::string Emitter::expr(const TExprPtr& e) {
                 fail(e->pos, "component method '" + callee->name +
                                  "' is not supported in --web");
             }
+            if (callee->name == "添加事件监听" ||
+                callee->name == "移除事件监听") {
+                std::string recvType = receiverType(recv);
+                auto cls = classes.find(recvType);
+                bool ownMethod = cls != classes.end() &&
+                                 cls->second.methods.count(callee->name);
+                if (!ownMethod) {
+                    if (e->args.size() != 2 || e->args[0].isHole ||
+                        e->args[1].isHole)
+                        fail(e->pos, callee->name +
+                                         "（事件名， 回调） takes 2 arguments");
+                    if (cls != classes.end() &&
+                        e->args[0].expr->kind == TExprKind::Literal &&
+                        !cls->second.events.count(
+                            e->args[0].expr->literalValue))
+                        fail(e->pos, "event '" +
+                                         e->args[0].expr->literalValue +
+                                         "' is not declared （定义事件） in '" +
+                                         recvType + "'");
+                    return std::string(callee->name == "添加事件监听"
+                                           ? "__事件订阅("
+                                           : "__事件取消(") +
+                           expr(recv) + ", " + expr(e->args[0].expr) +
+                           ", " + expr(e->args[1].expr) + ")";
+                }
+            }
+            if (callee->name == "取异常信息") {
+                std::string recvType = receiverType(recv);
+                auto cls = classes.find(recvType);
+                if (cls == classes.end() ||
+                    !cls->second.methods.count("取异常信息")) {
+                    if (!e->args.empty())
+                        fail(e->pos, "取异常信息() takes no arguments");
+                    return "__异常信息(" + expr(recv) + ")";
+                }
+            }
             // Basic-type members (原版 对象.到文本 / 文本.取文本长度
             // plus the scalar conversions the other libraries have):
             // lower at the call site so values never need wrappers.
@@ -508,7 +744,10 @@ std::string Emitter::expr(const TExprPtr& e) {
                 const std::string& m = callee->name;
                 std::string r = expr(recv);
                 std::string a = args(e->args, e->pos);
-                if (m == "到文本") return "String(" + r + ")";
+                if (m == "到文本")
+                    return receiverType(recv) == "异常"
+                               ? "__异常信息(" + r + ")"
+                               : "String(" + r + ")";
                 if (m == "取文本长度")
                     return "String(" + r + ").length";
                 if (m == "到整数" || m == "到长整数")
@@ -577,6 +816,14 @@ std::string Emitter::expr(const TExprPtr& e) {
                    jsString(it->second.inputType) + ", " +
                    jsString(it->second.contentKind) + ")";
         }
+        if (type == "异常") {
+            if (e->args.size() > 1)
+                fail(e->pos, "创建 异常（信息） takes at most 1 argument");
+            return "new Error(" + args(e->args, e->pos) + ")";
+        }
+        if (type == "闭包")
+            fail(e->pos, "创建 闭包 is not supported; write an "
+                         "anonymous 方法(...) ... 结束 方法 instead");
         if (type == "集合") return "[]";
         if (type == "哈希表") return "new Map()";
         if (classes.count(type)) {
@@ -641,6 +888,26 @@ std::string Emitter::expr(const TExprPtr& e) {
     }
     case TExprKind::Await:
         return "(await " + expr(e->object) + ")";
+    case TExprKind::Closure: {
+        std::set<std::string> savedLocals = locals;
+        std::map<std::string, std::string> savedTypes = localTypes;
+        std::string params;
+        for (size_t i = 0; i < e->closureParams.size(); ++i) {
+            const TParam& param = e->closureParams[i];
+            checkIdent(param.pos, param.name, "parameter");
+            if (i) params += ", ";
+            params += param.name;
+            locals.insert(param.name);
+            if (param.hasType)
+                localTypes[param.name] = baseTypeName(param.type);
+            if (param.hasDefault)
+                params += " = " + expr(param.defaultExpr);
+        }
+        std::string body = stmts(e->closureBody, 1);
+        locals = savedLocals;
+        localTypes = savedTypes;
+        return "((" + params + ") => {\n" + body + "})";
+    }
     case TExprKind::Super:
         return "super";
     case TExprKind::Return:
@@ -678,7 +945,8 @@ std::string Emitter::stmt(const TStmtPtr& s, int indent) {
         if (!type.empty() && !basicTypes().count(type) &&
             !componentTable().count(type) && !classes.count(type) &&
             type != "网页" && type != "集合" && type != "哈希表" &&
-            type != "任务" && type != "变体型")
+            type != "任务" && type != "变体型" && type != "闭包" &&
+            type != "异常")
             fail(s->pos, "local variable type '" + type +
                              "' is not supported in --web");
         std::string init = f.hasInit ? expr(f.init)
@@ -768,15 +1036,142 @@ std::string Emitter::stmt(const TStmtPtr& s, int indent) {
         (void)hasDefault;
         return out + p + "}\n";
     }
-    case TStmtKind::EventBlock:
-        fail(s->pos, "local 事件 block is not supported in --web "
-                     "(declare events at class level)");
+    case TStmtKind::EventBlock: {
+        // Local event block: subscribes immediately, capturing
+        // enclosing locals (closure semantics).
+        const TEventBlock& ev = *s->eventBlock;
+        for (const auto& ann : ev.annotations)
+            fail(ann.pos, "annotation @" + ann.name +
+                              " on an event block is not supported "
+                              "in --web");
+        std::string targetExpr;
+        std::string targetType;
+        bool dom = false;
+        std::string domName;
+        if (!ev.target) {
+            if (!curClass || !curClass->events.count(ev.eventName))
+                fail(s->pos, "local event '" + ev.eventName +
+                                 "' is not declared （定义事件） in '" +
+                                 (curClass ? curClass->decl->name
+                                           : std::string("?")) +
+                                 "'");
+            targetExpr = "this";
+            targetType = curClass->decl->name;
+        } else {
+            if (ev.target->kind != TExprKind::Name &&
+                ev.target->kind != TExprKind::Field &&
+                ev.target->kind != TExprKind::This)
+                fail(s->pos, "local event target shape is not "
+                             "supported in --web (variable or field)");
+            if (ev.target->kind == TExprKind::Name &&
+                classes.count(ev.target->name) &&
+                !locals.count(ev.target->name) &&
+                !(curClass &&
+                  curClass->fieldTypes.count(ev.target->name)))
+                fail(s->pos, "local event target '" + ev.target->name +
+                                 "' is a class name; subscribe to an "
+                                 "instance variable or 本对象");
+            targetType = receiverType(ev.target);
+            std::string compType = componentFieldType(*this, ev.target);
+            static const std::map<std::string, std::string> domEvents =
+                {{"被单击", "click"}, {"单击", "click"},
+                 {"双击", "dblclick"}, {"提交", "submit"},
+                 {"改变", "change"}, {"输入", "input"},
+                 {"获得焦点", "focus"}, {"失去焦点", "blur"},
+                 {"鼠标移入", "mouseenter"},
+                 {"鼠标移出", "mouseleave"},
+                 {"按键按下", "keydown"}, {"按键松开", "keyup"}};
+            auto dit = domEvents.find(ev.eventName);
+            if (!compType.empty() && dit != domEvents.end()) {
+                dom = true;
+                domName = dit->second;
+            } else {
+                auto cls = classes.find(targetType);
+                if (cls != classes.end()) {
+                    auto eit = cls->second.events.find(ev.eventName);
+                    if (eit == cls->second.events.end())
+                        fail(s->pos, "event '" + ev.eventName +
+                                         "' is not declared （定义事件） in '" +
+                                         targetType + "'");
+                    if (eit->second !=
+                        static_cast<int>(ev.params.size()))
+                        fail(s->pos, "handler for event '" +
+                                         ev.eventName + "' parameter "
+                                         "count does not match its 定义事件");
+                } else if (!compType.empty()) {
+                    fail(s->pos, "component event '" + ev.eventName +
+                                     "' is not supported in --web");
+                }
+            }
+            targetExpr = expr(ev.target);
+        }
+        std::set<std::string> savedLocals = locals;
+        std::map<std::string, std::string> savedTypes = localTypes;
+        std::string params;
+        for (size_t i = 0; i < ev.params.size(); ++i) {
+            if (i) params += ", ";
+            params += ev.params[i].name;
+            locals.insert(ev.params[i].name);
+            if (ev.params[i].hasType)
+                localTypes[ev.params[i].name] =
+                    baseTypeName(ev.params[i].type);
+        }
+        std::string body = stmts(ev.body, indent + 1);
+        locals = savedLocals;
+        localTypes = savedTypes;
+        if (dom) {
+            std::string prevent;
+            if (ev.eventName == "提交")
+                prevent = pad(indent + 1) +
+                          (ev.params.empty()
+                               ? "__事件对象.preventDefault();\n"
+                               : ev.params[0].name +
+                                     ".preventDefault();\n");
+            if (ev.params.empty() && ev.eventName == "提交")
+                params = "__事件对象";
+            return p + targetExpr + ".__el.addEventListener(" +
+                   jsString(domName) + ", (" + params + ") => {\n" +
+                   prevent + body + p + "});\n";
+        }
+        return p + "__事件订阅(" + targetExpr + ", " +
+               jsString(ev.eventName) + ", (" + params + ") => {\n" +
+               body + p + "});\n";
+    }
     case TStmtKind::CodeBlock:
     case TStmtKind::CodeStmt:
         fail(s->pos, "@code / code is not supported in --web");
     case TStmtKind::SubscribeEvent:
-        fail(s->pos, "订阅事件 is not supported in --web "
-                     "(events subscribe automatically)");
+        return subscribeStmt(s, indent, false);
+    case TStmtKind::UnsubscribeEvent:
+        return subscribeStmt(s, indent, true);
+    case TStmtKind::Throw:
+        return p + "throw __抛出值(" + expr(s->expr) + ");\n";
+    case TStmtKind::Try: {
+        std::string out = p + "try {\n" + stmts(s->body, indent + 1) +
+                          p + "}";
+        if (s->hasCatch) {
+            std::string catchType =
+                s->catchHasType ? baseTypeName(s->catchType) : "异常";
+            if (catchType != "异常" && catchType != "对象")
+                fail(s->pos, "捕获 variable type '" + catchType +
+                                 "' is not supported in --web "
+                                 "（异常 or 对象 only; JavaScript "
+                                 "catches every thrown value)");
+            checkIdent(s->pos, s->catchName, "variable");
+            std::set<std::string> savedLocals = locals;
+            std::map<std::string, std::string> savedTypes = localTypes;
+            locals.insert(s->catchName);
+            localTypes[s->catchName] = "异常";
+            std::string body = stmts(s->catchBody, indent + 1);
+            locals = savedLocals;
+            localTypes = savedTypes;
+            out += " catch (" + s->catchName + ") {\n" + body + p + "}";
+        }
+        if (s->hasFinally)
+            out += " finally {\n" + stmts(s->finallyBody, indent + 1) +
+                   p + "}";
+        return out + "\n";
+    }
     }
     fail(s->pos, "statement shape is not supported in --web subset");
 }
@@ -943,6 +1338,40 @@ const char* kWrapperJs = R"JS(class __网页组件 {
 function __网页尺寸(v) {
   return typeof v === "number" ? v + "px" : v;
 }
+// User-class events （定义事件/订阅事件）: per-instance registry.
+// Subscribing the same callback twice is a no-op; triggering
+// returns the last handler's result (null when none).
+function __事件订阅(目标, 名, 回调) {
+  if (!目标 || typeof 目标 !== "object")
+    throw new Error("订阅事件目标为空: " + 名);
+  const 表 = 目标.__事件表 ?? (目标.__事件表 = {});
+  const 列 = 表[名] ?? (表[名] = []);
+  if (!列.includes(回调)) 列.push(回调);
+  return 回调;
+}
+function __事件取消(目标, 名, 回调) {
+  const 列 = 目标 && 目标.__事件表 && 目标.__事件表[名];
+  if (!列) return;
+  const i = 列.indexOf(回调);
+  if (i >= 0) 列.splice(i, 1);
+}
+function __事件触发(目标, 名, 参数) {
+  const 列 = 目标.__事件表 && 目标.__事件表[名];
+  let 结果 = null;
+  if (列) for (const 回调 of [...列]) 结果 = 回调(...参数);
+  return 结果;
+}
+// 抛出/捕获： text becomes Error(message), an Error passes
+// through, anything else keeps its value on 原始值.
+function __抛出值(值) {
+  if (值 instanceof Error) return 值;
+  const 错误 = new Error(typeof 值 === "string" ? 值 : String(值));
+  错误.原始值 = 值;
+  return 错误;
+}
+function __异常信息(值) {
+  return 值 instanceof Error ? 值.message : String(值);
+}
 )JS";
 
 std::string emitMethod(Emitter& em, const ClassModel& model,
@@ -961,11 +1390,15 @@ std::string emitMethod(Emitter& em, const ClassModel& model,
     em.curClass = &model;
     em.inStatic = isStatic;
     em.locals.clear();
+    em.localTypes.clear();
     std::string params;
     for (size_t i = 0; i < m.params.size(); ++i) {
         if (i) params += ", ";
         params += m.params[i].name;
         em.locals.insert(m.params[i].name);
+        if (m.params[i].hasType)
+            em.localTypes[m.params[i].name] =
+                baseTypeName(m.params[i].type);
         if (m.params[i].hasDefault)
             params += " = " + em.expr(m.params[i].defaultExpr);
     }
@@ -994,7 +1427,8 @@ std::string emitWebHtml(const TProgram& prog) {
         if (isStdlibClass(cls)) continue;
         if (componentTable().count(cls.name) || basicTypes().count(cls.name) ||
             cls.name == "网页" || cls.name == "控制台" ||
-            cls.name == "网页工具" || cls.name == "本地存储")
+            cls.name == "网页工具" || cls.name == "本地存储" ||
+            cls.name == "异常" || cls.name == "闭包")
             fail(cls.pos, "class name '" + cls.name +
                               "' collides with the webpage 基本库");
         if (em.classes.count(cls.name))
@@ -1044,6 +1478,37 @@ std::string emitWebHtml(const TProgram& prog) {
                 model.fieldTypes[member.field.name] = type;
                 if (componentTable().count(type))
                     model.componentFields.insert(member.field.name);
+            } else if (member.kind == TMemberKind::Property) {
+                model.properties.insert(member.property.name);
+            } else if (member.kind == TMemberKind::EventDecl) {
+                const TEventDecl& ev = member.eventDecl;
+                checkIdent(member.pos, ev.name, "event");
+                if (model.events.count(ev.name))
+                    fail(member.pos, "duplicate 定义事件 '" + ev.name +
+                                         "' in '" + cls->name + "'");
+                model.events[ev.name] =
+                    static_cast<int>(ev.params.size());
+            } else if (member.kind == TMemberKind::EventBlock) {
+                const TEventBlock& ev = member.eventBlock;
+                HandlerInfo h;
+                if (ev.target &&
+                    ev.target->kind == TExprKind::Name)
+                    h.target = ev.target->name;
+                else if (ev.target &&
+                         ev.target->kind == TExprKind::This)
+                    h.target = cls->name;
+                else if (ev.target)
+                    fail(member.pos, "event target shape is not "
+                                     "supported in --web (field name, "
+                                     "本对象, or bare event name)");
+                h.eventName = ev.eventName;
+                h.methodName = "__事件_" +
+                               (h.target.empty() ? std::string("本对象")
+                                                 : h.target) +
+                               "_" + ev.eventName;
+                h.paramCount = static_cast<int>(ev.params.size());
+                h.pos = member.pos;
+                model.handlers.push_back(h);
             } else if (member.kind == TMemberKind::Method) {
                 checkIdent(member.pos, member.method.name, "method");
                 if (model.methods.count(member.method.name) &&
@@ -1057,6 +1522,18 @@ std::string emitWebHtml(const TProgram& prog) {
                 if (hasAnn(member.method.annotations, "静态"))
                     model.staticMethods.insert(member.method.name);
             }
+        }
+    }
+    for (const auto* cls : userClasses) {
+        const ClassModel& model = em.classes[cls->name];
+        for (const auto& kv : model.events) {
+            if (model.methods.count(kv.first) ||
+                model.fieldTypes.count(kv.first) ||
+                model.properties.count(kv.first))
+                fail(cls->pos, "定义事件 '" + kv.first + "' in '" +
+                                   cls->name +
+                                   "' collides with a method/field/"
+                                   "property of the same name in --web");
         }
     }
     // Inheritance: merge base members (own wins), entry is
@@ -1089,6 +1566,18 @@ std::string emitWebHtml(const TProgram& prog) {
                                                base.staticMethods.end());
                     model.staticFields.insert(base.staticFields.begin(),
                                               base.staticFields.end());
+                    model.properties.insert(base.properties.begin(),
+                                            base.properties.end());
+                    for (const auto& kv : base.events)
+                        model.events.emplace(kv.first, kv.second);
+                    for (const auto& h : base.handlers) {
+                        bool overridden = false;
+                        for (const auto& own : model.handlers)
+                            if (own.target == h.target &&
+                                own.eventName == h.eventName)
+                                overridden = true;
+                        if (!overridden) model.handlers.push_back(h);
+                    }
                 }
                 visiting.erase(name);
             };
@@ -1133,6 +1622,7 @@ std::string emitWebHtml(const TProgram& prog) {
     std::string js = "\"use strict\";\n";
     js += kWrapperJs;
     std::string readyCall; // 创建完毕 invocation for the entry instance
+    bool readySeen = false;
 
     for (const auto* cls : userClasses) {
         const ClassModel& model = em.classes[cls->name];
@@ -1147,6 +1637,7 @@ std::string emitWebHtml(const TProgram& prog) {
         em.curClass = &model;
         em.inStatic = false;
         em.locals.clear();
+        em.localTypes.clear();
         std::string ctor = "  constructor() {\n";
         if (!extendsClause.empty()) ctor += "    super();\n";
         std::vector<std::pair<const TFieldDecl*, LayoutConfig>> layout;
@@ -1182,7 +1673,8 @@ std::string emitWebHtml(const TProgram& prog) {
                 if (!type.empty() && !basicTypes().count(type) &&
                     !em.classes.count(type) && type != "集合" &&
                     type != "哈希表" && type != "任务" &&
-                    type != "变体型")
+                    type != "变体型" && type != "闭包" &&
+                    type != "异常")
                     fail(f.pos, "field '" + f.name + "' type '" + type +
                                     "' is not supported in --web");
                 ctor += "    this." + f.name + " = " +
@@ -1244,6 +1736,7 @@ std::string emitWebHtml(const TProgram& prog) {
             em.curClass = &model;
             em.inStatic = true;
             em.locals.clear();
+            em.localTypes.clear();
             js += "  static " + f.name + " = " +
                   (f.hasInit ? em.expr(f.init) : std::string("null")) +
                   ";\n";
@@ -1266,11 +1759,15 @@ std::string emitWebHtml(const TProgram& prog) {
                 em.curClass = &model;
                 em.inStatic = false;
                 em.locals.clear();
+                em.localTypes.clear();
                 std::string params;
                 for (size_t i = 0; i < p.params.size(); ++i) {
                     if (i) params += ", ";
                     params += p.params[i].name;
                     em.locals.insert(p.params[i].name);
+                    if (p.params[i].hasType)
+                        em.localTypes[p.params[i].name] =
+                            baseTypeName(p.params[i].type);
                 }
                 js += std::string("  ") +
                       (p.kind == TPropertyKind::Read ? "get " : "set ") +
@@ -1278,19 +1775,24 @@ std::string emitWebHtml(const TProgram& prog) {
                       em.stmts(p.body, 2) + "  }\n";
                 break;
             }
-            case TMemberKind::EventDecl:
-                fail(member.pos, "定义事件 '" + member.eventDecl.name +
-                                     "' in user class '" + cls->name +
-                                     "' is not supported in --web");
+            case TMemberKind::EventDecl: {
+                const TEventDecl& ev = member.eventDecl;
+                for (const auto& ann : ev.annotations)
+                    fail(ann.pos, "annotation @" + ann.name +
+                                      " on 定义事件 '" + ev.name +
+                                      "' is not supported in --web");
+                // Trigger method: 变化（值） / 对象.变化（值） dispatch
+                // to subscribers, returning the last result.
+                js += "  " + ev.name +
+                      "(...__参数) { return __事件触发(this, " +
+                      jsString(ev.name) + ", __参数); }\n";
+                break;
+            }
             case TMemberKind::CodeBlock:
                 fail(member.pos, "@code block in class '" + cls->name +
                                      "' is not supported in --web");
             case TMemberKind::EventBlock: {
                 const TEventBlock& ev = member.eventBlock;
-                if (!model.isEntry)
-                    fail(member.pos, "事件 block in non-entry class '" +
-                                         cls->name +
-                                         "' is not supported in --web");
                 for (const auto& ann : ev.annotations)
                     fail(ann.pos, "annotation @" + ann.name +
                                       " on an event block is not supported "
@@ -1300,20 +1802,27 @@ std::string emitWebHtml(const TProgram& prog) {
                     target = ev.target->name;
                 else if (ev.target && ev.target->kind == TExprKind::This)
                     target = cls->name;
-                else
+                else if (ev.target)
                     fail(member.pos, "event target shape is not supported "
-                                     "in --web (component field or the "
-                                     "entry class name)");
+                                     "in --web (field name, 本对象, or "
+                                     "bare event name)");
                 em.curClass = &model;
                 em.inStatic = false;
                 em.locals.clear();
+                em.localTypes.clear();
                 std::string params;
                 for (size_t i = 0; i < ev.params.size(); ++i) {
                     if (i) params += ", ";
                     params += ev.params[i].name;
                     em.locals.insert(ev.params[i].name);
+                    if (ev.params[i].hasType)
+                        em.localTypes[ev.params[i].name] =
+                            baseTypeName(ev.params[i].type);
                 }
-                std::string handler = "__事件_" + target + "_" + ev.eventName;
+                std::string handler =
+                    "__事件_" +
+                    (target.empty() ? std::string("本对象") : target) +
+                    "_" + ev.eventName;
                 {
                     std::string key = cls->name + "/" + handler;
                     if (em.seenHandlers.count(key))
@@ -1324,18 +1833,20 @@ std::string emitWebHtml(const TProgram& prog) {
                 }
                 js += "  " + handler + "(" + params + ") {\n" +
                       em.stmts(ev.body, 2) + "  }\n";
-                if (target == cls->name) {
-                    if (ev.eventName != "创建完毕")
-                        fail(member.pos, "entry event '" + ev.eventName +
-                                             "' is not supported in --web "
-                                             "(创建完毕 only)");
-                    if (!readyCall.empty())
+                bool selfTarget =
+                    target.empty() || target == cls->name ||
+                    target == "本对象";
+                if (selfTarget && ev.eventName == "创建完毕" &&
+                    model.isEntry) {
+                    if (readySeen)
                         fail(member.pos, "duplicate 创建完毕 event block");
-                    readyCall = "__page." + handler + "();\n";
-                } else {
-                    if (!model.componentFields.count(target))
-                        fail(member.pos, "event target '" + target +
-                                             "' is not a component field");
+                    readySeen = true;
+                    readyCall += "__page." + handler + "();\n";
+                } else if (model.componentFields.count(target)) {
+                    if (!model.isEntry)
+                        fail(member.pos, "component event handler in "
+                                         "non-entry class '" + cls->name +
+                                         "' is not supported in --web");
                     static const std::map<std::string, std::string> domEvents =
                         {{"被单击", "click"}, {"单击", "click"},
                          {"双击", "dblclick"}, {"提交", "submit"},
@@ -1351,7 +1862,6 @@ std::string emitWebHtml(const TProgram& prog) {
                                              "' is not supported in --web "
                                              "（被单击/单击/提交/改变/输入/"
                                              "获得焦点/失去焦点）");
-                    // Listener registration goes to the driver below.
                     readyCall += "__page." + target +
                                  ".__el.addEventListener(" +
                                  jsString(it->second) +
@@ -1360,6 +1870,54 @@ std::string emitWebHtml(const TProgram& prog) {
                                       ? std::string("e.preventDefault(); ")
                                       : std::string()) +
                                  "__page." + handler + "(e); });\n";
+                } else if (selfTarget) {
+                    if (!model.events.count(ev.eventName))
+                        fail(member.pos, "event '" + ev.eventName +
+                                             "' is not declared （定义事件） "
+                                             "in '" + cls->name + "'" +
+                                             (ev.eventName == "创建完毕"
+                                                  ? " (创建完毕 is the "
+                                                    "entry-page event)"
+                                                  : ""));
+                    if (model.events.at(ev.eventName) !=
+                        static_cast<int>(ev.params.size()))
+                        fail(member.pos, "handler for event '" +
+                                             ev.eventName +
+                                             "' parameter count does "
+                                             "not match its 定义事件");
+                    // Registered by 订阅事件()/订阅事件 本对象.
+                } else if (model.fieldTypes.count(target)) {
+                    std::string targetType = model.fieldTypes.at(target);
+                    auto tcls = em.classes.find(targetType);
+                    if (tcls == em.classes.end())
+                        fail(member.pos, "event target '" + target +
+                                             "' has type '" + targetType +
+                                             "', which declares no 定义事件 "
+                                             "in --web");
+                    auto eit = tcls->second.events.find(ev.eventName);
+                    if (eit == tcls->second.events.end())
+                        fail(member.pos, "event '" + ev.eventName +
+                                             "' is not declared （定义事件） "
+                                             "in '" + targetType + "'");
+                    if (eit->second !=
+                        static_cast<int>(ev.params.size()))
+                        fail(member.pos, "handler for event '" +
+                                             ev.eventName +
+                                             "' parameter count does "
+                                             "not match its 定义事件 in '" +
+                                             targetType + "'");
+                    // Registered by 订阅事件 <target>.
+                } else {
+                    // Target names a variable at the 订阅事件 site
+                    // (Android form); the event must exist somewhere.
+                    bool known = false;
+                    for (const auto& kv : em.classes)
+                        if (kv.second.events.count(ev.eventName))
+                            known = true;
+                    if (!known)
+                        fail(member.pos, "event '" + ev.eventName +
+                                             "' is not declared （定义事件） "
+                                             "in any user class");
                 }
                 break;
             }

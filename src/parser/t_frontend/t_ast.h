@@ -399,6 +399,18 @@ struct TAnnotation {
 // Expressions (.t)
 // ---------------------------------------------------------------------------
 
+struct TStmt;
+using TStmtPtr = std::shared_ptr<TStmt>;
+
+struct TParam {
+    std::string name;
+    bool hasType = false;
+    TTypeRef type;
+    bool hasDefault = false;
+    TExprPtr defaultExpr;
+    TNodePos pos;
+};
+
 enum class TExprKind {
     Literal,    // int/long/float/double/char/string/long-string/bool/null
     Name,       // dotted name: variable, type, member, constant
@@ -422,6 +434,8 @@ enum class TExprKind {
     BreakLoop,  // 退出循环 in expression position (rare)
     ContinueLoop, // 跳过循环 in expression position (rare)
     Code,       // `code ...` in value position (one Java expression)
+    Closure,    // 方法(params) [: T] ... 结束 方法 (anonymous method;
+                // web-only extension, .t/结绳 has no closure syntax)
     TypeName,   // a type written where an expression is expected
                 // (annotation argument, e.g. `@常量类型(集合<文本>)`)
 };
@@ -479,14 +493,18 @@ struct TExpr {
     TJExprPtr javaExpr;
     // Code: raw Java source text of the `code ...` span (diagnostics).
     std::string javaRawText;
+    // Closure: parameters, optional return type, statement body
+    // (single-expression form rides as one Return statement).
+    std::vector<TParam> closureParams;
+    bool closureHasReturnType = false;
+    TTypeRef closureReturnType;
+    std::vector<TStmtPtr> closureBody;
 };
 
 // ---------------------------------------------------------------------------
 // Statements (.t)
 // ---------------------------------------------------------------------------
 
-struct TStmt;
-using TStmtPtr = std::shared_ptr<TStmt>;
 struct TJStmt;
 using TJStmtPtr = std::shared_ptr<TJStmt>;
 
@@ -548,6 +566,12 @@ enum class TStmtKind {
     EventBlock, // local 事件 block (statement position)
     CodeBlock,  // @code ... @end (block form)
     CodeStmt,   // code ...; (single-line form, one line, >= 1 statement)
+    Try,        // 尝试 ... [捕获(名 : 异常) ...] [最终 ...] 结束 尝试
+                // (web-only extension; .t/结绳 has no try syntax,
+                // exceptions there ride @code Java try/catch)
+    Throw,      // 抛出 <表达式> (web-only extension, see Try)
+    UnsubscribeEvent, // 取消订阅事件() / 取消订阅事件 <变量>
+                // (web-only extension, symmetric to 订阅事件)
     SubscribeEvent, // 订阅事件() / 订阅事件 <变量> — kept distinct:
                     // lowering inserts the subscription logic at
                     // this point (T-05)
@@ -585,20 +609,20 @@ struct TStmt {
     // empty for the documented `订阅事件()` form, which subscribes
     // every handler of the current class.
     std::vector<std::string> subscribeTargets;
+    // Try: try body in `body`; catch variable/type/body and
+    // finally body below. Throw: thrown expression in `expr`.
+    bool hasCatch = false;
+    std::string catchName;
+    bool catchHasType = false;
+    TTypeRef catchType;
+    std::vector<TStmtPtr> catchBody;
+    bool hasFinally = false;
+    std::vector<TStmtPtr> finallyBody;
 };
 
 // ---------------------------------------------------------------------------
 // Declarations
 // ---------------------------------------------------------------------------
-
-struct TParam {
-    std::string name;
-    bool hasType = false;
-    TTypeRef type;
-    bool hasDefault = false;
-    TExprPtr defaultExpr;
-    TNodePos pos;
-};
 
 struct TGenericParam {
     std::string name;

@@ -666,10 +666,27 @@ public:
             match(TTokenKind::Semicolon);
             return stmt;
         }
-        if (isKw("订阅事件")) {
-            TToken begin = advance(); // 订阅事件
+        if (isKw("尝试")) return parseTry();
+        if (isKw("抛出")) {
+            TToken begin = advance(); // 抛出
             auto stmt = makeTNode<TStmt>();
-            stmt->kind = TStmtKind::SubscribeEvent;
+            stmt->kind = TStmtKind::Throw;
+            stmt->pos = posOf(begin);
+            if (atEnd() || current().line() != begin.line() ||
+                check(TTokenKind::Semicolon) || isKw("结束"))
+                failAt(begin, "TD-F-201", "抛出后缺少要抛出的表达式");
+            stmt->expr = parseExpression();
+            match(TTokenKind::Semicolon);
+            stmt->pos.endLine = prev().line();
+            stmt->pos.endColumn = prev().column();
+            return stmt;
+        }
+        if (isKw("订阅事件") || isKw("取消订阅事件")) {
+            bool unsubscribe = isKw("取消订阅事件");
+            TToken begin = advance(); // 订阅事件 / 取消订阅事件
+            auto stmt = makeTNode<TStmt>();
+            stmt->kind = unsubscribe ? TStmtKind::UnsubscribeEvent
+                                     : TStmtKind::SubscribeEvent;
             stmt->pos = posOf(begin);
             if (check(TTokenKind::LParen)) {
                 // Documented empty form 订阅事件() (结绳语法.md
@@ -737,7 +754,9 @@ public:
             stmt->pos = collected.pos;
             return stmt;
         }
-        if (isKw("类") || isKw("方法") || isKw("定义事件") ||
+        if (isKw("类") ||
+            (isKw("方法") && peek(1).kind != TTokenKind::LParen) ||
+            isKw("定义事件") ||
             isKw("属性读") || isKw("属性写") || isKw("包名")) {
             failAtCurrent("TD-F-201", "该声明只能出现在类成员位置");
         }
@@ -746,6 +765,56 @@ public:
         stmt->expr = parseExpression();
         stmt->pos = stmt->expr->pos;
         match(TTokenKind::Semicolon);
+        return stmt;
+    }
+
+    // 尝试 ... [捕获(名 [: 类型]) ...] [最终 ...] 结束 尝试
+    // (web-only extension; at least one of 捕获/最终 required).
+    std::vector<TStmtPtr> parseTryBody() {
+        std::vector<TStmtPtr> stmts;
+        while (true) {
+            if (atEnd())
+                failAtCurrent("TD-F-201", "缺少“结束 尝试”");
+            if (isKw("捕获") || isKw("最终") || isKw("结束")) break;
+            stmts.push_back(parseStatement());
+        }
+        return stmts;
+    }
+    TStmtPtr parseTry() {
+        TToken begin = advance(); // 尝试
+        auto stmt = makeTNode<TStmt>();
+        stmt->kind = TStmtKind::Try;
+        stmt->pos = posOf(begin);
+        stmt->body = parseTryBody();
+        if (isKw("捕获")) {
+            advance();
+            stmt->hasCatch = true;
+            expect(TTokenKind::LParen, "(");
+            stmt->catchName = expectName("捕获变量名").text;
+            if (check(TTokenKind::Colon)) {
+                advance();
+                stmt->catchHasType = true;
+                parseTypeRef(stmt->catchType);
+            }
+            expect(TTokenKind::RParen, ")");
+            stmt->catchBody = parseTryBody();
+        }
+        if (isKw("最终")) {
+            advance();
+            stmt->hasFinally = true;
+            stmt->finallyBody = parseTryBody();
+        }
+        if (!stmt->hasCatch && !stmt->hasFinally)
+            failAt(begin, "TD-F-201",
+                   "尝试必须带捕获或最终（或两者）");
+        if (!isKw("结束"))
+            failAtCurrent("TD-F-201", "期望“结束 尝试”");
+        advance();
+        if (!isTName(current(), "尝试"))
+            failAtCurrent("TD-F-201", "期望“结束 尝试”");
+        advance();
+        stmt->pos.endLine = prev().line();
+        stmt->pos.endColumn = prev().column();
         return stmt;
     }
 
@@ -1478,6 +1547,37 @@ public:
             e->pos.endColumn = prev().column();
             return e;
         }
+        if (isKw("方法") && peek(1).kind == TTokenKind::LParen) {
+            // Anonymous method (closure): 方法(params) [: T] body
+            // 结束 方法, or single-expression 方法(params) [: T] = expr.
+            TToken begin = advance(); // 方法
+            auto e = makeTNode<TExpr>();
+            e->kind = TExprKind::Closure;
+            e->pos = posOf(begin);
+            expect(TTokenKind::LParen, "(");
+            parseParamList(e->closureParams);
+            expect(TTokenKind::RParen, ")");
+            if (check(TTokenKind::Colon) &&
+                current().line() == prev().line()) {
+                advance();
+                e->closureHasReturnType = true;
+                parseTypeRef(e->closureReturnType);
+            }
+            if (check(TTokenKind::Assign)) {
+                TToken eq = advance();
+                checkOperandAfter(eq);
+                auto ret = makeTNode<TStmt>();
+                ret->kind = TStmtKind::Return;
+                ret->pos = posOf(eq);
+                ret->expr = parseExpression();
+                e->closureBody.push_back(ret);
+            } else {
+                e->closureBody = parseStatementsUntilEnd("方法");
+            }
+            e->pos.endLine = prev().line();
+            e->pos.endColumn = prev().column();
+            return e;
+        }
         if (tok.kind == TTokenKind::Keyword &&
             (isStructuralKeywordText(tok.text) ||
              atMemberDeclShape())) {
@@ -1691,6 +1791,8 @@ public:
                text == "变量" || text == "常量" ||
                text == "属性读" || text == "属性写" ||
                text == "定义事件" || text == "订阅事件" ||
+               text == "取消订阅事件" || text == "尝试" ||
+               text == "捕获" || text == "最终" || text == "抛出" ||
                text == "假如" || text == "如果" || text == "否则" ||
                text == "循环" || text == "结束" || text == "为" ||
                text == "是" || text == "则" || text == "且" ||
