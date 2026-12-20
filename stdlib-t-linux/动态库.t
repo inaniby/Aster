@@ -130,15 +130,17 @@
 //
 // TLS 外部变量：加 线程局部=真 声明 __thread 变量，经
 // TLSDESC 描述符 + 未定义 STT_TLS 绑定（PIE 与 --so 两档
-// 同路），如 errno：
+// 同路）。同一符号 TLS 与非 TLS 两种声明冲突具名报错。
 //
-//   @静态
-//   @外部变量([[errno]], [[libc.so]], 线程局部=真)
-//   变量 错误号: 整数
-//
-// 同一符号 TLS 与非 TLS 两种声明冲突具名报错。注意 .t
-// 子线程继承主线程 TPIDR，其 errno 与主线程同槽；C
-// pthread 线程各自独立。
+// errno 例外（2026-12-20 真机实测）：bionic 无 errno 变量
+// 符号，errno 是 (*__errno()) 宏；对 libc.so（或省略库名）
+// 声明 @外部变量([[errno]], [[libc.so]], 线程局部=真)
+// 整数 字段，读写降为调用 __errno() 取指针再 load/store，
+// 不导入 errno 符号；@外部函数([[__errno_location]],
+// [[libc.so]]) 同样导入 __errno。显式写 glibc 库名
+// （libc.so.6）或自有库则按字面符号绑定。注意 .t 子线程
+// 继承主线程 TPIDR，其 errno 与主线程同槽；C pthread
+// 线程各自独立。
 //
 // 回调指针（动态库.取方法地址，2026-12-20 边角线）：取
 // 方法的 C 约定蹦床地址（长整数），供 qsort 比较器等

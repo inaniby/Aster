@@ -341,6 +341,19 @@ struct TFieldInfo {
     // 线程局部=真: the C variable is __thread storage, reached
     // through a TLSDESC descriptor instead of a GOT slot.
     bool externalTls = false;
+    // @外部变量([[errno]], [[libc.so]], ...): bionic exports no
+    // errno variable at all (errno is the (*__errno()) macro;
+    // device-verified 2026-12-20, NX789J: CANNOT LINK, cannot
+    // locate symbol "errno"). The --linux PIE and --so shapes
+    // both target bionic libc.so -- there is no glibc shape to
+    // keep the TLSDESC import for; the host suite only runs the
+    // same bytes under glibc ld.so as a fake linker64. So this
+    // declaration lowers to a __errno() call plus an i32
+    // load/store through the returned pointer, and no external
+    // Global is created. The thread semantics are unchanged:
+    // __errno() answers the calling thread's slot, and .t
+    // threads share the main thread's TPIDR, hence its slot.
+    bool externalErrno = false;
 };
 struct TPropInfo {
     std::string owner;
@@ -1060,6 +1073,12 @@ E externalFieldRead(TLoweringContext& ctx, const TFieldInfo& field,
                     const TNodePos& pos);
 E externalFieldWriteValue(const TFieldInfo& field, E value,
                           const TNodePos& pos);
+// Static-field assignment statement (defined with the @外部函数
+// section below): an ordinary field stores to its global; the
+// bionic errno field stores through __errno().
+Stmt externalFieldAssign(TLoweringContext& ctx,
+                         const TFieldInfo& field, E value,
+                         const TNodePos& pos);
 // Variadic @外部函数 call site and 动态库.取方法地址 callback
 // address (defined with the @外部函数 section below).
 E lowerExternalVariadicCall(TLoweringContext& ctx,
@@ -6929,11 +6948,8 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
             value = convertValue(ctx, std::move(value), srcType,
                                  field->typeName, pos);
             if (field->isStatic) {
-                Stmt assign = mkStmt(Stmt::Assign, pos);
-                assign.name = field->globalName;
-                assign.expr = externalFieldWriteValue(
-                    *field, std::move(value), pos);
-                out.push_back(std::move(assign));
+                out.push_back(externalFieldAssign(
+                    ctx, *field, std::move(value), pos));
             } else {
                 Stmt assign = mkStmt(Stmt::FieldAssign, pos);
                 E access = mkExpr(Expr::Field, pos);
@@ -6971,16 +6987,13 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
                 if (!field->isStatic) continue;
                 if (field->isConst)
                     fail(pos, "cannot assign to constant '" + name + "'");
-                Stmt assign = mkStmt(Stmt::Assign, pos);
-                assign.name = field->globalName;
                 std::string srcType = typeOfExpr(ctx, rhs);
                 E value = lowerExpr(ctx, rhs, field->typeName);
-                assign.expr = externalFieldWriteValue(
-                    *field,
+                out.push_back(externalFieldAssign(
+                    ctx, *field,
                     convertValue(ctx, std::move(value), srcType,
                                  field->typeName, pos),
-                    pos);
-                out.push_back(std::move(assign));
+                    pos));
                 return out;
             }
         }
@@ -7001,16 +7014,13 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
                     fail(pos, "instance field '" + target->name +
                                   "' assigned through class '" + className +
                                   "'");
-                Stmt assign = mkStmt(Stmt::Assign, pos);
-                assign.name = field->globalName;
                 std::string srcType = typeOfExpr(ctx, rhs);
                 E value = lowerExpr(ctx, rhs, field->typeName);
-                assign.expr = externalFieldWriteValue(
-                    *field,
+                out.push_back(externalFieldAssign(
+                    ctx, *field,
                     convertValue(ctx, std::move(value), srcType,
                                  field->typeName, pos),
-                    pos);
-                out.push_back(std::move(assign));
+                    pos));
                 return out;
             }
             if (const TPropInfo* prop =
@@ -7039,11 +7049,8 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
             value = convertValue(ctx, std::move(value), srcType,
                                  field->typeName, pos);
             if (field->isStatic) {
-                Stmt assign = mkStmt(Stmt::Assign, pos);
-                assign.name = field->globalName;
-                assign.expr = externalFieldWriteValue(
-                    *field, std::move(value), pos);
-                out.push_back(std::move(assign));
+                out.push_back(externalFieldAssign(
+                    ctx, *field, std::move(value), pos));
             } else {
                 Stmt assign = mkStmt(Stmt::FieldAssign, pos);
                 E access = mkExpr(Expr::Field, pos);
@@ -8004,7 +8011,7 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
                                handler.target)) {
                     if (field->isStatic) {
                         call->args.push_back(mkCast(
-                            mkVar(field->globalName, stmt.pos),
+                            externalFieldRead(ctx, *field, stmt.pos),
                             Ty::Ptr, stmt.pos));
                     } else {
                         E access = mkExpr(Expr::Field, stmt.pos);
@@ -9997,6 +10004,41 @@ struct ExternalFunctionDecl {
     bool tls = false;      // @外部变量 线程局部=真 only
 };
 
+// The errno family against bionic libc (device-verified
+// 2026-12-20, NX789J Termux: the --linux PIE died at startup
+// with CANNOT LINK EXECUTABLE, cannot locate symbol "errno").
+// bionic exports no errno variable -- errno is the
+// (*__errno()) macro, __errno() answering int* -- and no
+// __errno_location either (that spelling is glibc's). The
+// --linux PIE (interp /system/bin/linker64) and --so shapes
+// both name bionic's libc.so in DT_NEEDED; there is no glibc
+// shape in build-t, the host suite merely runs the same bytes
+// under glibc ld.so as a fake linker64, which is how the
+// TLSDESC errno import stayed green on the host. The library
+// name is the discriminator a declaration does carry: an
+// explicit glibc name (libc.so.6) or a user library keeps the
+// literal symbol, while libc.so (or an omitted library, which
+// derives libc.so) gets the bionic lowering -- @外部变量
+// errno reads/writes through __errno(), and an @外部函数
+// __errno_location declaration imports __errno (same int*()
+// signature). Other glibc-only spellings a user may declare
+// against libc.so (program_invocation_name, __ctype_b_loc,
+// ...) have no same-signature bionic equivalent and stay the
+// declarer's responsibility, like any other C symbol name.
+bool isBionicLibcDecl(const ExternalFunctionDecl& decl) {
+    return decl.library.empty() || decl.library == "libc.so";
+}
+bool isBionicErrnoVarDecl(const ExternalFunctionDecl& decl) {
+    return decl.symbol == "errno" && isBionicLibcDecl(decl);
+}
+// The imported symbol for an @外部函数 declaration, after the
+// __errno_location -> __errno bionic remap above.
+std::string externalImportSymbol(const ExternalFunctionDecl& decl) {
+    if (decl.symbol == "__errno_location" && isBionicLibcDecl(decl))
+        return "__errno";
+    return decl.symbol;
+}
+
 // Map a .t type name to the C ABI type of an @外部函数
 // parameter/return or an @外部变量. isText marks 文本 (char*);
 // isBool marks 逻辑型, whose C storage is an int normalized at
@@ -10500,11 +10542,16 @@ void validateExternalFunction(TLoweringContext& ctx,
         signature += "...";
     }
     signature = retSig + "(" + signature + ")";
+    // Record (and conflict-check) under the imported symbol, so
+    // a __errno_location declaration and a __errno declaration
+    // of the same signature agree instead of double-importing.
+    ExternalFunctionDecl importDecl = decl;
+    importDecl.symbol = externalImportSymbol(decl);
     if (externalDeclConflict(ctx, ann, "外部函数", owner,
-                             method.name, decl, signature))
+                             method.name, importDecl, signature))
         return;
-    recordExternalDecl(ctx, "外部函数", owner, method.name, decl,
-                       signature, ann->pos);
+    recordExternalDecl(ctx, "外部函数", owner, method.name,
+                       importDecl, signature, ann->pos);
 }
 
 // Validate one @外部变量 field declaration and record it as a
@@ -10555,6 +10602,13 @@ void validateExternalVariable(TLoweringContext& ctx,
     info.externalText = isText;
     info.externalBool = isBool;
     info.externalTls = decl.tls;
+    info.externalErrno = isBionicErrnoVarDecl(decl);
+    if (info.externalErrno && ty != Ty::I32)
+        fail(ann->pos,
+             "@外部变量 " + where + " type '" + info.typeName +
+                 "' is not the C errno type: bionic has no errno "
+                 "variable, the declaration lowers to *__errno() "
+                 "and errno is an int; declare 整数 (or 逻辑型)");
     info.globalName = decl.symbol;
     // The ":tls" suffix is how the build-t driver knows to
     // emit a TLSDESC descriptor + undefined STT_TLS instead of
@@ -10572,8 +10626,32 @@ void validateExternalVariable(TLoweringContext& ctx,
 
 // @外部变量 read: 文本 copies the char* into the arena (null
 // answers ""), 逻辑型 normalizes the C int (nonzero is 真）.
+// *__errno() as an i32 lvalue address: the call result is cast
+// to ptr<i32> so the load/store width is the int errno slot,
+// never the untyped-ptr 64-bit store that would overwrite the
+// neighbouring TLS. The cast also keeps this independent of
+// how the program itself may have declared @外部函数
+// __errno (长整数 address, 文本, ...): ensureExternal only
+// registers the import when nothing else has.
+E errnoSlotAddress(TLoweringContext& ctx, const TNodePos& pos) {
+    ensureExternal(ctx, "__errno", {}, Ty::Ptr, "errno");
+    return mkCast(mkCall("__errno", pos), tyPtrToElem(Ty::I32),
+                  pos);
+}
+
 E externalFieldRead(TLoweringContext& ctx, const TFieldInfo& field,
                     const TNodePos& pos) {
+    if (field.externalErrno) {
+        E value = mkExpr(Expr::Deref, pos);
+        value->a = errnoSlotAddress(ctx, pos);
+        if (field.externalBool) {
+            E cmp = mkExpr(Expr::Ne, pos);
+            cmp->a = std::move(value);
+            cmp->b = mkNum(0, pos);
+            return cmp;
+        }
+        return value;
+    }
     E value = mkVar(field.globalName, pos);
     if (!field.externalVar) return value;
     if (field.externalText) {
@@ -10605,6 +10683,28 @@ E externalFieldWriteValue(const TFieldInfo& field, E value,
         return mkCast(std::move(cmp), Ty::I32, pos);
     }
     return value;
+}
+
+// One static-field assignment: ordinary and @外部变量 fields
+// store to their global (GOT/TLSDESC addressing is codegen's);
+// the bionic errno field stores through __errno() instead, so
+// no errno symbol is ever referenced.
+Stmt externalFieldAssign(TLoweringContext& ctx,
+                         const TFieldInfo& field, E value,
+                         const TNodePos& pos) {
+    if (field.externalErrno) {
+        Stmt assign = mkStmt(Stmt::DerefAssign, pos);
+        assign.idx = errnoSlotAddress(ctx, pos);
+        assign.expr = externalFieldWriteValue(field,
+                                              std::move(value),
+                                              pos);
+        return assign;
+    }
+    Stmt assign = mkStmt(Stmt::Assign, pos);
+    assign.name = field.globalName;
+    assign.expr = externalFieldWriteValue(field, std::move(value),
+                                          pos);
+    return assign;
 }
 
 // Convert one fixed @外部函数 argument value (already in .t
@@ -10766,7 +10866,7 @@ E lowerExternalVariadicCall(TLoweringContext& ctx,
                               method.decl->name + "' (@外部函数 " +
                               ext.symbol + ")";
     std::vector<Ty> fixedTys;
-    E call = mkCall(ext.symbol, pos);
+    E call = mkCall(externalImportSymbol(ext), pos);
     call->sourceName = method.decl->name;
     // Arguments past the register banks spill to the stack in
     // argument order (AAPCS64); no register-count refusal.
@@ -10864,7 +10964,7 @@ E lowerExternalVariadicCall(TLoweringContext& ctx,
     const Ty retTy = retBoundary.ty;
     const bool retText = retBoundary.isText;
     const bool retBool = retBoundary.isBool;
-    ensureExternal(ctx, ext.symbol, fixedTys, retTy,
+    ensureExternal(ctx, externalImportSymbol(ext), fixedTys, retTy,
                    method.owner + "." + method.decl->name);
     call->callSig.ret = retTy;
     call->hasCallSig = true;
@@ -12821,12 +12921,12 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
                                "the struct, refusing instead of "
                                "passing the object pointer");
         const Ty retTy = retBoundary.ty;
-        ensureExternal(ctx, ext.symbol, paramTys, retTy,
-                       cls.name + "." + decl.name);
+        ensureExternal(ctx, externalImportSymbol(ext), paramTys,
+                       retTy, cls.name + "." + decl.name);
         Function fn = makeFunction(ctx, method.symbol, decl.name,
                                    cls.name, true, params,
                                    method.returnTypeName, decl.pos);
-        E call = mkCall(ext.symbol, decl.pos);
+        E call = mkCall(externalImportSymbol(ext), decl.pos);
         call->sourceName = decl.name;
         for (size_t i = 0; i < decl.params.size(); ++i) {
             if (boundaries[i].isStruct) {
@@ -13681,6 +13781,13 @@ void lowerStaticGlobals(TLoweringContext& ctx, const TClassInfo& cls) {
         global.name = field.globalName;
         global.sourceName = entry.first;
         global.isConst = field.isConst;
+        if (field.externalErrno) {
+            // bionic errno: reads/writes call __errno() (see
+            // externalFieldRead/externalFieldAssign); there is
+            // no variable to bind, so no external Global either
+            // -- an unused declaration imports nothing.
+            continue;
+        }
         if (field.externalVar) {
             // @外部变量: no storage of our own; the external
             // Global is bound by the linker through a GOT slot +
@@ -27961,6 +28068,7 @@ TRegisterClass regCaptureClass(TLoweringContext& ctx,
         rf.externalText = f.externalText;
         rf.externalBool = f.externalBool;
         rf.externalTls = f.externalTls;
+        rf.externalErrno = f.externalErrno;
         auto at = regDeclAt(ctx, f.decl);
         rf.declClass = at.first;
         rf.declMember = at.second;
@@ -28285,6 +28393,7 @@ void regApply(TLoweringContext& ctx, TRegisterSnapshot&& snap,
             f.externalText = rf.externalText;
             f.externalBool = rf.externalBool;
             f.externalTls = rf.externalTls;
+            f.externalErrno = rf.externalErrno;
             if (rf.declClass >= 0) {
                 const TMember& member = regMemberAt(
                     ctx, rf.declClass, rf.declMember, "field");

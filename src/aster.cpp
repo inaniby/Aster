@@ -15356,8 +15356,20 @@ static int runBuildT(int argc,char**argv){
         std::string symbol=record.value.substr(0,sp1);
         std::string library=
             record.value.substr(sp1+1,sp2-sp1-1);
-        if(library!="-")importLibraries[symbol]=library;
-        if(record.kind=="binding:外部变量"){
+        // @外部变量 errno against bionic libc.so (or an omitted
+        // library, which derives libc.so): bionic exports no
+        // errno variable, lowering already turned reads/writes
+        // into *__errno(), so the import to bind is the
+        // __errno function in libc.so -- never an undefined
+        // errno TLS/data symbol (the device CANNOT LINK of
+        // 2026-12-20). An explicit other library (libc.so.6, a
+        // user .so) keeps the literal variable import below.
+        const bool bionicErrno=
+            record.kind=="binding:外部变量"&&symbol=="errno"&&
+            (library=="-"||library=="libc.so");
+        if(bionicErrno)importLibraries["__errno"]="libc.so";
+        else if(library!="-")importLibraries[symbol]=library;
+        if(record.kind=="binding:外部变量"&&!bionicErrno){
             std::string sig=record.value.substr(sp2+1);
             bool tls=false;
             if(sig.size()>4&&sig.compare(sig.size()-4,4,":tls")==0){
@@ -15374,8 +15386,10 @@ static int runBuildT(int argc,char**argv){
         std::cerr<<"aster build-t: note: @"
                  <<(record.kind=="binding:外部变量"?"外部变量":"外部函数")
                  <<" "<<record.owner
-                 <<"."<<record.name<<" -> "<<symbol
-                 <<" ("<<(library=="-"?"DT_NEEDED 按符号派生":library)
+                 <<"."<<record.name<<" -> "
+                 <<(bionicErrno?"*__errno()":symbol)
+                 <<" ("<<(bionicErrno?"libc.so":
+                          library=="-"?"DT_NEEDED 按符号派生":library)
                  <<")\n";
     }
     if(placeholder){

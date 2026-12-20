@@ -39,7 +39,7 @@
 # pass/return (8/12/24B, HFA double/float/quad, mixed, bool-as-
 # int, composite/HFA spill and stack forms, null as zero),
 # TLS @外部变量 (线程局部=真: TLSDESC + undefined STT_TLS,
-# errno, pthread isolation) against a self-built C probe
+# pthread isolation) against a self-built C probe
 # library (aarch64-linux-gnu-gcc; named SKIP without it), and
 # instance-method context callbacks (qsort_r). The C probe is
 # the independent AAPCS64 witness: it is compiled by GCC from
@@ -69,6 +69,18 @@
 # (check-t-linux-pie.py asserts it) and, when ASTER_OLD names a
 # pre-@外部函数 binary, the exact same file size; the old binary
 # must also fail to build the @外部函数 probe (old-fail / new-pass).
+# bionic errno (2026-12-20 真机 CANNOT LINK: bionic exports
+# no errno variable, errno is (*__errno())): @外部变量
+# ([[errno]], [[libc.so]], 线程局部=真) must lower to a
+# __errno() PLT import + i32 load/store, never an undefined
+# errno TLS/data symbol; @外部函数 __errno_location against
+# libc.so imports __errno likewise. The qemu sysroot's
+# libc.so is therefore a tiny bionic stand-in shim (defines
+# __errno forwarding to glibc __errno_location, DT_NEEDED
+# libc.so.6 for everything else), so the exact Android-target
+# bytes run on the host. ASTER_OLD_ERRNO (a pre-fix binary,
+# e.g. 07fd824/d2bd100) must FAIL the errno structural check
+# the new binary passes (old-fail / new-pass).
 # Usage: sh tools/check-t-linux-dl.sh [aster-binary]
 set -eu
 BIN="${1:-build-linux/aster}"
@@ -538,6 +550,24 @@ if [ -f "$SYSROOT_SRC/ld-linux-aarch64.so.1" ] && [ -f "$SYSROOT_SRC/libc.so.6" 
     cp "$SYSROOT_SRC/ld-linux-aarch64.so.1" "$SYS/system/bin/linker64"
     ln -s "$SYSROOT_SRC/libc.so.6" "$SYS/lib/libdl.so"
     ln -s "$SYSROOT_SRC/libc.so.6" "$SYS/lib/libc.so"
+    if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+        # bionic libc.so stand-in: bionic exports __errno()
+        # and no errno variable; glibc is the mirror image.
+        # The shim defines __errno forwarding to glibc's
+        # __errno_location (same TLS slot the C probe library
+        # writes through errno), and its DT_NEEDED libc.so.6
+        # keeps every other libc symbol resolvable through
+        # the transitive scope, exactly as bionic's libc.so
+        # would provide them itself.
+        cat >"$TMP/bionic-libc-shim.c" <<'EOF'
+extern int *__errno_location(void);
+int *__errno(void) { return __errno_location(); }
+EOF
+        rm "$SYS/lib/libc.so"
+        aarch64-linux-gnu-gcc -O2 -fPIC -shared -nostdlib \
+            -Wl,-soname,libc.so -o "$SYS/lib/libc.so" \
+            "$TMP/bionic-libc-shim.c" -L"$SYSROOT_SRC" -lc
+    fi
     ln -s "$SYSROOT_SRC/libc.so.6" "$SYS/lib/aarch64-linux-gnu/libc.so.6"
     ln -s "$SYSROOT_SRC/ld-linux-aarch64.so.1" "$SYS/lib/ld-linux-aarch64.so.1"
     if [ -e "$SYSROOT_SRC/libm.so.6" ]; then
@@ -1612,8 +1642,8 @@ want_func = {"sum10l", "mix_stack", "fsum_stack", "snprintf",
              "mk_mix", "sum_wb", "t_at7", "h2f_partial", "t_stack",
              "h3f_stack", "sum_h4d", "mk_h4d", "tls_thread_isolated",
              "tls_set", "tls_get", "set_errno42", "get_errno",
-             "call_ctx", "qsort_r", "memcmp"}
-want_tls = {"ext_tls_counter", "ext_tls_long", "errno"}
+             "call_ctx", "qsort_r", "memcmp", "__errno"}
+want_tls = {"ext_tls_counter", "ext_tls_long"}
 assert undef == want_func | want_tls, \
     f"undefined dynsym={sorted(undef)}"
 for n, info, shndx, size in syms:
@@ -1642,7 +1672,7 @@ for n, slot in tlsdesc.items():
     assert ok, f"TLSDESC descriptor for {n} at {slot:#x} not in a writable PT_LOAD"
 print(f"ext3 structure ok: DT_NEEDED={needed} func={len(jump)} tls={sorted(tlsdesc)}")
 PY
-echo "PASS ext3 结构 (DT_NEEDED libc.so+libextprobe.so, STT_TLS+TLSDESC, 无 TLS GLOB_DAT)"
+echo "PASS ext3 结构 (DT_NEEDED libc.so+libextprobe.so, STT_TLS+TLSDESC, errno 经 __errno 导入无 errno 符号)"
 if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 \
    && [ -f "$SYSROOT_SRC/ld-linux-aarch64.so.1" ] \
    && [ -f "$SYSROOT_SRC/libc.so.6" ] \
@@ -1668,6 +1698,234 @@ if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 \
     echo "PASS ext3 qemu 真跑 (栈参/结构体 HFA/TLS errno/实例回调 qsort_r)"
 else
     echo "SKIP qemu ext3 run: no aarch64-linux-gnu-gcc / glibc sysroot / qemu-aarch64 on this host"
+fi
+
+
+# ---- bionic errno: __errno() 降级,无 errno 未定义符号 ----
+# 真机回归 (2026-12-20 NX789J):旧产物导入未定义 STT_TLS
+# errno,bionic 无此符号,启动即 CANNOT LINK。判据从 ELF
+# 字节独立读 (ELF64 规范:.dynsym 未定义项 + .rela.dyn
+# 类型),不与发射器共用表。
+cat >"$TMP/errno.t" <<'EOF'
+类 探针
+    @静态
+    @外部函数([[open]], [[libc.so]])
+    方法 打开(路径: 文本, 标志: 整数): 整数
+    结束 方法
+
+    @静态
+    @外部函数([[__errno_location]], [[libc.so]])
+    方法 错误号地址(): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[memcmp]], [[libc.so]])
+    方法 比较内存(左: 长整数, 右: 长整数, 个数: 长整数): 整数
+    结束 方法
+结束 类
+
+类 线程变量表
+    @静态
+    @外部变量([[errno]], [[libc.so]], 线程局部=真)
+    变量 错误号: 整数
+结束 类
+
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        线程变量表.错误号 = 0
+        变量 描述符: 整数 = 探针.打开([[/nonexistent-aster-errno-probe]], 0)
+        如果 描述符 != -1 则
+            返回 151
+        结束 如果
+        如果 线程变量表.错误号 != 2 则
+            返回 152
+        结束 如果
+        线程变量表.错误号 = 42
+        变量 槽地址: 长整数 = 探针.错误号地址()
+        如果 槽地址 == 0 则
+            返回 153
+        结束 如果
+        变量 期望: 字节缓冲 = 字节缓冲.创建(4)
+        期望.置字节(0, 42)
+        如果 探针.比较内存(槽地址, 动态库.文本地址(期望.数据), 4) != 0 则
+            返回 154
+        结束 如果
+        线程变量表.错误号 = 线程变量表.错误号 + 1
+        如果 线程变量表.错误号 != 43 则
+            返回 155
+        结束 如果
+        控制台.输出行([[errno-bionic-ok]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+cat >"$TMP/check-errno-elf.py" <<'PYEOF'
+import struct, sys
+# Independent ELF64 reader (spec-derived): undefined .dynsym
+# names, DT_NEEDED, and relocation types per symbol.
+path, mode = sys.argv[1], sys.argv[2]
+data = open(path, "rb").read()
+assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1
+e_phoff, = struct.unpack_from("<Q", data, 32)
+e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+ph = [struct.unpack_from("<IIQQQQQQ", data, e_phoff + i * 56)
+      for i in range(e_phnum)]
+def off_of(vaddr):
+    for t, f, off, va, pa, fsz, msz, al in ph:
+        if t == 1 and va <= vaddr < va + fsz:
+            return off + (vaddr - va)
+    raise AssertionError(f"vaddr {vaddr:#x} not in any PT_LOAD")
+dyn = [p for p in ph if p[0] == 2]
+assert dyn, "missing PT_DYNAMIC"
+_, _, doff, _, _, dfsz, _, _ = dyn[0]
+tagmap = {}
+for i in range(dfsz // 16):
+    tag, val = struct.unpack_from("<qQ", data, doff + i * 16)
+    tagmap.setdefault(tag, []).append(val)
+    if tag == 0:
+        break
+strtab = off_of(tagmap[5][0])
+def dynstr(n):
+    end = data.index(b"\0", strtab + n)
+    return data[strtab + n:end].decode()
+needed = [dynstr(v) for v in tagmap.get(1, [])]
+symtab = off_of(tagmap[6][0])
+# Symbol count from the SHT_DYNSYM section header (sh_size /
+# sh_entsize); the .gnu.hash chain walk undercounts a .so
+# whose defined exports follow the imports.
+e_shoff, = struct.unpack_from("<Q", data, 40)
+e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+count = None
+for i in range(e_shnum):
+    sh_name, sh_type = struct.unpack_from(
+        "<II", data, e_shoff + i * e_shentsize)
+    if sh_type == 11:  # SHT_DYNSYM
+        sh_size, = struct.unpack_from(
+            "<Q", data, e_shoff + i * e_shentsize + 32)
+        count = sh_size // 24
+assert count, "no SHT_DYNSYM section"
+syms = []
+for i in range(count):
+    name, info, other, shndx, value, size = struct.unpack_from(
+        "<IBBHQQ", data, symtab + i * 24)
+    syms.append((dynstr(name) if name else "", info, shndx))
+undef = {n for n, info, shndx in syms if n and shndx == 0}
+rela_types = {}
+# DT_RELA, plus DT_JMPREL where the .so writer splits the
+# JUMP_SLOTs out (the PIE writer keeps them in DT_RELA).
+for rela_tag, size_tag in ((7, 8), (23, 2)):
+    if rela_tag not in tagmap:
+        continue
+    rela = off_of(tagmap[rela_tag][0]); relasz = tagmap[size_tag][0]
+    for i in range(relasz // 24):
+        r_off, r_info, r_add = struct.unpack_from(
+            "<QQq", data, rela + i * 24)
+        rela_types.setdefault(syms[r_info >> 32][0], set()).add(
+            r_info & 0xFFFFFFFF)
+if mode == "used":
+    assert "errno" not in undef, \
+        f"undefined errno imported (bionic has no such symbol): {sorted(undef)}"
+    assert "__errno_location" not in undef, \
+        "__errno_location imported (glibc-only spelling)"
+    assert "__errno" in undef, f"__errno not imported: {sorted(undef)}"
+    assert rela_types.get("__errno") == {1026}, \
+        f"__errno relocations={rela_types.get('__errno')}, want JUMP_SLOT only"
+    assert needed == ["libc.so"], f"DT_NEEDED={needed}, want [libc.so]"
+    print(f"errno structure ok: needed={needed} undef={sorted(undef)}")
+elif mode == "unused":
+    assert not (undef & {"errno", "__errno", "__errno_location"}), \
+        f"unused errno declaration imported: {sorted(undef)}"
+    assert needed == [], f"DT_NEEDED={needed}, want []"
+    print("errno unused structure ok: no import, no DT_NEEDED")
+else:
+    raise AssertionError(f"unknown mode {mode}")
+PYEOF
+"$BIN" build-t --linux "$TMP/errno.t" -o "$TMP/errno" >"$TMP/build-errno.log" 2>&1
+python3 "$TMP/check-errno-elf.py" "$TMP/errno" used
+echo "PASS errno 结构 (无未定义 errno/__errno_location, __errno JUMP_SLOT, DT_NEEDED libc.so)"
+if [ -n "${SYS:-}" ] && command -v qemu-aarch64 >/dev/null 2>&1 \
+   && command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    set +e
+    out=$(qemu-aarch64 -L "$SYS" "$TMP/errno" 2>"$TMP/errno.err")
+    code=$?
+    set -e
+    echo "$out"
+    [ "$code" = 0 ] || { echo "FAIL errno exit=$code"; cat "$TMP/errno.err"; exit 1; }
+    case "$out" in
+        *"errno-bionic-ok"*) ;;
+        *) echo "FAIL errno output: $out"; exit 1 ;;
+    esac
+    echo "PASS errno qemu 真跑 (bionic shim __errno: C 写 .t 读, .t 写同槽, 读改写)"
+else
+    echo "SKIP qemu errno run: no glibc sysroot shim / qemu-aarch64 on this host"
+fi
+# --so 档同路:bionic .so 同样无 errno 变量符号
+cat >"$TMP/errno-so.t" <<'EOF'
+类 线程变量表
+    @静态
+    @外部变量([[errno]], [[libc.so]], 线程局部=真)
+    变量 错误号: 整数
+
+    @静态
+    方法 读(): 整数
+        返回 线程变量表.错误号
+    结束 方法
+
+    @静态
+    方法 写(值: 整数)
+        线程变量表.错误号 = 值
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --so "$TMP/errno-so.t" -o "$TMP/errno.so" >"$TMP/build-errno-so.log" 2>&1
+python3 "$TMP/check-errno-elf.py" "$TMP/errno.so" used
+echo "PASS errno --so 结构 (无未定义 errno, __errno JUMP_SLOT, DT_NEEDED libc.so)"
+# 未用 errno 声明 (含无 线程局部 拼写) 不进产物
+cat >"$TMP/errno-unused.t" <<'EOF'
+类 线程变量表
+    @静态
+    @外部变量([[errno]], [[libc.so]])
+    变量 错误号: 整数
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        控制台.输出行([[errno-unused-ok]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux "$TMP/errno-unused.t" -o "$TMP/errno-unused" >"$TMP/build-errno-unused.log" 2>&1
+python3 "$TMP/check-errno-elf.py" "$TMP/errno-unused" unused
+echo "PASS 未用 errno 声明 gc 裁掉 (无导入无 DT_NEEDED)"
+# errno 非整数类型具名拒绝 (bionic errno 是 int)
+cat >"$TMP/errno-badtype.t" <<'EOF'
+类 线程变量表
+    @静态
+    @外部变量([[errno]], [[libc.so]], 线程局部=真)
+    变量 错误号: 长整数
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 线程变量表.错误号
+    结束 方法
+结束 类
+EOF
+expect_fail "errno 长整数类型" "__errno" \
+    "$BIN" build-t --linux "$TMP/errno-badtype.t" -o "$TMP/errno-badtype"
+# 旧败新过:修复前二进制编同一探针,结构判据必须 FAIL
+if [ -n "${ASTER_OLD_ERRNO:-}" ]; then
+    "$ASTER_OLD_ERRNO" build-t --linux "$TMP/errno.t" -o "$TMP/errno-old" >"$TMP/build-errno-old.log" 2>&1
+    set +e
+    python3 "$TMP/check-errno-elf.py" "$TMP/errno-old" used >"$TMP/errno-old-check.log" 2>&1
+    code=$?
+    set -e
+    [ "$code" != 0 ] || { echo "FAIL old binary passed the errno structural check"; exit 1; }
+    echo "PASS 旧二进制 errno 结构判据 FAIL, 新二进制过"
+else
+    echo "SKIP errno 旧败腿: ASTER_OLD_ERRNO 未设置 (修复前二进制)"
 fi
 
 # 边角具名拒绝:变参少参/变参坏类型/非变参多参/外部变量静态档/
