@@ -15013,6 +15013,43 @@ static int runBuildT(int argc,char**argv){
             }
         }
         Function mainFn;mainFn.name="main";mainFn.retType=Ty::I32;
+        // Linux 系统操作 (命令行/环境/进程.执行命令): when the
+        // lowering emitted the sys-args setter, main takes
+        // (argc, argv, envp) — codegen reads them off the initial
+        // stack for a main with parameters — and hands them to
+        // the setter before the entry runs. Without the setter
+        // main stays parameterless, byte-identical to before.
+        bool wantsSysArgs=false;
+        for(const auto& fn:result.functions)
+            if(fn.name=="__aster_cn_t_linux_sys_set_args"&&!fn.external)
+                wantsSysArgs=true;
+        if(wantsSysArgs){
+            const char* names[3]={"__aster_cn_t_argc",
+                                  "__aster_cn_t_argv",
+                                  "__aster_cn_t_envp"};
+            const Ty types[3]={Ty::I32,Ty::Ptr,Ty::Ptr};
+            for(int i=0;i<3;++i){
+                mainFn.params.push_back(names[i]);
+                mainFn.paramTypes.push_back(types[i]);
+                mainFn.paramPtr.push_back(types[i].k==Ty::Ptr);
+                mainFn.paramBool.push_back(false);
+                mainFn.paramDims.emplace_back();
+                mainFn.paramFuncSig.emplace_back();
+                mainFn.paramIsFunc.push_back(false);
+                mainFn.paramReturnFuncSig.emplace_back();
+                mainFn.paramReturnIsFunc.push_back(false);
+            }
+            E setArgs(new Expr(Expr::Call));
+            setArgs->name="__aster_cn_t_linux_sys_set_args";
+            setArgs->sourceName="Linux系统参数";
+            for(int i=0;i<3;++i){
+                E arg(new Expr(Expr::Var));
+                arg->name=names[i];
+                setArgs->args.push_back(std::move(arg));
+            }
+            Stmt invoke(Stmt::Expr);invoke.expr=std::move(setArgs);
+            mainFn.body.push_back(std::move(invoke));
+        }
         if(hasEntry){
             E call(new Expr(Expr::Call));
             call->name="__aster_cn_method_"+

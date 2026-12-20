@@ -883,6 +883,25 @@ void ensureLinuxWriteTextLine(TLoweringContext& ctx,
                               const TNodePos& pos);
 void ensureLinuxFormatBool(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxFormatChar(TLoweringContext& ctx, const TNodePos& pos);
+// 系统操作 primitives (stdlib-t-linux/系统操作.t + 文件操作.t
+// directory entries): command-line arguments, environment,
+// process control, directory traversal.
+void ensureLinuxArgCount(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxArgAt(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxEnvGet(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxEnvSet(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxEnvDelete(TLoweringContext& ctx,
+                          const TNodePos& pos);
+void ensureLinuxGetPid(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxGetPpid(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxExecCommand(TLoweringContext& ctx,
+                            const TNodePos& pos);
+void ensureLinuxExit(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxDirCount(TLoweringContext& ctx,
+                         const TNodePos& pos);
+void ensureLinuxDirEntry(TLoweringContext& ctx,
+                         const TNodePos& pos);
+void ensureLinuxIsFile(TLoweringContext& ctx, const TNodePos& pos);
 std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
@@ -5157,6 +5176,51 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                  "__aster_cn_t_linux_char_to_text",
                  {"整数", nullptr, nullptr}, 1,
                  ensureLinuxCharToText},
+                {"Linux取参数个数",
+                 "__aster_cn_t_linux_arg_count",
+                 {nullptr, nullptr, nullptr}, 0,
+                 ensureLinuxArgCount},
+                {"Linux取参数", "__aster_cn_t_linux_arg_at",
+                 {"整数", nullptr, nullptr}, 1,
+                 ensureLinuxArgAt},
+                {"Linux取环境变量",
+                 "__aster_cn_t_linux_env_get",
+                 {"文本", nullptr, nullptr}, 1,
+                 ensureLinuxEnvGet},
+                {"Linux设置环境变量",
+                 "__aster_cn_t_linux_env_set",
+                 {"文本", "文本", nullptr}, 2,
+                 ensureLinuxEnvSet},
+                {"Linux删除环境变量",
+                 "__aster_cn_t_linux_env_delete",
+                 {"文本", nullptr, nullptr}, 1,
+                 ensureLinuxEnvDelete},
+                {"Linux取进程号", "__aster_cn_t_linux_get_pid",
+                 {nullptr, nullptr, nullptr}, 0,
+                 ensureLinuxGetPid},
+                {"Linux取父进程号",
+                 "__aster_cn_t_linux_get_ppid",
+                 {nullptr, nullptr, nullptr}, 0,
+                 ensureLinuxGetPpid},
+                {"Linux执行命令",
+                 "__aster_cn_t_linux_exec_command",
+                 {"文本", nullptr, nullptr}, 1,
+                 ensureLinuxExecCommand},
+                {"Linux退出", "__aster_cn_t_linux_exit",
+                 {"整数", nullptr, nullptr}, 1,
+                 ensureLinuxExit},
+                {"Linux取目录条目个数",
+                 "__aster_cn_t_linux_dir_count",
+                 {"文本", nullptr, nullptr}, 1,
+                 ensureLinuxDirCount},
+                {"Linux取目录条目",
+                 "__aster_cn_t_linux_dir_entry",
+                 {"文本", "整数", nullptr}, 2,
+                 ensureLinuxDirEntry},
+                {"Linux是否为普通文件",
+                 "__aster_cn_t_linux_is_file",
+                 {"文本", nullptr, nullptr}, 1,
+                 ensureLinuxIsFile},
             };
             for (const LinuxPrim& prim : kLinuxPrims) {
                 if (name != prim.name ||
@@ -13153,6 +13217,1214 @@ void ensureLinuxFileSize(TLoweringContext& ctx,
                                  "Linux取文件大小", Ty::I64, -1, pos);
     fn.body.push_back(returnStmt(
         lxFieldAt("__aster_cn_t_lx_buf", Ty::I64, 6, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// ---------------------------------------------------------------------------
+// Linux 基本库 系统操作 primitives (stdlib-t-linux/系统操作.t, plus
+// the 文件操作.t directory entries): command-line arguments,
+// environment variables, process id / shell command / exit, and
+// directory traversal. Zero libc over the private syscall
+// intrinsics (getpid 172, getppid 173, clone 220, execve 221,
+// wait4 260, exit_group 94, getdents64 61, newfstatat 79).
+//
+// argc/argv/envp arrive through the synthesized main: codegen
+// already reads them off the initial stack when main takes
+// parameters, and build-t (src/aster.cpp) gives main the three
+// parameters and calls __aster_cn_t_linux_sys_set_args first
+// exactly when this state is in the program — a program that
+// never touches arguments/environment/exec keeps the parameterless
+// main and its exact previous bytes. The environment lives in an
+// arena table seeded from the initial envp on first use, so
+// set/delete are self-consistent in-process and 执行命令 hands
+// the table to the child as its envp (full inheritance of both
+// the initial environment and later modifications). Table entries
+// seeded from envp point into the initial stack strings (stable
+// for the process lifetime, never mutated in place); set replaces
+// a slot with a fresh arena "NAME=value" string, delete shifts
+// the pointers down. No locking: concurrent environment access
+// from several 线程 is a documented deviation, like the other
+// primitives' shared state beyond the arena bump itself.
+// ---------------------------------------------------------------------------
+namespace {
+E lxEmptyText(TLoweringContext& ctx, const TNodePos& pos) {
+    E empty = mkExpr(Expr::String, pos);
+    empty->name = internString(ctx, "");
+    empty->isStringValue = true;
+    return mkCast(std::move(empty), tyPtrToElem(Ty::U8), pos);
+}
+E lxLiteralText(TLoweringContext& ctx, const char* text,
+                const TNodePos& pos) {
+    E literal = mkExpr(Expr::String, pos);
+    literal->name = internString(ctx, text);
+    literal->isStringValue = true;
+    return mkCast(std::move(literal), tyPtrToElem(Ty::U8), pos);
+}
+// ((char**)base)[index] — base is a ptr local/global holding a
+// char** (argv, envp, the environment table, a built argv).
+// Pointer slots ride as i64, the container primitives' shape:
+// an Index store into ptr<ptr<u8>> does not type-check.
+E lxTextSlotAt(const char* base, E index, const TNodePos& pos) {
+    E read = mkExpr(Expr::Index, pos);
+    read->a = mkCast(lxVar(base, pos), tyPtrToElem(Ty::I64), pos);
+    read->b = std::move(index);
+    return mkCast(std::move(read), tyPtrToElem(Ty::U8), pos);
+}
+Stmt lxTextSlotStore(const char* base, E index, E value,
+                     const TNodePos& pos) {
+    Stmt store = mkStmt(Stmt::FieldAssign, pos);
+    E access = mkExpr(Expr::Index, pos);
+    access->a = mkCast(lxVar(base, pos), tyPtrToElem(Ty::I64), pos);
+    access->b = std::move(index);
+    store.idx = std::move(access);
+    store.expr = mkCast(std::move(value), Ty::I64, pos);
+    return store;
+}
+E lxNullPtr(const TNodePos& pos) {
+    return mkCast(lxNum(0, pos), Ty::Ptr, pos);
+}
+void ensureLinuxSysState(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    if (ctx.functionNames.count(
+            "__aster_cn_t_linux_sys_set_args"))
+        return;
+    ensureArena(ctx, pos);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_argc", Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_argv", Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_envp", Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_env_table",
+                       Ty::Ptr);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_env_count",
+                       Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_env_cap", Ty::I32);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_linux_env_ready",
+                       Ty::I32);
+    {
+        // Called by the synthesized main (build-t) before the
+        // entry method, only when this state is present.
+        Function fn = lxFunction(
+            "__aster_cn_t_linux_sys_set_args", "Linux系统参数",
+            Ty::I32);
+        addParam(fn, "__aster_cn_t_lx_argc", Ty::I32);
+        addParam(fn, "__aster_cn_t_lx_argv", Ty::Ptr);
+        addParam(fn, "__aster_cn_t_lx_envp", Ty::Ptr);
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_argc",
+            lxVar("__aster_cn_t_lx_argc", pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_argv",
+            lxVar("__aster_cn_t_lx_argv", pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_envp",
+            lxVar("__aster_cn_t_lx_envp", pos), pos));
+        fn.body.push_back(returnStmt(lxNum(0, pos), pos));
+        lxFinish(ctx, fn);
+    }
+    {
+        // Seed the environment table from the initial envp.
+        // Answers 1 when the table is usable, 0 on arena failure
+        // (ready stays clear so a later call retries).
+        Function fn = lxFunction("__aster_cn_t_linux_env_init",
+                                 "Linux环境初始化", Ty::I32);
+        fn.body.push_back(ifReturn(
+            lxBin(Expr::Ne,
+                  lxVar("__aster_cn_t_linux_env_ready", pos),
+                  lxNum(0, pos), pos),
+            lxNum(1, pos), pos));
+        fn.body.push_back(mkLetStmt("__aster_cn_t_lx_count",
+                                    Ty::I32, lxNum(0, pos), pos));
+        {
+            StmtList scan;
+            scan.v.push_back(lxWhile(
+                lxBin(Expr::Ne,
+                      lxTextSlotAt(
+                          "__aster_cn_t_linux_envp",
+                          lxVar("__aster_cn_t_lx_count", pos), pos),
+                      lxNum(0, pos), pos),
+                StmtList(mkAssignStmt(
+                    "__aster_cn_t_lx_count",
+                    lxBin(Expr::Add,
+                          lxVar("__aster_cn_t_lx_count", pos),
+                          lxNum(1, pos), pos),
+                    pos)),
+                pos));
+            fn.body.push_back(lxIf(
+                lxBin(Expr::Ne,
+                      lxVar("__aster_cn_t_linux_envp", pos),
+                      lxNum(0, pos), pos),
+                std::move(scan), pos));
+        }
+        fn.body.push_back(mkLetStmt(
+            "__aster_cn_t_lx_cap", Ty::I32,
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_count", pos),
+                  lxNum(16, pos), pos),
+            pos));
+        fn.body.push_back(mkLetStmt(
+            "__aster_cn_t_lx_table", Ty::Ptr,
+            mkCast(lxAlloc(
+                       lxBin(Expr::Mul,
+                             lxBin(Expr::Add,
+                                   lxVar("__aster_cn_t_lx_cap",
+                                         pos),
+                                   lxNum(1, pos), pos),
+                             lxNum(8, pos), pos),
+                       pos),
+                   Ty::Ptr, pos),
+            pos));
+        fn.body.push_back(ifReturn(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_table", pos),
+                  lxNum(0, pos), pos),
+            lxNum(0, pos), pos));
+        fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                    lxNum(0, pos), pos));
+        {
+            StmtList copy;
+            copy.v.push_back(lxTextSlotStore(
+                "__aster_cn_t_lx_table",
+                lxVar("__aster_cn_t_lx_i", pos),
+                lxTextSlotAt("__aster_cn_t_linux_envp",
+                             lxVar("__aster_cn_t_lx_i", pos), pos),
+                pos));
+            copy.v.push_back(mkAssignStmt(
+                "__aster_cn_t_lx_i",
+                lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                      lxNum(1, pos), pos),
+                pos));
+            fn.body.push_back(lxWhile(
+                lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                      lxVar("__aster_cn_t_lx_count", pos), pos),
+                std::move(copy), pos));
+        }
+        fn.body.push_back(lxTextSlotStore(
+            "__aster_cn_t_lx_table",
+            lxVar("__aster_cn_t_lx_count", pos), lxNum(0, pos),
+            pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_env_table",
+            lxVar("__aster_cn_t_lx_table", pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_env_count",
+            lxVar("__aster_cn_t_lx_count", pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_env_cap",
+            lxVar("__aster_cn_t_lx_cap", pos), pos));
+        fn.body.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_env_ready", lxNum(1, pos), pos));
+        fn.body.push_back(returnStmt(lxNum(1, pos), pos));
+        lxFinish(ctx, fn);
+    }
+    {
+        // Index of NAME in the environment table, or -1. An empty
+        // name never matches; a name containing '=' cannot match
+        // either (the scan stops at the entry's '=').
+        Function fn = lxFunction("__aster_cn_t_linux_env_find",
+                                 "Linux环境查找", Ty::I32);
+        addParam(fn, "__aster_cn_t_lx_name", tyPtrToElem(Ty::U8));
+        fn.body.push_back(ifReturn(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_name", pos),
+                  lxNum(0, pos), pos),
+            lxNum(-1, pos), pos));
+        fn.body.push_back(ifReturn(
+            lxBin(Expr::Eq,
+                  lxByteAt("__aster_cn_t_lx_name", lxNum(0, pos),
+                           pos),
+                  lxNum(0, pos), pos),
+            lxNum(-1, pos), pos));
+        fn.body.push_back(ifReturn(
+            lxBin(Expr::Eq,
+                  lxCall("__aster_cn_t_linux_env_init",
+                         ExprList(), pos),
+                  lxNum(0, pos), pos),
+            lxNum(-1, pos), pos));
+        fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                    lxNum(0, pos), pos));
+        StmtList loop;
+        loop.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_entry", tyPtrToElem(Ty::U8),
+            lxTextSlotAt("__aster_cn_t_linux_env_table",
+                         lxVar("__aster_cn_t_lx_i", pos), pos),
+            pos));
+        loop.v.push_back(mkLetStmt("__aster_cn_t_lx_j", Ty::I32,
+                                   lxNum(0, pos), pos));
+        auto entryByte = [&]() {
+            return lxByteAt("__aster_cn_t_lx_entry",
+                            lxVar("__aster_cn_t_lx_j", pos), pos);
+        };
+        auto nameByte = [&]() {
+            return lxByteAt("__aster_cn_t_lx_name",
+                            lxVar("__aster_cn_t_lx_j", pos), pos);
+        };
+        loop.v.push_back(lxWhile(
+            lxBin(Expr::And,
+                  lxBin(Expr::And,
+                        lxBin(Expr::Ne, entryByte(), lxNum(0, pos),
+                              pos),
+                        lxBin(Expr::Ne, entryByte(), lxNum(61, pos),
+                              pos),
+                        pos),
+                  lxBin(Expr::And,
+                        lxBin(Expr::Ne, nameByte(), lxNum(0, pos),
+                              pos),
+                        lxBin(Expr::Eq, entryByte(), nameByte(),
+                              pos),
+                        pos),
+                  pos),
+            StmtList(mkAssignStmt(
+                "__aster_cn_t_lx_j",
+                lxBin(Expr::Add, lxVar("__aster_cn_t_lx_j", pos),
+                      lxNum(1, pos), pos),
+                pos)),
+            pos));
+        loop.v.push_back(ifReturn(
+            lxBin(Expr::And,
+                  lxBin(Expr::Eq, entryByte(), lxNum(61, pos), pos),
+                  lxBin(Expr::Eq, nameByte(), lxNum(0, pos), pos),
+                  pos),
+            lxVar("__aster_cn_t_lx_i", pos), pos));
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_i",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(1, pos), pos),
+            pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxVar("__aster_cn_t_linux_env_count", pos), pos),
+            std::move(loop), pos));
+        fn.body.push_back(returnStmt(lxNum(-1, pos), pos));
+        lxFinish(ctx, fn);
+    }
+}
+} // namespace
+
+// Linux取参数个数() -> 整数: argc, program name included. 0 when
+// the entry never handed the arguments over (a shared-library /
+// APK build, where no synthesized main runs).
+void ensureLinuxArgCount(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_arg_count"))
+        return;
+    ensureLinuxSysState(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_arg_count",
+                             "Linux取参数个数", Ty::I32);
+    fn.body.push_back(returnStmt(
+        lxVar("__aster_cn_t_linux_argc", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux取参数(索引) -> 文本: argv[索引] as the kernel handed it
+// over; out of range answers the empty text.
+void ensureLinuxArgAt(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_arg_at"))
+        return;
+    ensureLinuxSysState(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_arg_at",
+                             "Linux取参数", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_index", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_index", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_index", pos),
+                    lxVar("__aster_cn_t_linux_argc", pos), pos),
+              pos),
+        lxEmptyText(ctx, pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_linux_argv", pos),
+              lxNum(0, pos), pos),
+        lxEmptyText(ctx, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_arg", tyPtrToElem(Ty::U8),
+        lxTextSlotAt("__aster_cn_t_linux_argv",
+                     lxVar("__aster_cn_t_lx_index", pos), pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_arg", pos),
+              lxNum(0, pos), pos),
+        lxEmptyText(ctx, pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_arg", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux取环境变量(名称) -> 文本: the value, or the empty text
+// when unset (pair with a sentinel set to tell unset from empty).
+void ensureLinuxEnvGet(TLoweringContext& ctx,
+                       const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_env_get"))
+        return;
+    ensureLinuxSysState(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_env_get",
+                             "Linux取环境变量",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_name", tyPtrToElem(Ty::U8));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_idx", Ty::I32,
+        lxCall("__aster_cn_t_linux_env_find",
+               ExprList(lxVar("__aster_cn_t_lx_name", pos)), pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_idx", pos),
+              lxNum(0, pos), pos),
+        lxEmptyText(ctx, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_entry", tyPtrToElem(Ty::U8),
+        lxTextSlotAt("__aster_cn_t_linux_env_table",
+                     lxVar("__aster_cn_t_lx_idx", pos), pos),
+        pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_j", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(lxWhile(
+        lxBin(Expr::And,
+              lxBin(Expr::Ne,
+                    lxByteAt("__aster_cn_t_lx_entry",
+                             lxVar("__aster_cn_t_lx_j", pos), pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Ne,
+                    lxByteAt("__aster_cn_t_lx_entry",
+                             lxVar("__aster_cn_t_lx_j", pos), pos),
+                    lxNum(61, pos), pos),
+              pos),
+        StmtList(mkAssignStmt(
+            "__aster_cn_t_lx_j",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_j", pos),
+                  lxNum(1, pos), pos),
+            pos)),
+        pos));
+    // A malformed initial entry without '=' has no value.
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq,
+              lxByteAt("__aster_cn_t_lx_entry",
+                       lxVar("__aster_cn_t_lx_j", pos), pos),
+              lxNum(0, pos), pos),
+        lxEmptyText(ctx, pos), pos));
+    fn.body.push_back(returnStmt(
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_entry", pos),
+              lxBin(Expr::Add, lxVar("__aster_cn_t_lx_j", pos),
+                    lxNum(1, pos), pos),
+              pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux设置环境变量(名称, 值) -> 整数 1/0: replaces or appends
+// "名称=值" in the table; 执行命令 children inherit it. An empty
+// name or a name containing '=' answers 0.
+void ensureLinuxEnvSet(TLoweringContext& ctx,
+                       const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_env_set"))
+        return;
+    ensureLinuxSysState(ctx, pos);
+    ensureStrLength(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_env_set",
+                             "Linux设置环境变量", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_name", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_value", tyPtrToElem(Ty::U8));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_name", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_v", tyPtrToElem(Ty::U8),
+        lxVar("__aster_cn_t_lx_value", pos), pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_v", pos),
+              lxNum(0, pos), pos),
+        StmtList(mkAssignStmt("__aster_cn_t_lx_v",
+                              lxEmptyText(ctx, pos), pos)),
+        pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_j", Ty::I32,
+                                lxNum(0, pos), pos));
+    {
+        StmtList scan;
+        scan.v.push_back(ifReturn(
+            lxBin(Expr::Eq,
+                  lxByteAt("__aster_cn_t_lx_name",
+                           lxVar("__aster_cn_t_lx_j", pos), pos),
+                  lxNum(61, pos), pos),
+            lxNum(0, pos), pos));
+        scan.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_j",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_j", pos),
+                  lxNum(1, pos), pos),
+            pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Ne,
+                  lxByteAt("__aster_cn_t_lx_name",
+                           lxVar("__aster_cn_t_lx_j", pos), pos),
+                  lxNum(0, pos), pos),
+            std::move(scan), pos));
+    }
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_j", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq,
+              lxCall("__aster_cn_t_linux_env_init", ExprList(),
+                     pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_nlen", Ty::I32,
+        lxCall("__aster_cn_t_str_length",
+               ExprList(lxVar("__aster_cn_t_lx_name", pos)), pos),
+        pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_vlen", Ty::I32,
+        lxCall("__aster_cn_t_str_length",
+               ExprList(lxVar("__aster_cn_t_lx_v", pos)), pos),
+        pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_entry", tyPtrToElem(Ty::U8),
+        lxAlloc(lxBin(Expr::Add,
+                      lxBin(Expr::Add,
+                            lxVar("__aster_cn_t_lx_nlen", pos),
+                            lxVar("__aster_cn_t_lx_vlen", pos),
+                            pos),
+                      lxNum(2, pos), pos),
+                pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_entry", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                lxNum(0, pos), pos));
+    {
+        StmtList copy;
+        copy.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_entry",
+            lxVar("__aster_cn_t_lx_i", pos),
+            lxByteAt("__aster_cn_t_lx_name",
+                     lxVar("__aster_cn_t_lx_i", pos), pos),
+            pos));
+        copy.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_i",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(1, pos), pos),
+            pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxVar("__aster_cn_t_lx_nlen", pos), pos),
+            std::move(copy), pos));
+    }
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_entry", lxVar("__aster_cn_t_lx_nlen", pos),
+        lxNum(61, pos), pos));
+    fn.body.push_back(mkAssignStmt("__aster_cn_t_lx_i",
+                                  lxNum(0, pos), pos));
+    {
+        StmtList copy;
+        copy.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_entry",
+            lxBin(Expr::Add,
+                  lxBin(Expr::Add,
+                        lxVar("__aster_cn_t_lx_nlen", pos),
+                        lxNum(1, pos), pos),
+                  lxVar("__aster_cn_t_lx_i", pos), pos),
+            lxByteAt("__aster_cn_t_lx_v",
+                     lxVar("__aster_cn_t_lx_i", pos), pos),
+            pos));
+        copy.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_i",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(1, pos), pos),
+            pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxVar("__aster_cn_t_lx_vlen", pos), pos),
+            std::move(copy), pos));
+    }
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_entry",
+        lxBin(Expr::Add,
+              lxBin(Expr::Add, lxVar("__aster_cn_t_lx_nlen", pos),
+                    lxNum(1, pos), pos),
+              lxVar("__aster_cn_t_lx_vlen", pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_idx", Ty::I32,
+        lxCall("__aster_cn_t_linux_env_find",
+               ExprList(lxVar("__aster_cn_t_lx_name", pos)), pos),
+        pos));
+    {
+        StmtList replace;
+        replace.v.push_back(lxTextSlotStore(
+            "__aster_cn_t_linux_env_table",
+            lxVar("__aster_cn_t_lx_idx", pos),
+            lxVar("__aster_cn_t_lx_entry", pos), pos));
+        replace.v.push_back(returnStmt(lxNum(1, pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_idx", pos),
+                  lxNum(0, pos), pos),
+            std::move(replace), pos));
+    }
+    {
+        // Grow the table (double, at least 16) before appending.
+        StmtList grow;
+        grow.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_ncap", Ty::I32,
+            lxBin(Expr::Mul,
+                  lxVar("__aster_cn_t_linux_env_cap", pos),
+                  lxNum(2, pos), pos),
+            pos));
+        grow.v.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_ncap", pos),
+                  lxNum(16, pos), pos),
+            StmtList(mkAssignStmt("__aster_cn_t_lx_ncap",
+                                  lxNum(16, pos), pos)),
+            pos));
+        grow.v.push_back(mkLetStmt(
+            "__aster_cn_t_lx_ntable", Ty::Ptr,
+            mkCast(lxAlloc(
+                       lxBin(Expr::Mul,
+                             lxBin(Expr::Add,
+                                   lxVar("__aster_cn_t_lx_ncap",
+                                         pos),
+                                   lxNum(1, pos), pos),
+                             lxNum(8, pos), pos),
+                       pos),
+                   Ty::Ptr, pos),
+            pos));
+        grow.v.push_back(ifReturn(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_ntable", pos),
+                  lxNum(0, pos), pos),
+            lxNum(0, pos), pos));
+        grow.v.push_back(mkAssignStmt("__aster_cn_t_lx_i",
+                                      lxNum(0, pos), pos));
+        StmtList copy;
+        copy.v.push_back(lxTextSlotStore(
+            "__aster_cn_t_lx_ntable",
+            lxVar("__aster_cn_t_lx_i", pos),
+            lxTextSlotAt("__aster_cn_t_linux_env_table",
+                         lxVar("__aster_cn_t_lx_i", pos), pos),
+            pos));
+        copy.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_i",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(1, pos), pos),
+            pos));
+        grow.v.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxVar("__aster_cn_t_linux_env_count", pos), pos),
+            std::move(copy), pos));
+        grow.v.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_env_table",
+            lxVar("__aster_cn_t_lx_ntable", pos), pos));
+        grow.v.push_back(mkAssignStmt(
+            "__aster_cn_t_linux_env_cap",
+            lxVar("__aster_cn_t_lx_ncap", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ge,
+                  lxVar("__aster_cn_t_linux_env_count", pos),
+                  lxVar("__aster_cn_t_linux_env_cap", pos), pos),
+            std::move(grow), pos));
+    }
+    fn.body.push_back(lxTextSlotStore(
+        "__aster_cn_t_linux_env_table",
+        lxVar("__aster_cn_t_linux_env_count", pos),
+        lxVar("__aster_cn_t_lx_entry", pos), pos));
+    fn.body.push_back(mkAssignStmt(
+        "__aster_cn_t_linux_env_count",
+        lxBin(Expr::Add,
+              lxVar("__aster_cn_t_linux_env_count", pos),
+              lxNum(1, pos), pos),
+        pos));
+    fn.body.push_back(lxTextSlotStore(
+        "__aster_cn_t_linux_env_table",
+        lxVar("__aster_cn_t_linux_env_count", pos), lxNum(0, pos),
+        pos));
+    fn.body.push_back(returnStmt(lxNum(1, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux删除环境变量(名称) -> 整数 1/0: 0 when the name was not
+// set. 执行命令 children no longer inherit it.
+void ensureLinuxEnvDelete(TLoweringContext& ctx,
+                          const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_env_delete"))
+        return;
+    ensureLinuxSysState(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_env_delete",
+                             "Linux删除环境变量", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_name", tyPtrToElem(Ty::U8));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_idx", Ty::I32,
+        lxCall("__aster_cn_t_linux_env_find",
+               ExprList(lxVar("__aster_cn_t_lx_name", pos)), pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_idx", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_i", Ty::I32,
+        lxVar("__aster_cn_t_lx_idx", pos), pos));
+    {
+        StmtList shift;
+        shift.v.push_back(lxTextSlotStore(
+            "__aster_cn_t_linux_env_table",
+            lxVar("__aster_cn_t_lx_i", pos),
+            lxTextSlotAt(
+                "__aster_cn_t_linux_env_table",
+                lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                      lxNum(1, pos), pos),
+                pos),
+            pos));
+        shift.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_i",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(1, pos), pos),
+            pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Lt,
+                  lxBin(Expr::Add,
+                        lxVar("__aster_cn_t_lx_i", pos),
+                        lxNum(1, pos), pos),
+                  lxVar("__aster_cn_t_linux_env_count", pos), pos),
+            std::move(shift), pos));
+    }
+    fn.body.push_back(mkAssignStmt(
+        "__aster_cn_t_linux_env_count",
+        lxBin(Expr::Sub,
+              lxVar("__aster_cn_t_linux_env_count", pos),
+              lxNum(1, pos), pos),
+        pos));
+    fn.body.push_back(lxTextSlotStore(
+        "__aster_cn_t_linux_env_table",
+        lxVar("__aster_cn_t_linux_env_count", pos), lxNum(0, pos),
+        pos));
+    fn.body.push_back(returnStmt(lxNum(1, pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux取进程号() -> 整数: getpid.
+void ensureLinuxGetPid(TLoweringContext& ctx,
+                       const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_get_pid"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_get_pid",
+                             "Linux取进程号", Ty::I32);
+    fn.body.push_back(returnStmt(
+        lxCall("__aster_cn_t_getpid", ExprList(), pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux取父进程号() -> 整数: getppid.
+void ensureLinuxGetPpid(TLoweringContext& ctx,
+                        const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_get_ppid"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_get_ppid",
+                             "Linux取父进程号", Ty::I32);
+    fn.body.push_back(returnStmt(
+        lxCall("__aster_cn_t_getppid", ExprList(), pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux退出(退出码) -> 整数: exit_group; the return is unreachable
+// and only satisfies the function shape.
+void ensureLinuxExit(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_exit"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_exit", "Linux退出",
+                             Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_code", Ty::I32);
+    fn.body.push_back(mkExprStmt(
+        lxCall("__aster_cn_t_exit_group",
+               ExprList(lxVar("__aster_cn_t_lx_code", pos)), pos),
+        pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_code", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux执行命令(命令) -> 整数: fork (clone with SIGCHLD and a
+// null stack — aarch64 has no fork syscall) + execve("/bin/sh",
+// {"sh", "-c", 命令}, environment table) + wait4. Answers the
+// exit code, 128+signal when the child was killed by a signal,
+// and -1 when the fork/wait itself failed (a failed execve in the
+// child exits 127, the shell convention). The child path between
+// clone and execve allocates nothing: argv and envp are built
+// before the clone, and the child only runs the two syscalls on
+// its copy-on-write stack. Other threads do not survive into the
+// child (fork semantics); the environment table is handed over
+// as built, so 设置/删除环境变量 affect the child.
+void ensureLinuxExecCommand(TLoweringContext& ctx,
+                            const TNodePos& pos) {
+    if (ctx.functionNames.count(
+            "__aster_cn_t_linux_exec_command"))
+        return;
+    ensureLinuxSysState(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_exec_command",
+                             "Linux执行命令", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_cmd", tyPtrToElem(Ty::U8));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_cmd", pos),
+              lxNum(0, pos), pos),
+        lxNum(-1, pos), pos));
+    // envp for the child: the maintained table when it could be
+    // seeded, else the initial envp as handed over.
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_envp", Ty::Ptr,
+        lxVar("__aster_cn_t_linux_envp", pos), pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Ne,
+              lxCall("__aster_cn_t_linux_env_init", ExprList(),
+                     pos),
+              lxNum(0, pos), pos),
+        StmtList(mkAssignStmt(
+            "__aster_cn_t_lx_envp",
+            lxVar("__aster_cn_t_linux_env_table", pos), pos)),
+        pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_envp", pos),
+              lxNum(0, pos), pos),
+        StmtList(mkAssignStmt(
+            "__aster_cn_t_lx_envp",
+            mkCast(lxAlloc(lxNum(8, pos), pos), Ty::Ptr, pos),
+            pos)),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_envp", pos),
+              lxNum(0, pos), pos),
+        lxNum(-1, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_argv", Ty::Ptr,
+        mkCast(lxAlloc(lxNum(32, pos), pos), Ty::Ptr, pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_argv", pos),
+              lxNum(0, pos), pos),
+        lxNum(-1, pos), pos));
+    fn.body.push_back(lxTextSlotStore(
+        "__aster_cn_t_lx_argv", lxNum(0, pos),
+        lxLiteralText(ctx, "/bin/sh", pos), pos));
+    fn.body.push_back(lxTextSlotStore(
+        "__aster_cn_t_lx_argv", lxNum(1, pos),
+        lxLiteralText(ctx, "-c", pos), pos));
+    fn.body.push_back(lxTextSlotStore(
+        "__aster_cn_t_lx_argv", lxNum(2, pos),
+        lxVar("__aster_cn_t_lx_cmd", pos), pos));
+    fn.body.push_back(lxTextSlotStore(
+        "__aster_cn_t_lx_argv", lxNum(3, pos), lxNum(0, pos),
+        pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_status", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(8, pos), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_status", pos),
+              lxNum(0, pos), pos),
+        lxNum(-1, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_pid", Ty::I32,
+        lxCall("__aster_cn_t_clone",
+               ExprList(mkNumL(17, pos), lxNullPtr(pos),
+                        lxNullPtr(pos), lxNullPtr(pos),
+                        lxNullPtr(pos)),
+               pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_pid", pos),
+              lxNum(0, pos), pos),
+        lxNum(-1, pos), pos));
+    {
+        StmtList child;
+        child.v.push_back(mkExprStmt(
+            lxCall("__aster_cn_t_execve",
+                   ExprList(lxLiteralText(ctx, "/bin/sh", pos),
+                            lxVar("__aster_cn_t_lx_argv", pos),
+                            lxVar("__aster_cn_t_lx_envp", pos)),
+                   pos),
+            pos));
+        child.v.push_back(mkExprStmt(
+            lxCall("__aster_cn_t_exit_group",
+                   ExprList(lxNum(127, pos)), pos),
+            pos));
+        child.v.push_back(returnStmt(lxNum(127, pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_pid", pos),
+                  lxNum(0, pos), pos),
+            std::move(child), pos));
+    }
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_r", Ty::I32,
+                                lxNum(0, pos), pos));
+    {
+        StmtList wait;
+        wait.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_r",
+            lxCall("__aster_cn_t_wait4",
+                   ExprList(
+                       lxVar("__aster_cn_t_lx_pid", pos),
+                       mkCast(lxVar("__aster_cn_t_lx_status", pos),
+                              Ty::Ptr, pos),
+                       lxNum(0, pos), lxNullPtr(pos)),
+                   pos),
+            pos));
+        wait.v.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_r", pos),
+                  lxNum(-4, pos), pos),
+            StmtList(lxBreak(pos)), pos));
+        fn.body.push_back(
+            lxWhile(lxNum(1, pos), std::move(wait), pos));
+    }
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_r", pos),
+              lxNum(0, pos), pos),
+        lxNum(-1, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_s", Ty::I32,
+        lxFieldAt("__aster_cn_t_lx_status", Ty::I32, 0, pos), pos));
+    // WIFEXITED: low 7 bits zero; exit code in bits 8-15.
+    // Otherwise the low 7 bits are the killing signal.
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq,
+              lxBin(Expr::BitAnd, lxVar("__aster_cn_t_lx_s", pos),
+                    lxNum(127, pos), pos),
+              lxNum(0, pos), pos),
+        lxBin(Expr::BitAnd,
+              lxBin(Expr::Shr, lxVar("__aster_cn_t_lx_s", pos),
+                    lxNum(8, pos), pos),
+              lxNum(255, pos), pos),
+        pos));
+    fn.body.push_back(returnStmt(
+        lxBin(Expr::Add, lxNum(128, pos),
+              lxBin(Expr::BitAnd, lxVar("__aster_cn_t_lx_s", pos),
+                    lxNum(127, pos), pos),
+              pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
+namespace {
+// Shared getdents64 walk behind Linux取目录条目个数 (countMode)
+// and Linux取目录条目 (entryMode: the name at the index, copied
+// into the arena). Each call reopens and rescans, so the count
+// and an entry can disagree if the directory changes between
+// calls — the documented shape of the pair. "." and ".." are
+// skipped. struct linux_dirent64: d_ino u64 +0, d_off i64 +8,
+// d_reclen u16 +16, d_type u8 +18, d_name +19.
+void ensureLinuxDirScan(TLoweringContext& ctx, const TNodePos& pos,
+                        bool countMode) {
+    const char* symbol = countMode
+                             ? "__aster_cn_t_linux_dir_count"
+                             : "__aster_cn_t_linux_dir_entry";
+    if (ctx.functionNames.count(symbol)) return;
+    ensureArena(ctx, pos);
+    if (!countMode) ensureStrLength(ctx, pos);
+    Function fn = lxFunction(
+        symbol, countMode ? "Linux取目录条目个数" : "Linux取目录条目",
+        countMode ? Ty::I32 : tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_path", tyPtrToElem(Ty::U8));
+    if (!countMode)
+        addParam(fn, "__aster_cn_t_lx_index", Ty::I32);
+    auto failValue = [&]() {
+        return countMode ? lxNum(-1, pos) : lxEmptyText(ctx, pos);
+    };
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_path", pos),
+              lxNum(0, pos), pos),
+        failValue(), pos));
+    if (!countMode)
+        fn.body.push_back(ifReturn(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_index", pos),
+                  lxNum(0, pos), pos),
+            failValue(), pos));
+    // openat(AT_FDCWD, path, O_RDONLY|O_DIRECTORY, 0).
+    // O_DIRECTORY is 16384 in the asm-generic numbering aarch64
+    // uses (65536 is O_DIRECT there, and opening a directory
+    // with it answers EINVAL — measured under qemu).
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_fd", Ty::I32,
+        lxCall("openat",
+               ExprList(lxNum(-100, pos),
+                        lxVar("__aster_cn_t_lx_path", pos),
+                        lxNum(16384, pos), lxNum(0, pos)),
+               pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_fd", pos),
+              lxNum(0, pos), pos),
+        failValue(), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(8192, pos), pos), pos));
+    {
+        StmtList fail;
+        fail.v.push_back(mkExprStmt(
+            lxCall("close",
+                   ExprList(lxVar("__aster_cn_t_lx_fd", pos)),
+                   pos),
+            pos));
+        fail.v.push_back(returnStmt(failValue(), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+                  lxNum(0, pos), pos),
+            std::move(fail), pos));
+    }
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_total", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_failed", Ty::I32,
+                                lxNum(0, pos), pos));
+    if (!countMode)
+        fn.body.push_back(mkLetStmt(
+            "__aster_cn_t_lx_result", tyPtrToElem(Ty::U8),
+            lxNum(0, pos), pos));
+    StmtList loop;
+    loop.v.push_back(mkLetStmt(
+        "__aster_cn_t_lx_n", Ty::I32,
+        lxCall("__aster_cn_t_getdents64",
+               ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                        lxVar("__aster_cn_t_lx_buf", pos),
+                        lxNum(8192, pos)),
+               pos),
+        pos));
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(-4, pos), pos),
+        StmtList(lxContinue(pos)), pos));
+    {
+        StmtList bad;
+        bad.v.push_back(mkAssignStmt("__aster_cn_t_lx_failed",
+                                     lxNum(1, pos), pos));
+        bad.v.push_back(lxBreak(pos));
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_n", pos),
+                  lxNum(0, pos), pos),
+            std::move(bad), pos));
+    }
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_n", pos),
+              lxNum(0, pos), pos),
+        StmtList(lxBreak(pos)), pos));
+    loop.v.push_back(mkLetStmt("__aster_cn_t_lx_off", Ty::I32,
+                               lxNum(0, pos), pos));
+    StmtList records;
+    auto nameByte = [&](int64_t delta) {
+        return lxByteAt(
+            "__aster_cn_t_lx_buf",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_off", pos),
+                  lxNum(19 + delta, pos), pos),
+            pos);
+    };
+    records.v.push_back(mkLetStmt(
+        "__aster_cn_t_lx_reclen", Ty::I32,
+        lxBin(Expr::Add,
+              lxByteAt("__aster_cn_t_lx_buf",
+                       lxBin(Expr::Add,
+                             lxVar("__aster_cn_t_lx_off", pos),
+                             lxNum(16, pos), pos),
+                       pos),
+              lxBin(Expr::Shl,
+                    lxByteAt("__aster_cn_t_lx_buf",
+                             lxBin(Expr::Add,
+                                   lxVar("__aster_cn_t_lx_off",
+                                         pos),
+                                   lxNum(17, pos), pos),
+                             pos),
+                    lxNum(8, pos), pos),
+              pos),
+        pos));
+    {
+        // A record that cannot hold the header plus a name is a
+        // malformed batch; fail instead of spinning on it.
+        StmtList bad;
+        bad.v.push_back(mkAssignStmt("__aster_cn_t_lx_failed",
+                                     lxNum(1, pos), pos));
+        bad.v.push_back(lxBreak(pos));
+        records.v.push_back(lxIf(
+            lxBin(Expr::Le, lxVar("__aster_cn_t_lx_reclen", pos),
+                  lxNum(19, pos), pos),
+            std::move(bad), pos));
+    }
+    {
+        StmtList take;
+        if (!countMode) {
+            StmtList copy;
+            copy.v.push_back(mkLetStmt(
+                "__aster_cn_t_lx_len", Ty::I32,
+                lxCall("__aster_cn_t_str_length",
+                       ExprList(lxBin(
+                           Expr::Add,
+                           lxVar("__aster_cn_t_lx_buf", pos),
+                           lxBin(Expr::Add,
+                                 lxVar("__aster_cn_t_lx_off", pos),
+                                 lxNum(19, pos), pos),
+                           pos)),
+                       pos),
+                pos));
+            copy.v.push_back(mkAssignStmt(
+                "__aster_cn_t_lx_result",
+                lxAlloc(lxBin(Expr::Add,
+                              lxVar("__aster_cn_t_lx_len", pos),
+                              lxNum(1, pos), pos),
+                        pos),
+                pos));
+            StmtList bytes;
+            bytes.v.push_back(lxByteStore(
+                "__aster_cn_t_lx_result",
+                lxVar("__aster_cn_t_lx_i", pos),
+                lxByteAt("__aster_cn_t_lx_buf",
+                         lxBin(Expr::Add,
+                               lxBin(Expr::Add,
+                                     lxVar("__aster_cn_t_lx_off",
+                                           pos),
+                                     lxNum(19, pos), pos),
+                               lxVar("__aster_cn_t_lx_i", pos),
+                               pos),
+                         pos),
+                pos));
+            bytes.v.push_back(mkAssignStmt(
+                "__aster_cn_t_lx_i",
+                lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                      lxNum(1, pos), pos),
+                pos));
+            StmtList guarded;
+            guarded.v.push_back(mkLetStmt("__aster_cn_t_lx_i",
+                                          Ty::I32, lxNum(0, pos),
+                                          pos));
+            guarded.v.push_back(lxWhile(
+                lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                      lxVar("__aster_cn_t_lx_len", pos), pos),
+                std::move(bytes), pos));
+            guarded.v.push_back(lxByteStore(
+                "__aster_cn_t_lx_result",
+                lxVar("__aster_cn_t_lx_len", pos), lxNum(0, pos),
+                pos));
+            copy.v.push_back(lxIf(
+                lxBin(Expr::Ne,
+                      lxVar("__aster_cn_t_lx_result", pos),
+                      lxNum(0, pos), pos),
+                std::move(guarded), pos));
+            take.v.push_back(lxIf(
+                lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_total", pos),
+                      lxVar("__aster_cn_t_lx_index", pos), pos),
+                std::move(copy), pos));
+        }
+        take.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_total",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_total", pos),
+                  lxNum(1, pos), pos),
+            pos));
+        E isDot = lxBin(
+            Expr::And,
+            lxBin(Expr::Eq, nameByte(0), lxNum(46, pos), pos),
+            lxBin(Expr::Or,
+                  lxBin(Expr::Eq, nameByte(1), lxNum(0, pos), pos),
+                  lxBin(Expr::And,
+                        lxBin(Expr::Eq, nameByte(1), lxNum(46, pos),
+                              pos),
+                        lxBin(Expr::Eq, nameByte(2), lxNum(0, pos),
+                              pos),
+                        pos),
+                  pos),
+            pos);
+        E notDot = mkExpr(Expr::Not, pos);
+        notDot->a = std::move(isDot);
+        records.v.push_back(
+            lxIf(std::move(notDot), std::move(take), pos));
+    }
+    records.v.push_back(mkAssignStmt(
+        "__aster_cn_t_lx_off",
+        lxBin(Expr::Add, lxVar("__aster_cn_t_lx_off", pos),
+              lxVar("__aster_cn_t_lx_reclen", pos), pos),
+        pos));
+    loop.v.push_back(lxWhile(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_off", pos),
+              lxVar("__aster_cn_t_lx_n", pos), pos),
+        std::move(records), pos));
+    if (!countMode)
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_result", pos),
+                  lxNum(0, pos), pos),
+            StmtList(lxBreak(pos)), pos));
+    loop.v.push_back(lxIf(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_failed", pos),
+              lxNum(0, pos), pos),
+        StmtList(lxBreak(pos)), pos));
+    fn.body.push_back(
+        lxWhile(lxNum(1, pos), std::move(loop), pos));
+    fn.body.push_back(mkExprStmt(
+        lxCall("close", ExprList(lxVar("__aster_cn_t_lx_fd", pos)),
+               pos),
+        pos));
+    if (countMode) {
+        fn.body.push_back(ifReturn(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_failed", pos),
+                  lxNum(0, pos), pos),
+            lxNum(-1, pos), pos));
+        fn.body.push_back(returnStmt(
+            lxVar("__aster_cn_t_lx_total", pos), pos));
+    } else {
+        fn.body.push_back(ifReturn(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_result", pos),
+                  lxNum(0, pos), pos),
+            lxEmptyText(ctx, pos), pos));
+        fn.body.push_back(returnStmt(
+            lxVar("__aster_cn_t_lx_result", pos), pos));
+    }
+    lxFinish(ctx, fn);
+}
+} // namespace
+
+// Linux取目录条目个数(路径) -> 整数: entries excluding "." and
+// ".."; -1 when the directory cannot be opened or scanned.
+void ensureLinuxDirCount(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    ensureLinuxDirScan(ctx, pos, true);
+}
+
+// Linux取目录条目(路径, 索引) -> 文本: the entry name at the
+// index in scan order (unspecified, filesystem order); out of
+// range or unscannable answers the empty text.
+void ensureLinuxDirEntry(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    ensureLinuxDirScan(ctx, pos, false);
+}
+
+// Linux是否为普通文件(路径) -> 整数 1/0: newfstatat following
+// symlinks (like 是否为目录's open+fstat), S_IFREG test on
+// st_mode (u32 at +16 in the asm-generic struct stat).
+void ensureLinuxIsFile(TLoweringContext& ctx,
+                       const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_is_file"))
+        return;
+    ensureArena(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_is_file",
+                             "Linux是否为普通文件", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_path", tyPtrToElem(Ty::U8));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_path", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(128, pos), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_r", Ty::I32,
+        lxCall("__aster_cn_t_newfstatat",
+               ExprList(lxNum(-100, pos),
+                        lxVar("__aster_cn_t_lx_path", pos),
+                        lxVar("__aster_cn_t_lx_buf", pos),
+                        lxNum(0, pos)),
+               pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_r", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq,
+              lxBin(Expr::BitAnd,
+                    lxFieldAt("__aster_cn_t_lx_buf", Ty::I32, 4,
+                              pos),
+                    lxNum(61440, pos), pos),
+              lxNum(32768, pos), pos),
+        lxNum(1, pos), pos));
+    fn.body.push_back(returnStmt(lxNum(0, pos), pos));
     lxFinish(ctx, fn);
 }
 

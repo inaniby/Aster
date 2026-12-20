@@ -2340,6 +2340,59 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(!e.args.empty())throw Error(loc(e.line,e.col,"__aster_cn_t_gettid expects no arguments"));
             return Ty::I32;
         }
+        // Linux 基本库 系统操作 syscalls (asm-generic numbers, typed to
+        // agree with the codegen side): getpid 172, getppid 173,
+        // clone 220 (fork form: SIGCHLD flags, null stack — the child
+        // shares the parent's stack copy-on-write and returns 0),
+        // execve 221, wait4 260, exit_group 94, getdents64 61,
+        // newfstatat 79. Private spellings, like the futex/gettid
+        // pair, so a user function of the plain name cannot shadow
+        // the library's own path.
+        if((e.name=="__aster_cn_t_getpid"||e.name=="__aster_cn_t_getppid")&&!arities.count(e.name)){
+            if(!e.args.empty())throw Error(loc(e.line,e.col,e.name+" expects no arguments"));
+            return Ty::I32;
+        }
+        if(e.name=="__aster_cn_t_clone"&&!arities.count(e.name)){
+            if(e.args.size()!=5)throw Error(loc(e.line,e.col,"__aster_cn_t_clone expects (flags: i64, stack: ptr, parent_tid: ptr, tls: ptr, child_tid: ptr)"));
+            if(typeOf(*e.args[0])==Ty::Ptr||typeOf(*e.args[0])==Ty::Bool)throw Error(loc(e.line,e.col,"__aster_cn_t_clone first argument must be i64"));
+            for(size_t i=1;i<5;++i)
+                if(typeOf(*e.args[i])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_clone arguments 2-5 must be ptr"));
+            return Ty::I32;
+        }
+        if(e.name=="__aster_cn_t_execve"&&!arities.count(e.name)){
+            if(e.args.size()!=3)throw Error(loc(e.line,e.col,"__aster_cn_t_execve expects (path: ptr, argv: ptr, envp: ptr)"));
+            for(size_t i=0;i<3;++i)
+                if(typeOf(*e.args[i])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_execve arguments must be ptr"));
+            return Ty::I32;
+        }
+        if(e.name=="__aster_cn_t_wait4"&&!arities.count(e.name)){
+            if(e.args.size()!=4)throw Error(loc(e.line,e.col,"__aster_cn_t_wait4 expects (pid: i32, status: ptr, options: i32, rusage: ptr)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_wait4 first argument must be i32"));
+            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_wait4 second argument must be ptr"));
+            if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_wait4 third argument must be i32"));
+            if(typeOf(*e.args[3])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_wait4 fourth argument must be ptr"));
+            return Ty::I32;
+        }
+        if(e.name=="__aster_cn_t_exit_group"&&!arities.count(e.name)){
+            if(e.args.size()!=1)throw Error(loc(e.line,e.col,"__aster_cn_t_exit_group expects (code: i32)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_exit_group argument must be i32"));
+            return Ty::I32;
+        }
+        if(e.name=="__aster_cn_t_getdents64"&&!arities.count(e.name)){
+            if(e.args.size()!=3)throw Error(loc(e.line,e.col,"__aster_cn_t_getdents64 expects (fd: i32, buf: ptr, count: i32)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_getdents64 first argument must be i32"));
+            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_getdents64 second argument must be ptr"));
+            if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_getdents64 third argument must be i32"));
+            return Ty::I32;
+        }
+        if(e.name=="__aster_cn_t_newfstatat"&&!arities.count(e.name)){
+            if(e.args.size()!=4)throw Error(loc(e.line,e.col,"__aster_cn_t_newfstatat expects (dirfd: i32, path: ptr, buf: ptr, flags: i32)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_newfstatat first argument must be i32"));
+            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_newfstatat second argument must be ptr"));
+            if(typeOf(*e.args[2])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_newfstatat third argument must be ptr"));
+            if(typeOf(*e.args[3])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_newfstatat fourth argument must be i32"));
+            return Ty::I32;
+        }
         const size_t* sig=arities.find(e.name);
         if(!sig){
             // v0.23.24-dev: an indirect call. The callee is a ptr variable —

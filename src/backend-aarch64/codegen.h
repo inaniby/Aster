@@ -1892,6 +1892,65 @@ struct Codegen {
                     if(!e.args.empty())throw Error(loc(e.line,e.col,"__aster_cn_t_gettid expects no arguments"));
                     return syscallInsn(178,e.args,std::vector<Ty>{});
                 }
+                // Linux 基本库 系统操作 syscalls (asm-generic numbers,
+                // same table as above): getpid 172, getppid 173,
+                // clone 220, execve 221, wait4 260, exit_group 94,
+                // getdents64 61, newfstatat 79. clone in fork form
+                // (flags SIGCHLD, stack null) needs no trampoline:
+                // the child resumes at the same PC on a copy-on-write
+                // copy of the parent's stack and registers, so the
+                // syscallInsn spill/restore reads back identical
+                // values on both sides and only x0 differs (child
+                // pid in the parent, 0 in the child).
+                if(e.name=="__aster_cn_t_getpid"&&!functionArities.count(e.name)){
+                    if(!e.args.empty())throw Error(loc(e.line,e.col,"__aster_cn_t_getpid expects no arguments"));
+                    return syscallInsn(172,e.args,std::vector<Ty>{});
+                }
+                if(e.name=="__aster_cn_t_getppid"&&!functionArities.count(e.name)){
+                    if(!e.args.empty())throw Error(loc(e.line,e.col,"__aster_cn_t_getppid expects no arguments"));
+                    return syscallInsn(173,e.args,std::vector<Ty>{});
+                }
+                if(e.name=="__aster_cn_t_clone"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=5)throw Error(loc(e.line,e.col,"__aster_cn_t_clone expects (flags: i64, stack: ptr, parent_tid: ptr, tls: ptr, child_tid: ptr)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_clone first argument must be i64"));
+                    for(size_t i=1;i<5;++i)
+                        if(!exprIsPtr(*e.args[i]))throw Error(loc(e.line,e.col,"__aster_cn_t_clone arguments 2-5 must be ptr"));
+                    return syscallInsn(220,e.args,std::vector<Ty>{Ty::I64,Ty::Ptr,Ty::Ptr,Ty::Ptr,Ty::Ptr});
+                }
+                if(e.name=="__aster_cn_t_execve"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"__aster_cn_t_execve expects (path: ptr, argv: ptr, envp: ptr)"));
+                    for(size_t i=0;i<3;++i)
+                        if(!exprIsPtr(*e.args[i]))throw Error(loc(e.line,e.col,"__aster_cn_t_execve arguments must be ptr"));
+                    return syscallInsn(221,e.args,std::vector<Ty>{Ty::Ptr,Ty::Ptr,Ty::Ptr});
+                }
+                if(e.name=="__aster_cn_t_wait4"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=4)throw Error(loc(e.line,e.col,"__aster_cn_t_wait4 expects (pid: i32, status: ptr, options: i32, rusage: ptr)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_wait4 first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"__aster_cn_t_wait4 second argument must be ptr"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"__aster_cn_t_wait4 third argument must be i32"));
+                    if(!exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"__aster_cn_t_wait4 fourth argument must be ptr"));
+                    return syscallInsn(260,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::I32,Ty::Ptr});
+                }
+                if(e.name=="__aster_cn_t_exit_group"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=1)throw Error(loc(e.line,e.col,"__aster_cn_t_exit_group expects (code: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_exit_group argument must be i32"));
+                    return syscallInsn(94,e.args,std::vector<Ty>{Ty::I32});
+                }
+                if(e.name=="__aster_cn_t_getdents64"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"__aster_cn_t_getdents64 expects (fd: i32, buf: ptr, count: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_getdents64 first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"__aster_cn_t_getdents64 second argument must be ptr"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"__aster_cn_t_getdents64 third argument must be i32"));
+                    return syscallInsn(61,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::I32});
+                }
+                if(e.name=="__aster_cn_t_newfstatat"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=4)throw Error(loc(e.line,e.col,"__aster_cn_t_newfstatat expects (dirfd: i32, path: ptr, buf: ptr, flags: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_newfstatat first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"__aster_cn_t_newfstatat second argument must be ptr"));
+                    if(!exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"__aster_cn_t_newfstatat third argument must be ptr"));
+                    if(exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"__aster_cn_t_newfstatat fourth argument must be i32"));
+                    return syscallInsn(79,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::Ptr,Ty::I32});
+                }
                 // v0.23.82-dev [c10]: a call on a call's result — `getCb2()(41, 42)`,
                 // `arr[0](41)`, `(*p)(41)`, `h.onGet()(41)`. The callee is an
                 // expression (`e.a`, `e.name` empty), so there is no name for
