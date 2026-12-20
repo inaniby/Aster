@@ -2,7 +2,7 @@
 
 // Aster 自写 Linux 基本库（结绳语法）。网络 socket 与信号，
 // 实现自写、零 libc，直接走 Linux 系统调用（socket/bind/
-// listen/accept/connect/getsockname/sendto/recvfrom/setsockopt/
+// listen/accept4/connect/getsockname/sendto/recvfrom/setsockopt/
 // close/kill/rt_sigaction/getpid，asm-generic 编号）。
 //
 // 语义与偏差登记：

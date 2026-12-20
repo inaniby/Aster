@@ -4,7 +4,10 @@
 #
 # --linux 档: the probe references the dl primitives, so the linker
 # must emit PLT imports for dlopen/dlsym/dlclose/dlerror with
-# DT_NEEDED libdl.so (derived by ndkLibraryFor, same table the .so
+# DT_NEEDED libdl.so + libc.so (libdl derived by ndkLibraryFor,
+# same table the .so; libc.so rides along so bionic loads it at
+# startup — dlopen of a not-yet-loaded libc.so is refused with a
+# TLS IE access model error, device-verified),
 # writer uses) and eager binding (DT_BIND_NOW). Verified two ways:
 #   1. structurally, by the independent ELF parser below (derived
 #      from the ELF64 spec: DT_NEEDED set, undefined .dynsym entries,
@@ -198,7 +201,7 @@ cat >"$TMP/static.t" <<'EOF'
 EOF
 
 # ---- --linux 档:构建 + 独立结构校验 ----
-"$BIN" build-t --linux stdlib-t-linux/动态库.t "$TMP/probe.t" -o "$TMP/probe" >"$TMP/build.log" 2>&1
+"$BIN" build-t --linux "$TMP/probe.t" -o "$TMP/probe" >"$TMP/build.log" 2>&1
 python3 - "$TMP/probe" <<'PY'
 import struct, sys
 path = sys.argv[1]
@@ -238,7 +241,7 @@ def dynstr(n):
     end = data.index(b"\0", strtab + n)
     return data[strtab + n:end].decode()
 needed = [dynstr(v) for v in tagmap.get(1, [])]
-assert needed == ["libdl.so"], f"DT_NEEDED={needed}, want [libdl.so]"
+assert needed == ["libdl.so", "libc.so"], f"DT_NEEDED={needed}, want [libdl.so, libc.so]"
 assert 24 in tagmap or (30 in tagmap and tagmap[30][0] & 8), \
     "no DT_BIND_NOW / DT_FLAGS DF_BIND_NOW (eager binding)"
 assert tagmap.get(0x6FFFFFFB, [0])[0] & 0x08000000, "DT_FLAGS_1 PIE missing"
@@ -316,7 +319,7 @@ assert tagmap.get(0x6FFFFFF9, [0])[0] == relcount, \
 print(f"structure ok: DT_NEEDED={needed} imports={sorted(undef)} "
       f"dynsym={count} rela={relasz // 24} (relative={relcount})")
 PY
-echo "PASS --linux 动态库 PLT 导入结构 (DT_NEEDED libdl.so + JUMP_SLOT + BIND_NOW)"
+echo "PASS --linux 动态库 PLT 导入结构 (DT_NEEDED libdl.so+libc.so + JUMP_SLOT + BIND_NOW)"
 
 # ---- --linux 档:qemu + glibc sysroot 真跑 ----
 SYSROOT_SRC=/usr/aarch64-linux-gnu/lib
@@ -326,6 +329,7 @@ if [ -f "$SYSROOT_SRC/ld-linux-aarch64.so.1" ] && [ -f "$SYSROOT_SRC/libc.so.6" 
     mkdir -p "$SYS/system/bin" "$SYS/lib/aarch64-linux-gnu" "$SYS/usr/lib"
     cp "$SYSROOT_SRC/ld-linux-aarch64.so.1" "$SYS/system/bin/linker64"
     ln -s "$SYSROOT_SRC/libc.so.6" "$SYS/lib/libdl.so"
+    ln -s "$SYSROOT_SRC/libc.so.6" "$SYS/lib/libc.so"
     ln -s "$SYSROOT_SRC/libc.so.6" "$SYS/lib/aarch64-linux-gnu/libc.so.6"
     ln -s "$SYSROOT_SRC/ld-linux-aarch64.so.1" "$SYS/lib/ld-linux-aarch64.so.1"
     if [ -e "$SYSROOT_SRC/libm.so.6" ]; then
@@ -351,7 +355,7 @@ else
 fi
 
 # ---- --linux-static 档:具名失败不崩 ----
-"$BIN" build-t --linux-static stdlib-t-linux/动态库.t "$TMP/static.t" -o "$TMP/static" >"$TMP/build-static.log" 2>&1
+"$BIN" build-t --linux-static "$TMP/static.t" -o "$TMP/static" >"$TMP/build-static.log" 2>&1
 python3 tools/check-t-linux-pie.py --static "$TMP/static" >/dev/null
 set +e
 out=$(qemu-aarch64 "$TMP/static" 2>"$TMP/static.err")
@@ -364,7 +368,7 @@ case "$out" in *"静态"*) ;; *) echo "FAIL static error not named: $out"; exit 
 echo "PASS --linux-static 动态库具名失败 (无效库 + 静态档原因, 空地址调用答 0)"
 
 # 同一探针静态档:打开失败具名退出 11,不崩
-"$BIN" build-t --linux-static stdlib-t-linux/动态库.t "$TMP/probe.t" -o "$TMP/probe-static" >"$TMP/build-probe-static.log" 2>&1
+"$BIN" build-t --linux-static "$TMP/probe.t" -o "$TMP/probe-static" >"$TMP/build-probe-static.log" 2>&1
 set +e
 out=$(qemu-aarch64 "$TMP/probe-static" 2>"$TMP/probe-static.err")
 code=$?

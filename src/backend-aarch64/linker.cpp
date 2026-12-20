@@ -7802,6 +7802,19 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                 if(std::find(pieNeeded.begin(),pieNeeded.end(),lib)==pieNeeded.end())
                     pieNeeded.push_back(lib);
             }
+            // dlopen imports also need libc.so loaded at startup:
+            // bionic refuses to dlopen libc.so into a process
+            // where it is not already a dependency ("TLS symbol
+            // ... using IE access model", device-verified
+            // 2026-12-20 NX789J Termux — the image carries no
+            // PT_TLS surplus for a dlopened libc). With libc.so
+            // in DT_NEEDED the loader maps it first and dlopen
+            // answers the existing handle.
+            if(std::find(pieNeeded.begin(),pieNeeded.end(),
+                         "libdl.so")!=pieNeeded.end()&&
+               std::find(pieNeeded.begin(),pieNeeded.end(),
+                         "libc.so")==pieNeeded.end())
+                pieNeeded.push_back("libc.so");
         }
     }
     const uint64_t textVaddr=base+pageSize;

@@ -3,9 +3,8 @@
 # 目录遍历 (stdlib-t-linux/系统操作.t + 文件操作.t 目录条目).
 # The probe self-checks every API and answers distinct exit codes
 # per failure; it runs under qemu-aarch64 as a --linux-static
-# static PIE (explicit 系统操作.t beside the prepended library,
-# until the integration line adds it to the library list) and in
-# explicit-stdlib ET_EXEC form. A hello without the new APIs must
+# static PIE (--linux-static auto-prepends the ten-file library,
+# 系统操作.t included) and in explicit-stdlib ET_EXEC form. A hello without the new APIs must
 # not grow: text stays pruned, and with ASTER_OLD set the hello
 # bytes and the old binary's failure on the probe are both
 # asserted (old-fail leg).
@@ -184,12 +183,16 @@ run_probe() {
     esac
 }
 
-# --linux-static 静态 PIE：显式带 系统操作.t（集成线把该文件
-# 加入库清单后可去掉显式参数），qemu 直跑。
-"$BIN" build-t --linux-static stdlib-t-linux/系统操作.t "$TMP/probe.t" \
+# --linux-static 静态 PIE：库清单自动带入 系统操作.t，qemu 直跑。
+"$BIN" build-t --linux-static "$TMP/probe.t" \
     -o "$TMP/probe-static" >"$TMP/build-static.log" 2>&1
 run_probe "$TMP/probe-static"
 echo "PASS 系统操作 --linux-static qemu (参数/环境/进程/目录)"
+# 执行命令 shell 回退：产物须带 /system/bin/sh（Android 无
+# /bin/sh）；主机 qemu 只能走 /bin/sh，结构断言兜底，真机验
+# 回退实跑。
+grep -aq '/system/bin/sh' "$TMP/probe-static" || { echo "FAIL exec fallback /system/bin/sh missing"; exit 1; }
+echo "PASS 执行命令带 /system/bin/sh 回退 (结构断言)"
 
 # 显式库文件 ET_EXEC 形同源码再跑一遍。
 "$BIN" build-t stdlib-t-linux/控制台.t stdlib-t-linux/文件操作.t \
@@ -210,7 +213,7 @@ cat >"$TMP/exit.t" <<'EOF'
     结束 方法
 结束 类
 EOF
-"$BIN" build-t --linux-static stdlib-t-linux/系统操作.t "$TMP/exit.t" \
+"$BIN" build-t --linux-static "$TMP/exit.t" \
     -o "$TMP/exit-probe" >"$TMP/build-exit.log" 2>&1
 set +e
 out=$(qemu-aarch64 "$TMP/exit-probe")
@@ -219,6 +222,34 @@ set -e
 [ "$code" = 42 ] || { echo "FAIL 进程.退出 exit code: $code"; exit 1; }
 [ "$out" = "退出前" ] || { echo "FAIL 进程.退出 stdout: $out"; exit 1; }
 echo "PASS 进程.退出(42)"
+
+# 线程事件里读环境变量：setter 可达性判定须穿过事件覆写
+# 路径（入口 -> 线程.启动 -> 被启动），否则初始环境没人灌入。
+cat >"$TMP/thread-env.t" <<'EOF'
+类 我的线程 : 线程
+    事件 被启动()
+        如果 环境.取环境变量([[ASTER_LF_THREAD]]) == [[线程值]] 则
+            控制台.输出行([[THREAD-ENV-OK]])
+        否则
+            控制台.输出行([[THREAD-ENV-FAIL]])
+        结束 如果
+    结束 事件
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        变量 t : 我的线程 = 创建 我的线程
+        t.启动()
+        时间操作.延时(300)
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux-static "$TMP/thread-env.t" \
+    -o "$TMP/thread-env" >"$TMP/build-thread-env.log" 2>&1
+out=$(ASTER_LF_THREAD=线程值 qemu-aarch64 "$TMP/thread-env")
+[ "$out" = "THREAD-ENV-OK" ] || { echo "FAIL thread env: $out"; exit 1; }
+echo "PASS 线程事件读环境变量 (setter 可达性穿事件路径)"
 
 # 无新 API 的 hello 不增大：gc-sections 裁掉全部系统原语，
 # text 仍在数 KB 内。

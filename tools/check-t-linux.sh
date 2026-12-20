@@ -1223,15 +1223,18 @@ if cpp[start:end] != ast:
 print("PASS embedded Linux task runtime in sync")
 PYEOF
 
-# 绳包副本形态：项目 绳包/Linux基本库/源代码/ 七文件，入口在
-# 子目录、cwd 在别处时从入口文件目录向上发现；显式传齐七文件
-# 不重复带入；显式只传控制台.t 时从同目录补齐其余；绳包缺文件
-# fail-closed 点名（不回退到编译器 stdlib-t-linux/）。
+# 绳包副本形态：项目 绳包/Linux基本库/源代码/ 十文件，入口在
+# 子目录、cwd 在别处时从入口文件目录向上发现；显式传齐十文件
+# 不重复带入；显式只传控制台.t 时从同目录补齐其余；旧七文件
+# 绳包与缺文件绳包 fail-closed 点名（不回退到编译器
+# stdlib-t-linux/）。
 case "$BIN" in /*) BIN_ABS=$BIN ;; *) BIN_ABS=$ROOT/$BIN ;; esac
 mkdir -p "$TMP/proj/绳包/Linux基本库/源代码" "$TMP/proj/src"
 cp stdlib-t-linux/控制台.t stdlib-t-linux/文件操作.t stdlib-t-linux/时间操作.t \
    stdlib-t-linux/工具类.t stdlib-t-linux/基本类型.t \
    stdlib-t-linux/数据结构.t stdlib-t-linux/多线程.t \
+   stdlib-t-linux/系统操作.t stdlib-t-linux/网络操作.t \
+   stdlib-t-linux/动态库.t \
    "$TMP/proj/绳包/Linux基本库/源代码/"
 cat >"$TMP/proj/src/main.t" <<'EOF'
 类 启动类
@@ -1250,18 +1253,29 @@ ROPE="$TMP/proj/绳包/Linux基本库/源代码"
 (cd "$TMP" && "$BIN_ABS" build-t --linux-static \
     "$ROPE/控制台.t" "$ROPE/文件操作.t" "$ROPE/时间操作.t" \
     "$ROPE/工具类.t" "$ROPE/基本类型.t" "$ROPE/数据结构.t" \
-    "$ROPE/多线程.t" \
+    "$ROPE/多线程.t" "$ROPE/系统操作.t" "$ROPE/网络操作.t" \
+    "$ROPE/动态库.t" \
     "$TMP/proj/src/main.t" -o "$TMP/proj/hello2") >"$TMP/build-rope2.log" 2>&1 \
   || { cat "$TMP/build-rope2.log"; echo "FAIL explicit rope files build (duplicated?)"; exit 1; }
 out=$(qemu-aarch64 "$TMP/proj/hello2")
 [ "$out" = "绳包:42" ] || { echo "FAIL explicit rope run: $out"; exit 1; }
-echo "PASS 显式传绳包七文件不重复带入"
+echo "PASS 显式传绳包十文件不重复带入"
 (cd "$TMP" && "$BIN_ABS" build-t --linux-static \
     "$ROPE/控制台.t" "$TMP/proj/src/main.t" -o "$TMP/proj/hello3") >"$TMP/build-rope3.log" 2>&1 \
   || { cat "$TMP/build-rope3.log"; echo "FAIL explicit partial rope build"; exit 1; }
 out=$(qemu-aarch64 "$TMP/proj/hello3")
 [ "$out" = "绳包:42" ] || { echo "FAIL explicit partial rope run: $out"; exit 1; }
 echo "PASS 显式传部分绳包文件从同目录补齐"
+# 旧七文件绳包（缺系统操作/网络操作/动态库）fail-closed 点名。
+rm "$ROPE/系统操作.t" "$ROPE/网络操作.t" "$ROPE/动态库.t"
+if (cd "$TMP" && "$BIN_ABS" build-t --linux-static "$TMP/proj/src/main.t" -o "$TMP/proj/hello-old7") >"$TMP/build-rope-old7.log" 2>&1; then
+    echo "FAIL old seven-file rope library unexpectedly builds"
+    exit 1
+fi
+grep -q "系统操作.t" "$TMP/build-rope-old7.log" || { echo "FAIL old-rope error does not name 系统操作.t"; cat "$TMP/build-rope-old7.log"; exit 1; }
+echo "PASS 旧七文件绳包 fail-closed 点名 系统操作.t"
+cp stdlib-t-linux/系统操作.t stdlib-t-linux/网络操作.t \
+   stdlib-t-linux/动态库.t "$ROPE/"
 rm "$ROPE/工具类.t"
 if (cd "$TMP" && "$BIN_ABS" build-t --linux-static "$TMP/proj/src/main.t" -o "$TMP/proj/hello4") >"$TMP/build-rope4.log" 2>&1; then
     echo "FAIL incomplete rope library unexpectedly builds"
@@ -1276,6 +1290,9 @@ grep -q "绳包/Linux基本库/源代码" "$TMP/help.log" || { echo "FAIL help t
 grep -q "工具类.t" "$TMP/help.log" || { echo "FAIL help text lacks 工具类.t"; exit 1; }
 grep -q "数据结构.t" "$TMP/help.log" || { echo "FAIL help text lacks 数据结构.t"; exit 1; }
 grep -q "多线程.t" "$TMP/help.log" || { echo "FAIL help text lacks 多线程.t"; exit 1; }
+grep -q "系统操作.t" "$TMP/help.log" || { echo "FAIL help text lacks 系统操作.t"; exit 1; }
+grep -q "网络操作.t" "$TMP/help.log" || { echo "FAIL help text lacks 网络操作.t"; exit 1; }
+grep -q "动态库.t" "$TMP/help.log" || { echo "FAIL help text lacks 动态库.t"; exit 1; }
 echo "PASS build-t --help 绳包形态"
 
 if [ -n "${ASTER_OLD:-}" ]; then

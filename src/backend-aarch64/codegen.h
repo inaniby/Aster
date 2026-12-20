@@ -1882,7 +1882,8 @@ struct Codegen {
                 }
                 // Linux 基本库 network/signal syscalls
                 // (asm-generic numbers, typing as in sema):
-                // socket 198, bind 200, listen 201, accept 202,
+                // socket 198, bind 200, listen 201, accept4 242
+                // (accept 202 seccomp-killed on Android),
                 // connect 203, getsockname 204, sendto 206,
                 // recvfrom 207, setsockopt 208, kill 129,
                 // rt_sigaction 134, getpid 172.
@@ -1906,12 +1907,13 @@ struct Codegen {
                     if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"listen second argument must be i32"));
                     return syscallInsn(201,e.args,std::vector<Ty>{Ty::I32,Ty::I32});
                 }
-                if(e.name=="accept"&&!functionArities.count(e.name)){
-                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"accept expects (fd: i32, addr: ptr, addrlen: ptr)"));
-                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"accept first argument must be i32"));
-                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"accept second argument must be ptr"));
-                    if(!exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"accept third argument must be ptr"));
-                    return syscallInsn(202,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::Ptr});
+                if(e.name=="accept4"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=4)throw Error(loc(e.line,e.col,"accept4 expects (fd: i32, addr: ptr, addrlen: ptr, flags: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"accept4 first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"accept4 second argument must be ptr"));
+                    if(!exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"accept4 third argument must be ptr"));
+                    if(exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"accept4 fourth argument must be i32"));
+                    return syscallInsn(242,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::Ptr,Ty::I32});
                 }
                 if(e.name=="connect"&&!functionArities.count(e.name)){
                     if(e.args.size()!=3)throw Error(loc(e.line,e.col,"connect expects (fd: i32, addr: ptr, addrlen: i32)"));

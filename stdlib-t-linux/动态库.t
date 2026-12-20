@@ -6,8 +6,10 @@
 //
 // 实现路：--linux 档产物带解释器（Android /system/bin/linker64），
 // 编译器为 dlopen/dlsym/dlclose/dlerror 生成 PLT 导入与
-// DT_NEEDED libdl.so（仅当程序真正引用本文件原语时；不用动态库
-// 的程序体积与 DT_NEEDED 不变）。--linux-static 静态档与显式
+// DT_NEEDED libdl.so + libc.so（libc 须启动时载入：bionic 拒绝
+// dlopen 一个尚未载入的 libc.so，报 TLS IE access model 错误，
+// 真机实测；仅当程序真正引用本文件原语时才带，不用动态库的
+// 程序体积与 DT_NEEDED 不变）。--linux-static 静态档与显式
 // 库文件 ET_EXEC 形没有动态链接器，打开恒返回无效库，
 // 取错误信息 给出具名原因，不崩溃；间接调用原语本身两档都可用
 // （地址为 0 时返回 0/空文本/0.0，不跳空地址）。

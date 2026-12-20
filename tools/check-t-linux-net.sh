@@ -1,10 +1,8 @@
 #!/bin/sh
 # Linux 基本库 网络操作 (TCP/UDP socket + 信号) check.
-# Explicit-stdlib-file form (ET_EXEC, qemu-aarch64 direct run):
-# the --linux/--linux-static built-in library list in src/aster.cpp
-# gains 网络操作.t on the integration line, after which the same
-# probe also builds in --linux-static form. Until then this script
-# passes stdlib-t-linux/控制台.t + 网络操作.t explicitly.
+# --linux-static form (static PIE, qemu-aarch64 direct run): the
+# built-in library list in src/aster.cpp auto-prepends the
+# ten-file library, 网络操作.t included.
 # The probe is single-process loopback: listen on port 0, connect
 # via localhost, echo round-trip, UDP datagram round-trip, signal
 # ignore + kill-self + signal-0 probe. Failure = distinct exit
@@ -165,8 +163,8 @@ cat >"$TMP/net.t" <<'EOF'
 结束 类
 EOF
 
-"$BIN" build-t stdlib-t-linux/控制台.t stdlib-t-linux/网络操作.t \
-    "$TMP/net.t" -o "$TMP/net" >"$TMP/build.log" 2>&1 || {
+"$BIN" build-t --linux-static "$TMP/net.t" -o "$TMP/net" \
+    >"$TMP/build.log" 2>&1 || {
     cat "$TMP/build.log"; echo "FAIL net probe build"; exit 1; }
 set +e
 out=$(timeout 20 qemu-aarch64 "$TMP/net" 2>"$TMP/err")
@@ -175,7 +173,19 @@ set -e
 [ "$code" = 0 ] && [ "$out" = "NET-OK" ] || {
     echo "FAIL net probe: code=$code out=$out err=$(cat "$TMP/err")"
     exit 1; }
-echo "PASS 网络操作 TCP/UDP/信号 qemu 回环 (NET-OK)"
+echo "PASS 网络操作 TCP/UDP/信号 --linux-static qemu 回环 (NET-OK)"
+# accept4(242) 不是 accept(202)：Android app seccomp 对 accept
+# 发 SIGSYS（真机 NX789J 实测）。mov x8,#imm 编码扫描兜底。
+python3 - "$TMP/net" <<'PYEOF'
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+insns = set(struct.unpack("<%dI" % (len(data) // 4),
+                          data[:len(data) // 4 * 4]))
+assert 0xD2800008 | (242 << 5) in insns, "accept4 (242) not in probe"
+assert 0xD2800008 | (202 << 5) not in insns, "accept (202) still in probe"
+print("accept4=242 present, accept=202 absent")
+PYEOF
+echo "PASS 接受连接走 accept4(242) 非 accept(202) (结构断言)"
 
 # 无新 API 的 hello 不带网络原语：--linux text 仍在数 KB 内
 # （gc-sections 只带可达原语，与 check-t-linux.sh 同判据）。

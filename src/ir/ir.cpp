@@ -4238,10 +4238,10 @@ static Ty cnExpressionType(const aster_cn::Expression& source,
                                     builtin + " expects (fd: i32, backlog: i32)"));
                 return Ty::I32;
             }
-            if (builtin == "accept") {
-                if (actual != 3)
+            if (builtin == "accept4") {
+                if (actual != 4)
                     throw Error(loc(source.line, source.column,
-                                    builtin + " expects (fd: i32, addr: ptr, addrlen: ptr)"));
+                                    builtin + " expects (fd: i32, addr: ptr, addrlen: ptr, flags: i32)"));
                 return Ty::I32;
             }
             if (builtin == "connect") {

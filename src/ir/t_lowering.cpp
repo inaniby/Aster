@@ -14079,10 +14079,12 @@ void ensureLinuxExit(TLoweringContext& ctx, const TNodePos& pos) {
 
 // Linux执行命令(命令) -> 整数: fork (clone with SIGCHLD and a
 // null stack — aarch64 has no fork syscall) + execve("/bin/sh",
-// {"sh", "-c", 命令}, environment table) + wait4. Answers the
-// exit code, 128+signal when the child was killed by a signal,
-// and -1 when the fork/wait itself failed (a failed execve in the
-// child exits 127, the shell convention). The child path between
+// {"/bin/sh", "-c", 命令}, environment table) + wait4, falling
+// back to execve("/system/bin/sh", ...) when /bin/sh does not
+// exist (Android has no /bin/sh; the shell is /system/bin/sh).
+// Answers the exit code, 128+signal when the child was killed by
+// a signal, and -1 when the fork/wait itself failed (both execve
+// attempts failing in the child exits 127, the shell convention). The child path between
 // clone and execve allocates nothing: argv and envp are built
 // before the clone, and the child only runs the two syscalls on
 // its copy-on-write stack. Other threads do not survive into the
@@ -14172,6 +14174,16 @@ void ensureLinuxExecCommand(TLoweringContext& ctx,
                    ExprList(lxLiteralText(ctx, "/bin/sh", pos),
                             lxVar("__aster_cn_t_lx_argv", pos),
                             lxVar("__aster_cn_t_lx_envp", pos)),
+                   pos),
+            pos));
+        // Android fallback: no /bin/sh there, shell is
+        // /system/bin/sh. argv[0] stays "/bin/sh" (only $0).
+        child.v.push_back(mkExprStmt(
+            lxCall("__aster_cn_t_execve",
+                   ExprList(
+                       lxLiteralText(ctx, "/system/bin/sh", pos),
+                       lxVar("__aster_cn_t_lx_argv", pos),
+                       lxVar("__aster_cn_t_lx_envp", pos)),
                    pos),
             pos));
         child.v.push_back(mkExprStmt(
@@ -15097,7 +15109,10 @@ void ensureLinuxNetLocalPort(TLoweringContext& ctx,
 }
 
 // Linux网络接受连接(fd) -> 整数 client fd, -1 on failure.
-// Blocking; EINTR retries.
+// Blocking; EINTR retries. accept4(242, flags 0), not
+// accept(202): Android app seccomp kills accept with SIGSYS
+// (device-verified 2026-12-20, NX789J Termux), bionic uses
+// accept4 itself.
 void ensureLinuxNetAccept(TLoweringContext& ctx,
                           const TNodePos& pos) {
     if (ctx.functionNames.count("__aster_cn_t_linux_net_accept"))
@@ -15110,9 +15125,9 @@ void ensureLinuxNetAccept(TLoweringContext& ctx,
     StmtList loop;
     loop.v.push_back(mkAssignStmt(
         "__aster_cn_t_lx_n",
-        lxCall("accept",
+        lxCall("accept4",
                ExprList(lxVar("__aster_cn_t_lx_fd", pos),
-                        lxNull(pos), lxNull(pos)),
+                        lxNull(pos), lxNull(pos), lxNum(0, pos)),
                pos),
         pos));
     loop.v.push_back(lxIf(
@@ -18096,13 +18111,7 @@ void ensureLinuxThreadStart(TLoweringContext& ctx,
 // answers 0 / "" / 0.0 rather than branching to null).
 // ---------------------------------------------------------------------------
 namespace {
-E lxLiteralText(TLoweringContext& ctx, const char* text,
-                const TNodePos& pos) {
-    E str = mkExpr(Expr::String, pos);
-    str->name = internString(ctx, text);
-    str->isStringValue = true;
-    return mkCast(std::move(str), tyPtrToElem(Ty::U8), pos);
-}
+// lxLiteralText: shared with the 系统操作 primitives above.
 // __aster_cn_t_linux_copy_text(char*) -> 文本: arena copy of a
 // NUL-terminated string; null answers "". Internal helper for
 // dlerror / 调用文本函数 results, whose storage the caller does

@@ -14777,7 +14777,7 @@ static int runBuildT(int argc,char**argv){
     bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false,web=false;std::string output;std::vector<std::string> files;
     const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t;\n           found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t,\n           系统操作.t, 网络操作.t, 动态库.t;\n           found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
         else if(a=="--so")shared=true;
         else if(a=="--linux")linuxStdlib=true;
         else if(a=="--linux-static"){linuxStdlib=true;staticPie=true;}
@@ -14869,7 +14869,8 @@ static int runBuildT(int argc,char**argv){
         // same directory when present there.
         static const char* kLinuxLibFiles[]={
             "控制台.t","文件操作.t","时间操作.t","工具类.t",
-            "基本类型.t","数据结构.t","多线程.t"};
+            "基本类型.t","数据结构.t","多线程.t","系统操作.t",
+            "网络操作.t","动态库.t"};
         auto baseNameOf=[](const std::string& path){
             size_t slash=path.rfind('/');
             return slash==std::string::npos?path
@@ -14972,7 +14973,7 @@ static int runBuildT(int argc,char**argv){
             files.insert(files.begin(),libFiles.begin(),
                          libFiles.end());
             std::cerr<<"aster build-t: note: Linux 基本库 "<<libDir
-                     <<" (控制台.t, 文件操作.t, 时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t)\n";
+                     <<" (控制台.t, 文件操作.t, 时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t, 系统操作.t, 网络操作.t, 动态库.t)\n";
         }
     }
     aster::TProgram merged=mergeTProgramFiles(files,"build-t");
@@ -15018,16 +15019,100 @@ static int runBuildT(int argc,char**argv){
             }
         }
         Function mainFn;mainFn.name="main";mainFn.retType=Ty::I32;
-        // Linux 系统操作 (命令行/环境/进程.执行命令): when the
-        // lowering emitted the sys-args setter, main takes
-        // (argc, argv, envp) — codegen reads them off the initial
-        // stack for a main with parameters — and hands them to
-        // the setter before the entry runs. Without the setter
-        // main stays parameterless, byte-identical to before.
+        // Linux 系统操作 (命令行/环境/进程.执行命令): when a
+        // primitive that reads argc/argv/envp is reachable from
+        // the entry, main takes (argc, argv, envp) — codegen
+        // reads them off the initial stack for a main with
+        // parameters — and hands them to the setter before the
+        // entry runs. Reachability, not mere definition: the
+        // ten-file library lowering defines every primitive its
+        // methods reference, so a hello that never touches
+        // 命令行/环境/执行命令 must stay parameterless and
+        // byte-identical to before (gc-sections then prunes the
+        // setter and its state with the rest).
         bool wantsSysArgs=false;
-        for(const auto& fn:result.functions)
-            if(fn.name=="__aster_cn_t_linux_sys_set_args"&&!fn.external)
-                wantsSysArgs=true;
+        if(hasEntry){
+            static const char* kSysArgPrims[]={
+                "__aster_cn_t_linux_arg_count",
+                "__aster_cn_t_linux_arg_at",
+                "__aster_cn_t_linux_env_get",
+                "__aster_cn_t_linux_env_set",
+                "__aster_cn_t_linux_env_delete",
+                "__aster_cn_t_linux_exec_command"};
+            std::map<std::string,const Function*> byName;
+            for(const auto& fn:result.functions)
+                if(!fn.external)byName.emplace(fn.name,&fn);
+            std::map<std::string,const Global*> byGlobal;
+            for(const auto& global:result.globals)
+                byGlobal.emplace(global.name,&global);
+            std::set<std::string> seen;
+            std::vector<std::string> work;
+            // A name may be a function or a global (class-info
+            // tables carry method addresses in dataRelocs — the
+            // event-handler path, e.g. 线程.被启动 overrides).
+            // Only reachable globals are followed, so library
+            // class tables the entry never instantiates do not
+            // drag their methods in.
+            auto push=[&](const std::string& name){
+                if((byName.count(name)||byGlobal.count(name))&&
+                   seen.insert(name).second)
+                    work.push_back(name);
+            };
+            push("__aster_cn_method_"+
+                 aster::cnMangleSymbolPart("启动类")+"_"+
+                 aster::cnMangleSymbolPart("启动方法"));
+            if(!entryStatic)
+                push("__aster_cn_new_class_"+
+                     aster::cnMangleSymbolPart("启动类"));
+            std::function<void(const Expr*)> walkExpr=
+                [&](const Expr* e){
+                    if(!e)return;
+                    if(!e->name.empty())push(e->name);
+                    walkExpr(e->a.get());
+                    walkExpr(e->b.get());
+                    for(const auto& arg:e->args)
+                        walkExpr(arg.get());
+                };
+            std::function<void(const std::vector<Stmt>&)> walkBody=
+                [&](const std::vector<Stmt>& body){
+                    for(const auto& stmt:body){
+                        walkExpr(stmt.expr.get());
+                        walkExpr(stmt.idx.get());
+                        walkBody(stmt.thenBody);
+                        walkBody(stmt.elseBody);
+                        walkBody(stmt.forInit);
+                        walkBody(stmt.forStep);
+                        for(const auto& caseExpr:stmt.caseExprs)
+                            walkExpr(caseExpr.get());
+                        for(const auto& caseBody:stmt.caseBodies)
+                            walkBody(caseBody);
+                    }
+                };
+            // Static initializers run before the entry; a sys
+            // primitive reached only from one still needs the
+            // setter to have run first.
+            for(const auto& global:result.globals){
+                walkExpr(global.initExpr.get());
+                walkBody(global.runtimeInitStatements);
+            }
+            while(!work.empty()&&!wantsSysArgs){
+                const std::string name=work.back();
+                work.pop_back();
+                for(const char* prim:kSysArgPrims)
+                    if(name==prim)wantsSysArgs=true;
+                const auto fnIt=byName.find(name);
+                if(fnIt!=byName.end())walkBody(fnIt->second->body);
+                const auto globalIt=byGlobal.find(name);
+                if(globalIt!=byGlobal.end()){
+                    for(const auto& reloc:
+                        globalIt->second->dataRelocs)
+                        push(reloc.symbol);
+                    walkExpr(globalIt->second->initExpr.get());
+                    walkBody(
+                        globalIt->second->runtimeInitStatements);
+                }
+            }
+        }
         if(wantsSysArgs){
             const char* names[3]={"__aster_cn_t_argc",
                                   "__aster_cn_t_argv",

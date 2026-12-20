@@ -2329,7 +2329,9 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             return Ty::I32;
         }
         // Linux 基本库 network/signal syscalls (asm-generic):
-        // socket 198, bind 200, listen 201, accept 202,
+        // socket 198, bind 200, listen 201, accept4 242
+        // (accept 202 is seccomp-killed in Android app
+        // processes; bionic itself uses accept4),
         // connect 203, getsockname 204, sendto 206,
         // recvfrom 207, setsockopt 208, kill 129,
         // rt_sigaction 134, getpid 172. Answers are fd / 0 /
@@ -2354,11 +2356,12 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(typeOf(*e.args[1])==Ty::Ptr)throw Error(loc(e.line,e.col,"listen second argument must be i32"));
             return Ty::I32;
         }
-        if(e.name=="accept"&&!arities.count(e.name)){
-            if(e.args.size()!=3)throw Error(loc(e.line,e.col,"accept expects (fd: i32, addr: ptr, addrlen: ptr)"));
-            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"accept first argument must be i32"));
-            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"accept second argument must be ptr"));
-            if(typeOf(*e.args[2])!=Ty::Ptr)throw Error(loc(e.line,e.col,"accept third argument must be ptr"));
+        if(e.name=="accept4"&&!arities.count(e.name)){
+            if(e.args.size()!=4)throw Error(loc(e.line,e.col,"accept4 expects (fd: i32, addr: ptr, addrlen: ptr, flags: i32)"));
+            if(typeOf(*e.args[0])==Ty::Ptr)throw Error(loc(e.line,e.col,"accept4 first argument must be i32"));
+            if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"accept4 second argument must be ptr"));
+            if(typeOf(*e.args[2])!=Ty::Ptr)throw Error(loc(e.line,e.col,"accept4 third argument must be ptr"));
+            if(typeOf(*e.args[3])==Ty::Ptr)throw Error(loc(e.line,e.col,"accept4 fourth argument must be i32"));
             return Ty::I32;
         }
         if(e.name=="connect"&&!arities.count(e.name)){
