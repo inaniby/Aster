@@ -16057,13 +16057,13 @@ namespace {
 // Linux取目录条目 (文件操作.t): one getdents64 scan collects
 // every name ("." and ".." skipped) into an arena array,
 // sorts it byte-wise ascending, and caches it keyed by the
-// path text in one of 8 slots (least-recently-used eviction;
+// path text in one of 64 slots (least-recently-used eviction;
 // a hit or a store restamps the slot). 取目录条目个数 always
 // rescans and replaces that path's slot; 取目录条目 reads the
 // cached slot for its path, so the count and the entries of
 // one listing agree even if the directory changes between
 // the calls (changes show up at the next count call), and
-// alternating between up to 8 directories does not evict
+// alternating between up to 64 directories does not evict
 // each other's snapshots. An entry call with no slot for
 // its path scans first. The cache runs under a ticket lock;
 // entry name pointers are arena strings and stay valid
@@ -16080,7 +16080,7 @@ void ensureLinuxDirState(TLoweringContext& ctx,
                        Ty::I32);
     addPrimitiveGlobal(ctx, "__aster_cn_t_linux_dir_lock_serving",
                        Ty::I32);
-    // 8 snapshot slots as parallel arena arrays (paths and
+    // 64 snapshot slots as parallel arena arrays (paths and
     // entries are pointer slots, counts/valids/stamps i32
     // slots), allocated on first use under the lock.
     // snap_last_entries hands the selected slot's entries to
@@ -16214,11 +16214,11 @@ void ensureLinuxDirState(TLoweringContext& ctx,
                 const char* name;
                 int64_t bytes;
             } arrays[] = {
-                {"__aster_cn_t_linux_dir_snap_paths", 64},
-                {"__aster_cn_t_linux_dir_snap_entries_arr", 64},
-                {"__aster_cn_t_linux_dir_snap_counts", 32},
-                {"__aster_cn_t_linux_dir_snap_valids", 32},
-                {"__aster_cn_t_linux_dir_snap_stamps", 32},
+                {"__aster_cn_t_linux_dir_snap_paths", 512},
+                {"__aster_cn_t_linux_dir_snap_entries_arr", 512},
+                {"__aster_cn_t_linux_dir_snap_counts", 256},
+                {"__aster_cn_t_linux_dir_snap_valids", 256},
+                {"__aster_cn_t_linux_dir_snap_stamps", 256},
             };
             for (const auto& array : arrays)
                 alloc.v.push_back(mkAssignStmt(
@@ -16349,7 +16349,7 @@ void ensureLinuxDirState(TLoweringContext& ctx,
                 pos));
             fn.body.push_back(lxWhile(
                 lxBin(Expr::Lt, slotVar("__aster_cn_t_lx_k"),
-                      lxNum(8, pos), pos),
+                      lxNum(64, pos), pos),
                 std::move(scan), pos));
         }
         // Cached hit (entry call): restamp and answer the
@@ -22383,14 +22383,6 @@ void ensureLinuxSigState(TLoweringContext& ctx,
                        Ty::Ptr);
     addPrimitiveGlobal(ctx, "__aster_cn_t_linux_sig_handlers",
                        Ty::Ptr);
-    // Set by the first registration; the clone_thread
-    // trampoline in codegen keys the per-thread alternate
-    // signal stack install off this global's presence (and
-    // value), so thread programs that never register a
-    // handler keep their exact bytes.
-    addPrimitiveGlobal(ctx,
-                       "__aster_cn_t_linux_sig_altstack_wanted",
-                       Ty::I32);
     {
         // Alternate signal stack for the calling thread
         // (sigaltstack + SA_ONSTACK at registration): 64 KiB
@@ -22635,10 +22627,16 @@ void ensureLinuxSigState(TLoweringContext& ctx,
 // SA_ONSTACK with a 64 KiB alternate signal stack installed
 // on the registering thread first (sigaltstack; failure does
 // not block registration — the handler then runs on the
-// normal stack). Threads started after the first
-// registration install their own alternate stack in the
-// clone trampoline (see codegen); threads already running
-// keep whatever stack they have. Re-registering a signal
+// normal stack). Every thread this library creates
+// (线程.启动 and the coroutine runtime's lx_spawn pools /
+// timer / dedicated threads) installs its own alternate
+// stack in the clone trampoline at spawn, regardless of
+// registration order (see codegen; compile-time gated on
+// registration being reachable, so programs that never
+// register keep their exact bytes). Threads not created by
+// this library (the main thread, external/host threads)
+// only get one when they register themselves.
+// Re-registering a signal
 // replaces the handler object; the counter keeps counting.
 // Signals 9/19 and numbers outside 1..64, and a null handler
 // object, answer 0.
@@ -22702,16 +22700,14 @@ void ensureLinuxSigRegister(TLoweringContext& ctx,
         pos));
     {
         StmtList install;
-        // Alternate stack on this thread + the wanted flag
-        // future threads key off; result deliberately ignored
-        // (see the function comment).
+        // Alternate stack on this thread; result deliberately
+        // ignored (see the function comment). Library-created
+        // threads install their own at spawn in the clone
+        // trampoline, independent of this registration.
         install.v.push_back(mkExprStmt(
             lxCall("__aster_cn_t_linux_sig_altstack_install",
                    ExprList(), pos),
             pos));
-        install.v.push_back(mkAssignStmt(
-            "__aster_cn_t_linux_sig_altstack_wanted",
-            lxNum(1, pos), pos));
         install.v.push_back(lxTextSlotStore(
             "__aster_cn_t_linux_sig_handlers",
             lxBin(Expr::Sub, lxVar("__aster_cn_t_lx_sig", pos),
