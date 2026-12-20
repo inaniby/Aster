@@ -450,7 +450,15 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   // address-valued .data fields. With an interpreter
                   // the linker applies them; without one (static
                   // PIE) a self-relocation entry stub does.
-                  bool dynamicPie=false);
+                  bool dynamicPie=false,
+                  // Explicit import libraries (@外部函数 declared
+                  // library names): undefined symbol -> DT_NEEDED
+                  // library, overriding the ndkLibraryFor
+                  // derivation for that symbol. Only symbols that
+                  // survive gc and actually become PLT imports
+                  // contribute a DT_NEEDED entry. Empty (default)
+                  // keeps bytes identical.
+                  const std::map<std::string,std::string>& importLibraries={});
 
 // Outcome of one gc-sections pass, for callers that must fail closed
 // when pruning was requested but skipped (build-t-apk): a skipped pass
@@ -540,7 +548,13 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // (2026-12-19); null/disabled keeps the
                        // historical bytes. The outcome lands in
                        // gcReport->anti when gcReport is given.
-                       const AntiTamperOptions* antiTamper=nullptr);
+                       const AntiTamperOptions* antiTamper=nullptr,
+                       // Explicit import libraries (@外部函数
+                       // declared library names): undefined symbol
+                       // -> DT_NEEDED library, overriding the
+                       // ndkLibraryFor derivation for that symbol.
+                       // Empty (default) keeps bytes identical.
+                       const std::map<std::string,std::string>& importLibraries={});
 
 std::string baseNameOf(const std::string& p);
 

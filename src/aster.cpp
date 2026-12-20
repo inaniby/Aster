@@ -15180,6 +15180,30 @@ static int runBuildT(int argc,char**argv){
     options.linuxDlImport=shared||(linuxStdlib&&!staticPie);
     aster::TLoweringResult result=aster::tLowerProgram(merged,options);
     diagEmitNotes(result.notes,"aster build-t: note: ");
+    // @外部函数 declarations (binding:外部函数 records,
+    // "<symbol> <library|-> <signature>"): the explicit
+    // symbol -> DT_NEEDED library map for the linker. A "-"
+    // library keeps the ndkLibraryFor derivation. Lowering has
+    // already refused declarations in shapes without a dynamic
+    // linker, so this map is empty there.
+    std::map<std::string,std::string> importLibraries;
+    for(const auto& record:result.bindings){
+        if(record.kind!="binding:外部函数")continue;
+        size_t sp1=record.value.find(' ');
+        size_t sp2=sp1==std::string::npos
+            ?std::string::npos:record.value.find(' ',sp1+1);
+        if(sp1==std::string::npos||sp2==std::string::npos)
+            throw Error("build-t: malformed @外部函数 record '"+
+                        record.value+"'");
+        std::string symbol=record.value.substr(0,sp1);
+        std::string library=
+            record.value.substr(sp1+1,sp2-sp1-1);
+        if(library!="-")importLibraries[symbol]=library;
+        std::cerr<<"aster build-t: note: @外部函数 "<<record.owner
+                 <<"."<<record.name<<" -> "<<symbol
+                 <<" ("<<(library=="-"?"DT_NEEDED 按符号派生":library)
+                 <<")\n";
+    }
     if(placeholder){
         for(const auto& t:trapTPlaceholderExternals(result.functions))
             std::cerr<<"aster build-t: placeholder trap "<<t<<"\n";
@@ -15412,7 +15436,7 @@ static int runBuildT(int argc,char**argv){
             linkObjs.push_back(tempRuntime);
             std::cerr<<"aster build-t: note: Linux 协程运行时已 spliced (td_task_* contract)\n";
         }
-        if(shared)linkSharedObjects(linkObjs,output,output,{});
+        if(shared)linkSharedObjects(linkObjs,output,output,{},4096,false,false,false,{},nullptr,nullptr,{},nullptr,nullptr,importLibraries);
         // --linux: Android terminal direct run. ET_DYN PIE with
         // PT_INTERP /system/bin/linker64 (bionic refuses ET_EXEC and
         // a bare static PIE gets no linker TLS setup), 16 KB pages
@@ -15428,7 +15452,7 @@ static int runBuildT(int argc,char**argv){
         // five-file library (2026-12-20: 17.3 KB text without,
         // the conversion/format primitives alone ~8 KB).
         else if(staticPie)linkObjects(linkObjs,output,0,3,linuxStdlib?16384:4096,linuxStdlib,false,{},{},"",true);
-        else if(linuxStdlib)linkObjects(linkObjs,output,0,3,16384,true,false,{},{},"/system/bin/linker64",true);
+        else if(linuxStdlib)linkObjects(linkObjs,output,0,3,16384,true,false,{},{},"/system/bin/linker64",true,importLibraries);
         else linkObjects(linkObjs,output,0x400000,2);
     }catch(...){std::remove(temp.c_str());std::remove(tempRuntime.c_str());throw;}
     std::remove(temp.c_str());

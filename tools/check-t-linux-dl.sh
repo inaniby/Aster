@@ -1,6 +1,9 @@
 #!/bin/sh
 # Linux 基本库 动态库 check: stdlib-t-linux/动态库.t (dlopen/dlsym/
-# dlclose/dlerror + typed indirect calls).
+# dlclose/dlerror + typed indirect calls, incl. the C int
+# 调用整数函数 shape) and the @外部函数 declaration form
+# (direct PLT import, DT_NEEDED from the declared library name
+# through the linker's explicit-needed channel).
 #
 # --linux 档: the probe references the dl primitives, so the linker
 # must emit PLT imports for dlopen/dlsym/dlclose/dlerror with
@@ -22,13 +25,22 @@
 #      strnlen/strncmp/strdup/fabs for real. On the phone the same
 #      artifact runs against bionic linker64 + libdl.so and dlopens
 #      /system/lib64/libc.so (the probe tries that path first).
+# @外部函数 probe: declarations for strlen/atol/abs/atoi/
+# strncmp/strdup/srand/rand (libc.so), fabs/pow (libm.so.6 — a
+# name the symbol-derivation table would never produce, proving
+# the explicit-needed channel: DT_NEEDED must carry libm.so.6
+# and not libm.so) and labs (library omitted, derived libc.so).
+# Covers 整数/长整数/文本/小数/空 parameter and return types,
+# positional and named (函数名=/库名=) spellings. The static
+# shape must refuse the declaration by name; unknown types,
+# non-@静态 and non-empty bodies are named compile errors.
 # --linux-static 档: no interpreter, so 打开 must fail by name
 # (invalid library + 取错误信息 naming the static shape), never
 # crash; indirect calls through a 0 address answer 0/empty.
 # No-regression: hello (no 动态库) keeps zero DT_NEEDED
 # (check-t-linux-pie.py asserts it) and, when ASTER_OLD names a
-# pre-动态库 binary, the exact same file size; the old binary must
-# also fail to build the probe (old-fail / new-pass).
+# pre-@外部函数 binary, the exact same file size; the old binary
+# must also fail to build the @外部函数 probe (old-fail / new-pass).
 # Usage: sh tools/check-t-linux-dl.sh [aster-binary]
 set -eu
 BIN="${1:-build-linux/aster}"
@@ -123,6 +135,34 @@ cat >"$TMP/probe.t" <<'EOF'
         如果 小数值 != 2.5 则
             返回 22
         结束 如果
+        // C int 返回:调用整数函数从 w0 读并符号扩展,负数正确
+        地址 = 库.取函数地址([[atoi]])
+        变量 整数值 : 整数 = 动态库.以文本调用整数函数(地址, [[-123]])
+        控制台.输出行([[atoi=]] + 类型转换.整数到文本(整数值))
+        如果 整数值 != -123 则
+            返回 51
+        结束 如果
+        变量 扩展值 : 长整数 = 整数值
+        如果 扩展值 != -123 则
+            返回 52
+        结束 如果
+        地址 = 库.取函数地址([[abs]])
+        整数值 = 动态库.调用整数函数(地址, -7)
+        如果 整数值 != 7 则
+            返回 53
+        结束 如果
+        地址 = 库.取函数地址([[strncmp]])
+        整数值 = 动态库.调用整数函数(地址, 动态库.文本地址([[abc]]), 动态库.文本地址([[abd]]), 3)
+        控制台.输出行([[strncmp-int=]] + 类型转换.整数到文本(整数值))
+        如果 整数值 >= 0 则
+            返回 54
+        结束 如果
+        如果 动态库.调用整数函数(0, 1) != 0 则
+            返回 55
+        结束 如果
+        如果 动态库.以文本调用整数函数(0, [[-1]]) != 0 则
+            返回 56
+        结束 如果
         // 不存在的符号:地址 0,错误信息非空
         地址 = 库.取函数地址([[aster_no_such_symbol_xyz]])
         如果 地址 != 0 则
@@ -194,7 +234,123 @@ cat >"$TMP/static.t" <<'EOF'
         如果 动态库.调用小数函数(0, -2.5) != 0.0 则
             返回 49
         结束 如果
+        如果 动态库.调用整数函数(0) != 0 则
+            返回 57
+        结束 如果
+        如果 动态库.调用整数函数(0, 1, 2, 3) != 0 则
+            返回 58
+        结束 如果
+        如果 动态库.以文本调用整数函数(0, [[-1]]) != 0 则
+            返回 59
+        结束 如果
         控制台.输出行([[static-ok]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+cat >"$TMP/ext.t" <<'EOF'
+类 外部C
+    @静态
+    @外部函数([[strlen]], [[libc.so]])
+    方法 长度(内容: 文本): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[atol]], [[libc.so]])
+    方法 文本到长整数(内容: 文本): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[atoi]], [[libc.so]])
+    方法 文本到整数(内容: 文本): 整数
+    结束 方法
+
+    @静态
+    @外部函数([[abs]], [[libc.so]])
+    方法 整数绝对值(数值: 整数): 整数
+    结束 方法
+
+    @静态
+    @外部函数([[labs]])
+    方法 长整数绝对值(数值: 长整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[strncmp]], [[libc.so]])
+    方法 比较文本(左: 文本, 右: 文本, 个数: 长整数): 整数
+    结束 方法
+
+    @静态
+    @外部函数([[strdup]], [[libc.so]])
+    方法 复制文本(内容: 文本): 文本
+    结束 方法
+
+    @静态
+    @外部函数(函数名=[[fabs]], 库名=[[libm.so.6]])
+    方法 小数绝对值(数值: 小数): 小数
+    结束 方法
+
+    @静态
+    @外部函数([[pow]], [[libm.so.6]])
+    方法 幂(底数: 小数, 指数: 小数): 小数
+    结束 方法
+
+    @静态
+    @外部函数([[srand]], [[libc.so]])
+    方法 设置随机种子(种子: 整数)
+    结束 方法
+
+    @静态
+    @外部函数([[rand]], [[libc.so]])
+    方法 随机数(): 整数
+    结束 方法
+结束 类
+
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        如果 外部C.长度([[hello]]) != 5 则
+            返回 61
+        结束 如果
+        控制台.输出行([[ext-strlen=]] + 类型转换.长整数到文本(外部C.长度([[hello]])))
+        如果 外部C.文本到长整数([[12345]]) != 12345 则
+            返回 62
+        结束 如果
+        变量 整数值 : 整数 = 外部C.文本到整数([[-123]])
+        控制台.输出行([[ext-atoi=]] + 类型转换.整数到文本(整数值))
+        如果 整数值 != -123 则
+            返回 63
+        结束 如果
+        如果 外部C.整数绝对值(-7) != 7 则
+            返回 64
+        结束 如果
+        如果 外部C.长整数绝对值(-9) != 9 则
+            返回 65
+        结束 如果
+        如果 外部C.比较文本([[abc]], [[abd]], 3) >= 0 则
+            返回 66
+        结束 如果
+        如果 外部C.比较文本([[abc]], [[abd]], 2) != 0 则
+            返回 67
+        结束 如果
+        变量 副本 : 文本 = 外部C.复制文本([[你好abc]])
+        控制台.输出行([[ext-strdup=]] + 副本)
+        如果 副本 != [[你好abc]] 则
+            返回 68
+        结束 如果
+        如果 外部C.小数绝对值(-2.5) != 2.5 则
+            返回 69
+        结束 如果
+        如果 外部C.幂(2.0, 10.0) != 1024.0 则
+            返回 70
+        结束 如果
+        外部C.设置随机种子(42)
+        变量 第一 : 整数 = 外部C.随机数()
+        外部C.设置随机种子(42)
+        如果 外部C.随机数() != 第一 则
+            返回 71
+        结束 如果
+        控制台.输出行([[ext-ok]])
         返回 0
     结束 方法
 结束 类
@@ -343,16 +499,176 @@ if [ -f "$SYSROOT_SRC/ld-linux-aarch64.so.1" ] && [ -f "$SYSROOT_SRC/libc.so.6" 
     echo "$out"
     [ "$code" = 0 ] || { echo "FAIL probe exit=$code"; cat "$TMP/probe.err"; exit 1; }
     for want in "strlen=5" "atol=12345" "abs=7" "getpid-ok" "strnlen=3" \
-                "strncmp=0" "strdup=你好abc" "fabs=2.5" "invalid-ok"; do
+                "strncmp=0" "strdup=你好abc" "fabs=2.5" "atoi=-123" \
+                "invalid-ok"; do
         case "$out" in
             *"$want"*) ;;
             *) echo "FAIL probe output missing: $want"; exit 1 ;;
         esac
     done
-    echo "PASS --linux 动态库 qemu 真跑 (dlopen libc, strlen/atol/abs/getpid/strnlen/strncmp/strdup/fabs)"
+    echo "PASS --linux 动态库 qemu 真跑 (dlopen libc, strlen/atol/abs/getpid/strnlen/strncmp/strdup/fabs/atoi 整数符号扩展)"
 else
     echo "SKIP qemu dlopen run: no aarch64 glibc sysroot / qemu-aarch64 on this host"
 fi
+
+# ---- @外部函数:--linux 档构建 + 结构校验 + qemu 真跑 ----
+"$BIN" build-t --linux "$TMP/ext.t" -o "$TMP/ext" >"$TMP/build-ext.log" 2>&1
+python3 - "$TMP/ext" <<'PY'
+import struct, sys
+path = sys.argv[1]
+data = open(path, "rb").read()
+assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1
+(e_type, e_machine) = struct.unpack_from("<HH", data, 16)
+assert e_type == 3 and e_machine == 183, (e_type, e_machine)
+e_phoff, = struct.unpack_from("<Q", data, 32)
+e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+ph = [struct.unpack_from("<IIQQQQQQ", data, e_phoff + i * 56)
+      for i in range(e_phnum)]
+def off_of(vaddr):
+    for t, f, off, va, pa, fsz, msz, al in ph:
+        if t == 1 and va <= vaddr < va + fsz:
+            return off + (vaddr - va)
+    raise AssertionError(f"vaddr {vaddr:#x} not in any PT_LOAD")
+dyn = [p for p in ph if p[0] == 2]
+assert dyn, "missing PT_DYNAMIC"
+_, _, doff, _, _, dfsz, _, _ = dyn[0]
+tagmap = {}
+for i in range(dfsz // 16):
+    tag, val = struct.unpack_from("<qQ", data, doff + i * 16)
+    tagmap.setdefault(tag, []).append(val)
+    if tag == 0:
+        break
+strtab = off_of(tagmap[5][0])
+def dynstr(n):
+    end = data.index(b"\0", strtab + n)
+    return data[strtab + n:end].decode()
+needed = [dynstr(v) for v in tagmap.get(1, [])]
+# Declared library names win over symbol derivation: fabs/pow
+# name libm.so.6 (derivation would say libm.so); labs omits the
+# library and derives libc.so. No dlopen import, so no libdl.so.
+assert needed == ["libc.so", "libm.so.6"], \
+    f"DT_NEEDED={needed}, want [libc.so, libm.so.6]"
+symtab = off_of(tagmap[6][0])
+ghoff = off_of(tagmap[0x6FFFFEF5][0])
+nbuckets, symoffset, bloom_size, bloom_shift = struct.unpack_from(
+    "<IIII", data, ghoff)
+buckets_at = ghoff + 16 + bloom_size * 8
+buckets = struct.unpack_from("<%dI" % nbuckets, data, buckets_at)
+chain_at = buckets_at + nbuckets * 4
+count = symoffset
+for b in buckets:
+    if b == 0:
+        continue
+    i = b
+    while True:
+        h, = struct.unpack_from("<I", data, chain_at + (i - symoffset) * 4)
+        i += 1
+        if h & 1:
+            break
+    count = max(count, i)
+syms = []
+for i in range(count):
+    name, info, other, shndx, value, size = struct.unpack_from(
+        "<IBBHQQ", data, symtab + i * 24)
+    syms.append((dynstr(name) if name else "", info, shndx))
+undef = {n for n, info, shndx in syms if n and shndx == 0}
+want = {"strlen", "atol", "atoi", "abs", "labs", "strncmp",
+        "strdup", "fabs", "pow", "srand", "rand"}
+assert undef == want, f"undefined dynsym={sorted(undef)}"
+rela = off_of(tagmap[7][0]); relasz = tagmap[8][0]
+slots = set()
+for i in range(relasz // 24):
+    r_off, r_info, r_add = struct.unpack_from("<QQq", data, rela + i * 24)
+    r_sym, r_type = r_info >> 32, r_info & 0xFFFFFFFF
+    if r_type == 1026:
+        slots.add(syms[r_sym][0])
+assert slots == want, f"JUMP_SLOT symbols={sorted(slots)}"
+print(f"ext structure ok: DT_NEEDED={needed} imports={sorted(undef)}")
+PY
+echo "PASS @外部函数 PLT 导入结构 (DT_NEEDED libc.so+libm.so.6 显式库名, 无 libm.so/libdl.so)"
+if [ -f "$SYSROOT_SRC/ld-linux-aarch64.so.1" ] && [ -f "$SYSROOT_SRC/libc.so.6" ] \
+   && command -v qemu-aarch64 >/dev/null 2>&1; then
+    set +e
+    out=$(qemu-aarch64 -L "$SYS" "$TMP/ext" 2>"$TMP/ext.err")
+    code=$?
+    set -e
+    echo "$out"
+    [ "$code" = 0 ] || { echo "FAIL ext exit=$code"; cat "$TMP/ext.err"; exit 1; }
+    for want in "ext-strlen=5" "ext-atoi=-123" "ext-strdup=你好abc" "ext-ok"; do
+        case "$out" in
+            *"$want"*) ;;
+            *) echo "FAIL ext output missing: $want"; exit 1 ;;
+        esac
+    done
+    echo "PASS @外部函数 qemu 真跑 (strlen/atol/atoi/abs/labs/strncmp/strdup/fabs/pow/srand/rand)"
+else
+    echo "SKIP qemu @外部函数 run: no aarch64 glibc sysroot / qemu-aarch64 on this host"
+fi
+
+# @外部函数 具名拒绝:静态档 / 未知类型 / 非静态 / 非空方法体
+expect_fail() {
+    desc="$1"; needle="$2"; shift 2
+    set +e
+    "$@" >"$TMP/expect-fail.log" 2>&1
+    code=$?
+    set -e
+    [ "$code" != 0 ] || { echo "FAIL $desc unexpectedly succeeded"; exit 1; }
+    case "$(cat "$TMP/expect-fail.log")" in
+        *"$needle"*) ;;
+        *) echo "FAIL $desc error does not name '$needle':"; cat "$TMP/expect-fail.log"; exit 1 ;;
+    esac
+    echo "PASS @外部函数 具名拒绝: $desc"
+}
+expect_fail "静态档" "动态链接器" \
+    "$BIN" build-t --linux-static "$TMP/ext.t" -o "$TMP/ext-static"
+cat >"$TMP/ext-bad-type.t" <<'EOF'
+类 外部C
+    @静态
+    @外部函数([[strlen]], [[libc.so]])
+    方法 长度(内容: 逻辑型): 长整数
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "未知参数类型 逻辑型" "逻辑型" \
+    "$BIN" build-t --linux "$TMP/ext-bad-type.t" -o "$TMP/ext-bad-type"
+cat >"$TMP/ext-bad-static.t" <<'EOF'
+类 外部C
+    @外部函数([[strlen]], [[libc.so]])
+    方法 长度(内容: 文本): 长整数
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "非静态" "静态" \
+    "$BIN" build-t --linux "$TMP/ext-bad-static.t" -o "$TMP/ext-bad-static"
+cat >"$TMP/ext-bad-body.t" <<'EOF'
+类 外部C
+    @静态
+    @外部函数([[strlen]], [[libc.so]])
+    方法 长度(内容: 文本): 长整数
+        返回 0
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "非空方法体" "空" \
+    "$BIN" build-t --linux "$TMP/ext-bad-body.t" -o "$TMP/ext-bad-body"
 
 # ---- --linux-static 档:具名失败不崩 ----
 "$BIN" build-t --linux-static "$TMP/static.t" -o "$TMP/static" >"$TMP/build-static.log" 2>&1
@@ -393,12 +709,15 @@ if [ -n "${ASTER_OLD:-}" ]; then
     else
         echo "PASS hello 体积不变 ($hello_size B, 字节有差)"
     fi
-    # 旧败新过:旧二进制编探针必须失败
+    # 旧败新过:@外部函数 声明形旧二进制不认 (unknown annotation)。
+    # 动态库探针本身不再作旧败腿:基线旧二进制已有 dlopen 原语,
+    # 新增的整数调用原语在旧 lowering 里降为未解析 PLT stub 仍能
+    # 链接成功,构建成功不是有效的旧败信号。
     set +e
-    "$ASTER_OLD" build-t --linux stdlib-t-linux/动态库.t "$TMP/probe.t" -o "$TMP/probe-old" >"$TMP/build-probe-old.log" 2>&1
+    "$ASTER_OLD" build-t --linux "$TMP/ext.t" -o "$TMP/ext-old" >"$TMP/build-ext-old.log" 2>&1
     code=$?
     set -e
-    [ "$code" != 0 ] || { echo "FAIL old binary built the dl probe"; exit 1; }
-    echo "PASS 旧二进制编动态库探针失败 (exit $code), 新二进制过"
+    [ "$code" != 0 ] || { echo "FAIL old binary built the @外部函数 probe"; exit 1; }
+    echo "PASS 旧二进制编 @外部函数 探针失败 (exit $code), 新二进制过"
 fi
 echo "PASS check-t-linux-dl all"

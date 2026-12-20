@@ -6416,7 +6416,8 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        const std::vector<std::string>* exportOnly,
                        const std::vector<std::string>& gcWeak,
                        const std::vector<std::string>* objectKeys,
-                       const AntiTamperOptions* antiTamper){
+                       const AntiTamperOptions* antiTamper,
+                       const std::map<std::string,std::string>& importLibraries){
     if(inputs.empty())throw Error("link-so requires at least one input object");
     LinkTimer linkTimer;
     // Incremental link units: resolve each input to its parsed
@@ -7300,8 +7301,15 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     {
         std::set<std::string> have(spec.needed.begin(), spec.needed.end());
         auto addNeeded=[&](const std::string& lib){ if(have.insert(lib).second) spec.needed.push_back(lib); };
-        for (const auto& s : spec.importFuncs) addNeeded(ndkLibraryFor(s));
-        for (const auto& s : spec.importObjects) addNeeded(ndkLibraryFor(s));
+        // @外部函数 declared library names override the
+        // ndkLibraryFor derivation per symbol (explicit-needed
+        // channel for arbitrary library names).
+        auto libraryFor=[&](const std::string& s){
+            auto it=importLibraries.find(s);
+            return it!=importLibraries.end()?it->second:ndkLibraryFor(s);
+        };
+        for (const auto& s : spec.importFuncs) addNeeded(libraryFor(s));
+        for (const auto& s : spec.importObjects) addNeeded(libraryFor(s));
     }
     for(const auto& f:debugLineFixups)dbgPatchAddress(mergedDebugLine,f.first,pageSize+f.second);
     spec.debugLine=mergedDebugLine;
@@ -7491,7 +7499,8 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   uint64_t pageSize,bool gcSections,bool verbose,
                   const std::vector<std::string>& gcKeep,
                   const std::vector<std::string>& gcWeak,
-                  const std::string& interp,bool dynamicPie){
+                  const std::string& interp,bool dynamicPie,
+                  const std::map<std::string,std::string>& importLibraries){
     if(base%pageSize)throw Error("internal error: link base must be page aligned");
     if((!interp.empty()||dynamicPie)&&(etype!=3||base!=0))
         throw Error("internal error: a dynamic PIE requires an ET_DYN link at base 0");
@@ -7798,7 +7807,13 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                 for(int b=0;b<8;++b)mergedData.push_back(0);
                 definitions.emplace(name,Def{stub.stubOff,0,12});
                 pieStubs.push_back(stub);
-                const std::string lib=ndkLibraryFor(name);
+                // @外部函数 declared library name overrides the
+                // ndkLibraryFor derivation (explicit-needed
+                // channel); only imports that survive gc reach
+                // here, so an uncalled declaration adds nothing.
+                auto libIt=importLibraries.find(name);
+                const std::string lib=libIt!=importLibraries.end()
+                    ?libIt->second:ndkLibraryFor(name);
                 if(std::find(pieNeeded.begin(),pieNeeded.end(),lib)==pieNeeded.end())
                     pieNeeded.push_back(lib);
             }
