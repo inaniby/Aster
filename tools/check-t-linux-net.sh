@@ -1,7 +1,8 @@
 #!/bin/sh
 # Linux 基本库 网络操作 (TCP/UDP socket + 信号 + DNS 域名解析 +
 # UDP 源地址 + 字节缓冲二进制收发 + IPv6/AAAA + DNS 缓存/
-# CNAME 跟随/TC 走 TCP + UDP 源分槽) check.
+# CNAME 跟随/TC 走 TCP + UDP 源分槽 + IPv6 域名服务器/
+# DNS 负缓存/双族连接竞速) check.
 # --linux-static form (static PIE, qemu-aarch64 direct run): the
 # built-in library list in src/aster.cpp auto-prepends the
 # ten-file library, 网络操作.t included.
@@ -13,11 +14,15 @@
 # socket, binary (NUL-containing) TCP/UDP transfer through
 # 字节缓冲, signal ignore + kill-self + signal-0 probe. DNS is
 # served by a local fake DNS server (python3, UDP+TCP on
-# 127.0.0.1, ephemeral port): A/AAAA answers, CNAME-only chains
-# (follow, loop, too deep), TC-truncated UDP answers retried
-# over TCP, TTL cache scenarios (the answer changes after a
-# short window), wrong-id retry, NXDOMAIN. No external
-# network is touched.
+# 127.0.0.1 and ::1, same ephemeral port): A/AAAA answers,
+# CNAME-only chains (follow, loop, too deep), TC-truncated UDP
+# answers retried over TCP (both families), TTL cache and
+# negative-cache scenarios (the answer changes after a short
+# window), wrong-id retry, NXDOMAIN, dual-stack names for the
+# connect race (one family unroutable, both refused). An
+# unshare-guarded section also proves an IPv6 nameserver line
+# in /etc/resolv.conf (fake DNS on ::1:53 in a private net
+# namespace). No external network is touched.
 # Failure = distinct exit code; success prints NET-OK.
 # ASTER_OLD_NET optionally names a baseline binary (pre-network,
 # pre-DNS, or pre-IPv6/cache) that must fail this check while
@@ -37,9 +42,10 @@ cat >"$TMP/fake-dns.py" <<'PYEOF'
 import socket, struct, sys, threading, time
 # UDP and TCP on the same port: TC answers over UDP are retried
 # over TCP against the same server, as a real resolver does.
+want_port = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-tcp.bind(("127.0.0.1", 0))
+tcp.bind(("127.0.0.1", want_port))
 tcp.listen(8)
 tcp.settimeout(60)
 port = tcp.getsockname()[1]
@@ -47,8 +53,19 @@ sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 sock.bind(("127.0.0.1", port))
 sock.settimeout(60)
+# The same server on ::1, same port: explicit IPv6 nameserver
+# and IPv6 resolv.conf scenarios query this side.
+tcp6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+tcp6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+tcp6.bind(("::1", port))
+tcp6.listen(8)
+tcp6.settimeout(60)
+sock6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+sock6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock6.bind(("::1", port))
+sock6.settimeout(60)
 print(port, flush=True)
-def reply(data, addr):
+def reply(sock, data, addr):
     # Some sandboxed environments refuse sendto with an explicit
     # destination (EPERM) while allowing a connected socket --
     # the same restriction the library's UDP send path falls
@@ -62,9 +79,10 @@ def reply(data, addr):
         # (SO_REUSEADDR) so the listening socket never closes:
         # close+rebind left a gap where a retry query could
         # draw ICMP port-unreachable and fail the resolve.
-        tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tmp = socket.socket(sock.family, socket.SOCK_DGRAM)
         tmp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        tmp.bind(("127.0.0.1", port))
+        tmp.bind((("127.0.0.1" if sock.family == socket.AF_INET
+                   else "::1"), port))
         tmp.connect(addr)
         tmp.send(data)
         tmp.close()
@@ -151,6 +169,27 @@ def answers_for(name, qtype, count):
     if name in ("cache.example", "cache0.example",
                 "cachettl.example", "cache6.example"):
         return 0, []
+    if name in ("dual.example", "dualrefused.example"):
+        return ((0, [a_rr("127.0.0.1")]) if qtype == 1
+                else (0, [aaaa_rr("::1")]))
+    if name == "dualbad4.example":
+        # A is TEST-NET-1 (unroutable on a plain network:
+        # pending or unreachable; a proxying sandbox may even
+        # accept it), AAAA is loopback. The hard refusal race
+        # is the external single-family listener section below.
+        return ((0, [a_rr("192.0.2.1")]) if qtype == 1
+                else (0, [aaaa_rr("::1")]))
+    if name == "dualbad6.example":
+        return ((0, [a_rr("127.0.0.1")]) if qtype == 1
+                else (0, [aaaa_rr("2001:db8::99")]))
+    if name == "neg.example" and qtype == 1:
+        # NXDOMAIN inside the window, a real answer after it:
+        # still failing after the window proves negative cache.
+        return (3, []) if fresh(name, qtype) else (0, [a_rr("127.0.0.1")])
+    if name == "neg6.example" and qtype == 28:
+        return (3, []) if fresh(name, qtype) else (0, [aaaa_rr("::1")])
+    if name == "norec.example" and qtype == 1:
+        return (0, []) if fresh(name, qtype) else (0, [a_rr("127.0.0.1")])
     return 3, []
 def build(data, via_tcp):
     name, qend = qname(data)
@@ -168,10 +207,10 @@ def build(data, via_tcp):
     return (data[:2]
             + struct.pack(">HHHHH", flags, 1, len(answers), 0, 0)
             + question + b"".join(answers))
-def tcp_loop():
+def tcp_loop(listener):
     while True:
         try:
-            conn, _ = tcp.accept()
+            conn, _ = listener.accept()
         except socket.timeout:
             return
         with conn:
@@ -194,25 +233,35 @@ def tcp_loop():
             if len(data) == length:
                 resp = build(data, True)
                 conn.sendall(struct.pack(">H", len(resp)) + resp)
-threading.Thread(target=tcp_loop, daemon=True).start()
-while True:
-    try:
-        data, addr = sock.recvfrom(2048)
-    except socket.timeout:
-        break
-    name, qend = qname(data)
-    qtype = struct.unpack(">H", data[qend:qend + 2])[0]
-    if (name == "retry.example" and qtype == 1
-            and seen.get((name, qtype), 0) == 0):
-        # Wrong transaction id: the resolver must skip this and
-        # keep waiting; the retry attempt gets the real answer.
-        seen[(name, qtype)] = 1
-        question = data[12:qend + 4]
-        bad = struct.pack(">H", struct.unpack(">H", data[:2])[0] ^ 0xFFFF)
-        reply(bad + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0)
-                    + question + a_rr("10.9.8.7"), addr)
-        continue
-    reply(build(data, False), addr)
+threading.Thread(target=tcp_loop, args=(tcp,),
+                 daemon=True).start()
+threading.Thread(target=tcp_loop, args=(tcp6,),
+                 daemon=True).start()
+def udp_loop(sock):
+    while True:
+        try:
+            data, addr = sock.recvfrom(2048)
+        except socket.timeout:
+            return
+        name, qend = qname(data)
+        qtype = struct.unpack(">H", data[qend:qend + 2])[0]
+        if (name == "retry.example" and qtype == 1
+                and seen.get((name, qtype), 0) == 0):
+            # Wrong transaction id: the resolver must skip this
+            # and keep waiting; the retry gets the real answer.
+            seen[(name, qtype)] = 1
+            question = data[12:qend + 4]
+            bad = struct.pack(">H",
+                              struct.unpack(">H", data[:2])[0]
+                              ^ 0xFFFF)
+            reply(sock, bad
+                  + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0)
+                  + question + a_rr("10.9.8.7"), addr)
+            continue
+        reply(sock, build(data, False), addr)
+threading.Thread(target=udp_loop, args=(sock6,),
+                 daemon=True).start()
+udp_loop(sock)
 PYEOF
 python3 "$TMP/fake-dns.py" >"$TMP/dns-port" &
 DNS_PID=$!
@@ -757,6 +806,140 @@ cat >"$TMP/net.t" <<EOF
         如果 域名解析.取域名服务器() != "" 则
             返回 88
         结束 如果
+        // ---- 负缓存 / IPv6 域名服务器 / 连接竞速 ----
+        如果 域名解析.设置域名服务器([[127.0.0.1]], $DNS_PORT) == 假 则
+            返回 190
+        结束 如果
+        // NXDOMAIN 负缓存：窗口后服务器已改答真地址，仍失败
+        // = 命中负缓存；重设服务器失效后答真地址
+        如果 域名解析.解析主机([[neg.example]]) != "" 则
+            返回 191
+        结束 如果
+        如果 域名解析.取解析错误().查找文本([[不存在]]) < 0 则
+            返回 192
+        结束 如果
+        时间操作.延时(1000)
+        如果 域名解析.解析主机([[neg.example]]) != "" 则
+            返回 193
+        结束 如果
+        如果 域名解析.取解析错误().查找文本([[不存在]]) < 0 则
+            返回 194
+        结束 如果
+        如果 域名解析.设置域名服务器([[127.0.0.1]], $DNS_PORT) == 假 则
+            返回 195
+        结束 如果
+        如果 域名解析.解析主机([[neg.example]]) != [[127.0.0.1]] 则
+            返回 196
+        结束 如果
+        // 无 A 记录负缓存（同上形态）
+        如果 域名解析.解析主机([[norec.example]]) != "" 则
+            返回 197
+        结束 如果
+        如果 域名解析.取解析错误().查找文本([[无 A 记录]]) < 0 则
+            返回 198
+        结束 如果
+        时间操作.延时(1000)
+        如果 域名解析.解析主机([[norec.example]]) != "" 则
+            返回 199
+        结束 如果
+        如果 域名解析.设置域名服务器([[127.0.0.1]], $DNS_PORT) == 假 则
+            返回 200
+        结束 如果
+        如果 域名解析.解析主机([[norec.example]]) != [[127.0.0.1]] 则
+            返回 201
+        结束 如果
+        // AAAA NXDOMAIN 负缓存
+        如果 域名解析.解析主机6([[neg6.example]]) != "" 则
+            返回 202
+        结束 如果
+        时间操作.延时(1000)
+        如果 域名解析.解析主机6([[neg6.example]]) != "" 则
+            返回 203
+        结束 如果
+        如果 域名解析.设置域名服务器([[127.0.0.1]], $DNS_PORT) == 假 则
+            返回 204
+        结束 如果
+        如果 域名解析.解析主机6([[neg6.example]]) != [[::1]] 则
+            返回 205
+        结束 如果
+        // IPv6 域名服务器：显式设置 ::1，A/AAAA/TC(TCP 同族)
+        如果 域名解析.设置域名服务器([[::1]], $DNS_PORT) == 假 则
+            返回 206
+        结束 如果
+        如果 域名解析.取域名服务器() != [[[::1]:$DNS_PORT]] 则
+            返回 207
+        结束 如果
+        如果 域名解析.解析主机([[test.example]]) != [[127.0.0.1]] 则
+            返回 208
+        结束 如果
+        如果 域名解析.解析主机6([[v6.example]]) != [[2001:db8::5]] 则
+            返回 209
+        结束 如果
+        如果 域名解析.解析主机([[tc.example]]) != [[127.0.0.1]] 则
+            返回 210
+        结束 如果
+        如果 域名解析.设置域名服务器([[2001:db8::1]], 0) == 假 则
+            返回 211
+        结束 如果
+        如果 域名解析.取域名服务器() != [[[2001:db8::1]:53]] 则
+            返回 212
+        结束 如果
+        如果 域名解析.设置域名服务器([[127.0.0.1]], $DNS_PORT) == 假 则
+            返回 213
+        结束 如果
+        // 连接竞速：双族都通、一族不可达另一族胜、双族被拒
+        变量 服务器竞 : 网络服务器 = 网络服务器.监听端口6(0)
+        如果 服务器竞.是否有效() == 假 则
+            返回 214
+        结束 如果
+        变量 端口竞 : 整数 = 服务器竞.取本地端口()
+        变量 客户端竞 : 网络连接 = 网络连接.连接服务器([[dual.example]], 端口竞)
+        如果 客户端竞.是否有效() == 假 则
+            返回 215
+        结束 如果
+        如果 客户端竞.发送文本([[竞速]]) == 假 则
+            返回 216
+        结束 如果
+        变量 连接竞 : 网络连接 = 服务器竞.接受连接()
+        如果 连接竞.是否有效() == 假 或 连接竞.接收文本(1024) != [[竞速]] 则
+            返回 217
+        结束 如果
+        如果 连接竞.发送文本([[race-ok]]) == 假 或 客户端竞.接收文本(1024) != [[race-ok]] 则
+            返回 218
+        结束 如果
+        客户端竞.关闭()
+        连接竞.关闭()
+        // A 不可达（TEST-NET）、AAAA 回环：IPv6 胜，不等 A 超时
+        变量 客户端竞四 : 网络连接 = 网络连接.连接服务器([[dualbad4.example]], 端口竞)
+        如果 客户端竞四.是否有效() == 假 则
+            返回 219
+        结束 如果
+        变量 连接竞四 : 网络连接 = 服务器竞.接受连接()
+        如果 连接竞四.是否有效() == 假 则
+            返回 220
+        结束 如果
+        客户端竞四.关闭()
+        连接竞四.关闭()
+        // AAAA 不可达、A 回环：IPv4 胜
+        变量 客户端竞六 : 网络连接 = 网络连接.连接服务器([[dualbad6.example]], 端口竞)
+        如果 客户端竞六.是否有效() == 假 则
+            返回 221
+        结束 如果
+        变量 连接竞六 : 网络连接 = 服务器竞.接受连接()
+        如果 连接竞六.是否有效() == 假 则
+            返回 222
+        结束 如果
+        客户端竞六.关闭()
+        连接竞六.关闭()
+        服务器竞.关闭()
+        // 双族都通但端口已关闭：双路被拒后无效，不挂死
+        变量 坏竞 : 网络连接 = 网络连接.连接服务器([[dualrefused.example]], 端口竞)
+        如果 坏竞.是否有效() 则
+            返回 223
+        结束 如果
+        如果 域名解析.设置域名服务器("", 0) == 假 则
+            返回 224
+        结束 如果
         // 信号：探活、忽略后 kill 自身存活、恢复默认
         变量 进程号 : 整数 = 信号.取当前进程号()
         如果 进程号 <= 0 则
@@ -794,7 +977,7 @@ set -e
 [ "$code" = 0 ] && [ "$out" = "NET-OK" ] || {
     echo "FAIL net probe: code=$code out=$out err=$(cat "$TMP/err")"
     exit 1; }
-echo "PASS 网络操作 TCP/UDP/信号/DNS/源地址/二进制/IPv6/缓存/CNAME/TC/源分槽 --linux-static qemu 回环+假DNS (NET-OK)"
+echo "PASS 网络操作 TCP/UDP/信号/DNS/源地址/二进制/IPv6/缓存/CNAME/TC/源分槽/负缓存/IPv6域名服务器/连接竞速 --linux-static qemu 回环+假DNS (NET-OK)"
 # accept4(242) 不是 accept(202)：Android app seccomp 对 accept
 # 发 SIGSYS（真机 NX789J 实测）。mov x8,#imm 编码扫描兜底。
 python3 - "$TMP/net" <<'PYEOF'
@@ -804,9 +987,138 @@ insns = set(struct.unpack("<%dI" % (len(data) // 4),
                           data[:len(data) // 4 * 4]))
 assert 0xD2800008 | (242 << 5) in insns, "accept4 (242) not in probe"
 assert 0xD2800008 | (202 << 5) not in insns, "accept (202) still in probe"
-print("accept4=242 present, accept=202 absent")
+# Connect race: ppoll (73) waits both attempts, getsockopt
+# (209) reads SO_ERROR, fcntl (25) clears O_NONBLOCK.
+for num, name in ((73, "ppoll"), (209, "getsockopt"),
+                  (25, "fcntl")):
+    assert 0xD2800008 | (num << 5) in insns, name + " not in probe"
+print("accept4=242 present, accept=202 absent, "
+      "ppoll=73/getsockopt=209/fcntl=25 present")
 PYEOF
-echo "PASS 接受连接走 accept4(242) 非 accept(202) (结构断言)"
+echo "PASS 接受连接走 accept4(242) 非 accept(202)，竞速走 ppoll/getsockopt/fcntl (结构断言)"
+
+# resolv.conf 的 IPv6 nameserver 行：私有 net+mount 命名空间里
+# 把假 DNS 绑到 ::1:53、resolv.conf 只写一行 IPv6 nameserver，
+# 探针不显式设置服务器、靠 resolv.conf 解析。unshare 不可用
+# 时跳过（显式 ::1 服务器上面已覆盖同族查询路径）。
+cat >"$TMP/resolv.t" <<'EOF'
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        如果 域名解析.取域名服务器() != "" 则
+            返回 11
+        结束 如果
+        如果 域名解析.解析主机([[test.example]]) != [[127.0.0.1]] 则
+            返回 12
+        结束 如果
+        如果 域名解析.解析主机6([[v6.example]]) != [[2001:db8::5]] 则
+            返回 13
+        结束 如果
+        控制台.输出行([[RESOLV-OK]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux-static "$TMP/resolv.t" -o "$TMP/resolv" \
+    >"$TMP/resolv-build.log" 2>&1 || {
+    cat "$TMP/resolv-build.log"; echo "FAIL resolv probe build"; exit 1; }
+printf '# comment\n  nameserver   ::1  \n' >"$TMP/resolv.conf"
+if unshare -rmn true 2>/dev/null; then
+    set +e
+    out=$(unshare -rmn sh -c '
+        ip link set lo up 2>/dev/null || ifconfig lo up
+        mount --bind "$1" /etc/resolv.conf || exit 21
+        python3 "$2" 53 >"$3" 2>"$4" &
+        dns=$!
+        i=0
+        while [ ! -s "$3" ] && [ "$i" -lt 50 ]; do
+            sleep 0.1; i=$((i + 1))
+        done
+        timeout 20 qemu-aarch64 "$5"
+        code=$?
+        kill $dns 2>/dev/null
+        exit $code
+    ' sh "$TMP/resolv.conf" "$TMP/fake-dns.py" "$TMP/resolv-port" \
+        "$TMP/resolv-dns.err" "$TMP/resolv" 2>"$TMP/resolv.err")
+    code=$?
+    set -e
+    [ "$code" = 0 ] && [ "$out" = "RESOLV-OK" ] || {
+        echo "FAIL resolv.conf IPv6 nameserver: code=$code out=$out err=$(cat "$TMP/resolv.err") dns=$(cat "$TMP/resolv-dns.err")"
+        exit 1; }
+    echo "PASS resolv.conf IPv6 nameserver 行 (unshare netns ::1:53 假DNS, RESOLV-OK)"
+else
+    echo "SKIP resolv.conf IPv6 nameserver (unshare 不可用)"
+fi
+
+# 连接竞速的真拒绝腿：外部监听器只绑一个族，另一族连接被
+# 内核拒绝（RST），胜族必须照常连通。::1-only 监听时 A
+# (127.0.0.1) 被拒、AAAA 胜（旧二进制只走 A 必失败）；
+# 127.0.0.1-only 监听时 AAAA 被拒、A 胜。
+cat >"$TMP/race-listener.py" <<'PYEOF'
+import socket, sys
+family = socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET
+srv = socket.socket(family, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("::1" if family == socket.AF_INET6 else "127.0.0.1", 0))
+srv.listen(4)
+srv.settimeout(30)
+print(srv.getsockname()[1], flush=True)
+conn, _ = srv.accept()
+conn.settimeout(10)
+data = conn.recv(1024)
+conn.sendall(b"race-ok:" + data)
+conn.close()
+PYEOF
+for fam in 6 4; do
+    rm -f "$TMP/race-port"
+    python3 "$TMP/race-listener.py" "$fam" >"$TMP/race-port" &
+    RACE_PID=$!
+    i=0
+    while [ ! -s "$TMP/race-port" ] && [ "$i" -lt 50 ]; do
+        sleep 0.1; i=$((i + 1))
+    done
+    RACE_PORT=$(cat "$TMP/race-port")
+    cat >"$TMP/race.t" <<EOF
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        如果 域名解析.设置域名服务器([[127.0.0.1]], $DNS_PORT) == 假 则
+            返回 11
+        结束 如果
+        变量 开始 : 长整数 = 时间操作.取当前时间戳()
+        变量 客户端 : 网络连接 = 网络连接.连接服务器([[dual.example]], $RACE_PORT)
+        如果 客户端.是否有效() == 假 则
+            返回 12
+        结束 如果
+        如果 时间操作.取当前时间戳() - 开始 > 5000 则
+            返回 13
+        结束 如果
+        如果 客户端.发送文本([[ping]]) == 假 则
+            返回 14
+        结束 如果
+        如果 客户端.接收文本(1024) != [[race-ok:ping]] 则
+            返回 15
+        结束 如果
+        客户端.关闭()
+        控制台.输出行([[RACE-OK]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+    "$BIN" build-t --linux-static "$TMP/race.t" -o "$TMP/race" \
+        >"$TMP/race-build.log" 2>&1 || {
+        cat "$TMP/race-build.log"; echo "FAIL race probe build"; exit 1; }
+    set +e
+    out=$(timeout 20 qemu-aarch64 "$TMP/race" 2>"$TMP/race.err")
+    code=$?
+    set -e
+    kill "$RACE_PID" 2>/dev/null || true
+    wait "$RACE_PID" 2>/dev/null || true
+    [ "$code" = 0 ] && [ "$out" = "RACE-OK" ] || {
+        echo "FAIL connect race family $fam listener: code=$code out=$out err=$(cat "$TMP/race.err")"
+        exit 1; }
+    echo "PASS 连接竞速单族监听 (family $fam only, 另一族被拒, RACE-OK)"
+done
 
 # 无新 API 的 hello 不带网络原语：--linux text 仍在数 KB 内
 # （gc-sections 只带可达原语，与 check-t-linux.sh 同判据）。

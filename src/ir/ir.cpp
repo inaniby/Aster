@@ -4274,6 +4274,24 @@ static Ty cnExpressionType(const aster_cn::Expression& source,
                                     builtin + " expects (fd: i32, level: i32, optname: i32, optval: ptr, optlen: i32)"));
                 return Ty::I32;
             }
+            if (builtin == "getsockopt") {
+                if (actual != 5)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fd: i32, level: i32, optname: i32, optval: ptr, optlen: ptr)"));
+                return Ty::I32;
+            }
+            if (builtin == "__aster_cn_t_fcntl") {
+                if (actual != 3)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fd: i32, cmd: i32, arg: i64)"));
+                return Ty::I32;
+            }
+            if (builtin == "__aster_cn_t_ppoll") {
+                if (actual != 5)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fds: ptr, nfds: i32, timeout: ptr, sigmask: ptr, sigsetsize: i64)"));
+                return Ty::I32;
+            }
             if (builtin == "kill") {
                 if (actual != 2)
                     throw Error(loc(source.line, source.column,
