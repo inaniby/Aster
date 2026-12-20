@@ -4,9 +4,11 @@
 # under node with a minimal fake DOM (independent of the emitter:
 # elements, listeners, textContent/value/style are plain objects),
 # asserting DOM structure, 创建完毕, click handling, 内容 read/write,
-# 弹出提示 -> alert and 控制台.输出行 -> console.log. Unsupported
-# shapes must fail closed with a named error. Old binary
-# (ASTER_OLD) must reject --web (usage error).
+# 弹出提示 -> alert and 控制台.输出行 -> console.log, plus
+# multi-page hash routing, code-embedded JS and @自定义组件.
+# Unsupported shapes must fail closed with a named error. Old
+# binary (ASTER_OLD, main dc47c7c) must fail the new multi-page
+# probe while producing byte-identical single-page template HTML.
 # Usage: sh tools/check-t-web.sh [aster-binary]
 set -eu
 BIN="${1:-build-web/aster}"
@@ -322,6 +324,206 @@ EOF
     node "$TMP/run3.js" "$TMP/app3.html"
 fi
 
+# 多网页/哈希路由 + 自定义组件 + code 嵌入 JS（examples 原文）
+"$BIN" build-t --web examples/t-webpage/multi.t -o "$TMP/multi.html" \
+    >"$TMP/build5.log" 2>&1 || {
+    echo "FAIL multi-page build"; cat "$TMP/build5.log"; exit 1; }
+if command -v node >/dev/null 2>&1; then
+    cat >"$TMP/run-multi.js" <<'EOF'
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const js = html.match(/<script>([\s\S]*)<\/script>/)[1];
+class El {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = [];
+    this.style = {}; this.listeners = {}; this.textContent = "";
+    this.value = ""; this.id = ""; this.className = ""; this.parentNode = null; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  removeChild(c) { this.children = this.children.filter(x => x !== c); }
+  addEventListener(n, f) { (this.listeners[n] ||= []).push(f); }
+  fire(n, e) { for (const fn of this.listeners[n] || []) fn(e || {}); }
+  click() { this.fire("click"); }
+  focus() {} blur() {}
+}
+const body = new El("body");
+global.document = { body, title: "", createElement: (t) => new El(t) };
+global.alert = () => {};
+const hashListeners = [];
+global.window = { addEventListener: (n, f) => {
+  if (n === "hashchange") hashListeners.push(f); } };
+const historyStack = [""];
+global.location = { hash: "" };
+global.history = { back() {
+  historyStack.pop();
+  global.location.hash = historyStack[historyStack.length - 1] || "";
+  for (const f of hashListeners) f();
+} };
+function setHash(h) { global.location.hash = h; historyStack.push(h);
+  for (const f of hashListeners) f(); }
+eval(js);
+function assert(c, m) { if (!c) { console.error("FAIL " + m); process.exit(1); } }
+assert(body.children.length === 1, "one page container initially");
+const homeBox = body.children[0];
+assert(homeBox.style.display === "", "home visible");
+const homeRoot = homeBox.children[0];
+const [h1, counter, goBtn, status] = homeRoot.children;
+assert(h1.textContent === "首页", "home title");
+assert(status.textContent === "就绪42",
+  "创建完毕 + @嵌入式代码 加倍(21)=42, got " + status.textContent);
+const counterBtn = counter.children[0];
+assert(counterBtn.tagName === "BUTTON" &&
+  counterBtn.textContent === "计数", "custom component internal button");
+counterBtn.click();
+assert(counterBtn.textContent === "点了1",
+  "custom prop 标题文本 + count, got " + counterBtn.textContent);
+assert(status.textContent === "次数1",
+  "custom event 次数改变 -> page, got " + status.textContent);
+counterBtn.click();
+assert(status.textContent === "次数2", "custom event again");
+goBtn.click();
+assert(global.location.hash === "#/%E8%AF%A6%E6%83%85?id=7",
+  "hash route encoded, got " + global.location.hash);
+setHash(global.location.hash);
+assert(body.children.length === 2, "detail container created lazily");
+assert(homeBox.style.display === "none", "home hidden after navigate");
+const detailBox = body.children[1];
+assert(detailBox.style.display === "", "detail visible");
+const paramLine = detailBox.children[0].children[1];
+assert(paramLine.textContent === "id=7 当前详情",
+  "页面显示 + 取参数/取当前页面, got " + paramLine.textContent);
+detailBox.children[0].children[2].click();
+assert(homeBox.style.display === "", "home visible after 返回");
+assert(detailBox.style.display === "none", "detail hidden after 返回");
+assert(status.textContent === "次数2", "home state preserved");
+console.log("PASS node multi-page route/custom/code");
+EOF
+    node "$TMP/run-multi.js" "$TMP/multi.html"
+fi
+
+# code 嵌入 JS 全形态：code 语句读写局部、@code 块 #字段、
+# 单行 = code 返回、code 表达式取值、this.字段
+cat >"$TMP/app4.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 根 : 弹性布局
+    变量 计数 : 整数 = 10
+
+    事件 启动页:创建完毕()
+        变量 值 : 整数 = 1
+        code 值 = 值 + 41;
+        @code
+        let 倍 = #值 * 2;
+        #计数 = 倍 + 1;
+        console.log("code" + #计数);
+        @end
+        控制台.输出行([[单行]] + 加一(值))
+        变量 最大 : 整数 = code Math.max(#值, 100);
+        控制台.输出行([[最大]] + 最大)
+        code if (true) { this.计数 = this.计数 + 1; }
+        控制台.输出行([[计数]] + 计数)
+    结束 事件
+
+    方法 加一(入 : 整数) : 整数 = code #入 + 1
+结束 类
+EOF
+"$BIN" build-t --web "$TMP/app4.t" -o "$TMP/app4.html" >"$TMP/build6.log" 2>&1
+
+# 自定义组件全形态：根标签注解、继承内置组件、继承自定义
+# 组件、创建+添加组件、自有属性/方法、DOM 事件、创建完毕
+cat >"$TMP/app5.t" <<'EOF'
+@自定义组件([[section]])
+类 卡片 : 组件
+    @布局配置([[内容="卡片标题"]])
+    变量 标题行 : 二级标题
+    变量 备注 : 文本 = [[]]
+
+    事件 卡片:创建完毕()
+        标题行.内容 = [[就绪卡片]]
+    结束 事件
+
+    方法 设备注(值 : 文本)
+        备注 = 值
+        标题行.内容 = 值
+    结束 方法
+结束 类
+
+@自定义组件
+类 我的按钮 : 按钮
+    变量 点击数 : 整数 = 0
+结束 类
+
+类 大卡片 : 卡片
+    变量 额外 : 整数 = 3
+结束 类
+
+类 启动页 : 网页
+    @布局配置([[根布局=真,布局方向="纵向"]])
+    变量 根 : 弹性布局
+    @布局配置([[父布局=根,备注="初始备注"]])
+    变量 卡片1 : 卡片
+    @布局配置([[父布局=根,内容="按我"]])
+    变量 钮1 : 我的按钮
+
+    事件 启动页:创建完毕()
+        变量 动态卡 : 大卡片 = 创建 大卡片()
+        动态卡.设备注([[动态]])
+        根.添加组件(动态卡)
+        卡片1.设备注([[已设]])
+        控制台.输出行(卡片1.备注 + 动态卡.额外)
+    结束 事件
+
+    事件 钮1:被单击()
+        钮1.点击数 = 钮1.点击数 + 1
+        钮1.内容 = [[按了]] + 钮1.点击数
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --web "$TMP/app5.t" -o "$TMP/app5.html" >"$TMP/build7.log" 2>&1
+if command -v node >/dev/null 2>&1; then
+    cat >"$TMP/run45.js" <<'EOF'
+const fs = require("fs");
+function run(file) {
+  const html = fs.readFileSync(file, "utf8");
+  const js = html.match(/<script>([\s\S]*)<\/script>/)[1];
+  class El { constructor(t){this.tagName=t.toUpperCase();this.children=[];
+    this.style={};this.listeners={};this.textContent="";this.value="";
+    this.className="";this.parentNode=null;}
+    appendChild(c){c.parentNode=this;this.children.push(c);return c;}
+    removeChild(c){this.children=this.children.filter(x=>x!==c);}
+    addEventListener(n,f){(this.listeners[n]||=[]).push(f);}
+    fire(n,e){for(const fn of this.listeners[n]||[])fn(e||{});}
+    click(){this.fire("click");} focus(){} blur(){} }
+  const body = new El("body");
+  global.document = { body, title: "", createElement: (t) => new El(t) };
+  global.alert = () => {};
+  const logs = []; const o = console.log;
+  console.log = (m) => logs.push(String(m));
+  eval(js); console.log = o;
+  return { body, logs };
+}
+function assert(c,m){ if(!c){console.error("FAIL "+m);process.exit(1);} }
+let r = run(process.argv[2]);
+assert(r.logs.join(",") === "code85,单行43,最大100,计数86",
+  "code forms logs: " + r.logs.join(","));
+r = run(process.argv[3]);
+const root = r.body.children[0];
+const [card, btn, dyn] = root.children;
+assert(card.tagName === "SECTION", "custom tag section, got " + card.tagName);
+assert(card.children[0].textContent === "已设",
+  "custom method 设备注, got " + card.children[0].textContent);
+assert(btn.tagName === "BUTTON" && btn.textContent === "按我",
+  "custom : 按钮 root");
+assert(dyn.tagName === "SECTION" &&
+  dyn.children[0].textContent === "动态",
+  "subclass of custom + 创建/添加组件");
+assert(r.logs.join(",") === "已设3", "custom field read: " + r.logs.join(","));
+btn.click();
+assert(btn.textContent === "按了1",
+  "DOM event on custom field + own field, got " + btn.textContent);
+console.log("PASS node code forms + custom component forms");
+EOF
+    node "$TMP/run45.js" "$TMP/app4.html" "$TMP/app5.html"
+fi
+
 # 负例：不支持形态具名报错，不静默吞
 expect_fail() {
     name="$1"; needle="$2"; file="$3"
@@ -332,14 +534,139 @@ expect_fail() {
         echo "FAIL $name: error does not name '$needle':"; cat "$TMP/neg.log"; exit 1; }
     echo "PASS negative: $name"
 }
-cat >"$TMP/neg-code.t" <<'EOF'
+cat >"$TMP/neg-code-ref.t" <<'EOF'
 类 启动页 : 网页
     事件 启动页:创建完毕()
-        code alert(1);
+        code #没这个 = 1;
     结束 事件
 结束 类
 EOF
-expect_fail "@code" "code is not supported" "$TMP/neg-code.t"
+expect_fail "code unknown #ref" "unknown # reference" "$TMP/neg-code-ref.t"
+cat >"$TMP/neg-code-java.t" <<'EOF'
+类 启动页 : 网页
+    事件 启动页:创建完毕()
+        code int x = 1;
+    结束 事件
+结束 类
+EOF
+expect_fail "code Java decl" "is Java, not JS" "$TMP/neg-code-java.t"
+cat >"$TMP/neg-code-pair.t" <<'EOF'
+类 启动页 : 网页
+    事件 启动页:创建完毕()
+        code try {
+    结束 事件
+结束 类
+EOF
+expect_fail "code paired fragment" "unbalanced" "$TMP/neg-code-pair.t"
+cat >"$TMP/neg-code-class.t" <<'EOF'
+类 启动页 : 网页
+    @code
+    public int x = 1;
+    @end
+结束 类
+EOF
+expect_fail "class-level @code" "at class level" "$TMP/neg-code-class.t"
+cat >"$TMP/neg-embedded-args.t" <<'EOF'
+类 启动页 : 网页
+    @嵌入式代码(语句块标记 = [[a]])
+    方法 做()
+        code console.log(1);
+    结束 方法
+结束 类
+EOF
+expect_fail "@嵌入式代码 args" "with arguments" "$TMP/neg-embedded-args.t"
+cat >"$TMP/neg-page-dup.t" <<'EOF'
+@页面名([[详情]])
+类 甲页 : 页面
+结束 类
+@页面名([[详情]])
+类 乙页 : 页面
+结束 类
+EOF
+expect_fail "duplicate page name" "duplicate page name" "$TMP/neg-page-dup.t"
+cat >"$TMP/neg-page-plain.t" <<'EOF'
+@页面名([[详情]])
+类 普通类
+结束 类
+类 启动页 : 网页
+结束 类
+EOF
+expect_fail "@页面名 on plain class" "does not extend" "$TMP/neg-page-plain.t"
+cat >"$TMP/neg-route-unknown.t" <<'EOF'
+类 启动页 : 网页
+    事件 启动页:创建完毕()
+        网页路由.跳转([[不存在页]])
+    结束 事件
+结束 类
+EOF
+expect_fail "跳转 unknown page" "unknown page" "$TMP/neg-route-unknown.t"
+cat >"$TMP/neg-route-method.t" <<'EOF'
+类 启动页 : 网页
+    事件 启动页:创建完毕()
+        网页路由.飞过去([[首页]])
+    结束 事件
+结束 类
+EOF
+expect_fail "网页路由 unknown method" "飞过去" "$TMP/neg-route-method.t"
+cat >"$TMP/neg-comp-base.t" <<'EOF'
+@自定义组件
+类 坏组件
+结束 类
+类 启动页 : 网页
+结束 类
+EOF
+expect_fail "@自定义组件 no base" "must extend 组件" "$TMP/neg-comp-base.t"
+cat >"$TMP/neg-comp-shadow.t" <<'EOF'
+@自定义组件
+类 坏组件 : 组件
+    变量 内容 : 文本
+结束 类
+类 启动页 : 网页
+结束 类
+EOF
+expect_fail "custom field shadow" "shadows the builtin" "$TMP/neg-comp-shadow.t"
+cat >"$TMP/neg-event-plain.t" <<'EOF'
+类 普通类
+    定义事件 通知()
+结束 类
+类 启动页 : 网页
+结束 类
+EOF
+expect_fail "定义事件 plain class" "only supported on" "$TMP/neg-event-plain.t"
+cat >"$TMP/neg-event-dom.t" <<'EOF'
+@自定义组件
+类 坏组件 : 组件
+    定义事件 被单击()
+结束 类
+类 启动页 : 网页
+结束 类
+EOF
+expect_fail "定义事件 DOM collision" "collides with the builtin" "$TMP/neg-event-dom.t"
+cat >"$TMP/neg-comp-prop.t" <<'EOF'
+@自定义组件
+类 卡片 : 组件
+    变量 备注 : 文本
+结束 类
+类 启动页 : 网页
+    @布局配置([[根布局=真,没有的属性="x"]])
+    变量 卡片1 : 卡片
+结束 类
+EOF
+expect_fail "custom unknown layout prop" "没有的属性" "$TMP/neg-comp-prop.t"
+cat >"$TMP/neg-trigger-out.t" <<'EOF'
+@自定义组件
+类 计数器 : 组件
+    定义事件 次数改变(新次数 : 整数)
+结束 类
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 计数器1 : 计数器
+    事件 启动页:创建完毕()
+        计数器1.触发次数改变(1)
+    结束 事件
+结束 类
+EOF
+expect_fail "trigger from outside" "from inside" "$TMP/neg-trigger-out.t"
 cat >"$TMP/neg-prop.t" <<'EOF'
 类 启动页 : 网页
     @布局配置([[根布局=真,不存在属性="x"]])
@@ -395,13 +722,20 @@ cat >"$TMP/neg-overload.t" <<'EOF'
 EOF
 expect_fail "method overload" "overload" "$TMP/neg-overload.t"
 
-# 旧二进制须拒绝 --web（旧败新过）
+# 旧二进制（main dc47c7c）旧败新过：多页探针须具名失败，
+# 单页模板产物与新版逐字节一致（旧行为回归）
 if [ -n "${ASTER_OLD:-}" ]; then
-    if "$ASTER_OLD" build-t --web examples/t-webpage/main.t \
-            -o "$TMP/old.html" >"$TMP/old.log" 2>&1; then
-        echo "FAIL old binary accepted --web"; exit 1
+    if "$ASTER_OLD" build-t --web examples/t-webpage/multi.t \
+            -o "$TMP/old-multi.html" >"$TMP/old.log" 2>&1; then
+        echo "FAIL old binary accepted multi-page probe"; exit 1
     fi
-    echo "PASS old binary rejects --web"
+    echo "PASS old binary rejects multi-page probe"
+    "$ASTER_OLD" build-t --web examples/t-webpage/main.t \
+        -o "$TMP/old-template.html" >"$TMP/old2.log" 2>&1
+    cmp "$TMP/old-template.html" "$TMP/index.html" || {
+        echo "FAIL single-page template HTML differs from old binary"
+        exit 1; }
+    echo "PASS single-page template byte-identical to old binary"
 fi
 
 echo "PASS check-t-web"
