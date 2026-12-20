@@ -136,6 +136,15 @@ struct Codegen {
     // be emitted as a TPIDR_EL0-relative access instead of a .data/.bss one.
     const FlatStrMap<char>& tlsGlobals;
     bool hasTls=false;
+    // @外部变量 data imports in a dynamic PIE (--linux): an
+    // external global is addressed through its __aster_gat_
+    // GOT slot exactly as in shared-object mode, because a
+    // direct ADRP/ADD cannot name another library's variable
+    // (and COPY relocations are not processed for PIEs).
+    // extVarGat is set only for that shape; every other shape
+    // keeps the historical direct addressing byte for byte.
+    const FlatStrMap<char>& externalGlobals;
+    bool extVarGat=false;
     // v0.23.2-dev (P3.2): declared types. These used to be a pile of booleans
     // (boolGlobals, functionParamPointers, functionParamBools, pointerReturn-
     // Functions, boolReturnFunctions); the maps below carry the same facts plus
@@ -285,11 +294,13 @@ struct Codegen {
             const FlatStrMap<Ty>& returnTypeMap,
             const FlatStrMap<const FuncSig*>& globalFuncSigMap,
             const FlatStrMap<char>& tlsGlobalNames,
+            const FlatStrMap<char>& externalGlobalNames,bool externalVarGat,
             bool sharedObject,bool injectInitCall,std::string initSym,bool runtimeBoundsCheck=false,bool debugLine=false,bool compactFrames=false)
         :functionName(std::move(name)),isMain(functionName=="main"&&!sharedObject),functionArities(arities),globals(globalNames),
          externFunctions(externalFunctions),arrayGlobals(arrayNames),boolGlobals(boolGlobalNames),
          arrayLengths(arrayLengthMap),
          globalArrayDims(arrayDimsMap),tlsGlobals(tlsGlobalNames),hasTls(!tlsGlobalNames.empty()),
+         externalGlobals(externalGlobalNames),extVarGat(externalVarGat),
          globalTypes(globalTypeMap),argTypes(argTypeMap),returnTypes(returnTypeMap),globalFuncSig(globalFuncSigMap),
          shared(sharedObject),
          injectInit(injectInitCall),initSymbol(std::move(initSym)),boundsCheck(runtimeBoundsCheck),emitLineInfo(debugLine),compact(compactFrames) {}
@@ -1273,10 +1284,11 @@ struct Codegen {
             relocations.push_back({uint64_t(mz)*4,"__aster_tls_"+std::string(name),kRelTlsOff});
             return;
         }
-        const std::string target=shared?gatSymbol(std::string(name)):std::string(name);
+        const bool viaGat=shared||(extVarGat&&externalGlobals.count(name));
+        const std::string target=viaGat?gatSymbol(std::string(name)):std::string(name);
         size_t adrp=code.size();emit(0x90000000u|(uint32_t(kGlobalBase)));relocations.push_back({uint64_t(adrp)*4,target,kRelAdrp});
         size_t add=code.size();emit(0x91000000u|(uint32_t(kGlobalBase)<<5)|uint32_t(kGlobalBase));relocations.push_back({uint64_t(add)*4,target,kRelAddLo});
-        if(shared)emit(0xf9400210u); // LDR X16, [X16]
+        if(viaGat)emit(0xf9400210u); // LDR X16, [X16]
     }
     // Size2 (2026-12-16): materialize a global address directly
     // into the destination temporary instead of x16 + MOV (339
@@ -1290,10 +1302,11 @@ struct Codegen {
             int d=temp();emit(0xaa1003e0u|uint32_t(d));return d;
         }
         int d=temp();
-        const std::string target=shared?gatSymbol(std::string(name)):std::string(name);
+        const bool viaGat=shared||(extVarGat&&externalGlobals.count(name));
+        const std::string target=viaGat?gatSymbol(std::string(name)):std::string(name);
         size_t adrp=code.size();emit(0x90000000u|uint32_t(d));relocations.push_back({uint64_t(adrp)*4,target,kRelAdrp});
         size_t add=code.size();emit(0x91000000u|(uint32_t(d)<<5)|uint32_t(d));relocations.push_back({uint64_t(add)*4,target,kRelAddLo});
-        if(shared)emit(0xf9400000u|(uint32_t(d)<<5)|uint32_t(d)); // LDR Xd, [Xd]
+        if(viaGat)emit(0xf9400000u|(uint32_t(d)<<5)|uint32_t(d)); // LDR Xd, [Xd]
         return d;
     }
     static uint32_t loadGlobal(int reg){return 0xb9400000u|(uint32_t(kGlobalBase)<<5)|uint32_t(reg);} // LDR Wt, [X16]
@@ -2171,10 +2184,17 @@ struct Codegen {
                     if(tyIs64(want)&&tyNeedsSignExtend64(rt))emit(0x93407c00u|(uint32_t(d)<<5)|uint32_t(d));
                     return d;
                 }
-                if(*sig!=e.args.size())throw Error(loc(e.line,e.col,"wrong argument count calling "+e.displayName()+": expected "+std::to_string(*sig)+", got "+std::to_string(e.args.size())));
+                // A direct call carrying a stamped signature is a
+                // variadic @外部函数 call site (Linux 动态库线): the
+                // declared function entry holds only the fixed
+                // parameters, and the stamp carries every argument's
+                // promoted type for this one call, so arity and
+                // staging read the stamp instead of the declaration.
+                const size_t wantArgs=e.hasCallSig?e.callSig.params.size():*sig;
+                if(wantArgs!=e.args.size())throw Error(loc(e.line,e.col,"wrong argument count calling "+e.displayName()+": expected "+std::to_string(wantArgs)+", got "+std::to_string(e.args.size())));
                 static const std::vector<Ty> noArgTypes;
                 const std::vector<Ty>* const* tm=argTypes.find(e.name);
-                const std::vector<Ty>& argT=tm?**tm:noArgTypes;
+                const std::vector<Ty>& argT=e.hasCallSig?e.callSig.params:(tm?**tm:noArgTypes);
                 for(size_t i=0;i<e.args.size();++i){
                     const Ty actual=exprType(*e.args[i]);
                     const Ty expected=i<argT.size()?argT[i]:Ty::I32;
@@ -2195,7 +2215,7 @@ struct Codegen {
                 // there. u32/u8/u16 and bool need nothing — the MOV W already
                 // zeroed the upper half, which is exactly their 64-bit value.
                 const Ty rt=returnTypeOf(e.name);
-                int d=emitCallSeq(e);
+                int d=emitCallSeq(e,e.hasCallSig?&e.callSig:nullptr);
                 if(tyIs64(want)&&tyNeedsSignExtend64(rt))emit(0x93407c00u|(uint32_t(d)<<5)|uint32_t(d));
                 return d;
             }
@@ -3393,7 +3413,10 @@ struct Codegen {
                 loadStackOff(lay.fp[i],uint32_t(scratchByte+argOff[i]),at(i));
                 continue;
             }
-            if(i>=8)continue;
+            // No i>=8 cut here: with FP arguments interleaved, an
+            // argument past position 8 can still own an integer
+            // register (the counters are independent), and lay.reg
+            // already says -1 for the stack arguments.
             if(lay.reg[i]<0)continue;                       // on the stack: needs the outgoing area
             if(structInMemory(at(i)))continue;              // likewise: only its address is ready
             const uint32_t off=uint32_t(scratchByte+argOff[i]);
@@ -3429,7 +3452,7 @@ struct Codegen {
             emit(addImm(17,31,copyBase+copyOff[i]));         // where the copy goes
             emitStructCopy(17,kGlobalBase,tySize(at(i)));
         }
-        for(size_t i=0;i<std::min<size_t>(8,nargs);++i){
+        for(size_t i=0;i<nargs;++i){
             if(structInMemory(at(i))&&lay.reg[i]>=0)
                 emit(addImm(lay.reg[i],31,copyBase+copyOff[i]));
         }

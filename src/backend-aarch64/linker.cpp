@@ -508,10 +508,12 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
         pad(dynsymOff);
         {const char z[24]={};o.write(z,sizeof z);} // null symbol
         for(size_t i=0;i<pieImports.size();++i){
-            // Undefined GLOBAL FUNC: st_shndx=SHN_UNDEF, value/size 0.
+            // Undefined GLOBAL FUNC (0x12), or OBJECT (0x11) with
+            // the declared size for an @外部变量 data import:
+            // st_shndx=SHN_UNDEF, value 0.
             const uint32_t nameOff=importNameOff[i];
-            const uint8_t info=0x12,other=0;const uint16_t shndx=0;
-            const uint64_t value=0,size=0;
+            const uint8_t info=pieImports[i].object?0x11:0x12,other=0;const uint16_t shndx=0;
+            const uint64_t value=0,size=pieImports[i].object?pieImports[i].size:0;
             o.write((const char*)&nameOff,4);o.write((const char*)&info,1);
             o.write((const char*)&other,1);o.write((const char*)&shndx,2);
             o.write((const char*)&value,8);o.write((const char*)&size,8);
@@ -586,11 +588,12 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
             o.write((const char*)&r.second,8); // addend = target vaddr
         }
         for(size_t i=0;i<pieImports.size();++i){
-            // R_AARCH64_JUMP_SLOT for the import's GOT slot,
-            // naming its undefined .dynsym entry (index i+1,
-            // after the null symbol). Eager binding fills it
-            // before entry; the PLT stub just loads and branches.
-            const uint64_t info=(uint64_t(i+1)<<32)|1026;
+            // R_AARCH64_JUMP_SLOT (1026) for a function import's
+            // GOT slot, or R_AARCH64_GLOB_DAT (1025) for an
+            // @外部变量 data import's GOT slot, naming its
+            // undefined .dynsym entry (index i+1, after the null
+            // symbol). Eager binding fills both before entry.
+            const uint64_t info=(uint64_t(i+1)<<32)|(pieImports[i].object?1025:1026);
             const int64_t addend=0;
             o.write((const char*)&pieImports[i].gotVaddr,8);
             o.write((const char*)&info,8);
@@ -7500,7 +7503,8 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   const std::vector<std::string>& gcKeep,
                   const std::vector<std::string>& gcWeak,
                   const std::string& interp,bool dynamicPie,
-                  const std::map<std::string,std::string>& importLibraries){
+                  const std::map<std::string,std::string>& importLibraries,
+                  const std::map<std::string,uint64_t>& importObjectSizes){
     if(base%pageSize)throw Error("internal error: link base must be page aligned");
     if((!interp.empty()||dynamicPie)&&(etype!=3||base!=0))
         throw Error("internal error: a dynamic PIE requires an ET_DYN link at base 0");
@@ -7778,7 +7782,7 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     // resolveRelocations has always reported. A program with no
     // undefined symbols (every syscall-only Linux 基本库 program)
     // appends nothing and keeps its exact bytes.
-    struct PieStub{std::string name;uint64_t stubOff;uint64_t gotOff;};
+    struct PieStub{std::string name;uint64_t stubOff;uint64_t gotOff;bool object=false;uint64_t size=0;};
     std::vector<PieStub> pieStubs;
     std::vector<std::string> pieNeeded;
     if(!interp.empty()){
@@ -7796,6 +7800,31 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
             if(maxDataAlign<8)maxDataAlign=8;
             if(maxAlign<8)maxAlign=8;
             for(const auto& name:undefined){
+                // @外部变量: codegen addresses the variable
+                // through its __aster_gat_<symbol> GOT slot in
+                // this shape, so the undefined name is the slot
+                // and the import is the slot itself, bound by
+                // R_AARCH64_GLOB_DAT naming the OBJECT symbol.
+                // No PLT stub. (COPY relocations are not
+                // processed for PIEs, so copy storage cannot
+                // work here.)
+                const bool gatName=name.compare(0,12,"__aster_gat_")==0;
+                const std::string base=gatName?name.substr(12):name;
+                auto objIt=gatName?importObjectSizes.find(base)
+                                   :importObjectSizes.end();
+                if(objIt!=importObjectSizes.end()){
+                    while(mergedData.size()%8u!=0)mergedData.push_back(0);
+                    PieStub stub{base,0,mergedData.size(),true,objIt->second};
+                    for(int b=0;b<8;++b)mergedData.push_back(0);
+                    definitions.emplace(name,Def{stub.gotOff,1,8});
+                    pieStubs.push_back(stub);
+                    auto libIt=importLibraries.find(base);
+                    const std::string lib=libIt!=importLibraries.end()
+                        ?libIt->second:ndkLibraryFor(base);
+                    if(std::find(pieNeeded.begin(),pieNeeded.end(),lib)==pieNeeded.end())
+                        pieNeeded.push_back(lib);
+                    continue;
+                }
                 PieStub stub{name,mergedText.size(),mergedData.size()};
                 // adrp x16, GOT page / ldr x16,[x16,#lo12] / br x16;
                 // the first two are patched once dataVaddr is known.
@@ -7872,6 +7901,7 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     std::vector<PieImport> pieImports;
     for(const auto& stub:pieStubs){
         const uint64_t gotVaddr=dataVaddr+stub.gotOff;
+        if(stub.object){pieImports.push_back({stub.name,gotVaddr,true,stub.size});continue;}
         const uint64_t stubVaddr=textVaddr+stub.stubOff;
         const int64_t pageDelta=(int64_t)((gotVaddr&~uint64_t(0xfff))-(stubVaddr&~uint64_t(0xfff)))>>12;
         if(pageDelta<-(int64_t(1)<<20)||pageDelta>=(int64_t(1)<<20))
@@ -7984,7 +8014,10 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
     size_t callCount=0;for(const auto& r:pending)if(r.type==283)++callCount;
     std::string importNote;
     if(!pieImports.empty()){
-        importNote=", "+std::to_string(pieImports.size())+" PLT import(s), DT_NEEDED";
+        size_t objCount=0;for(const auto& imp:pieImports)if(imp.object)++objCount;
+        importNote=", "+std::to_string(pieImports.size()-objCount)+" PLT import(s)";
+        if(objCount)importNote+=", "+std::to_string(objCount)+" GLOB_DAT import(s)";
+        importNote+=", DT_NEEDED";
         for(const auto& lib:pieNeeded)importNote+=" "+lib;
     }
     std::cout<<"Aster v"<<kVersion<<": linked "<<inputs.size()<<" AArch64 ET_REL object(s), applied "<<pending.size()<<" relocation(s) ("<<callCount<<" CALL26) to ELF64 "<<(etype==2?"ET_EXEC":"ET_DYN")<<(interp.empty()?"":" PIE interp "+interp)<<" ("<<mergedText.size()<<" text bytes, "<<mergedRodata.size()<<" rodata bytes, "<<mergedData.size()<<" data bytes, "<<mergedBss<<" bss bytes"<<importNote<<"): "<<output<<"\n";

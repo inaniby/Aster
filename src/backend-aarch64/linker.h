@@ -39,7 +39,13 @@ struct OutSym { std::string name; int kind; uint64_t off; uint64_t size; };
 // slot, and the loader fills the slot from an
 // R_AARCH64_JUMP_SLOT relocation naming the undefined .dynsym
 // entry. gotVaddr is the slot's link-time virtual address.
-struct PieImport { std::string name; uint64_t gotVaddr=0; };
+struct PieImport { std::string name; uint64_t gotVaddr=0;
+    // @外部变量 data import: gotVaddr is the __aster_gat_
+    // GOT slot in .data and the relocation is
+    // R_AARCH64_GLOB_DAT (1025) naming an undefined OBJECT
+    // entry of `size` bytes, instead of a JUMP_SLOT naming
+    // a FUNC.
+    bool object=false; uint64_t size=0; };
 // The internal global-initializer symbol that _start calls, and the symbol each object's
 // initializer uses to chain to the next object's initializer in link order (resolution is done
 // by linkObjects; a trailing RET is synthesized as __aster_init_end).
@@ -458,7 +464,13 @@ void linkObjects(const std::vector<std::string>& inputs,const std::string& outpu
                   // survive gc and actually become PLT imports
                   // contribute a DT_NEEDED entry. Empty (default)
                   // keeps bytes identical.
-                  const std::map<std::string,std::string>& importLibraries={});
+                  const std::map<std::string,std::string>& importLibraries={},
+                  // @外部变量 data imports: C symbol ->
+                  // declared size in bytes. Its __aster_gat_
+                  // slot gets a GOT slot + R_AARCH64_GLOB_DAT
+                  // instead of a PLT stub. Empty (default)
+                  // keeps bytes identical.
+                  const std::map<std::string,uint64_t>& importObjectSizes={});
 
 // Outcome of one gc-sections pass, for callers that must fail closed
 // when pruning was requested but skipped (build-t-apk): a skipped pass

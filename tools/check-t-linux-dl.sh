@@ -34,6 +34,16 @@
 # positional and named (函数名=/库名=) spellings. The static
 # shape must refuse the declaration by name; unknown types,
 # non-@静态 and non-empty bodies are named compile errors.
+# Edge probe (ext2, 2026-12-20 dl3): 单精度小数 sqrtf/fabsf
+# (s registers), 逻辑型 isalpha (nonzero normalized to 真) and
+# bool-as-int argument, variadic snprintf （变参=真， mixed
+# 整数/文本/小数/长整数/字符 plus 单精度/逻辑型 promotion),
+# callback pointer 动态库.取方法地址 feeding qsort, @外部变量
+# environ/optind/optarg (GOT + GLOB_DAT), and the dynamic
+# 调用单精度函数 shape. Named refusals cover variadic arity/
+# type errors, non-variadic extra arguments, @外部变量 static
+# shape and callback non-@静态/ambiguous overloads; an unused
+# declaration probe proves gc drops the import and DT_NEEDED.
 # --linux-static 档: no interpreter, so 打开 must fail by name
 # (invalid library + 取错误信息 naming the static shape), never
 # crash; indirect calls through a 0 address answer 0/empty.
@@ -135,6 +145,26 @@ cat >"$TMP/probe.t" <<'EOF'
         如果 小数值 != 2.5 则
             返回 22
         结束 如果
+        // 单精度小数动态调用:sqrtf 走 s0
+        地址 = 库.取函数地址([[sqrtf]])
+        如果 地址 == 0 则
+            变量 数学库2 : 动态库 = 动态库.打开([[libm.so.6]])
+            如果 数学库2.是否有效() == 假 则
+                数学库2 = 动态库.打开([[libm.so]])
+            结束 如果
+            如果 数学库2.是否有效() 则
+                地址 = 数学库2.取函数地址([[sqrtf]])
+            结束 如果
+        结束 如果
+        如果 地址 == 0 则
+            返回 60
+        结束 如果
+        变量 单精度入参 : 单精度小数 = 9.0
+        变量 单精度结果 : 单精度小数 = 动态库.调用单精度函数(地址, 单精度入参)
+        如果 单精度结果 != 3.0 则
+            返回 65
+        结束 如果
+        控制台.输出行([[sqrtf-ok]])
         // C int 返回:调用整数函数从 w0 读并符号扩展,负数正确
         地址 = 库.取函数地址([[atoi]])
         变量 整数值 : 整数 = 动态库.以文本调用整数函数(地址, [[-123]])
@@ -242,6 +272,10 @@ cat >"$TMP/static.t" <<'EOF'
         结束 如果
         如果 动态库.以文本调用整数函数(0, [[-1]]) != 0 则
             返回 59
+        结束 如果
+        变量 零单精度 : 单精度小数 = 1.5
+        如果 动态库.调用单精度函数(0, 零单精度) != 0 则
+            返回 66
         结束 如果
         控制台.输出行([[static-ok]])
         返回 0
@@ -625,7 +659,7 @@ cat >"$TMP/ext-bad-type.t" <<'EOF'
 类 外部C
     @静态
     @外部函数([[strlen]], [[libc.so]])
-    方法 长度(内容: 逻辑型): 长整数
+    方法 长度(内容: 字符): 长整数
     结束 方法
 结束 类
 类 启动类
@@ -635,7 +669,7 @@ cat >"$TMP/ext-bad-type.t" <<'EOF'
     结束 方法
 结束 类
 EOF
-expect_fail "未知参数类型 逻辑型" "逻辑型" \
+expect_fail "未知参数类型 字符" "字符" \
     "$BIN" build-t --linux "$TMP/ext-bad-type.t" -o "$TMP/ext-bad-type"
 cat >"$TMP/ext-bad-static.t" <<'EOF'
 类 外部C
@@ -669,6 +703,391 @@ cat >"$TMP/ext-bad-body.t" <<'EOF'
 EOF
 expect_fail "非空方法体" "空" \
     "$BIN" build-t --linux "$TMP/ext-bad-body.t" -o "$TMP/ext-bad-body"
+
+cat >"$TMP/ext2.t" <<'EOF'
+类 外部C2
+    @静态
+    @外部函数([[sqrtf]], [[libm.so.6]])
+    方法 单精度开方(数值: 单精度小数): 单精度小数
+    结束 方法
+
+    @静态
+    @外部函数([[fabsf]], [[libm.so.6]])
+    方法 单精度绝对值(数值: 单精度小数): 单精度小数
+    结束 方法
+
+    @静态
+    @外部函数([[isalpha]], [[libc.so]])
+    方法 是字母(字符码: 整数): 逻辑型
+    结束 方法
+
+    @静态
+    @外部函数([[abs]], [[libc.so]])
+    方法 逻辑到整数(值: 逻辑型): 整数
+    结束 方法
+
+    @静态
+    @外部函数([[malloc]], [[libc.so]])
+    方法 分配内存(大小: 长整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[memcmp]], [[libc.so]])
+    方法 比较内存(左: 长整数, 右: 长整数, 个数: 长整数): 整数
+    结束 方法
+
+    @静态
+    @外部函数([[strdup]], [[libc.so]])
+    方法 指针到文本(指针: 长整数): 文本
+    结束 方法
+
+    @静态
+    @外部函数([[snprintf]], [[libc.so]], 变参=真)
+    方法 格式化(缓冲区: 长整数, 大小: 长整数, 格式: 文本): 整数
+    结束 方法
+
+    @静态
+    @外部函数([[qsort]], [[libc.so]])
+    方法 快速排序(基址: 长整数, 个数: 长整数, 元素大小: 长整数, 比较器: 长整数)
+    结束 方法
+结束 类
+
+类 外部变量表
+    @静态
+    @外部变量([[environ]], [[libc.so]])
+    变量 环境表: 长整数
+
+    @静态
+    @外部变量(变量名=[[optind]], 库名=[[libc.so]])
+    变量 选项索引: 整数
+
+    @静态
+    @外部变量([[optarg]], [[libc.so]])
+    变量 选项参数: 文本
+结束 类
+
+类 排序
+    @静态
+    方法 比较字节(左: 长整数, 右: 长整数): 整数
+        返回 外部C2.比较内存(左, 右, 1)
+    结束 方法
+结束 类
+
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        // 单精度小数:s 寄存器入参/返回
+        变量 单精度值 : 单精度小数 = 9.0
+        变量 开方 : 单精度小数 = 外部C2.单精度开方(单精度值)
+        如果 开方 != 3.0 则
+            返回 81
+        结束 如果
+        变量 负单精度 : 单精度小数 = -2.5
+        如果 外部C2.单精度绝对值(负单精度) != 2.5 则
+            返回 82
+        结束 如果
+        控制台.输出行([[ext2-sqrtf-ok]])
+        // 逻辑型:返回非零规范化为真(isalpha 返回 1024,== 真 成立)
+        如果 外部C2.是字母(65) != 真 则
+            返回 83
+        结束 如果
+        如果 外部C2.是字母(48) != 假 则
+            返回 84
+        结束 如果
+        如果 外部C2.逻辑到整数(真) != 1 则
+            返回 85
+        结束 如果
+        如果 外部C2.逻辑到整数(假) != 0 则
+            返回 86
+        结束 如果
+        控制台.输出行([[ext2-bool-ok]])
+        // 变参:整数/文本/小数/长整数/字符混排
+        变量 缓冲区 : 长整数 = 外部C2.分配内存(128)
+        如果 缓冲区 == 0 则
+            返回 87
+        结束 如果
+        变量 长数值 : 长整数 = 1234567890123
+        变量 写入 : 整数 = 外部C2.格式化(缓冲区, 128, [[%d-%s-%.2f-%ld-%c]], -42, [[hi]], 2.5, 长数值, 65)
+        变量 结果 : 文本 = 外部C2.指针到文本(缓冲区)
+        控制台.输出行([[ext2-snprintf=]] + 结果)
+        如果 结果 != [[-42-hi-2.50-1234567890123-A]] 则
+            返回 88
+        结束 如果
+        如果 写入 != 27 则
+            返回 89
+        结束 如果
+        // 变参提升:单精度小数提升为小数,逻辑型提升为整数,
+        // 整数/浮点寄存器计数独立交错
+        变量 单精度参数 : 单精度小数 = 1.5
+        外部C2.格式化(缓冲区, 128, [[%d %.1f %d %.1f %s %d]], 1, 单精度参数, 3, 4.5, [[x]], 真)
+        结果 = 外部C2.指针到文本(缓冲区)
+        控制台.输出行([[ext2-promote=]] + 结果)
+        如果 结果 != [[1 1.5 3 4.5 x 1]] 则
+            返回 90
+        结束 如果
+        // 变参零个变参实参
+        外部C2.格式化(缓冲区, 128, [[plain]])
+        如果 外部C2.指针到文本(缓冲区) != [[plain]] 则
+            返回 91
+        结束 如果
+        控制台.输出行([[ext2-variadic-ok]])
+        // 回调指针:qsort 比较器回调 .t @静态 方法
+        外部C2.格式化(缓冲区, 128, [[edcba]])
+        变量 比较器地址 : 长整数 = 动态库.取方法地址(排序.比较字节)
+        如果 比较器地址 == 0 则
+            返回 92
+        结束 如果
+        外部C2.快速排序(缓冲区, 5, 1, 比较器地址)
+        结果 = 外部C2.指针到文本(缓冲区)
+        控制台.输出行([[ext2-qsort=]] + 结果)
+        如果 结果 != [[abcde]] 则
+            返回 93
+        结束 如果
+        控制台.输出行([[ext2-callback-ok]])
+        // 外部变量:environ 读,optind 读写,optarg 文本读写
+        如果 外部变量表.环境表 == 0 则
+            返回 94
+        结束 如果
+        变量 原索引 : 整数 = 外部变量表.选项索引
+        外部变量表.选项索引 = 5
+        如果 外部变量表.选项索引 != 5 则
+            返回 95
+        结束 如果
+        外部变量表.选项索引 = 原索引
+        如果 外部变量表.选项索引 != 原索引 则
+            返回 96
+        结束 如果
+        外部变量表.选项参数 = [[hello-optarg]]
+        如果 外部变量表.选项参数 != [[hello-optarg]] 则
+            返回 97
+        结束 如果
+        控制台.输出行([[ext2-extvar-ok]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+
+# ---- @外部函数边角:--linux 档构建 + 结构校验 + qemu 真跑 ----
+"$BIN" build-t --linux "$TMP/ext2.t" -o "$TMP/ext2" >"$TMP/build-ext2.log" 2>&1
+python3 - "$TMP/ext2" <<'PY'
+import struct, sys
+path = sys.argv[1]
+data = open(path, "rb").read()
+assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1
+e_phoff, = struct.unpack_from("<Q", data, 32)
+e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+ph = [struct.unpack_from("<IIQQQQQQ", data, e_phoff + i * 56)
+      for i in range(e_phnum)]
+def off_of(vaddr):
+    for t, f, off, va, pa, fsz, msz, al in ph:
+        if t == 1 and va <= vaddr < va + fsz:
+            return off + (vaddr - va)
+    raise AssertionError(f"vaddr {vaddr:#x} not in any PT_LOAD")
+dyn = [p for p in ph if p[0] == 2]
+assert dyn, "missing PT_DYNAMIC"
+_, _, doff, _, _, dfsz, _, _ = dyn[0]
+tagmap = {}
+for i in range(dfsz // 16):
+    tag, val = struct.unpack_from("<qQ", data, doff + i * 16)
+    tagmap.setdefault(tag, []).append(val)
+    if tag == 0:
+        break
+strtab = off_of(tagmap[5][0])
+def dynstr(n):
+    end = data.index(b"\0", strtab + n)
+    return data[strtab + n:end].decode()
+needed = [dynstr(v) for v in tagmap.get(1, [])]
+assert needed == ["libc.so", "libm.so.6"], \
+    f"DT_NEEDED={needed}, want [libc.so, libm.so.6]"
+symtab = off_of(tagmap[6][0])
+ghoff = off_of(tagmap[0x6FFFFEF5][0])
+nbuckets, symoffset, bloom_size, bloom_shift = struct.unpack_from(
+    "<IIII", data, ghoff)
+buckets_at = ghoff + 16 + bloom_size * 8
+buckets = struct.unpack_from("<%dI" % nbuckets, data, buckets_at)
+chain_at = buckets_at + nbuckets * 4
+count = symoffset
+for b in buckets:
+    if b == 0:
+        continue
+    i = b
+    while True:
+        h, = struct.unpack_from("<I", data, chain_at + (i - symoffset) * 4)
+        i += 1
+        if h & 1:
+            break
+    count = max(count, i)
+syms = []
+for i in range(count):
+    name, info, other, shndx, value, size = struct.unpack_from(
+        "<IBBHQQ", data, symtab + i * 24)
+    syms.append((dynstr(name) if name else "", info, shndx))
+undef = {n for n, info, shndx in syms if n and shndx == 0}
+want_func = {"sqrtf", "fabsf", "isalpha", "abs", "malloc",
+             "memcmp", "strdup", "snprintf", "qsort"}
+want_obj = {"environ", "optind", "optarg"}
+assert undef == want_func | want_obj, \
+    f"undefined dynsym={sorted(undef)}"
+for n, info, shndx in syms:
+    if n in want_func:
+        assert info == 0x12, f"{n} st_info={info:#x}, want GLOBAL FUNC"
+    if n in want_obj:
+        assert info == 0x11, f"{n} st_info={info:#x}, want GLOBAL OBJECT"
+rela = off_of(tagmap[7][0]); relasz = tagmap[8][0]
+jump, glob = set(), set()
+for i in range(relasz // 24):
+    r_off, r_info, r_add = struct.unpack_from("<QQq", data, rela + i * 24)
+    r_sym, r_type = r_info >> 32, r_info & 0xFFFFFFFF
+    if r_type == 1026:
+        jump.add(syms[r_sym][0])
+    elif r_type == 1025:
+        glob.add(syms[r_sym][0])
+assert jump == want_func, f"JUMP_SLOT symbols={sorted(jump)}"
+assert glob == want_obj, f"GLOB_DAT symbols={sorted(glob)}"
+print(f"ext2 structure ok: DT_NEEDED={needed} func={sorted(jump)} obj={sorted(glob)}")
+PY
+echo "PASS @外部函数边角结构 (JUMP_SLOT 函数 + GLOB_DAT 外部变量, DT_NEEDED libc.so+libm.so.6)"
+if [ -f "$SYSROOT_SRC/ld-linux-aarch64.so.1" ] && [ -f "$SYSROOT_SRC/libc.so.6" ] \
+   && command -v qemu-aarch64 >/dev/null 2>&1; then
+    set +e
+    out=$(qemu-aarch64 -L "$SYS" "$TMP/ext2" 2>"$TMP/ext2.err")
+    code=$?
+    set -e
+    echo "$out"
+    [ "$code" = 0 ] || { echo "FAIL ext2 exit=$code"; cat "$TMP/ext2.err"; exit 1; }
+    for want in "ext2-sqrtf-ok" "ext2-bool-ok" \
+                "ext2-snprintf=-42-hi-2.50-1234567890123-A" \
+                "ext2-promote=1 1.5 3 4.5 x 1" "ext2-variadic-ok" \
+                "ext2-qsort=abcde" "ext2-callback-ok" "ext2-extvar-ok"; do
+        case "$out" in
+            *"$want"*) ;;
+            *) echo "FAIL ext2 output missing: $want"; exit 1 ;;
+        esac
+    done
+    echo "PASS @外部函数边角 qemu 真跑 (单精度/逻辑型/变参 snprintf/回调 qsort/外部变量)"
+else
+    echo "SKIP qemu @外部函数边角 run: no aarch64 glibc sysroot / qemu-aarch64 on this host"
+fi
+
+# 边角具名拒绝:变参少参/变参坏类型/非变参多参/外部变量静态档/
+# 回调非静态/回调重载歧义
+cat >"$TMP/ext2-bad-varargs.t" <<'EOF'
+类 外部C
+    @静态
+    @外部函数([[snprintf]], [[libc.so]], 变参=真)
+    方法 格式化(缓冲区: 长整数, 大小: 长整数, 格式: 文本): 整数
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 外部C.格式化(0, 128)
+    结束 方法
+结束 类
+EOF
+expect_fail "变参少于固定参数" "实参太少" \
+    "$BIN" build-t --linux "$TMP/ext2-bad-varargs.t" -o "$TMP/ext2-bad-varargs"
+cat >"$TMP/ext2-bad-vartype.t" <<'EOF'
+类 外部C
+    @静态
+    @外部函数([[snprintf]], [[libc.so]], 变参=真)
+    方法 格式化(缓冲区: 长整数, 大小: 长整数, 格式: 文本): 整数
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        变量 对象值 : 对象 = 空
+        返回 外部C.格式化(0, 128, [[%p]], 对象值)
+    结束 方法
+结束 类
+EOF
+expect_fail "变参不支持类型 对象" "对象" \
+    "$BIN" build-t --linux "$TMP/ext2-bad-vartype.t" -o "$TMP/ext2-bad-vartype"
+cat >"$TMP/ext2-bad-extra.t" <<'EOF'
+类 外部C
+    @静态
+    @外部函数([[abs]], [[libc.so]])
+    方法 绝对值(数值: 整数): 整数
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 外部C.绝对值(-1, 2)
+    结束 方法
+结束 类
+EOF
+expect_fail "非变参多传实参" "非变参" \
+    "$BIN" build-t --linux "$TMP/ext2-bad-extra.t" -o "$TMP/ext2-bad-extra"
+expect_fail "外部变量静态档" "动态链接器" \
+    "$BIN" build-t --linux-static "$TMP/ext2.t" -o "$TMP/ext2-static"
+cat >"$TMP/ext2-bad-callback.t" <<'EOF'
+类 排序
+    方法 比较(左: 长整数, 右: 长整数): 整数
+        返回 0
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        变量 地址 : 长整数 = 动态库.取方法地址(排序.比较)
+        如果 地址 == 0 则
+            返回 1
+        结束 如果
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "回调非静态" "静态" \
+    "$BIN" build-t --linux "$TMP/ext2-bad-callback.t" -o "$TMP/ext2-bad-callback"
+cat >"$TMP/ext2-bad-overload.t" <<'EOF'
+类 排序
+    @静态
+    方法 比较(左: 长整数): 整数
+        返回 0
+    结束 方法
+    @静态
+    方法 比较(左: 长整数, 右: 长整数): 整数
+        返回 0
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        变量 地址 : 长整数 = 动态库.取方法地址(排序.比较)
+        如果 地址 == 0 则
+            返回 1
+        结束 如果
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "回调重载歧义" "ambiguous" \
+    "$BIN" build-t --linux "$TMP/ext2-bad-overload.t" -o "$TMP/ext2-bad-overload"
+
+# 未调用声明 gc:未用的 @外部函数/@外部变量 不带导入与 DT_NEEDED
+cat >"$TMP/ext2-unused.t" <<'EOF'
+类 外部C
+    @静态
+    @外部函数([[sqrtf]], [[libm.so.6]])
+    方法 单精度开方(数值: 单精度小数): 单精度小数
+    结束 方法
+    @静态
+    @外部变量([[environ]], [[libm.so.6]])
+    变量 环境表: 长整数
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        控制台.输出行([[unused-ok]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux "$TMP/ext2-unused.t" -o "$TMP/ext2-unused" >"$TMP/build-ext2-unused.log" 2>&1
+python3 tools/check-t-linux-pie.py "$TMP/ext2-unused" >/dev/null
+echo "PASS 未调用外部声明 gc 裁掉 (无 DT_NEEDED)"
 
 # ---- --linux-static 档:具名失败不崩 ----
 "$BIN" build-t --linux-static "$TMP/static.t" -o "$TMP/static" >"$TMP/build-static.log" 2>&1
@@ -707,17 +1126,23 @@ if [ -n "${ASTER_OLD:-}" ]; then
     if cmp -s "$TMP/hello" "$TMP/hello-old"; then
         echo "PASS hello 与旧二进制逐字节一致 ($hello_size B)"
     else
-        echo "PASS hello 体积不变 ($hello_size B, 字节有差)"
+        echo "FAIL hello 字节有差"; exit 1
     fi
-    # 旧败新过:@外部函数 声明形旧二进制不认 (unknown annotation)。
-    # 动态库探针本身不再作旧败腿:基线旧二进制已有 dlopen 原语,
-    # 新增的整数调用原语在旧 lowering 里降为未解析 PLT stub 仍能
-    # 链接成功,构建成功不是有效的旧败信号。
+    # hello 静态档同样逐字节一致
+    "$BIN" build-t --linux-static examples/t-linux/main.t -o "$TMP/hello-static" >"$TMP/build-hello-static.log" 2>&1
+    "$ASTER_OLD" build-t --linux-static examples/t-linux/main.t -o "$TMP/hello-static-old" >"$TMP/build-hello-static-old.log" 2>&1
+    if cmp -s "$TMP/hello-static" "$TMP/hello-static-old"; then
+        echo "PASS hello 静态档与旧二进制逐字节一致 ($(wc -c <"$TMP/hello-static") B)"
+    else
+        echo "FAIL hello 静态档字节有差"; exit 1
+    fi
+    # 旧败新过:边角探针 (单精度/逻辑型/变参/回调/外部变量)
+    # 旧二进制 (dl2 基线,已有基础 @外部函数) 编不过。
     set +e
-    "$ASTER_OLD" build-t --linux "$TMP/ext.t" -o "$TMP/ext-old" >"$TMP/build-ext-old.log" 2>&1
+    "$ASTER_OLD" build-t --linux "$TMP/ext2.t" -o "$TMP/ext2-old" >"$TMP/build-ext2-old.log" 2>&1
     code=$?
     set -e
-    [ "$code" != 0 ] || { echo "FAIL old binary built the @外部函数 probe"; exit 1; }
-    echo "PASS 旧二进制编 @外部函数 探针失败 (exit $code), 新二进制过"
+    [ "$code" != 0 ] || { echo "FAIL old binary built the edge probe"; exit 1; }
+    echo "PASS 旧二进制编边角探针失败 (exit $code), 新二进制过"
 fi
 echo "PASS check-t-linux-dl all"
