@@ -22,7 +22,11 @@ bool isIdent(const TToken& tok, const char* text) {
 }
 
 [[noreturn]] void failAt(const TToken& tok, const std::string& message) {
-    throw TParseError("TD-F-201", message, tok.line(), tok.column());
+    unsigned width = 0;
+    for (unsigned char c : tok.text)
+        if ((c & 0xC0) != 0x80) ++width;
+    throw TParseError("TD-F-201", message, tok.line(), tok.column(),
+                      tok.line(), tok.column() + (width ? width : 1));
 }
 
 // Dotted name: Ident (. Ident)* with an optional trailing .* for
@@ -156,7 +160,8 @@ JavaUnit parseJavaSource(const std::string& source,
                 "TD-F-201",
                 "Java 编译单元顶层只接受类/接口/枚举/注解声明: " +
                     sourceFile,
-                stmt->pos.line, stmt->pos.column);
+                stmt->pos.line, stmt->pos.column, stmt->pos.endLine,
+                stmt->pos.endColumn);
         unit.types.push_back(stmt->member);
     }
     if (unit.types.empty())

@@ -1638,18 +1638,29 @@ public:
         return std::string(current().text);
     }
 
+    // Token end column (exclusive): start + width in code
+    // points (columns count code points, lexer convention).
+    static unsigned tokenEndColumn(const TToken& t) {
+        unsigned width = 0;
+        for (unsigned char c : t.text)
+            if ((c & 0xC0) != 0x80) ++width;
+        return t.column() + (width ? width : 1);
+    }
     [[noreturn]] void failAt(const TToken& t, const char* code,
                              const std::string& msg) {
-        throw TParseError(code, msg, t.line(), t.column());
+        throw TParseError(code, msg, t.line(), t.column(), t.line(),
+                          tokenEndColumn(t));
     }
     [[noreturn]] void failAtCurrent(const char* code,
                                     const std::string& msg) {
         if (atEnd()) {
             const TToken& last = toks_.back();
-            throw TParseError(code, msg, last.line(), last.column());
+            throw TParseError(code, msg, last.line(), last.column(),
+                              last.line(), tokenEndColumn(last));
         }
         const TToken& t = current();
-        throw TParseError(code, msg, t.line(), t.column());
+        throw TParseError(code, msg, t.line(), t.column(), t.line(),
+                          tokenEndColumn(t));
     }
 
     std::vector<TToken> toks_;

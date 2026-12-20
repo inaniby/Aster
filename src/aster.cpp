@@ -11430,6 +11430,7 @@ struct DiagError : Error {
         : Error(msg), entry(std::move(e)) {}
 };
 static std::string diagEntryJson(const DiagEntry& d) {
+    const std::string suggestion = diagSuggestionFor(d);
     std::ostringstream o;
     o << "{\"severity\": " << pkgJsonQuote(d.level)
       << ", \"level\": " << pkgJsonQuote(d.level)
@@ -11439,8 +11440,22 @@ static std::string diagEntryJson(const DiagEntry& d) {
       << ", \"column\": " << d.col
       << ", \"endLine\": " << d.endLine
       << ", \"endColumn\": " << d.endCol
-      << ", \"code\": " << pkgJsonQuote(d.code) << "}";
+      << ", \"code\": " << pkgJsonQuote(d.code)
+      << ", \"suggestion\": "
+      << (suggestion.empty() ? std::string("null")
+                             : pkgJsonQuote(suggestion))
+      << "}";
     return o.str();
+}
+// Fill endLine/endCol from a parse error, dropping zero-width
+// or inverted spans (unknown end stays 0).
+static void diagFillParseEnd(DiagEntry& entry,
+                             const aster::tfrontend::TParseError& e) {
+    if (e.endLine() > e.line() ||
+        (e.endLine() == e.line() && e.endColumn() > e.column())) {
+        entry.endLine = (long)e.endLine();
+        entry.endCol = (long)e.endColumn();
+    }
 }
 static std::string diagListJson(const std::vector<DiagEntry>& diags) {
     bool success = true;
@@ -11541,6 +11556,7 @@ static int runWithDiagnosticsJson(int argc, char** argv, Fn&& fn) {
         entry.message = e.message();
         entry.level = "error";
         entry.code = e.code();
+        diagFillParseEnd(entry, e);
         g_diagCollected.push_back(std::move(entry));
         std::cerr << diagListJson(g_diagCollected);
         return 1;
@@ -12595,12 +12611,16 @@ static int daemonRunBuildWorker(int clientFd, int listenFd, DaemonState& st,
                         // Phase 3: one structured diagnostic from a
                         // diagnose worker, as a JSON object.
                         DiagEntry d;
-                        std::string f, m;
-                        long long li=0, co=0;
+                        std::string f, m, cd, sg;
+                        long long li=0, co=0, el=0, ec=0;
                         if(daemonJsonGetString(line,"file",f)) d.file=f;
                         if(daemonJsonGetInt(line,"line",li)) d.line=(long)li;
                         if(daemonJsonGetInt(line,"column",co)) d.col=(long)co;
+                        if(daemonJsonGetInt(line,"endLine",el)) d.endLine=(long)el;
+                        if(daemonJsonGetInt(line,"endColumn",ec)) d.endCol=(long)ec;
                         if(daemonJsonGetString(line,"message",m)) d.message=m;
+                        if(daemonJsonGetString(line,"code",cd)) d.code=cd;
+                        if(daemonJsonGetString(line,"suggestion",sg)) d.suggestion=sg;
                         d.level="error";
                         outcome.diags.push_back(d);
                         outcome.haveDiag=true;
@@ -13783,6 +13803,7 @@ static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
             entry.message=e.message();
             entry.level="error";
             entry.code=e.code();
+            diagFillParseEnd(entry, e);
             parseErrors[i].emplace(std::move(entry), e.what());
         } catch (const std::exception& e) {
             DiagEntry entry;
@@ -14107,6 +14128,7 @@ static int runLowerT(int argc,char**argv){
                 entry.message=e.message();
                 entry.level="error";
                 entry.code=e.code();
+                diagFillParseEnd(entry, e);
                 g_diagCollected.push_back(std::move(entry));
             }else{
                 std::cout<<"FAIL "<<file<<" "<<e.what()<<"\n";
@@ -43596,8 +43618,79 @@ static int runBuildTApkDaemonClient(
         daemonJsonGetInt(line, "rc", rcValue);
         rc = static_cast<int>(rcValue);
         std::string log;
-        if (daemonJsonGetString(line, "log", log))
+        if (daemonJsonGetString(line, "log", log)) {
             std::cerr << log;
+            // --diagnostics-json through the daemon: the worker's
+            // streamed text diagnostics are all the client gets,
+            // so recover file/line/column/message from the
+            // rendered error line(s) instead of leaving the
+            // wrapper's generic entry. End span is not in the
+            // text form and stays 0; suggestion is derived at
+            // emission like the one-shot path.
+            if (g_diagJsonMode && rc != 0) {
+                std::istringstream lines(log);
+                std::string one;
+                while (std::getline(lines, one)) {
+                    // Worker shapes: "aster: <file>:<l>:<c>: error:
+                    // <msg>", "aster: error: <msg>" and the
+                    // resident child's "aster build-t-apk: error:
+                    // <msg>" (parse errors carry no location in
+                    // either text form; the entry then has
+                    // message + derived suggestion only).
+                    std::string rest;
+                    if (one.rfind("aster build-t-apk: error: ", 0) == 0)
+                        rest = "error: " + one.substr(26);
+                    else if (one.rfind("aster: ", 0) == 0)
+                        rest = one.substr(7);
+                    else
+                        continue;
+                    DiagEntry entry;
+                    entry.level = "error";
+                    size_t errAt = rest.find(": error: ");
+                    if (errAt == std::string::npos) {
+                        if (rest.rfind("error: ", 0) != 0) continue;
+                        entry.message = rest.substr(7);
+                    } else {
+                        std::string locPart = rest.substr(0, errAt);
+                        entry.message = rest.substr(errAt + 9);
+                        size_t c2 = locPart.rfind(':');
+                        size_t c1 = c2 == std::string::npos
+                                        ? c2
+                                        : locPart.rfind(':', c2 - 1);
+                        if (c1 != std::string::npos && c1 > 0) {
+                            char* e1 = nullptr;
+                            char* e2 = nullptr;
+                            long ln = std::strtol(
+                                locPart.c_str() + c1 + 1, &e1, 10);
+                            long cl = std::strtol(
+                                locPart.c_str() + c2 + 1, &e2, 10);
+                            if (e1 && *e1 == ':' && e2 &&
+                                *e2 == '\0' && ln > 0 && cl > 0) {
+                                entry.file = locPart.substr(0, c1);
+                                entry.line = ln;
+                                entry.col = cl;
+                            }
+                        }
+                        // renderError keeps the " at L:C" suffix
+                        // inside the message; drop it to match
+                        // the one-shot JSON message shape.
+                        size_t at = entry.message.rfind(" at ");
+                        if (at != std::string::npos &&
+                            entry.line > 0) {
+                            std::string tail =
+                                entry.message.substr(at + 4);
+                            if (tail == std::to_string(entry.line) +
+                                            ":" +
+                                            std::to_string(entry.col))
+                                entry.message =
+                                    entry.message.substr(0, at);
+                        }
+                    }
+                    if (!entry.message.empty())
+                        g_diagCollected.push_back(std::move(entry));
+                }
+            }
+        }
     }
     ::close(fd);
     return rc;
@@ -44341,7 +44434,7 @@ int main(int argc,char**argv){
             }
             if(spec.sources.empty()){
                 printDiags(std::vector<DiagEntry>{
-                    DiagEntry{"",0,0,"aster.proj lists no sources","error",0,0,""}});
+                    DiagEntry{"",0,0,"aster.proj lists no sources","error",0,0,"",""}});
                 return 1;
             }
             std::vector<aster_cn::Program> parsedSources;
@@ -44349,7 +44442,7 @@ int main(int argc,char**argv){
             std::vector<DiagEntry> diags;
             for(const auto& sourcePath:spec.sources){
                 if(!fileExists(sourcePath)){
-                    diags.push_back(DiagEntry{sourcePath,0,0,"missing source "+sourcePath,"error",0,0,""});
+                    diags.push_back(DiagEntry{sourcePath,0,0,"missing source "+sourcePath,"error",0,0,"",""});
                     printDiags(diags);
                     return 1;
                 }

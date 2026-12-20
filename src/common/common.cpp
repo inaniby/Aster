@@ -151,6 +151,33 @@ void reportError(const std::string& msg) {
     std::cerr << renderError(msg);
 }
 
+namespace {
+// Last noted diagnostic span (see diagNoteSpan). Thread-local:
+// lowering/codegen throw on worker threads, and the matching
+// diagFromException runs on the thread that catches.
+thread_local long g_diagSpanLine = 0;
+thread_local long g_diagSpanCol = 0;
+thread_local long g_diagSpanEndLine = 0;
+thread_local long g_diagSpanEndCol = 0;
+thread_local std::string g_diagSpanSuggestion;
+} // namespace
+
+void diagNoteSpan(long line, long col, long endLine, long endCol,
+                  std::string suggestion) {
+    g_diagSpanLine = line;
+    g_diagSpanCol = col;
+    // Only a real forward span is recorded; zero-width node
+    // positions (posOf) and inverted ends stay unknown (0).
+    if (endLine > line || (endLine == line && endCol > col)) {
+        g_diagSpanEndLine = endLine;
+        g_diagSpanEndCol = endCol;
+    } else {
+        g_diagSpanEndLine = 0;
+        g_diagSpanEndCol = 0;
+    }
+    g_diagSpanSuggestion = std::move(suggestion);
+}
+
 DiagEntry diagFromException(const std::string& msg) {
     DiagEntry d;
     const std::string diagnostic = g_cnDiagnosticActive
@@ -168,12 +195,137 @@ DiagEntry diagFromException(const std::string& msg) {
                 d.col = (long)C;
                 d.message = diagnostic.substr(0, at);
                 d.file = !g_diagFile.empty() ? g_diagFile : g_srcFile;
+                if (g_diagSpanLine == d.line &&
+                    g_diagSpanCol == d.col) {
+                    d.endLine = g_diagSpanEndLine;
+                    d.endCol = g_diagSpanEndCol;
+                    d.suggestion = g_diagSpanSuggestion;
+                }
+                g_diagSpanLine = 0;
+                g_diagSpanCol = 0;
+                g_diagSpanEndLine = 0;
+                g_diagSpanEndCol = 0;
+                g_diagSpanSuggestion.clear();
                 return d;
             }
         }
     }
     d.message = diagnostic;
     return d;
+}
+
+namespace {
+// Text between the first pair of '...' quotes after `marker`,
+// or "" when absent.
+std::string diagQuotedAfter(const std::string& msg,
+                            const std::string& marker) {
+    size_t at = msg.find(marker);
+    if (at == std::string::npos) return "";
+    size_t open = msg.find('\'', at + marker.size());
+    if (open == std::string::npos) return "";
+    size_t close = msg.find('\'', open + 1);
+    if (close == std::string::npos) return "";
+    return msg.substr(open + 1, close - open - 1);
+}
+bool diagContains(const std::string& msg, const char* needle) {
+    return msg.find(needle) != std::string::npos;
+}
+std::string diagTypeName(const std::string& raw) {
+    if (raw == "i32") return "整数";
+    if (raw == "i64") return "长整数";
+    if (raw == "f64") return "小数";
+    if (raw == "f32") return "单精度小数";
+    if (raw == "bool") return "逻辑型";
+    if (raw == "ptr") return "文本/对象";
+    return raw;
+}
+} // namespace
+
+std::string diagSuggestionFor(const DiagEntry& d) {
+    if (!d.suggestion.empty()) return d.suggestion;
+    const std::string& msg = d.message;
+    // Producer already computed a nearest name.
+    {
+        std::string near = diagQuotedAfter(msg, "did you mean");
+        if (!near.empty())
+            return "你是不是想写「" + near + "」？";
+    }
+    // Unresolved references (TD-F-301 notes and strict errors).
+    if (diagContains(msg, "unresolved type")) {
+        std::string name = diagQuotedAfter(msg, "unresolved type");
+        return "检查类型名" +
+               (name.empty() ? std::string()
+                             : "「" + name + "」") +
+               "的拼写；若是基本库/绳包类型，确认绳包已加载且该类在工程内。";
+    }
+    if (diagContains(msg, "unresolved call")) {
+        std::string name = diagQuotedAfter(msg, "unresolved call");
+        return "检查方法名" +
+               (name.empty() ? std::string()
+                             : "「" + name + "」") +
+               "的拼写与参数个数；确认所属类已定义或绳包已加载。";
+    }
+    if (diagContains(msg, "unresolved name") ||
+        diagContains(msg, "unresolved field")) {
+        std::string name = diagQuotedAfter(msg, "unresolved");
+        return "检查名字" +
+               (name.empty() ? std::string()
+                             : "「" + name + "」") +
+               "的拼写，或先声明再使用。";
+    }
+    if (d.code == "TD-F-301" || diagContains(msg, "TD-F-301"))
+        return "检查拼写；若是基本库/绳包符号，确认绳包已加载。";
+    // Syntax: 期望X，遇到“Y” / 未闭合，缺少Z.
+    if (msg.rfind("期望", 0) == 0) {
+        size_t split = msg.find("，遇到");
+        if (split != std::string::npos && split > 6) {
+            std::string want = msg.substr(6, split - 6);
+            return "在此处补上「" + want +
+                   "」，或检查上一行是否缺少「" + want + "」。";
+        }
+    }
+    {
+        size_t at = msg.find("缺少");
+        if (at != std::string::npos &&
+            (diagContains(msg, "未闭合") ||
+             d.code == "TD-F-201")) {
+            std::string want = msg.substr(at + 6);
+            size_t first = want.find_first_not_of(" \t");
+            if (first != std::string::npos) want = want.substr(first);
+            if (!want.empty() && want.size() <= 24)
+                return "补上「" + want + "」以闭合。";
+        }
+    }
+    // Type mismatch: expected A, got B.
+    if (diagContains(msg, "type mismatch")) {
+        size_t e = msg.find("expected ");
+        size_t g = msg.find(", got ");
+        if (e != std::string::npos && g != std::string::npos &&
+            g > e + 9) {
+            std::string want =
+                diagTypeName(msg.substr(e + 9, g - e - 9));
+            std::string got = diagTypeName(msg.substr(g + 6));
+            return "此处需要「" + want + "」类型的值，实际是「" +
+                   got + "」；改值或改声明类型。";
+        }
+        return "检查此处值的类型与声明是否一致。";
+    }
+    if (diagContains(msg, "needs a dynamic linker"))
+        return "改用 build-t --linux 或 --so 档；静态档与安卓载体不支持 @外部函数/@外部变量导入。";
+    if (diagContains(msg, "无法读取文件") ||
+        diagContains(msg, "cannot open input") ||
+        diagContains(msg, "missing source"))
+        return "检查文件路径是否存在、拼写是否正确。";
+    if (diagContains(msg, "Linux 基本库 not found"))
+        return "确认工程内有 绳包/Linux基本库/源代码/，或在含 stdlib-t-linux/ 的目录下运行。";
+    if (diagContains(msg, "command failed with exit code 2"))
+        return "查看上方文本诊断；多为参数用法错误，可加 --help 查看用法。";
+    if (diagContains(msg, "暂不支持"))
+        return "该形态暂不支持；查看 stdlib-t-linux/README.md 偏差表是否有替代写法。";
+    if (diagContains(msg, "unknown variable") ||
+        diagContains(msg, "call to undeclared function"))
+        return "检查名字拼写，或先声明再使用。";
+    return "";
 }
 
 void cnLoadDiagnosticLines(const std::string& path) {

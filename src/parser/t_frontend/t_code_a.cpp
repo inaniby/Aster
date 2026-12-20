@@ -385,12 +385,17 @@ private:
     // -- diagnostics -------------------------------------------------------
     [[noreturn]] void fail(const std::string& code, const std::string& msg,
                            const TNodePos& pos) {
-        throw TParseError(code, msg, pos.line, pos.column);
+        throw TParseError(code, msg, pos.line, pos.column, pos.endLine,
+                          pos.endColumn);
     }
     [[noreturn]] void failAtCurrent(const std::string& code,
                                     const std::string& msg) {
         if (atEnd()) fail(code, msg, whole_);
-        fail(code, msg, posOf(current()));
+        const TToken& t = current();
+        throw TParseError(
+            code, msg, t.line(), t.column(), t.line(),
+            t.column() +
+                static_cast<unsigned>(utf8CodePointLength(t.text)));
     }
     [[noreturn]] void failUnsupported(const std::string& what) {
         fail("TD-F-504",
@@ -2631,7 +2636,8 @@ std::vector<TJStmtPtr> parseCodeBlock(const TToken* tokens,
                                       bool memberContext) {
     if (count == 0)
         throw TParseError("TD-F-201", "@code 块为空", wholeRange.line,
-                          wholeRange.column);
+                          wholeRange.column, wholeRange.endLine,
+                          wholeRange.endColumn);
     CodeAParser parser(tokens, count, source, wholeRange,
                        memberContext);
     return parser.parseStatementList();
@@ -2651,7 +2657,8 @@ std::vector<TJStmtPtr> parseCodeLine(const TToken* tokens,
                                      bool memberContext) {
     if (count == 0)
         throw TParseError("TD-F-201", "行内 code 后无内容", wholeRange.line,
-                          wholeRange.column);
+                          wholeRange.column, wholeRange.endLine,
+                          wholeRange.endColumn);
     CodeAParser parser(tokens, count, source, wholeRange,
                        memberContext);
     return parser.parseStatementList();
@@ -2669,7 +2676,8 @@ TJExprPtr parseCodeExpr(const TToken* tokens, std::size_t count,
                         const TNodePos& wholeRange) {
     if (count == 0)
         throw TParseError("TD-F-201", "行内 code 后无内容", wholeRange.line,
-                          wholeRange.column);
+                          wholeRange.column, wholeRange.endLine,
+                          wholeRange.endColumn);
     CodeAParser parser(tokens, count, source, wholeRange);
     return parser.parseSingleExpr();
 }

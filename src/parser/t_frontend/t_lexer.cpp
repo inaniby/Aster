@@ -342,7 +342,10 @@ private:
     [[noreturn]] void fail(const std::string& code, const std::string& msg,
                            TSourcePos pos) {
         (void)file_;
-        throw TParseError(code, msg, pos.line, pos.column);
+        // Span: the offending character at pos (unclosed
+        // constructs report their opening character).
+        throw TParseError(code, msg, pos.line, pos.column, pos.line,
+                          pos.column + 1);
     }
 
     // Decode the code point at pos_ (caller guarantees pos_ < size()).

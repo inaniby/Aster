@@ -205,13 +205,19 @@ private:
 class TParseError : public std::runtime_error {
 public:
     TParseError(std::string code, std::string message, unsigned line,
-                unsigned column)
+                unsigned column, unsigned endLine = 0,
+                unsigned endColumn = 0)
         : std::runtime_error(message), code_(std::move(code)),
-          message_(std::move(message)), line_(line), column_(column) {}
+          message_(std::move(message)), line_(line), column_(column),
+          endLine_(endLine), endColumn_(endColumn) {}
     const std::string& code() const { return code_; }
     const std::string& message() const { return message_; }
     unsigned line() const { return line_; }
     unsigned column() const { return column_; }
+    // End of the offending token/node span (exclusive column),
+    // 0 when the producer does not know it.
+    unsigned endLine() const { return endLine_; }
+    unsigned endColumn() const { return endColumn_; }
     // One-line rendering used by diagnose-t: "TD-F-201 at 12:3: <msg>".
     std::string render() const;
 private:
@@ -219,6 +225,8 @@ private:
     std::string message_;
     unsigned line_;
     unsigned column_;
+    unsigned endLine_;
+    unsigned endColumn_;
 };
 
 // Whole-file lex. Throws TParseError on the first lex error.

@@ -116,9 +116,28 @@ struct DiagEntry {
     long endLine = 0;
     long endCol = 0;
     std::string code;
+    // Fix suggestion for --diagnostics-json ("" = none, emitted
+    // as JSON null; the field is never omitted). Producers that
+    // know a concrete fix fill it; diagSuggestionFor derives
+    // one from common message shapes at emission time.
+    std::string suggestion;
 };
 
 DiagEntry diagFromException(const std::string& msg);
+
+// Span side channel for stringly-typed errors: a producer that
+// throws Error(loc(line, col, msg)) but knows the node/token
+// end position (and optionally a fix suggestion) notes it here
+// just before throwing; diagFromException picks it up when the
+// parsed line/column match, so the text diagnostic stays
+// byte-identical while the JSON gains endLine/endColumn.
+// Zero-width or inverted ends are dropped (unknown span).
+void diagNoteSpan(long line, long col, long endLine, long endCol,
+                  std::string suggestion = "");
+
+// Suggestion for one entry: the producer's own when set, else
+// a rule derived from the code/message shape, else "".
+std::string diagSuggestionFor(const DiagEntry& d);
 
 void cnLoadDiagnosticLines(const std::string& path);
 

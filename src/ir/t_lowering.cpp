@@ -41,6 +41,9 @@ namespace {
 // ---------------------------------------------------------------------------
 
 [[noreturn]] void fail(const TNodePos& pos, const std::string& msg) {
+    // Structured-diagnostics span side channel: the JSON form
+    // gains endLine/endColumn, the text stays byte-identical.
+    diagNoteSpan(pos.line, pos.column, pos.endLine, pos.endColumn);
     throw Error(loc(pos.line, pos.column, msg));
 }
 
