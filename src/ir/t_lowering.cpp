@@ -846,6 +846,12 @@ void ensureLinuxFormatText(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxFormatLong(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxFormatDouble(TLoweringContext& ctx,
                              const TNodePos& pos);
+void ensureLinuxBoolToText(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxCharToText(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxWriteTextLine(TLoweringContext& ctx,
+                              const TNodePos& pos);
+void ensureLinuxFormatBool(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxFormatChar(TLoweringContext& ctx, const TNodePos& pos);
 std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
@@ -4321,8 +4327,21 @@ const TEmbeddedMethod* findEmbeddedInChain(
                 method.name != name)
                 continue;
             if (method.params.size() == arity) return &method;
-            if (!fallback && arity <= method.params.size())
-                fallback = &method;
+            // Defaulted trailing parameters (自增(变量) for
+            // 自增(变量, 自增值 = 1)) bind through the fallback,
+            // but an exact-arity ordinary method wins over it:
+            // 控制台.读入() is the text form, not the embedded
+            // 读入(欲赋值变量: 变体型) with a missing argument.
+            // (findMethod also matches the embedded declaration
+            // itself through its defaulted parameters, hence the
+            // parameter-count check.)
+            if (!fallback && arity <= method.params.size()) {
+                const TMethodInfo* ordinary =
+                    findMethod(ctx, owner, std::string(name), arity);
+                if (!ordinary ||
+                    ordinary->paramTypeNames.size() != arity)
+                    fallback = &method;
+            }
         }
     }
     return fallback;
@@ -4721,6 +4740,120 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             ctx.classes.count(callee->object->name) &&
             !ctx.frame.locals.count(callee->object->name)) {
             const std::string& className = callee->object->name;
+            // Linux 基本库 控制台.输出(内容: 变体型) and the
+            // 输出行/输出错误/输出错误行 superset forms: the
+            // library declares the 文本 form (no same-arity
+            // overload resolution, see 格式化输出 below), so a
+            // non-文本 content dispatches here by static type
+            // to the matching to-text primitive plus the write
+            // primitive. 文本 content keeps the ordinary library
+            // call, so existing programs lower identically.
+            // Guarded on the library shape (one 文本 parameter):
+            // the JVM 基本库 控制台.输出(对象) @code leaf and
+            // other same-named classes keep ordinary lookup.
+            // Before this dispatch 输出(42) compiled and
+            // segfaulted (the integer was written as a text
+            // pointer, probe 2026-12-20).
+            if (className == "控制台" && e->args.size() == 1 &&
+                e->args[0].expr &&
+                (member == "输出" || member == "输出行" ||
+                 member == "输出错误" || member == "输出错误行")) {
+                const TMethodInfo* libMethod =
+                    findMethod(ctx, className, member, 1);
+                std::string contentType(baseTypeNameView(
+                    typeOfExpr(ctx, e->args[0].expr)));
+                if (libMethod &&
+                    libMethod->paramTypeNames.size() == 1 &&
+                    isStringTypeName(
+                        libMethod->paramTypeNames[0]) &&
+                    !contentType.empty() &&
+                    !isStringTypeName(contentType)) {
+                    const bool newline =
+                        member == "输出行" || member == "输出错误行";
+                    const int fd =
+                        (member == "输出错误" ||
+                         member == "输出错误行")
+                            ? 2
+                            : 1;
+                    const char* convSymbol = nullptr;
+                    const char* convName = nullptr;
+                    const char* contentArgType = nullptr;
+                    void (*ensureConv)(TLoweringContext&,
+                                       const TNodePos&) = nullptr;
+                    if (contentType == "整数" ||
+                        contentType == "长整数") {
+                        convSymbol =
+                            "__aster_cn_t_linux_long_to_text";
+                        convName = "Linux长整数到文本";
+                        contentArgType = "长整数";
+                        ensureConv = ensureLinuxLongToText;
+                    } else if (contentType == "小数" ||
+                               contentType == "单精度小数") {
+                        convSymbol =
+                            "__aster_cn_t_linux_double_to_text";
+                        convName = "Linux小数到文本";
+                        contentArgType = "小数";
+                        ensureConv = ensureLinuxDoubleToText;
+                    } else if (contentType == "逻辑型") {
+                        convSymbol =
+                            "__aster_cn_t_linux_bool_to_text";
+                        convName = "Linux逻辑型到文本";
+                        contentArgType = "逻辑型";
+                        ensureConv = ensureLinuxBoolToText;
+                    } else if (contentType == "字符") {
+                        convSymbol =
+                            "__aster_cn_t_linux_char_to_text";
+                        convName = "Linux字符到文本";
+                        contentArgType = "字符";
+                        ensureConv = ensureLinuxCharToText;
+                    } else {
+                        fail(e->pos,
+                             "控制台." + member + " content type '" +
+                                 (contentType.empty()
+                                      ? std::string("?")
+                                      : contentType) +
+                                 "' is not supported (文本/整数/"
+                                 "长整数/小数/单精度小数/逻辑型/"
+                                 "字符; dispatch is by static "
+                                 "type, so a 变体型-typed value "
+                                 "has no native equivalent)");
+                    }
+                    ensureConv(ctx, e->pos);
+                    E conv = mkCall(convSymbol, e->pos);
+                    conv->sourceName = convName;
+                    TExprPtr contentExpr = e->args[0].expr;
+                    if (contentType == "单精度小数") {
+                        // Widen through a synthesized cast: the
+                        // converter primitive takes f64 and a
+                        // bare f32 value does not widen for sema.
+                        TExprPtr cast = makeTNode<TExpr>();
+                        cast->kind = TExprKind::Cast;
+                        cast->pos = e->pos;
+                        cast->object = contentExpr;
+                        cast->type.name = "小数";
+                        cast->type.pos = e->pos;
+                        contentExpr = std::move(cast);
+                    }
+                    E content = lowerExpr(ctx, contentExpr,
+                                          contentArgType);
+                    conv->args.push_back(std::move(content));
+                    if (newline)
+                        ensureLinuxWriteTextLine(ctx, e->pos);
+                    else
+                        ensureLinuxWriteText(ctx, e->pos);
+                    E call = mkCall(
+                        newline
+                            ? "__aster_cn_t_linux_write_text_line"
+                            : "__aster_cn_t_linux_write_text",
+                        e->pos);
+                    call->sourceName =
+                        newline ? "Linux写文本行" : "Linux写文本";
+                    call->args.push_back(mkNum(
+                        static_cast<uint64_t>(fd), e->pos));
+                    call->args.push_back(std::move(conv));
+                    return call;
+                }
+            }
             // Linux 基本库 控制台.格式化输出(格式, 内容): the
             // original takes one 变体型 content argument, but .t
             // has no same-arity overload resolution (probe
@@ -4747,13 +4880,27 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                     contentArgType = "文本";
                     ensure = ensureLinuxFormatText;
                 } else if (contentType == "整数" ||
-                           contentType == "长整数" ||
-                           contentType == "字符" ||
-                           contentType == "逻辑型") {
+                           contentType == "长整数") {
                     primName = "Linux格式化输出长整数";
                     primSymbol = "__aster_cn_t_linux_format_long";
                     contentArgType = "长整数";
                     ensure = ensureLinuxFormatLong;
+                } else if (contentType == "逻辑型") {
+                    // %s prints 真/假, %d prints 1/0. (Routing
+                    // bool/char through the long form never
+                    // compiled: the i32 value met an i64
+                    // parameter with no widening cast, probe
+                    // 2026-12-20.)
+                    primName = "Linux格式化输出逻辑型";
+                    primSymbol = "__aster_cn_t_linux_format_bool";
+                    contentArgType = "逻辑型";
+                    ensure = ensureLinuxFormatBool;
+                } else if (contentType == "字符") {
+                    // %s/%c print the character, %d its code.
+                    primName = "Linux格式化输出字符";
+                    primSymbol = "__aster_cn_t_linux_format_char";
+                    contentArgType = "字符";
+                    ensure = ensureLinuxFormatChar;
                 } else if (contentType == "小数" ||
                            contentType == "单精度小数") {
                     primName = "Linux格式化输出小数";
@@ -4767,8 +4914,9 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                                   ? std::string("?")
                                   : contentType) +
                              "' is not supported (文本/整数/长整数/"
-                             "小数; the original 变体型 form has no "
-                             "native equivalent)");
+                             "小数/单精度小数/逻辑型/字符; dispatch "
+                             "is by static type, so a 变体型-typed "
+                             "value has no native equivalent)");
                 }
                 ensure(ctx, e->pos);
                 E call = mkCall(primSymbol, e->pos);
@@ -4776,7 +4924,17 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                 call->args.push_back(mkCast(
                     lowerExpr(ctx, e->args[0].expr, "文本"),
                     tyPtrToElem(Ty::U8), e->pos));
-                E content = lowerExpr(ctx, e->args[1].expr,
+                TExprPtr contentExpr = e->args[1].expr;
+                if (contentType == "单精度小数") {
+                    TExprPtr cast = makeTNode<TExpr>();
+                    cast->kind = TExprKind::Cast;
+                    cast->pos = e->pos;
+                    cast->object = contentExpr;
+                    cast->type.name = "小数";
+                    cast->type.pos = e->pos;
+                    contentExpr = std::move(cast);
+                }
+                E content = lowerExpr(ctx, contentExpr,
                                       contentArgType);
                 if (std::string(contentArgType) == "文本")
                     content = mkCast(std::move(content),
@@ -8086,6 +8244,186 @@ std::vector<Stmt> lowerVariableStatement(TLoweringContext& ctx,
         fail(e->pos, "@嵌入式代码 variable-reference " + qualified +
                          " first argument must be a caller "
                          "variable (name, field or index)");
+    if (method.owner == "控制台" && method.name == "读入" &&
+        findMethod(ctx, "控制台", "读入", 0)) {
+        // Linux 基本库 控制台.读入(欲赋值变量: 变体型): read one
+        // line and parse it into the caller's variable by its
+        // static type (the original std::cin >> shape, but
+        // line-based like 读入(): 文本; deviation documented in
+        // stdlib-t-linux/README.md). The library declares this
+        // as an @嵌入式代码 variable-reference method so the
+        // statement-only write-back enforcement above applies;
+        // the fragment body is never spliced. Guarded on the
+        // library's 读入() sibling so other 控制台 classes keep
+        // the generic variable-reference lowering.
+        std::string targetType =
+            baseTypeName(typeOfExpr(ctx, target));
+        auto nameExpr = [&](const std::string& name) {
+            TExprPtr expr = makeTNode<TExpr>();
+            expr->kind = TExprKind::Name;
+            expr->pos = e->pos;
+            expr->name = name;
+            return expr;
+        };
+        auto callExpr = [&](const std::string& name,
+                            std::vector<TExprPtr> args) {
+            TExprPtr expr = makeTNode<TExpr>();
+            expr->kind = TExprKind::Call;
+            expr->pos = e->pos;
+            expr->object = nameExpr(name);
+            for (auto& arg : args) {
+                TCallArg callArg;
+                callArg.expr = std::move(arg);
+                callArg.pos = e->pos;
+                expr->args.push_back(std::move(callArg));
+            }
+            return expr;
+        };
+        auto castExpr = [&](TExprPtr value,
+                            const std::string& typeName) {
+            TExprPtr expr = makeTNode<TExpr>();
+            expr->kind = TExprKind::Cast;
+            expr->pos = e->pos;
+            expr->object = std::move(value);
+            expr->type.name = typeName;
+            expr->type.pos = e->pos;
+            return expr;
+        };
+        auto readLine = [&]() {
+            return callExpr("Linux读行文本", {});
+        };
+        if (isStringTypeName(targetType))
+            return lowerAssign(ctx, target, readLine(), e->pos);
+        if (targetType == "长整数" || targetType == "整数") {
+            TExprPtr value = callExpr("Linux文本到长整数",
+                                      {readLine()});
+            if (targetType == "整数")
+                value = castExpr(std::move(value), "整数");
+            return lowerAssign(ctx, target, std::move(value),
+                               e->pos);
+        }
+        if (targetType == "小数" || targetType == "单精度小数") {
+            if (!findMethod(ctx, "类型转换", "文本到小数", 1))
+                fail(e->pos,
+                     "控制台.读入 into a " + targetType +
+                         " variable needs 类型转换.文本到小数 "
+                         "(stdlib-t-linux/工具类.t) in the "
+                         "program");
+            // Read into a temp 文本 variable first: the prim
+            // call's result does not carry the 文本 type sema
+            // needs for the .t method argument, the declared
+            // variable does.
+            std::string temp = embTemp(ctx, "readline");
+            TStmtPtr decl = makeTNode<TStmt>();
+            decl->kind = TStmtKind::VarDecl;
+            decl->pos = e->pos;
+            decl->field.name = temp;
+            decl->field.hasType = true;
+            decl->field.type.name = "文本";
+            decl->field.type.pos = e->pos;
+            decl->field.hasInit = true;
+            decl->field.init = readLine();
+            decl->field.pos = e->pos;
+            TExprPtr callee = makeTNode<TExpr>();
+            callee->kind = TExprKind::Field;
+            callee->pos = e->pos;
+            callee->name = "文本到小数";
+            callee->object = nameExpr("类型转换");
+            TExprPtr value = makeTNode<TExpr>();
+            value->kind = TExprKind::Call;
+            value->pos = e->pos;
+            value->object = std::move(callee);
+            TCallArg callArg;
+            callArg.expr = nameExpr(temp);
+            callArg.pos = e->pos;
+            value->args.push_back(std::move(callArg));
+            if (targetType == "单精度小数")
+                value = castExpr(std::move(value), "单精度小数");
+            TExprPtr assign = makeTNode<TExpr>();
+            assign->kind = TExprKind::Assign;
+            assign->pos = e->pos;
+            assign->object = target;
+            assign->rhs = std::move(value);
+            TStmtPtr stmt = makeTNode<TStmt>();
+            stmt->kind = TStmtKind::ExprStmt;
+            stmt->pos = e->pos;
+            stmt->expr = std::move(assign);
+            return lowerStmts(ctx, {decl, stmt});
+        }
+        if (targetType == "字符") {
+            TExprPtr zero = makeTNode<TExpr>();
+            zero->kind = TExprKind::Literal;
+            zero->pos = e->pos;
+            zero->literalKind = TLiteralKind::Int;
+            zero->literalText = "0";
+            zero->literalValue = "0";
+            TExprPtr value = castExpr(
+                callExpr("Linux文本取字节",
+                         {readLine(), std::move(zero)}),
+                "字符");
+            return lowerAssign(ctx, target, std::move(value),
+                               e->pos);
+        }
+        if (targetType == "逻辑型") {
+            // Read once into a temp, then compare: 真/true/True/1
+            // is 真, anything else (including 假/false/0 and an
+            // empty line) is 假.
+            std::string temp = embTemp(ctx, "readline");
+            TStmtPtr decl = makeTNode<TStmt>();
+            decl->kind = TStmtKind::VarDecl;
+            decl->pos = e->pos;
+            decl->field.name = temp;
+            decl->field.hasType = true;
+            decl->field.type.name = "文本";
+            decl->field.type.pos = e->pos;
+            decl->field.hasInit = true;
+            decl->field.init = readLine();
+            decl->field.pos = e->pos;
+            TExprPtr cond;
+            for (const char* truth : {"真", "true", "True", "1"}) {
+                TExprPtr literal = makeTNode<TExpr>();
+                literal->kind = TExprKind::Literal;
+                literal->pos = e->pos;
+                literal->literalKind = TLiteralKind::String;
+                literal->literalText = truth;
+                literal->literalValue = truth;
+                TExprPtr eq = makeTNode<TExpr>();
+                eq->kind = TExprKind::Binary;
+                eq->pos = e->pos;
+                eq->op = "==";
+                eq->object = nameExpr(temp);
+                eq->rhs = std::move(literal);
+                if (!cond) {
+                    cond = std::move(eq);
+                } else {
+                    TExprPtr either = makeTNode<TExpr>();
+                    either->kind = TExprKind::Binary;
+                    either->pos = e->pos;
+                    either->op = "或";
+                    either->object = std::move(cond);
+                    either->rhs = std::move(eq);
+                    cond = std::move(either);
+                }
+            }
+            TExprPtr assign = makeTNode<TExpr>();
+            assign->kind = TExprKind::Assign;
+            assign->pos = e->pos;
+            assign->object = target;
+            assign->rhs = std::move(cond);
+            TStmtPtr stmt = makeTNode<TStmt>();
+            stmt->kind = TStmtKind::ExprStmt;
+            stmt->pos = e->pos;
+            stmt->expr = std::move(assign);
+            return lowerStmts(ctx, {decl, stmt});
+        }
+        fail(e->pos,
+             "控制台.读入 target type '" +
+                 (targetType.empty() ? std::string("?")
+                                     : targetType) +
+                 "' is not supported (文本/整数/长整数/小数/"
+                 "单精度小数/逻辑型/字符; dispatch is by the "
+                 "variable's static type)");
+    }
     if (body.find('?') != std::string::npos &&
         body.find(':') != std::string::npos) {
         // #目标 = #条件 ? #为真 : #为假
@@ -10000,7 +10338,8 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
     bool inlineOnly = false;
     for (const auto& embedded : ctx.embeddedMethods)
         if (embedded.inlineOnly && embedded.owner == cls.name &&
-            embedded.name == decl.name)
+            embedded.name == decl.name &&
+            embedded.params.size() == decl.params.size())
             inlineOnly = true;
     if (inlineOnly) {
         appendFallthroughReturn(ctx, fn, method.returnTypeName,
@@ -12846,6 +13185,93 @@ void ensureLinuxDoubleToText(TLoweringContext& ctx,
     lxFinish(ctx, fn);
 }
 
+// Linux逻辑型到文本(逻辑型) -> 文本: 真/假 (the original
+// 逻辑型.到文本 spelling; also what 控制台.输出(真) and
+// 格式化输出 %s with a 逻辑型 content print). Internal
+// primitive for the variant dispatch, not a .t-callable name.
+void ensureLinuxBoolToText(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_bool_to_text"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_bool_to_text",
+                             "Linux逻辑型到文本",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_v", Ty::Bool);
+    auto literal = [&](const char* text) {
+        E str = mkExpr(Expr::String, pos);
+        str->name = internString(ctx, text);
+        str->isStringValue = true;
+        return mkCast(std::move(str), tyPtrToElem(Ty::U8), pos);
+    };
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_v", pos),
+              lxNum(0, pos), pos),
+        literal("真"), pos));
+    fn.body.push_back(returnStmt(literal("假"), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux字符到文本(字符) -> 文本: the single byte as text (an
+// arena two-byte buffer; 空字符 answers the empty text). The
+// original 字符.到文本 shape; internal dispatch primitive.
+void ensureLinuxCharToText(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_char_to_text"))
+        return;
+    ensureArena(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_char_to_text",
+                             "Linux字符到文本",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_v", Ty::U16);
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(2, pos), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxNum(0, pos),
+        lxVar("__aster_cn_t_lx_v", pos), pos));
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxNum(1, pos), lxNum(0, pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux写文本行(fd, 文本) -> 整数: write the text then a
+// newline, so the 输出行/输出错误行 variant dispatch stays a
+// single call expression. Internal dispatch primitive.
+void ensureLinuxWriteTextLine(TLoweringContext& ctx,
+                              const TNodePos& pos) {
+    if (ctx.functionNames.count(
+            "__aster_cn_t_linux_write_text_line"))
+        return;
+    ensureLinuxWriteText(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_write_text_line",
+                             "Linux写文本行", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_fd", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
+    fn.body.push_back(mkExprStmt(
+        lxCall("__aster_cn_t_linux_write_text",
+               ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                        lxVar("__aster_cn_t_lx_text", pos)),
+               pos),
+        pos));
+    E newline = mkExpr(Expr::String, pos);
+    newline->name = internString(ctx, "\n");
+    newline->isStringValue = true;
+    fn.body.push_back(returnStmt(
+        lxCall("__aster_cn_t_linux_write_text",
+               ExprList(lxVar("__aster_cn_t_lx_fd", pos),
+                        mkCast(std::move(newline),
+                               tyPtrToElem(Ty::U8), pos)),
+               pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
 // Linux文本长度(文本) -> 整数: byte length (null answers 0).
 void ensureLinuxTextLength(TLoweringContext& ctx,
                            const TNodePos& pos) {
@@ -13046,18 +13472,22 @@ void ensureLinuxTextByteAt(TLoweringContext& ctx,
 }
 
 namespace {
-// 控制台.格式化输出 core: printf subset %s/%d/%i/%ld/%lld/%f/%g/%%
-// with a single content argument (kind 0 text / 1 long / 2
-// double). The first consuming placeholder takes the content;
-// later placeholders and unknown specifiers print literally.
-// Output is assembled in an arena buffer and written once.
+// 控制台.格式化输出 core: printf subset
+// %s/%d/%i/%ld/%lld/%f/%g/%c/%% with a single content argument
+// (kind 0 text / 1 long / 2 double / 3 bool / 4 char; bool %s
+// prints 真/假 and %d 1/0, char %s/%c prints the character and
+// %d its code). The first consuming placeholder takes the
+// content; later placeholders and unknown specifiers print
+// literally. Output is assembled in an arena buffer and
+// written once.
 void ensureLinuxFormatImpl(TLoweringContext& ctx,
                            const TNodePos& pos, int kind) {
-    const char* symbol = kind == 0
-                             ? "__aster_cn_t_linux_format_text"
-                             : kind == 1
-                                   ? "__aster_cn_t_linux_format_long"
-                                   : "__aster_cn_t_linux_format_double";
+    const char* symbol =
+        kind == 0 ? "__aster_cn_t_linux_format_text"
+        : kind == 1 ? "__aster_cn_t_linux_format_long"
+        : kind == 2 ? "__aster_cn_t_linux_format_double"
+        : kind == 3 ? "__aster_cn_t_linux_format_bool"
+                    : "__aster_cn_t_linux_format_char";
     if (ctx.functionNames.count(symbol)) return;
     ensureArena(ctx, pos);
     ensureStrLength(ctx, pos);
@@ -13065,16 +13495,23 @@ void ensureLinuxFormatImpl(TLoweringContext& ctx,
     ensureLinuxLongToText(ctx, pos);
     if (kind == 0) ensureLinuxTextToLong(ctx, pos);
     if (kind != 0) ensureLinuxDoubleToText(ctx, pos);
+    if (kind == 3) ensureLinuxBoolToText(ctx, pos);
+    if (kind != 0) ensureLinuxCharToText(ctx, pos);
     Function fn = lxFunction(
         symbol,
         kind == 0 ? "Linux格式化输出文本"
-                  : kind == 1 ? "Linux格式化输出长整数"
-                              : "Linux格式化输出小数",
+        : kind == 1 ? "Linux格式化输出长整数"
+        : kind == 2 ? "Linux格式化输出小数"
+        : kind == 3 ? "Linux格式化输出逻辑型"
+                    : "Linux格式化输出字符",
         Ty::I32);
     addParam(fn, "__aster_cn_t_lx_fmt", tyPtrToElem(Ty::U8));
     addParam(fn, "__aster_cn_t_lx_content",
              kind == 0 ? tyPtrToElem(Ty::U8)
-                       : kind == 1 ? Ty::I64 : Ty::F64);
+             : kind == 1 ? Ty::I64
+             : kind == 2 ? Ty::F64
+             : kind == 3 ? Ty::Bool
+                         : Ty::U16);
     fn.body.push_back(ifReturn(
         lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_fmt", pos),
               lxNum(0, pos), pos),
@@ -13172,31 +13609,71 @@ void ensureLinuxFormatImpl(TLoweringContext& ctx,
     };
     auto contentAsText = [&]() -> E {
         if (kind == 0) return lxVar("__aster_cn_t_lx_content", pos);
-        return lxCall(kind == 1 ? "__aster_cn_t_linux_long_to_text"
-                                : "__aster_cn_t_linux_double_to_text",
-                      ExprList(lxVar("__aster_cn_t_lx_content", pos)),
-                      pos);
+        return lxCall(
+            kind == 1 ? "__aster_cn_t_linux_long_to_text"
+            : kind == 2 ? "__aster_cn_t_linux_double_to_text"
+            : kind == 3 ? "__aster_cn_t_linux_bool_to_text"
+                        : "__aster_cn_t_linux_char_to_text",
+            ExprList(lxVar("__aster_cn_t_lx_content", pos)), pos);
+    };
+    auto contentAsCharText = [&]() -> E {
+        // %c: text content prints as-is, numeric content as the
+        // single byte of its code, bool as byte 0/1.
+        if (kind == 0) return lxVar("__aster_cn_t_lx_content", pos);
+        E value;
+        if (kind == 4) {
+            value = lxVar("__aster_cn_t_lx_content", pos);
+        } else if (kind == 3) {
+            // bool has no direct cast to a numeric type in
+            // sema; select the code instead.
+            value = mkExpr(Expr::Cond, pos);
+            value->a = lxVar("__aster_cn_t_lx_content", pos);
+            value->b = lxNum(1, pos);
+            value->args.push_back(lxNum(0, pos));
+            value = mkCast(std::move(value), Ty::U16, pos);
+        } else {
+            value = mkCast(lxVar("__aster_cn_t_lx_content", pos),
+                           Ty::U16, pos);
+        }
+        return lxCall("__aster_cn_t_linux_char_to_text",
+                      ExprList(std::move(value)), pos);
     };
     auto contentAsLongText = [&]() -> E {
-        E value = kind == 0
-                      ? lxCall("__aster_cn_t_linux_text_to_long",
-                               ExprList(lxVar(
-                                   "__aster_cn_t_lx_content", pos)),
-                               pos)
-                      : kind == 1
-                            ? lxVar("__aster_cn_t_lx_content", pos)
-                            : mkCast(lxVar("__aster_cn_t_lx_content",
-                                           pos),
-                                     Ty::I64, pos);
+        E value;
+        if (kind == 0) {
+            value = lxCall("__aster_cn_t_linux_text_to_long",
+                           ExprList(lxVar("__aster_cn_t_lx_content",
+                                          pos)),
+                           pos);
+        } else if (kind == 1) {
+            value = lxVar("__aster_cn_t_lx_content", pos);
+        } else if (kind == 3) {
+            value = mkExpr(Expr::Cond, pos);
+            value->a = lxVar("__aster_cn_t_lx_content", pos);
+            value->b = lxNum(1, pos);
+            value->args.push_back(lxNum(0, pos));
+            value = mkCast(std::move(value), Ty::I64, pos);
+        } else {
+            value = mkCast(lxVar("__aster_cn_t_lx_content", pos),
+                           Ty::I64, pos);
+        }
         return lxCall("__aster_cn_t_linux_long_to_text",
                       ExprList(std::move(value)), pos);
     };
     auto contentAsDoubleText = [&]() -> E {
         if (kind == 0) return lxVar("__aster_cn_t_lx_content", pos);
-        E value = kind == 1
-                      ? mkCast(lxVar("__aster_cn_t_lx_content", pos),
-                               Ty::F64, pos)
-                      : lxVar("__aster_cn_t_lx_content", pos);
+        E value;
+        if (kind == 2) {
+            value = lxVar("__aster_cn_t_lx_content", pos);
+        } else if (kind == 3) {
+            value = mkExpr(Expr::Cond, pos);
+            value->a = lxVar("__aster_cn_t_lx_content", pos);
+            value->b = lxFloat(1.0, pos);
+            value->args.push_back(lxFloat(0.0, pos));
+        } else {
+            value = mkCast(lxVar("__aster_cn_t_lx_content", pos),
+                           Ty::F64, pos);
+        }
         return lxCall("__aster_cn_t_linux_double_to_text",
                       ExprList(std::move(value)), pos);
     };
@@ -13290,11 +13767,23 @@ void ensureLinuxFormatImpl(TLoweringContext& ctx,
                 copy = appendTmp();
                 for (auto& stmt : copy.v)
                     asDouble.v.push_back(std::move(stmt));
+                StmtList asChar;
+                asChar.v.push_back(mkAssignStmt(
+                    "__aster_cn_t_lx_tmp", contentAsCharText(),
+                    pos));
+                copy = appendTmp();
+                for (auto& stmt : copy.v)
+                    asChar.v.push_back(std::move(stmt));
                 bySpec.v.push_back(mkIfStmt(
                     lxBin(Expr::Eq,
                           lxVar("__aster_cn_t_lx_spec", pos),
                           lxNum(115, pos), pos),
                     std::move(asText),
+                    StmtList(mkIfStmt(
+                        lxBin(Expr::Eq,
+                              lxVar("__aster_cn_t_lx_spec", pos),
+                              lxNum(99, pos), pos),
+                        std::move(asChar),
                     StmtList(mkIfStmt(
                         lxBin(Expr::Or,
                               lxBin(Expr::Eq,
@@ -13320,6 +13809,7 @@ void ensureLinuxFormatImpl(TLoweringContext& ctx,
                                   pos),
                             std::move(asDouble),
                             appendLiteral(), pos)),
+                        pos)),
                         pos)),
                     pos));
             }
@@ -13369,6 +13859,14 @@ void ensureLinuxFormatLong(TLoweringContext& ctx,
 void ensureLinuxFormatDouble(TLoweringContext& ctx,
                              const TNodePos& pos) {
     ensureLinuxFormatImpl(ctx, pos, 2);
+}
+void ensureLinuxFormatBool(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    ensureLinuxFormatImpl(ctx, pos, 3);
+}
+void ensureLinuxFormatChar(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    ensureLinuxFormatImpl(ctx, pos, 4);
 }
 
 void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos) {
