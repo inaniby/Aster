@@ -13805,6 +13805,974 @@ static int runLowerT(int argc,char**argv){
     }
     return allOk?0:1;
 }
+// Linux task/coroutine runtime (build-t ELF): embedded copy of
+// src/runtime/td_runtime_linux.ast, spliced as its own TU when the
+// lowered .t program references the td_task_* contract
+// (@异步方法/等待/任务/任务组/延迟任务). Keep the two in sync;
+// tools/check-t-linux.sh diffs the embedded text against the file.
+static const char* kLinuxTaskRuntimeSource = R"LXRT(// td_runtime_linux.ast -- Linux task/coroutine runtime for
+// build-t ELF output (2026-12-20). The .t async state machine
+// (@异步方法 / 等待 / 任务<T> / 任务组 / 延迟任务) lowers against
+// the td_task_* contract; on Android that contract is provided by
+// td_runtime_r6.ast inside the APK runtime TU. A Linux ELF has no
+// such TU, so build-t splices this source (embedded in the
+// compiler binary, this file is the canonical copy) as its own TU
+// whenever the lowered program references the contract.
+//
+// Semantics mirror R6 where the surface is shared: task states
+// 0 pending / 1 ok / 2 failed / 3 cancelled, frame prefix offsets,
+// waiter registration, failure/cancel propagation into the waiter,
+// group first-outcome, delay completion by a timer. Differences
+// are the scheduler only: no UI thread (resume queues to a fixed
+// 4-worker coroutine pool; 等待 synchronous calls run on a separate
+// fixed 4-worker await pool, as in R6; @异步方法(独立线程=真)
+// resumes on a fresh thread), zero libc (clone/futex/mmap/clock
+// syscalls through the compiler intrinsics), and arena allocation
+// that never frees (frames/tasks/nodes live for the program, the
+// same lifetime rule as the .t arena).
+//
+// Resume race guard: a task's entry segment may still be executing
+// (starter hot-run, or a worker segment that just registered a
+// waiter and has not spilled locals yet) when its awaited task
+// completes and resumes it. td_task_resume therefore only enqueues
+// a suspended task; a running task records a pending resume that
+// td_task_finish / the worker loop honours after the segment
+// returns, so locals are always spilled before the resume segment
+// reloads them.
+
+const LX_PENDING: i32 = 0;
+const LX_OK: i32 = 1;
+const LX_FAILED: i32 = 2;
+const LX_CANCELLED: i32 = 3;
+const LX_ERR_CANCELLED: i32 = 0 - 1;
+// Task field offsets (104-byte task, R6 layout subset):
+// state +0, err_code +4, err_msg +8, result +16, frame +24,
+// entry +32, home +40 (0 coroutine pool, 2 dedicated, 3 await
+// pool), awaiting +48, waiters +56, pending_resume +64,
+// group +72, suspended +96.
+// Frame prefix: await_result +0, state +8, task +16,
+// err_code +24, err_msg +32, cancelled +40, home +44, result +48.
+
+fn lx_at(p: ptr, off: i64) : ptr { return ptr(i64(p) + off); }
+fn lx_i32(p: ptr) : i32 {
+    let v: i64 = i64(load_u8(p));
+    v = v + i64(load_u8(lx_at(p, 1))) * 256;
+    v = v + i64(load_u8(lx_at(p, 2))) * 65536;
+    v = v + i64(load_u8(lx_at(p, 3))) * 16777216;
+    if (v >= 2147483648) { v = v - 4294967296; }
+    return i32(v);
+}
+fn lx_store_i32(p: ptr, v: i32) : void {
+    store_u8(p, v);
+    store_u8(lx_at(p, 1), i32(v >> 8));
+    store_u8(lx_at(p, 2), i32(v >> 16));
+    store_u8(lx_at(p, 3), i32(v >> 24));
+}
+fn td_rt6_i32(p: ptr) : i32 { return lx_i32(p); }
+
+union LxBits { f: f32, bits: i32, d: f64, q: i64 }
+fn td_rt_f64_bits(v: f64) : i64 { let u: LxBits; u.d = v; return u.q; }
+fn td_rt_bits_f64(v: i64) : f64 { let u: LxBits; u.q = v; return u.d; }
+fn td_rt_f32_bits(v: f32) : i64 { let u: LxBits; u.f = v; return i64(u.bits); }
+fn td_rt_bits_f32(v: i64) : f32 { let u: LxBits; u.bits = i32(v); return u.f; }
+
+// Ticket locks (next/serving i32 pairs in globals, atomic
+// intrinsics, no libc). Three locks: task (task/group/waiter
+// state), queue (resume queues + worker start), timer (delay
+// list). Locks are never nested: terminal transitions collect a
+// wake list under the task lock and resume it after unlocking;
+// the timer pops expired entries under its lock and completes
+// them after unlocking.
+let g_lx_task_next: i32 = 0;
+let g_lx_task_serving: i32 = 0;
+let g_lx_queue_next: i32 = 0;
+let g_lx_queue_serving: i32 = 0;
+let g_lx_timer_next: i32 = 0;
+let g_lx_timer_serving: i32 = 0;
+let g_lx_arena_next: i32 = 0;
+let g_lx_arena_serving: i32 = 0;
+
+fn lx_lock(next: ptr, serving: ptr) : i32 {
+    let ticket: i32 = atomic_add_fetch_i32(next, 1) - 1;
+    while (atomic_load_i32(serving) != ticket) { }
+    return ticket;
+}
+fn lx_unlock(serving: ptr, ticket: i32) : void {
+    atomic_store_i32(serving, ticket + 1);
+}
+fn lx_task_lock() : i32 {
+    return lx_lock(ptr(&g_lx_task_next), ptr(&g_lx_task_serving));
+}
+fn lx_task_unlock(ticket: i32) : void {
+    lx_unlock(ptr(&g_lx_task_serving), ticket);
+}
+fn lx_queue_lock() : i32 {
+    return lx_lock(ptr(&g_lx_queue_next), ptr(&g_lx_queue_serving));
+}
+fn lx_queue_unlock(ticket: i32) : void {
+    lx_unlock(ptr(&g_lx_queue_serving), ticket);
+}
+fn lx_timer_lock() : i32 {
+    return lx_lock(ptr(&g_lx_timer_next), ptr(&g_lx_timer_serving));
+}
+fn lx_timer_unlock(ticket: i32) : void {
+    lx_unlock(ptr(&g_lx_timer_serving), ticket);
+}
+
+// Arena: bump allocation over mmap chunks, never freed. The bump
+// runs under its own ticket lock so workers cannot overlap.
+let g_lx_arena_cur: ptr = ptr(0);
+let g_lx_arena_end: ptr = ptr(0);
+fn td_alloc(size: i64) : ptr {
+    let aligned: i64 = (size + 15) & ~15;
+    if (aligned < 16) { aligned = 16; }
+    let ticket: i32 = lx_lock(ptr(&g_lx_arena_next),
+                              ptr(&g_lx_arena_serving));
+    if (i64(g_lx_arena_end) - i64(g_lx_arena_cur) < aligned) {
+        let chunk: i64 = 65536;
+        if (aligned > chunk) {
+            chunk = (aligned + 4095) & ~4095;
+        }
+        let p: ptr = __aster_cn_t_mmap(ptr(0), chunk, 3, 34, -1, 0);
+        if (i64(p) < 0) {
+            lx_unlock(ptr(&g_lx_arena_serving), ticket);
+            return ptr(0);
+        }
+        g_lx_arena_cur = p;
+        g_lx_arena_end = ptr(i64(p) + chunk);
+    }
+    let result: ptr = g_lx_arena_cur;
+    g_lx_arena_cur = ptr(i64(g_lx_arena_cur) + aligned);
+    lx_unlock(ptr(&g_lx_arena_serving), ticket);
+    return result;
+}
+fn memset(dst: ptr, byte: i32, n: i64) : ptr {
+    let i: i64 = 0;
+    while (i < n) {
+        store_u8(lx_at(dst, i), byte);
+        i = i + 1;
+    }
+    return dst;
+}
+fn memcpy(dst: ptr, src: ptr, n: i64) : ptr {
+    let i: i64 = 0;
+    while (i < n) {
+        store_u8(lx_at(dst, i), load_u8(lx_at(src, i)));
+        i = i + 1;
+    }
+    return dst;
+}
+fn free(p: ptr) : void { if (p == ptr(0)) { return; } }
+fn td_jni_delete_global_ref_current(p: ptr) : void { if (p == ptr(0)) { return; } }
+fn td_strlen(s: ptr) : i64 {
+    if (s == ptr(0)) { return 0; }
+    let i: i64 = 0;
+    while (load_u8(lx_at(s, i)) != 0) { i = i + 1; }
+    return i;
+}
+// TdString header (R1 layout): +0 unused, +8 length, +16 data.
+fn td_string_from_cstr(s: ptr, len_in: i64) : ptr {
+    let nbytes: i64 = len_in;
+    if (s == ptr(0)) { nbytes = 0; }
+    if (nbytes < 0) { nbytes = td_strlen(s); }
+    let data: ptr = td_alloc(nbytes + 1);
+    if (data == ptr(0)) { return ptr(0); }
+    if (nbytes > 0) { memcpy(data, s, nbytes); }
+    store_u8(lx_at(data, nbytes), 0);
+    let obj: ptr = td_alloc(24);
+    if (obj == ptr(0)) { return ptr(0); }
+    store_i64(obj, 0);
+    store_i64(lx_at(obj, 8), nbytes);
+    store_i64(lx_at(obj, 16), i64(data));
+    return obj;
+}
+
+// Thread spawn: 1 MiB stack + 16 KiB guard page, clone detached.
+// Answers the tid or a negative errno.
+fn lx_spawn(entry: ptr, arg: ptr) : i32 {
+    let stack: ptr = __aster_cn_t_mmap(ptr(0), 1064960, 3, 34, -1, 0);
+    if (i64(stack) < 0) { return -1; }
+    __aster_cn_t_mprotect(stack, 16384, 0);
+    return __aster_cn_t_clone_thread(
+        entry, arg, ptr(i64(stack) + 1064960));
+}
+
+fn lx_state(t: ptr) : i32 { return lx_i32(t); }
+fn lx_set_state(t: ptr, v: i32) : void { lx_store_i32(t, v); }
+
+// Waiter nodes: [waiter, next].
+fn lx_unlink_waiter_locked(awaited: ptr, waiter: ptr) : void {
+    if (awaited == ptr(0)) { return; }
+    if (waiter == ptr(0)) { return; }
+    let prev: ptr = ptr(0);
+    let node: ptr = load_ptr(lx_at(awaited, 56));
+    while (node != ptr(0)) {
+        if (load_ptr(node) == waiter) {
+            let next: ptr = load_ptr(lx_at(node, 8));
+            if (prev == ptr(0)) {
+                store_i64(lx_at(awaited, 56), i64(next));
+            } else {
+                store_i64(lx_at(prev, 8), i64(next));
+            }
+            return;
+        }
+        prev = node;
+        node = load_ptr(lx_at(node, 8));
+    }
+}
+fn lx_take_waiters_locked(t: ptr) : ptr {
+    let list: ptr = load_ptr(lx_at(t, 56));
+    store_i64(lx_at(t, 56), 0);
+    let node: ptr = list;
+    while (node != ptr(0)) {
+        store_i64(lx_at(load_ptr(node), 48), 0);
+        node = load_ptr(lx_at(node, 8));
+    }
+    return list;
+}
+fn lx_append_waiters(wake: ptr, list: ptr) : ptr {
+    if (list == ptr(0)) { return wake; }
+    if (wake == ptr(0)) { return list; }
+    let tail: ptr = wake;
+    while (load_ptr(lx_at(tail, 8)) != ptr(0)) {
+        tail = load_ptr(lx_at(tail, 8));
+    }
+    store_i64(lx_at(tail, 8), i64(list));
+    return wake;
+}
+fn lx_resume_list(list: ptr) : void {
+    let node: ptr = list;
+    while (node != ptr(0)) {
+        let next: ptr = load_ptr(lx_at(node, 8));
+        let w: ptr = load_ptr(node);
+        td_task_resume(w);
+        node = next;
+    }
+}
+fn lx_register_waiter_locked(awaited: ptr, waiter: ptr) : void {
+    if (load_ptr(lx_at(waiter, 48)) == awaited) { return; }
+    let old: ptr = load_ptr(lx_at(waiter, 48));
+    if (old != ptr(0)) {
+        lx_unlink_waiter_locked(old, waiter);
+        store_i64(lx_at(waiter, 48), 0);
+    }
+    let node: ptr = td_alloc(16);
+    if (node == ptr(0)) { return; }
+    store_i64(node, i64(waiter));
+    store_i64(lx_at(node, 8), load_i64(lx_at(awaited, 56)));
+    store_i64(lx_at(awaited, 56), i64(node));
+    store_i64(lx_at(waiter, 48), i64(awaited));
+}
+
+// Task groups (R6 layout): key +0, members +8, member_count +16,
+// member_cap +24, first_outcome +32, first_err_code +36,
+// first_err_msg +40, waiters +48, waiter_count +56,
+// waiter_cap +64, next +72.
+let g_lx_groups: ptr = ptr(0);
+fn lx_group_push(g: ptr, arr_off: i64, count_off: i64,
+                 cap_off: i64, t: ptr) : void {
+    let count: i64 = load_i64(lx_at(g, count_off));
+    let cap: i64 = load_i64(lx_at(g, cap_off));
+    if (count == cap) {
+        let ncap: i64 = 4;
+        if (cap != 0) { ncap = cap * 2; }
+        let arr: ptr = td_alloc(ncap * 8);
+        if (arr == ptr(0)) { return; }
+        let old: ptr = load_ptr(lx_at(g, arr_off));
+        if (old != ptr(0)) { memcpy(arr, old, count * 8); }
+        store_i64(lx_at(g, arr_off), i64(arr));
+        store_i64(lx_at(g, cap_off), ncap);
+    }
+    let arr2: ptr = load_ptr(lx_at(g, arr_off));
+    store_i64(lx_at(arr2, count * 8), i64(t));
+    store_i64(lx_at(g, count_off), count + 1);
+}
+fn lx_group_find_locked(key: ptr) : ptr {
+    let g: ptr = g_lx_groups;
+    while (g != ptr(0)) {
+        if (load_ptr(g) == key) { return g; }
+        g = load_ptr(lx_at(g, 72));
+    }
+    return ptr(0);
+}
+fn lx_group_find_or_create_locked(key: ptr) : ptr {
+    let g: ptr = lx_group_find_locked(key);
+    if (g != ptr(0)) { return g; }
+    g = td_alloc(80);
+    if (g == ptr(0)) { return ptr(0); }
+    memset(g, 0, 80);
+    store_i64(g, i64(key));
+    store_i64(lx_at(g, 72), i64(g_lx_groups));
+    g_lx_groups = g;
+    return g;
+}
+fn lx_group_on_terminal_locked(member: ptr) : ptr {
+    let g: ptr = load_ptr(lx_at(member, 72));
+    if (g == ptr(0)) { return ptr(0); }
+    if (lx_i32(lx_at(g, 32)) == 0) {
+        if (lx_state(member) != LX_OK) {
+            lx_store_i32(lx_at(g, 32), lx_state(member));
+            lx_store_i32(lx_at(g, 36), lx_i32(lx_at(member, 4)));
+            store_i64(lx_at(g, 40), load_i64(lx_at(member, 8)));
+        }
+    }
+    let members: ptr = load_ptr(lx_at(g, 8));
+    let count: i64 = load_i64(lx_at(g, 16));
+    let i: i64 = 0;
+    while (i < count) {
+        let m: ptr = load_ptr(lx_at(members, i * 8));
+        if (lx_state(m) == LX_PENDING) { return ptr(0); }
+        i = i + 1;
+    }
+    let wake: ptr = ptr(0);
+    let waiters: ptr = load_ptr(lx_at(g, 48));
+    let wcount: i64 = load_i64(lx_at(g, 56));
+    let j: i64 = 0;
+    while (j < wcount) {
+        let w: ptr = load_ptr(lx_at(waiters, j * 8));
+        if (lx_state(w) == LX_PENDING) {
+            let outcome: i32 = lx_i32(lx_at(g, 32));
+            let w2: ptr = ptr(0);
+            if (outcome == LX_FAILED) {
+                w2 = lx_terminal_locked(
+                    w, LX_FAILED, lx_i32(lx_at(g, 36)),
+                    load_ptr(lx_at(g, 40)));
+            } else if (outcome == LX_CANCELLED) {
+                w2 = lx_terminal_locked(w, LX_CANCELLED,
+                                        LX_ERR_CANCELLED, ptr(0));
+            } else {
+                w2 = lx_terminal_locked(w, LX_OK, 0, ptr(0));
+            }
+            wake = lx_append_waiters(wake, w2);
+        }
+        j = j + 1;
+    }
+    store_i64(lx_at(g, 56), 0);
+    return wake;
+}
+
+// Terminal transition, task lock held; returns waiters to resume
+// outside the lock. The frame is arena memory and stays valid;
+// only its state slot is closed.
+fn lx_terminal_locked(t: ptr, state: i32, err_code: i32,
+                      err_msg: ptr) : ptr {
+    lx_set_state(t, state);
+    lx_store_i32(lx_at(t, 4), err_code);
+    store_i64(lx_at(t, 8), i64(err_msg));
+    let frame: ptr = load_ptr(lx_at(t, 24));
+    if (frame != ptr(0)) {
+        if (state == LX_OK) {
+            store_i64(lx_at(t, 16), load_i64(lx_at(frame, 48)));
+        } else {
+            store_i64(lx_at(t, 16), 0);
+        }
+        lx_store_i32(lx_at(frame, 8), -1);
+        if (state == LX_FAILED) {
+            lx_store_i32(lx_at(frame, 24), err_code);
+            store_i64(lx_at(frame, 32), i64(err_msg));
+        }
+        if (state == LX_CANCELLED) {
+            store_u8(lx_at(frame, 40), 1);
+            lx_store_i32(lx_at(frame, 24), LX_ERR_CANCELLED);
+        }
+    }
+    let wake: ptr = lx_take_waiters_locked(t);
+    wake = lx_append_waiters(wake, lx_group_on_terminal_locked(t));
+    return wake;
+}
+// Failure/cancel propagation into the waiter, task lock held.
+fn lx_propagate_locked(awaited: ptr, waiter: ptr) : ptr {
+    if (lx_state(awaited) == LX_CANCELLED) {
+        return lx_terminal_locked(waiter, LX_CANCELLED,
+                                  LX_ERR_CANCELLED, ptr(0));
+    }
+    return lx_terminal_locked(waiter, LX_FAILED,
+                              lx_i32(lx_at(awaited, 4)),
+                              load_ptr(lx_at(awaited, 8)));
+}
+
+fn lx_task_new_impl(frame: ptr, entry: ptr, home: i32) : ptr {
+    let t: ptr = td_alloc(104);
+    if (t == ptr(0)) { return ptr(0); }
+    memset(t, 0, 104);
+    lx_set_state(t, LX_PENDING);
+    store_i64(lx_at(t, 32), i64(entry));
+    store_i64(lx_at(t, 24), i64(frame));
+    lx_store_i32(lx_at(t, 40), home);
+    if (frame != ptr(0)) {
+        lx_store_i32(lx_at(frame, 8), 0);
+        store_i64(lx_at(frame, 16), i64(t));
+        lx_store_i32(lx_at(frame, 24), 0);
+        store_i64(lx_at(frame, 32), 0);
+        store_u8(lx_at(frame, 40), 0);
+        lx_store_i32(lx_at(frame, 44), home);
+    }
+    return t;
+}
+fn td_task_new(frame: ptr, entry: ptr) : ptr {
+    return lx_task_new_impl(frame, entry, 0);
+}
+fn td_task_new_dedicated(frame: ptr, entry: ptr) : ptr {
+    return lx_task_new_impl(frame, entry, 2);
+}
+fn td_task_new_await(frame: ptr, entry: ptr) : ptr {
+    return lx_task_new_impl(frame, entry, 3);
+}
+fn td_task_new_platform() : ptr {
+    return lx_task_new_impl(ptr(0), ptr(0), 0);
+}
+fn td_task_complete(task: ptr) : void {
+    if (task == ptr(0)) { return; }
+    let ticket: i32 = lx_task_lock();
+    if (lx_state(task) != LX_PENDING) {
+        lx_task_unlock(ticket);
+        return;
+    }
+    let wake: ptr = lx_terminal_locked(task, LX_OK, 0, ptr(0));
+    lx_task_unlock(ticket);
+    lx_resume_list(wake);
+}
+fn td_task_complete_with_result(task: ptr, result_bits: i64) : void {
+    if (task == ptr(0)) { return; }
+    let ticket: i32 = lx_task_lock();
+    if (lx_state(task) == LX_PENDING) {
+        if (load_ptr(lx_at(task, 24)) == ptr(0)) {
+            store_i64(lx_at(task, 16), result_bits);
+        }
+    }
+    lx_task_unlock(ticket);
+    // td_task_complete copies frame result over +16 only when a
+    // frame exists; platform tasks keep the bits stored above.
+    let ticket2: i32 = lx_task_lock();
+    if (lx_state(task) != LX_PENDING) {
+        lx_task_unlock(ticket2);
+        return;
+    }
+    let frame: ptr = load_ptr(lx_at(task, 24));
+    let saved: i64 = load_i64(lx_at(task, 16));
+    let wake: ptr = lx_terminal_locked(task, LX_OK, 0, ptr(0));
+    if (frame == ptr(0)) {
+        store_i64(lx_at(task, 16), saved);
+    }
+    lx_task_unlock(ticket2);
+    lx_resume_list(wake);
+}
+fn td_task_fail(task: ptr, code: i32, msg: ptr) : void {
+    if (task == ptr(0)) { return; }
+    let ticket: i32 = lx_task_lock();
+    if (lx_state(task) != LX_PENDING) {
+        lx_task_unlock(ticket);
+        return;
+    }
+    let wake: ptr = lx_terminal_locked(task, LX_FAILED, code, msg);
+    lx_task_unlock(ticket);
+    lx_resume_list(wake);
+}
+fn td_task_cancel(task: ptr) : i32 {
+    if (task == ptr(0)) { return 0; }
+    let ticket: i32 = lx_task_lock();
+    if (lx_state(task) != LX_PENDING) {
+        lx_task_unlock(ticket);
+        return 0;
+    }
+    let wake: ptr = lx_terminal_locked(task, LX_CANCELLED,
+                                       LX_ERR_CANCELLED, ptr(0));
+    let awaiting: ptr = load_ptr(lx_at(task, 48));
+    if (awaiting != ptr(0)) {
+        lx_unlink_waiter_locked(awaiting, task);
+        store_i64(lx_at(task, 48), 0);
+    }
+    lx_task_unlock(ticket);
+    lx_resume_list(wake);
+    return 1;
+}
+fn td_task_finish(task: ptr) : void {
+    if (task == ptr(0)) { return; }
+    let ticket: i32 = lx_task_lock();
+    let resume: i32 = 0;
+    if (lx_state(task) == LX_PENDING) {
+        lx_store_i32(lx_at(task, 96), 1);
+        if (lx_i32(lx_at(task, 64)) != 0) {
+            lx_store_i32(lx_at(task, 64), 0);
+            lx_store_i32(lx_at(task, 96), 0);
+            resume = 1;
+        }
+    }
+    lx_task_unlock(ticket);
+    if (resume != 0) { lx_enqueue(task); }
+}
+fn td_task_is_done(task: ptr) : i32 {
+    if (task == ptr(0)) { return 1; }
+    let ticket: i32 = lx_task_lock();
+    let done: i32 = 0;
+    if (lx_state(task) != LX_PENDING) { done = 1; }
+    lx_task_unlock(ticket);
+    return done;
+}
+fn td_task_state(task: ptr) : i32 {
+    if (task == ptr(0)) { return -1; }
+    let ticket: i32 = lx_task_lock();
+    let state: i32 = lx_state(task);
+    lx_task_unlock(ticket);
+    return state;
+}
+fn td_task_error_code(task: ptr) : i32 {
+    if (task == ptr(0)) { return 0; }
+    let ticket: i32 = lx_task_lock();
+    let code: i32 = lx_i32(lx_at(task, 4));
+    lx_task_unlock(ticket);
+    return code;
+}
+fn td_task_error_message(task: ptr) : ptr {
+    if (task == ptr(0)) { return ptr(0); }
+    let ticket: i32 = lx_task_lock();
+    let msg: ptr = load_ptr(lx_at(task, 8));
+    lx_task_unlock(ticket);
+    return msg;
+}
+fn td_rt_task_error_text(task: ptr) : ptr {
+    let msg: ptr = td_task_error_message(task);
+    if (msg == ptr(0)) { return ""; }
+    let data: ptr = load_ptr(lx_at(msg, 16));
+    if (data == ptr(0)) { return ""; }
+    return data;
+}
+fn td_task_home_sched(task: ptr) : i32 {
+    if (task == ptr(0)) { return -1; }
+    let ticket: i32 = lx_task_lock();
+    let home: i32 = lx_i32(lx_at(task, 40));
+    lx_task_unlock(ticket);
+    return home;
+}
+
+// Race-free suspend point (R6 contract): terminal awaited
+// collects inline (return 0), pending registers the waiter and
+// sets the frame state (return 1, caller spills and returns).
+fn td_rt_await_suspend(awaited: ptr, waiter: ptr,
+                       next_state: i32) : i32 {
+    if (awaited == ptr(0)) { return 0; }
+    if (waiter == ptr(0)) { return 0; }
+    if (awaited == waiter) { return 0; }
+    let ticket: i32 = lx_task_lock();
+    if (lx_state(waiter) != LX_PENDING) {
+        lx_task_unlock(ticket);
+        return 0;
+    }
+    let astate: i32 = lx_state(awaited);
+    if (astate == LX_OK) {
+        let frame: ptr = load_ptr(lx_at(waiter, 24));
+        if (frame != ptr(0)) {
+            store_i64(frame, load_i64(lx_at(awaited, 16)));
+        }
+        lx_task_unlock(ticket);
+        return 0;
+    }
+    if (astate != LX_PENDING) {
+        let wake: ptr = lx_propagate_locked(awaited, waiter);
+        lx_task_unlock(ticket);
+        lx_resume_list(wake);
+        return 0;
+    }
+    lx_register_waiter_locked(awaited, waiter);
+    let frame2: ptr = load_ptr(lx_at(waiter, 24));
+    if (frame2 != ptr(0)) {
+        lx_store_i32(lx_at(frame2, 8), next_state);
+    }
+    lx_task_unlock(ticket);
+    return 1;
+}
+fn lx_await_impl(awaited: ptr, waiter: ptr) : i64 {
+    if (awaited == ptr(0)) { return 0; }
+    if (waiter == ptr(0)) { return 0; }
+    if (awaited == waiter) { return 0; }
+    let ticket: i32 = lx_task_lock();
+    if (lx_state(waiter) != LX_PENDING) {
+        lx_task_unlock(ticket);
+        return 0;
+    }
+    let astate: i32 = lx_state(awaited);
+    if (astate == LX_OK) {
+        let result: i64 = load_i64(lx_at(awaited, 16));
+        lx_task_unlock(ticket);
+        return result;
+    }
+    if (astate != LX_PENDING) {
+        let wake: ptr = lx_propagate_locked(awaited, waiter);
+        lx_task_unlock(ticket);
+        lx_resume_list(wake);
+        return 0;
+    }
+    lx_register_waiter_locked(awaited, waiter);
+    lx_task_unlock(ticket);
+    return 0;
+}
+fn td_task_await_register(awaited: ptr, waiter: ptr) : i64 {
+    return lx_await_impl(awaited, waiter);
+}
+fn td_task_await_register_f32(awaited: ptr, waiter: ptr) : f32 {
+    return td_rt_bits_f32(lx_await_impl(awaited, waiter));
+}
+fn td_task_await_register_f64(awaited: ptr, waiter: ptr) : f64 {
+    return td_rt_bits_f64(lx_await_impl(awaited, waiter));
+}
+
+// Resume queues: 0 = coroutine pool, 1 = await pool. Each queue
+// is a FIFO of [task, next] nodes plus a futex generation word
+// workers sleep on when empty.
+let g_lx_q_head0: ptr = ptr(0);
+let g_lx_q_tail0: ptr = ptr(0);
+let g_lx_q_head1: ptr = ptr(0);
+let g_lx_q_tail1: ptr = ptr(0);
+let g_lx_q_gen0: i32 = 0;
+let g_lx_q_gen1: i32 = 0;
+let g_lx_q_started0: i32 = 0;
+let g_lx_q_started1: i32 = 0;
+
+fn lx_run_task(task: ptr) : void {
+    while (true) {
+        let ticket: i32 = lx_task_lock();
+        if (lx_state(task) != LX_PENDING) {
+            lx_task_unlock(ticket);
+            return;
+        }
+        let entry_ptr: ptr = load_ptr(lx_at(task, 32));
+        let frame: ptr = load_ptr(lx_at(task, 24));
+        lx_store_i32(lx_at(task, 96), 0);
+        lx_task_unlock(ticket);
+        if (entry_ptr == ptr(0)) { return; }
+        if (frame == ptr(0)) { return; }
+        let entry: fn(ptr) : void = entry_ptr;
+        entry(frame);
+        let ticket2: i32 = lx_task_lock();
+        let again: i32 = 0;
+        if (lx_state(task) == LX_PENDING) {
+            if (lx_i32(lx_at(task, 64)) != 0) {
+                lx_store_i32(lx_at(task, 64), 0);
+                again = 1;
+            } else {
+                lx_store_i32(lx_at(task, 96), 1);
+            }
+        }
+        lx_task_unlock(ticket2);
+        if (again == 0) { return; }
+    }
+}
+fn lx_worker(arg: ptr) : void {
+    let queue: i64 = i64(arg);
+    while (true) {
+        let ticket: i32 = lx_queue_lock();
+        let head: ptr = g_lx_q_head0;
+        if (queue == 1) { head = g_lx_q_head1; }
+        if (head != ptr(0)) {
+            let next: ptr = load_ptr(lx_at(head, 8));
+            if (queue == 1) {
+                g_lx_q_head1 = next;
+                if (next == ptr(0)) { g_lx_q_tail1 = ptr(0); }
+            } else {
+                g_lx_q_head0 = next;
+                if (next == ptr(0)) { g_lx_q_tail0 = ptr(0); }
+            }
+            lx_queue_unlock(ticket);
+            lx_run_task(load_ptr(head));
+        } else {
+            let gen: i32 = g_lx_q_gen0;
+            if (queue == 1) { gen = g_lx_q_gen1; }
+            lx_queue_unlock(ticket);
+            if (queue == 1) {
+                __aster_cn_t_futex(ptr(&g_lx_q_gen1), 0, gen,
+                                   ptr(0));
+            } else {
+                __aster_cn_t_futex(ptr(&g_lx_q_gen0), 0, gen,
+                                   ptr(0));
+            }
+        }
+    }
+}
+fn lx_dedicated(arg: ptr) : void {
+    lx_run_task(arg);
+}
+// Enqueue by home; dedicated tasks get a fresh thread. A spawn
+// failure runs the segment inline rather than dropping it.
+fn lx_enqueue(task: ptr) : void {
+    let home: i32 = lx_i32(lx_at(task, 40));
+    if (home == 2) {
+        if (lx_spawn(ptr(lx_dedicated), task) < 0) {
+            lx_run_task(task);
+        }
+        return;
+    }
+    let queue: i64 = 0;
+    if (home == 3) { queue = 1; }
+    let node: ptr = td_alloc(16);
+    if (node == ptr(0)) {
+        lx_run_task(task);
+        return;
+    }
+    store_i64(node, i64(task));
+    store_i64(lx_at(node, 8), 0);
+    let ticket: i32 = lx_queue_lock();
+    let started: i32 = g_lx_q_started0;
+    if (queue == 1) { started = g_lx_q_started1; }
+    if (started == 0) {
+        if (queue == 1) { g_lx_q_started1 = 1; }
+        else { g_lx_q_started0 = 1; }
+        let i: i32 = 0;
+        while (i < 4) {
+            lx_spawn(ptr(lx_worker), ptr(queue));
+            i = i + 1;
+        }
+    }
+    if (queue == 1) {
+        if (g_lx_q_tail1 == ptr(0)) {
+            g_lx_q_head1 = node;
+        } else {
+            store_i64(lx_at(g_lx_q_tail1, 8), i64(node));
+        }
+        g_lx_q_tail1 = node;
+        g_lx_q_gen1 = g_lx_q_gen1 + 1;
+    } else {
+        if (g_lx_q_tail0 == ptr(0)) {
+            g_lx_q_head0 = node;
+        } else {
+            store_i64(lx_at(g_lx_q_tail0, 8), i64(node));
+        }
+        g_lx_q_tail0 = node;
+        g_lx_q_gen0 = g_lx_q_gen0 + 1;
+    }
+    lx_queue_unlock(ticket);
+    if (queue == 1) {
+        __aster_cn_t_futex(ptr(&g_lx_q_gen1), 1, 1, ptr(0));
+    } else {
+        __aster_cn_t_futex(ptr(&g_lx_q_gen0), 1, 1, ptr(0));
+    }
+}
+fn td_task_resume(task: ptr) : void {
+    if (task == ptr(0)) { return; }
+    let ticket: i32 = lx_task_lock();
+    if (lx_state(task) != LX_PENDING) {
+        lx_task_unlock(ticket);
+        return;
+    }
+    if (load_ptr(lx_at(task, 32)) == ptr(0)) {
+        lx_task_unlock(ticket);
+        return;
+    }
+    if (lx_i32(lx_at(task, 96)) == 0) {
+        if (lx_i32(lx_at(task, 40)) == 3 &&
+            lx_i32(lx_at(task, 100)) == 0) {
+            // Sync-call wrapper task: td_task_resume is its start
+            // kick (wrapSyncCall calls it right after
+            // td_task_new_await); it never suspends, so the
+            // pending-resume path below would strand it.
+            lx_store_i32(lx_at(task, 100), 1);
+            lx_task_unlock(ticket);
+            lx_enqueue(task);
+            return;
+        }
+        // Segment still executing (or starter hot-run not yet
+        // finished): record the resume for finish/worker loop.
+        lx_store_i32(lx_at(task, 64), 1);
+        lx_task_unlock(ticket);
+        return;
+    }
+    lx_store_i32(lx_at(task, 96), 0);
+    lx_task_unlock(ticket);
+    lx_enqueue(task);
+}
+
+// Delay timer: one thread, deadline-sorted list of
+// [deadline_ms, task, next], futex sleep until the next deadline
+// or a new insertion (generation word).
+let g_lx_timers: ptr = ptr(0);
+let g_lx_timer_gen: i32 = 0;
+let g_lx_timer_started: i32 = 0;
+fn lx_now_ms() : i64 {
+    let ts: u8[16] = 0;
+    clock_gettime(1, ptr(&ts[0]));
+    return load_i64(ptr(&ts[0])) * 1000 +
+           load_i64(ptr(i64(ptr(&ts[0])) + 8)) / 1000000;
+}
+fn lx_timer_thread(arg: ptr) : void {
+    while (true) {
+        let ticket: i32 = lx_timer_lock();
+        let now: i64 = lx_now_ms();
+        let expired: ptr = ptr(0);
+        while (g_lx_timers != ptr(0)) {
+            if (load_i64(g_lx_timers) > now) { break; }
+            let node: ptr = g_lx_timers;
+            g_lx_timers = load_ptr(lx_at(node, 16));
+            store_i64(lx_at(node, 16), i64(expired));
+            expired = node;
+        }
+        let gen: i32 = g_lx_timer_gen;
+        let timeout_ms: i64 = -1;
+        if (g_lx_timers != ptr(0)) {
+            timeout_ms = load_i64(g_lx_timers) - now;
+            if (timeout_ms < 0) { timeout_ms = 0; }
+        }
+        lx_timer_unlock(ticket);
+        while (expired != ptr(0)) {
+            let node2: ptr = expired;
+            expired = load_ptr(lx_at(node2, 16));
+            td_task_complete_with_result(
+                load_ptr(lx_at(node2, 8)), 0);
+        }
+        if (timeout_ms < 0) {
+            __aster_cn_t_futex(ptr(&g_lx_timer_gen), 0, gen,
+                               ptr(0));
+        } else {
+            let ts: u8[16] = 0;
+            store_i64(ptr(&ts[0]), timeout_ms / 1000);
+            store_i64(ptr(i64(ptr(&ts[0])) + 8),
+                      (timeout_ms % 1000) * 1000000);
+            __aster_cn_t_futex(ptr(&g_lx_timer_gen), 0, gen,
+                               ptr(&ts[0]));
+        }
+    }
+}
+fn td_task_delay_ms(deadline_ms: i32) : ptr {
+    let task: ptr = td_task_new_platform();
+    if (task == ptr(0)) { return ptr(0); }
+    if (deadline_ms <= 0) {
+        td_task_complete_with_result(task, 0);
+        return task;
+    }
+    let node: ptr = td_alloc(24);
+    if (node == ptr(0)) {
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    store_i64(node, lx_now_ms() + i64(deadline_ms));
+    store_i64(lx_at(node, 8), i64(task));
+    let ticket: i32 = lx_timer_lock();
+    let prev: ptr = ptr(0);
+    let cur: ptr = g_lx_timers;
+    while (cur != ptr(0)) {
+        if (load_i64(cur) > load_i64(node)) { break; }
+        prev = cur;
+        cur = load_ptr(lx_at(cur, 16));
+    }
+    store_i64(lx_at(node, 16), i64(cur));
+    if (prev == ptr(0)) {
+        g_lx_timers = node;
+    } else {
+        store_i64(lx_at(prev, 16), i64(node));
+    }
+    g_lx_timer_gen = g_lx_timer_gen + 1;
+    let spawn: i32 = 0;
+    if (g_lx_timer_started == 0) {
+        g_lx_timer_started = 1;
+        spawn = 1;
+    }
+    lx_timer_unlock(ticket);
+    if (spawn != 0) {
+        if (lx_spawn(ptr(lx_timer_thread), ptr(0)) < 0) {
+            td_task_fail(task, 1, ptr(0));
+            return task;
+        }
+    }
+    __aster_cn_t_futex(ptr(&g_lx_timer_gen), 1, 1, ptr(0));
+    return task;
+}
+
+// Task groups.
+fn td_task_group_new() : ptr {
+    let obj: ptr = td_alloc(16);
+    if (obj == ptr(0)) { return ptr(0); }
+    memset(obj, 0, 16);
+    return obj;
+}
+fn td_task_group_start(group: ptr, task: ptr) : void {
+    if (group == ptr(0)) { return; }
+    if (task == ptr(0)) { return; }
+    let ticket: i32 = lx_task_lock();
+    let g: ptr = lx_group_find_locked(group);
+    let existing: ptr = load_ptr(lx_at(task, 72));
+    if (existing != ptr(0)) {
+        lx_task_unlock(ticket);
+        return;
+    }
+    if (g == ptr(0)) {
+        g = lx_group_find_or_create_locked(group);
+    }
+    if (g == ptr(0)) {
+        lx_task_unlock(ticket);
+        return;
+    }
+    store_i64(lx_at(task, 72), i64(g));
+    lx_group_push(g, 8, 16, 24, task);
+    let wake: ptr = ptr(0);
+    if (lx_state(task) != LX_PENDING) {
+        wake = lx_group_on_terminal_locked(task);
+    }
+    lx_task_unlock(ticket);
+    lx_resume_list(wake);
+}
+fn td_task_group_all_done(group: ptr) : ptr {
+    if (group == ptr(0)) { return ptr(0); }
+    let task: ptr = td_task_new_platform();
+    let ticket: i32 = lx_task_lock();
+    let g: ptr = lx_group_find_or_create_locked(group);
+    if (g == ptr(0)) {
+        lx_task_unlock(ticket);
+        td_task_fail(task, 1, ptr(0));
+        return task;
+    }
+    lx_group_push(g, 48, 56, 64, task);
+    let all_done: i32 = 1;
+    let members: ptr = load_ptr(lx_at(g, 8));
+    let count: i64 = load_i64(lx_at(g, 16));
+    let i: i64 = 0;
+    while (i < count) {
+        let m: ptr = load_ptr(lx_at(members, i * 8));
+        if (lx_state(m) == LX_PENDING) { all_done = 0; }
+        i = i + 1;
+    }
+    let wake: ptr = ptr(0);
+    if (all_done != 0) {
+        store_i64(lx_at(g, 56), load_i64(lx_at(g, 56)) - 1);
+        let outcome: i32 = lx_i32(lx_at(g, 32));
+        if (outcome == LX_FAILED) {
+            wake = lx_terminal_locked(task, LX_FAILED,
+                                      lx_i32(lx_at(g, 36)),
+                                      load_ptr(lx_at(g, 40)));
+        } else if (outcome == LX_CANCELLED) {
+            wake = lx_terminal_locked(task, LX_CANCELLED,
+                                      LX_ERR_CANCELLED, ptr(0));
+        } else {
+            wake = lx_terminal_locked(task, LX_OK, 0, ptr(0));
+        }
+    }
+    lx_task_unlock(ticket);
+    lx_resume_list(wake);
+    return task;
+}
+fn td_task_group_cancel_all(group: ptr) : void {
+    if (group == ptr(0)) { return; }
+    let ticket: i32 = lx_task_lock();
+    let g: ptr = lx_group_find_locked(group);
+    if (g == ptr(0)) {
+        lx_task_unlock(ticket);
+        return;
+    }
+    let n: i64 = load_i64(lx_at(g, 16));
+    if (n == 0) {
+        lx_task_unlock(ticket);
+        return;
+    }
+    let members: ptr = td_alloc(n * 8);
+    if (members != ptr(0)) {
+        memcpy(members, load_ptr(lx_at(g, 8)), n * 8);
+    }
+    lx_task_unlock(ticket);
+    if (members == ptr(0)) { return; }
+    let i: i64 = 0;
+    while (i < n) {
+        td_task_cancel(load_ptr(lx_at(members, i * 8)));
+        i = i + 1;
+    }
+}
+)LXRT";
 static int runBuildT(int argc,char**argv){
     bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false,web=false;std::string output;std::vector<std::string> files;
     const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
@@ -14008,7 +14976,7 @@ static int runBuildT(int argc,char**argv){
         }
     }
     aster::TProgram merged=mergeTProgramFiles(files,"build-t");
-    aster::TLoweringOptions options;options.strictUnresolved=strict;
+    aster::TLoweringOptions options;options.strictUnresolved=strict;options.linuxTaskRuntime=true;
     aster::TLoweringResult result=aster::tLowerProgram(merged,options);
     for(const auto& note:result.notes)std::cerr<<"aster build-t: note: "<<note<<"\n";
     if(placeholder){
@@ -14081,10 +15049,48 @@ static int runBuildT(int argc,char**argv){
     }
     auto funcs=compileProgram(result.functions,result.globals,shared,!shared,false,false,false);
     if(funcs.empty())throw Error("build-t produced no functions");
+    // Linux coroutine runtime TU: splice when the program
+    // references the td_task_* contract (async state machine,
+    // 延迟任务, 任务/任务组 API). Programs without coroutines
+    // carry none of it.
+    bool needsTaskRuntime=false;
+    for(const auto& fn:result.functions){
+        if(!fn.external)continue;
+        static const char* kTaskSymbols[]={
+            "td_alloc","memset","free","td_task_new",
+            "td_task_new_dedicated","td_task_new_await",
+            "td_task_finish","td_task_complete","td_task_fail",
+            "td_task_state","td_task_resume","td_rt_await_suspend",
+            "td_rt6_i32","td_rt_f32_bits","td_rt_f64_bits",
+            "td_rt_bits_f32","td_rt_bits_f64","td_string_from_cstr",
+            "td_strlen","td_jni_delete_global_ref_current",
+            "td_task_delay_ms","td_task_is_done","td_task_error_code",
+            "td_rt_task_error_text","td_task_cancel",
+            "td_task_group_start","td_task_group_all_done",
+            "td_task_group_cancel_all","td_task_group_new"};
+        for(const char* sym:kTaskSymbols)
+            if(fn.name==sym)needsTaskRuntime=true;
+    }
     std::string temp=output+".aster-tmp.o";
+    std::string tempRuntime=output+".aster-tmp-runtime.o";
     try{
         writeObject(temp,funcs,result.globals,shared);
-        if(shared)linkSharedObjects({temp},output,output,{});
+        std::vector<std::string> linkObjs{temp};
+        if(needsTaskRuntime){
+            Parser runtimeParser(kLinuxTaskRuntimeSource,false,"",
+                                 nullptr,"<td-runtime-linux>");
+            runtimeParser.parse();
+            auto runtimeFuncs=compileProgram(
+                runtimeParser.functions,runtimeParser.globals,
+                shared,!shared,false,false,false);
+            if(runtimeFuncs.empty())
+                throw Error("build-t: Linux task runtime produced no functions");
+            writeObject(tempRuntime,runtimeFuncs,
+                        runtimeParser.globals,shared);
+            linkObjs.push_back(tempRuntime);
+            std::cerr<<"aster build-t: note: Linux 协程运行时已 spliced (td_task_* contract)\n";
+        }
+        if(shared)linkSharedObjects(linkObjs,output,output,{});
         // --linux: Android terminal direct run. ET_DYN PIE with
         // PT_INTERP /system/bin/linker64 (bionic refuses ET_EXEC and
         // a bare static PIE gets no linker TLS setup), 16 KB pages
@@ -14099,11 +15105,12 @@ static int runBuildT(int argc,char**argv){
         // _start, so a hello-world does not carry the whole
         // five-file library (2026-12-20: 17.3 KB text without,
         // the conversion/format primitives alone ~8 KB).
-        else if(staticPie)linkObjects({temp},output,0,3,linuxStdlib?16384:4096,linuxStdlib,false,{},{},"",true);
-        else if(linuxStdlib)linkObjects({temp},output,0,3,16384,true,false,{},{},"/system/bin/linker64",true);
-        else linkObjects({temp},output,0x400000,2);
-    }catch(...){std::remove(temp.c_str());throw;}
+        else if(staticPie)linkObjects(linkObjs,output,0,3,linuxStdlib?16384:4096,linuxStdlib,false,{},{},"",true);
+        else if(linuxStdlib)linkObjects(linkObjs,output,0,3,16384,true,false,{},{},"/system/bin/linker64",true);
+        else linkObjects(linkObjs,output,0x400000,2);
+    }catch(...){std::remove(temp.c_str());std::remove(tempRuntime.c_str());throw;}
     std::remove(temp.c_str());
+    std::remove(tempRuntime.c_str());
     size_t instructions=0;for(const auto& fn:funcs)instructions+=fn.code.size();
     std::cout<<"Aster v"<<kVersion<<": built .t "<<(shared?"shared object":staticPie?"static PIE ELF (ET_DYN, no interpreter)":linuxStdlib?"Android PIE ELF (ET_DYN, interp /system/bin/linker64)":"ELF")
              <<" ("<<instructions<<" instructions, "<<funcs.size()<<" functions, "

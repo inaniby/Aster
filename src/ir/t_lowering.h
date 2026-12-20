@@ -60,6 +60,11 @@ struct TLoweringOptions {
     // When true, an unresolved cross-file type/member is an error
     // instead of a recorded note + placeholder.
     bool strictUnresolved = false;
+    // build-t (Linux ELF) only: the pending-exception slot is
+    // keyed by tid instead of TLS, because clone threads inherit
+    // TPIDR_EL0 and would otherwise share one slot across the
+    // coroutine/await workers. APK lowering leaves this off.
+    bool linuxTaskRuntime = false;
 };
 
 // One P4-bound record produced by lowering: binding (指代类/imports/
@@ -443,6 +448,7 @@ struct TRegisterClass {
 struct TRegisterSnapshot {
     bool valid = false;
     bool strictUnresolved = false;
+    bool linuxTaskRuntime = false;
     // Registry entries added, sorted by registry name for
     // hint insertion; classOrderAdds keeps registration order.
     std::vector<TRegisterClass> classes;

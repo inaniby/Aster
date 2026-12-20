@@ -929,6 +929,300 @@ set -e
 [ "$code" = 0 ] && [ "$out" = "$API3C_EXPECTED" ] && [ "$(cat "$TMP/api3c-exec.err")" = "9" ] || { echo "FAIL explicit api3c run: code=$code out=$out err=$(cat "$TMP/api3c-exec.err")"; exit 1; }
 echo "PASS explicit stdlib files 控制台变体形/杂类写回/文本到小数 qemu 直跑"
 
+# 完整协程：@异步方法/等待/延迟任务/任务<T> 状态与错误/取消/
+# 任务组（创建/启动/全部完成/取消全部）/独立线程/等待同步调用/
+# 文本与小数结果/20 并发任务。顺序码 132465 钉住挂起-恢复次序
+# （启动=1 流程首段=3 启动返回=2 恢复=4 计算首段=6 拿到结果=5）；
+# 失败传播错误码 7 与错误信息；并发 20x50ms 须远小于串行 1000ms。
+# 同一源码三档（--linux 结构、--linux-static qemu、显式库文件
+# ET_EXEC qemu）。旧二进制无 Linux 任务运行时，链接期
+# undefined td_task_* 失败（old-fail leg 在文件尾）。
+cat >"$TMP/api4.t" <<'EOF'
+类 启动类
+    @静态
+    变量 顺序码: 整数
+    @静态
+    变量 结果值: 整数
+    @静态
+    变量 累加值: 整数
+    @静态
+    变量 同步值: 整数
+    @静态
+    变量 文本值: 文本
+    @静态
+    变量 小数值: 小数
+    @静态
+    变量 组完成: 整数
+    @静态
+    变量 独立值: 整数
+    @静态
+    变量 并发槽: 整数[]
+
+    @静态
+    方法 记录(数字: 整数)
+        顺序码 = 顺序码 * 10 + 数字
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 计算(参数: 整数): 整数
+        记录(6)
+        等待 延迟任务(30)
+        返回 参数 + 1
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 流程(): 整数
+        记录(3)
+        等待 延迟任务(80)
+        记录(4)
+        变量 值: 整数 = 等待 计算(41)
+        记录(5)
+        结果值 = 值
+        返回 值
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 累加(): 整数
+        变量 总和: 整数 = 0
+        循环(i, 1, 5)
+            变量 值: 整数 = 等待 计算(i)
+            总和 = 总和 + 值
+        结束 循环
+        累加值 = 总和 + 100
+        返回 累加值
+    结束 方法
+
+    @静态
+    方法 同步计算(参数: 整数): 整数
+        时间操作.延时(30)
+        返回 参数 * 2
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 同步流程(): 整数
+        变量 值: 整数 = 等待 同步计算(21)
+        同步值 = 值
+        返回 值
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 会失败(): 整数
+        等待 延迟任务(20)
+        失败(7, [[演示失败]])
+        返回 0
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 等待失败(): 整数
+        变量 值: 整数 = 等待 会失败()
+        记录(9)
+        返回 值
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 长延迟(): 整数
+        等待 延迟任务(5000)
+        返回 1
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 文本流程(): 文本
+        等待 延迟任务(10)
+        返回 [[协程文本]]
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 小数流程(): 小数
+        等待 延迟任务(0)
+        返回 2.5
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 取文本小数()
+        变量 文本: 文本 = 等待 文本流程()
+        文本值 = 文本
+        变量 小数: 小数 = 等待 小数流程()
+        小数值 = 小数
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 等待组(组: 任务组)
+        等待 组.全部完成()
+        组完成 = 1
+    结束 方法
+
+    @静态
+    @异步方法(独立线程=真)
+    方法 独立流程(): 整数
+        等待 延迟任务(20)
+        独立值 = 77
+        返回 77
+    结束 方法
+
+    @静态
+    @异步方法
+    方法 并发任务(编号: 整数)
+        等待 延迟任务(50)
+        并发槽[编号] = 编号 + 1
+    结束 方法
+
+    @静态
+    方法 等待完成(任务对象: 任务<整数>): 逻辑型
+        变量 次数: 整数 = 0
+        循环(任务对象.是否完成 == 假 且 次数 < 1000)
+            时间操作.延时(5)
+            次数 = 次数 + 1
+        结束 循环
+        返回 任务对象.是否完成
+    结束 方法
+
+    @静态
+    方法 启动方法(): 整数
+        记录(1)
+        变量 任务对象: 任务<整数> = 流程()
+        记录(2)
+        如果 等待完成(任务对象) == 假 则
+            返回 61
+        结束 如果
+        如果 顺序码 != 132465 则
+            控制台.输出行([[顺序码=]] + 类型转换.整数到文本(顺序码))
+            返回 62
+        结束 如果
+        如果 结果值 != 42 或 任务对象.是否成功 == 假 则
+            返回 63
+        结束 如果
+        变量 累加任务: 任务<整数> = 累加()
+        如果 等待完成(累加任务) == 假 或 累加值 != 114 则
+            返回 64
+        结束 如果
+        变量 同步任务: 任务<整数> = 同步流程()
+        如果 等待完成(同步任务) == 假 或 同步值 != 42 则
+            返回 65
+        结束 如果
+        变量 失败任务: 任务<整数> = 等待失败()
+        如果 等待完成(失败任务) == 假 则
+            返回 66
+        结束 如果
+        如果 失败任务.是否成功 或 失败任务.错误码 != 7 或 失败任务.错误信息 != [[演示失败]] 则
+            控制台.输出行([[失败码=]] + 类型转换.整数到文本(失败任务.错误码) + [[ 信息=]] + 失败任务.错误信息)
+            返回 67
+        结束 如果
+        变量 取消任务: 任务<整数> = 长延迟()
+        如果 取消任务.取消() == 假 则
+            返回 68
+        结束 如果
+        如果 取消任务.是否完成 == 假 或 取消任务.是否取消 == 假 或 取消任务.错误码 != -1 则
+            返回 69
+        结束 如果
+        变量 文本任务: 任务<空> = 取文本小数()
+        变量 次数: 整数 = 0
+        循环(文本任务.是否完成 == 假 且 次数 < 1000)
+            时间操作.延时(5)
+            次数 = 次数 + 1
+        结束 循环
+        如果 文本值 != [[协程文本]] 或 小数值 != 2.5 则
+            返回 70
+        结束 如果
+        变量 组: 任务组 = 创建 任务组
+        变量 组任务一: 任务<整数> = 计算(1)
+        变量 组任务二: 任务<整数> = 计算(2)
+        组.启动(组任务一)
+        组.启动(组任务二)
+        变量 等组任务: 任务<空> = 等待组(组)
+        次数 = 0
+        循环(等组任务.是否完成 == 假 且 次数 < 1000)
+            时间操作.延时(5)
+            次数 = 次数 + 1
+        结束 循环
+        如果 组完成 != 1 则
+            返回 71
+        结束 如果
+        变量 取消组: 任务组 = 创建 任务组
+        变量 长一: 任务<整数> = 长延迟()
+        变量 长二: 任务<整数> = 长延迟()
+        取消组.启动(长一)
+        取消组.启动(长二)
+        取消组.取消全部()
+        如果 长一.是否取消 == 假 或 长二.是否取消 == 假 则
+            返回 72
+        结束 如果
+        变量 独立任务: 任务<整数> = 独立流程()
+        如果 等待完成(独立任务) == 假 或 独立值 != 77 则
+            返回 73
+        结束 如果
+        并发槽 = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+        变量 并发组: 任务组 = 创建 任务组
+        变量 开始: 长整数 = 时间操作.取当前时间戳()
+        循环(i, 0, 20)
+            变量 子任务: 任务<空> = 并发任务(i)
+            并发组.启动(子任务)
+        结束 循环
+        变量 并发等组: 任务<空> = 等待组(并发组)
+        次数 = 0
+        循环(并发等组.是否完成 == 假 且 次数 < 1000)
+            时间操作.延时(5)
+            次数 = 次数 + 1
+        结束 循环
+        变量 耗时: 长整数 = 时间操作.取当前时间戳() - 开始
+        如果 耗时 > 800 则
+            控制台.输出行([[并发耗时=]] + 类型转换.长整数到文本(耗时))
+            返回 74
+        结束 如果
+        循环(i, 0, 20)
+            如果 并发槽[i] != i + 1 则
+                返回 75
+            结束 如果
+        结束 循环
+        控制台.输出行([[CORO-OK]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --linux "$TMP/api4.t" -o "$TMP/api4" >"$TMP/build-api4.log" 2>&1
+python3 tools/check-t-linux-pie.py "$TMP/api4"
+echo "PASS --linux Android PIE with 协程"
+"$BIN" build-t --linux-static "$TMP/api4.t" -o "$TMP/api4-static" >"$TMP/build-api4-static.log" 2>&1
+python3 tools/check-t-linux-pie.py --static "$TMP/api4-static"
+set +e
+out=$(timeout 20 qemu-aarch64 "$TMP/api4-static" 2>"$TMP/api4.err")
+code=$?
+set -e
+[ "$code" = 0 ] && [ "$out" = "CORO-OK" ] || { echo "FAIL static api4 run: code=$code out=$out err=$(cat "$TMP/api4.err")"; exit 1; }
+echo "PASS --linux-static 完整协程 qemu 直跑"
+"$BIN" build-t stdlib-t-linux/控制台.t stdlib-t-linux/文件操作.t \
+    stdlib-t-linux/时间操作.t stdlib-t-linux/工具类.t \
+    stdlib-t-linux/基本类型.t stdlib-t-linux/数据结构.t \
+    stdlib-t-linux/多线程.t "$TMP/api4.t" -o "$TMP/api4-exec" >"$TMP/build-api4-exec.log" 2>&1
+set +e
+out=$(timeout 20 qemu-aarch64 "$TMP/api4-exec" 2>"$TMP/api4-exec.err")
+code=$?
+set -e
+[ "$code" = 0 ] && [ "$out" = "CORO-OK" ] || { echo "FAIL explicit api4 run: code=$code out=$out err=$(cat "$TMP/api4-exec.err")"; exit 1; }
+echo "PASS explicit stdlib files 完整协程 qemu 直跑"
+# 嵌入运行时与 canonical 文件同步（src/aster.cpp 内嵌副本）。
+python3 - <<'PYEOF'
+import pathlib, sys
+cpp = pathlib.Path("src/aster.cpp").read_text()
+ast = pathlib.Path("src/runtime/td_runtime_linux.ast").read_text()
+start = cpp.index('R"LXRT(') + len('R"LXRT(')
+end = cpp.index(')LXRT"', start)
+if cpp[start:end] != ast:
+    print("FAIL embedded Linux task runtime differs from src/runtime/td_runtime_linux.ast")
+    sys.exit(1)
+print("PASS embedded Linux task runtime in sync")
+PYEOF
+
 # 绳包副本形态：项目 绳包/Linux基本库/源代码/ 七文件，入口在
 # 子目录、cwd 在别处时从入口文件目录向上发现；显式传齐七文件
 # 不重复带入；显式只传控制台.t 时从同目录补齐其余；绳包缺文件
@@ -1028,6 +1322,13 @@ if [ -n "${ASTER_OLD:-}" ]; then
         exit 1
     fi
     echo "PASS old binary fails api3c check (old-fail/new-pass)"
+    if "$ASTER_OLD" build-t --linux-static "$TMP/api4.t" -o "$TMP/api4-old" >"$TMP/old-api4.log" 2>&1 \
+       && out=$(timeout 20 qemu-aarch64 "$TMP/api4-old" 2>/dev/null) \
+       && [ "$out" = "CORO-OK" ]; then
+        echo "FAIL old binary unexpectedly passes api4 coroutine check"
+        exit 1
+    fi
+    echo "PASS old binary fails api4 coroutine check (old-fail/new-pass)"
 fi
 # Branch-baseline old binary: it already passes the PIE/api/api2
 # legs above, so ASTER_OLD (pre-Linux-PIE) cannot be used for the
@@ -1057,5 +1358,12 @@ if [ -z "${ASTER_OLD:-}" ] && [ -n "${ASTER_OLD_API3:-}" ]; then
         exit 1
     fi
     echo "PASS baseline old binary fails api3c check (old-fail/new-pass)"
+    if "$ASTER_OLD_API3" build-t --linux-static "$TMP/api4.t" -o "$TMP/api4-old" >"$TMP/old-api4.log" 2>&1 \
+       && out=$(timeout 20 qemu-aarch64 "$TMP/api4-old" 2>/dev/null) \
+       && [ "$out" = "CORO-OK" ]; then
+        echo "FAIL baseline old binary unexpectedly passes api4 coroutine check"
+        exit 1
+    fi
+    echo "PASS baseline old binary fails api4 coroutine check (old-fail/new-pass)"
 fi
 echo "ALL PASS check-t-linux"

@@ -1758,7 +1758,7 @@ struct Codegen {
                 // and emit an ELF out; output already rides `write`. NOTE these
                 // are AArch64 syscall numbers (asm-generic): there is no plain
                 // `open` on aarch64 — 56 is `openat(dirfd, path, flags, mode)`,
-                // and `fstat` is 80 (79 is `newfstatat`). `main`'s exit at 93 and
+                // and `fstat` is 80 (79 is `newfstatat`). `main`'s exit_group at 94 and
                 // `write` at 64 already pin this numbering.
                 if(e.name=="read"&&!functionArities.count(e.name)){
                     if(e.args.size()!=3)throw Error(loc(e.line,e.col,"read expects (fd: i32, buf: ptr, len: i32)"));
@@ -1879,6 +1879,18 @@ struct Codegen {
                     if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"nanosleep first argument must be ptr"));
                     if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"nanosleep second argument must be ptr"));
                     return syscallInsn(101,e.args,std::vector<Ty>{Ty::Ptr,Ty::Ptr});
+                }
+                if(e.name=="__aster_cn_t_futex"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=4)throw Error(loc(e.line,e.col,"__aster_cn_t_futex expects (uaddr: ptr, op: i32, val: i32, timeout: ptr)"));
+                    if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_futex first argument must be ptr"));
+                    if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"__aster_cn_t_futex second argument must be i32"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"__aster_cn_t_futex third argument must be i32"));
+                    if(!exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"__aster_cn_t_futex fourth argument must be ptr"));
+                    return syscallInsn(98,e.args,std::vector<Ty>{Ty::Ptr,Ty::I32,Ty::I32,Ty::Ptr});
+                }
+                if(e.name=="__aster_cn_t_gettid"&&!functionArities.count(e.name)){
+                    if(!e.args.empty())throw Error(loc(e.line,e.col,"__aster_cn_t_gettid expects no arguments"));
+                    return syscallInsn(178,e.args,std::vector<Ty>{});
                 }
                 // v0.23.82-dev [c10]: a call on a call's result — `getCb2()(41, 42)`,
                 // `arr[0](41)`, `(*p)(41)`, `h.onGet()(41)`. The callee is an
@@ -3748,7 +3760,12 @@ struct Codegen {
     // function's ret() fills X0 first and then calls this. The emitted
     // sequence is the same either way — only whether X0 holds a value differs.
     void retVoid(){
-        if(isMain){emit(0xd2800000u|(93u<<5)|8u);emit(0xd4000001u);}
+        // main return is process exit: exit_group (94), not exit (93,
+        // this thread only) -- detached worker/timer threads (Linux
+        // coroutine pools, 线程) would otherwise keep the process
+        // alive after main returns. Same size, identical for
+        // single-threaded programs.
+        if(isMain){emit(0xd2800000u|(94u<<5)|8u);emit(0xd4000001u);}
         else {raWords.push_back(code.size());emit(0xf94003feu); // LDR X30, [SP, #off]: patched
             // v0.23.84-dev (limits batch 2): the load is recorded in both
             // layouts now — a frame past 8192 restores X30 from frame-8,

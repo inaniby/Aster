@@ -2328,6 +2328,18 @@ static bool semaTypeIsPlaceholder(const Expr& e){
             if(typeOf(*e.args[1])!=Ty::Ptr)throw Error(loc(e.line,e.col,"nanosleep second argument must be ptr"));
             return Ty::I32;
         }
+        if(e.name=="__aster_cn_t_futex"&&!arities.count(e.name)){ // Linux coroutine scheduler futex
+            if(e.args.size()!=4)throw Error(loc(e.line,e.col,"__aster_cn_t_futex expects (uaddr: ptr, op: i32, val: i32, timeout: ptr)"));
+            if(typeOf(*e.args[0])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_futex first argument must be ptr"));
+            if(typeOf(*e.args[1])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_futex second argument must be i32"));
+            if(typeOf(*e.args[2])==Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_futex third argument must be i32"));
+            if(typeOf(*e.args[3])!=Ty::Ptr)throw Error(loc(e.line,e.col,"__aster_cn_t_futex fourth argument must be ptr"));
+            return Ty::I32;
+        }
+        if(e.name=="__aster_cn_t_gettid"&&!arities.count(e.name)){ // Linux per-thread exception slot key
+            if(!e.args.empty())throw Error(loc(e.line,e.col,"__aster_cn_t_gettid expects no arguments"));
+            return Ty::I32;
+        }
         const size_t* sig=arities.find(e.name);
         if(!sig){
             // v0.23.24-dev: an indirect call. The callee is a ptr variable —

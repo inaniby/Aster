@@ -2622,6 +2622,378 @@ void finishPrimitive(TLoweringContext& ctx, Function fn) {
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos) {
     if (ctx.excPrimitivesDeclared) return;
     ctx.excPrimitivesDeclared = true;
+    if (ctx.options.linuxTaskRuntime) {
+        // Linux ELF: clone threads inherit TPIDR_EL0, so a TLS
+        // exception slot would be one slot shared by every
+        // coroutine/await worker (one worker's synchronous-call
+        // exception could fail another's task). Key the slot by
+        // tid instead: a small arena table of
+        // [tid, pending, object, message] i64 entries, created
+        // under a ticket lock, scanned linearly (thread count is
+        // small; entries live for the program, arena rule). A
+        // reused tid inherits a dead thread's entry; the sync
+        // wrapper save/restore leaves worker entries clean.
+        ensureArena(ctx, pos);
+        addPrimitiveGlobal(ctx, "__aster_cn_t_exc_table", Ty::Ptr);
+        addPrimitiveGlobal(ctx, "__aster_cn_t_exc_count", Ty::I64);
+        addPrimitiveGlobal(ctx, "__aster_cn_t_exc_cap", Ty::I64);
+        addPrimitiveGlobal(ctx, "__aster_cn_t_exc_lock_next",
+                           Ty::I32);
+        addPrimitiveGlobal(ctx, "__aster_cn_t_exc_lock_serving",
+                           Ty::I32);
+        auto addrOf = [&](const char* global) {
+            E addr = mkExpr(Expr::AddrOf, pos);
+            addr->a = mkVar(global, pos);
+            return addr;
+        };
+        auto loadAt = [&](const char* base, int64_t off) {
+            E add = mkBinary(Expr::Add, mkVar(base, pos),
+                             mkNum(static_cast<uint64_t>(off), pos),
+                             pos);
+            return mkCallArgs("load_i64", {std::move(add)}, pos);
+        };
+        auto storeAt = [&](const char* base, int64_t off, E value) {
+            E add = mkBinary(Expr::Add, mkVar(base, pos),
+                             mkNum(static_cast<uint64_t>(off), pos),
+                             pos);
+            return mkExprStmt(
+                mkCallArgs("store_i64",
+                           {std::move(add),
+                            mkCast(std::move(value), Ty::I64, pos)},
+                           pos),
+                pos);
+        };
+        auto lockAcquire = [&](std::vector<Stmt>& body) {
+            body.push_back(mkLetStmt(
+                "__aster_cn_t_exc_ticket", Ty::I32,
+                mkBinary(Expr::Sub,
+                         mkCallArgs("atomic_add_fetch_i32",
+                                    {addrOf("__aster_cn_t_exc_lock_"
+                                            "next"),
+                                     mkNum(1, pos)},
+                                    pos),
+                         mkNum(1, pos), pos),
+                pos));
+            Stmt spin = mkStmt(Stmt::While, pos);
+            spin.expr = mkBinary(
+                Expr::Ne,
+                mkCallArgs("atomic_load_i32",
+                           {addrOf("__aster_cn_t_exc_lock_serving")},
+                           pos),
+                mkVar("__aster_cn_t_exc_ticket", pos), pos);
+            body.push_back(std::move(spin));
+        };
+        auto lockRelease = [&]() {
+            return mkExprStmt(
+                mkCallArgs("atomic_store_i32",
+                           {addrOf("__aster_cn_t_exc_lock_serving"),
+                            mkBinary(Expr::Add,
+                                     mkVar("__aster_cn_t_exc_ticket",
+                                           pos),
+                                     mkNum(1, pos), pos)},
+                           pos),
+                pos);
+        };
+        {
+            Function fn = makePrimitive("__aster_cn_t_exc_slot",
+                                        Ty::Ptr, {}, pos);
+            fn.body.push_back(mkLetStmt(
+                "__aster_cn_t_exc_tid", Ty::I64,
+                mkCast(mkCall("__aster_cn_t_gettid", pos), Ty::I64,
+                       pos),
+                pos));
+            lockAcquire(fn.body);
+            fn.body.push_back(mkLetStmt("__aster_cn_t_exc_i",
+                                        Ty::I64, mkNum(0, pos),
+                                        pos));
+            fn.body.push_back(mkLetStmt("__aster_cn_t_exc_entry",
+                                        Ty::Ptr,
+                                        mkCast(mkNum(0, pos),
+                                               Ty::Ptr, pos),
+                                        pos));
+            {
+                Stmt loop = mkStmt(Stmt::While, pos);
+                loop.expr = mkBinary(
+                    Expr::Lt, mkVar("__aster_cn_t_exc_i", pos),
+                    mkVar("__aster_cn_t_exc_count", pos), pos);
+                loop.thenBody.push_back(mkAssignStmt(
+                    "__aster_cn_t_exc_entry",
+                    mkCast(mkBinary(
+                               Expr::Add,
+                               mkCast(mkVar("__aster_cn_t_exc_table",
+                                            pos),
+                                      Ty::I64, pos),
+                               mkBinary(Expr::Mul,
+                                        mkVar("__aster_cn_t_exc_i",
+                                              pos),
+                                        mkNum(32, pos), pos),
+                               pos),
+                           Ty::Ptr, pos),
+                    pos));
+                {
+                    Stmt hit = mkStmt(Stmt::If, pos);
+                    hit.expr = mkBinary(
+                        Expr::Eq,
+                        loadAt("__aster_cn_t_exc_entry", 0),
+                        mkVar("__aster_cn_t_exc_tid", pos), pos);
+                    hit.thenBody.push_back(lockRelease());
+                    hit.thenBody.push_back(mkReturnStmt(
+                        mkVar("__aster_cn_t_exc_entry", pos), pos));
+                    loop.thenBody.push_back(std::move(hit));
+                }
+                loop.thenBody.push_back(mkAssignStmt(
+                    "__aster_cn_t_exc_i",
+                    mkBinary(Expr::Add,
+                             mkVar("__aster_cn_t_exc_i", pos),
+                             mkNum(1, pos), pos),
+                    pos));
+                fn.body.push_back(std::move(loop));
+            }
+            {
+                // if (count == cap) grow (16, then double)
+                Stmt grow = mkStmt(Stmt::If, pos);
+                grow.expr = mkBinary(
+                    Expr::Eq, mkVar("__aster_cn_t_exc_count", pos),
+                    mkVar("__aster_cn_t_exc_cap", pos), pos);
+                grow.thenBody.push_back(mkLetStmt(
+                    "__aster_cn_t_exc_newcap", Ty::I64,
+                    mkNum(16, pos), pos));
+                {
+                    Stmt dbl = mkStmt(Stmt::If, pos);
+                    dbl.expr = mkBinary(
+                        Expr::Gt, mkVar("__aster_cn_t_exc_cap", pos),
+                        mkNum(0, pos), pos);
+                    dbl.thenBody.push_back(mkAssignStmt(
+                        "__aster_cn_t_exc_newcap",
+                        mkBinary(Expr::Mul,
+                                 mkVar("__aster_cn_t_exc_cap", pos),
+                                 mkNum(2, pos), pos),
+                        pos));
+                    grow.thenBody.push_back(std::move(dbl));
+                }
+                grow.thenBody.push_back(mkLetStmt(
+                    "__aster_cn_t_exc_new", Ty::Ptr,
+                    mkCallArgs("__aster_cn_t_alloc",
+                               {mkBinary(Expr::Mul,
+                                         mkVar("__aster_cn_t_exc_"
+                                               "newcap",
+                                               pos),
+                                         mkNum(32, pos), pos)},
+                               pos),
+                    pos));
+                grow.thenBody.push_back(
+                    mkAssignStmt("__aster_cn_t_exc_i", mkNum(0, pos),
+                                 pos));
+                {
+                    Stmt copy = mkStmt(Stmt::While, pos);
+                    copy.expr = mkBinary(
+                        Expr::Lt,
+                        mkBinary(Expr::Mul,
+                                 mkVar("__aster_cn_t_exc_i", pos),
+                                 mkNum(8, pos), pos),
+                        mkBinary(Expr::Mul,
+                                 mkVar("__aster_cn_t_exc_count", pos),
+                                 mkNum(32, pos), pos),
+                        pos);
+                    E src = mkBinary(
+                        Expr::Add,
+                        mkCast(mkVar("__aster_cn_t_exc_table", pos),
+                               Ty::I64, pos),
+                        mkBinary(Expr::Mul,
+                                 mkVar("__aster_cn_t_exc_i", pos),
+                                 mkNum(8, pos), pos),
+                        pos);
+                    E dst = mkBinary(
+                        Expr::Add,
+                        mkCast(mkVar("__aster_cn_t_exc_new", pos),
+                               Ty::I64, pos),
+                        mkBinary(Expr::Mul,
+                                 mkVar("__aster_cn_t_exc_i", pos),
+                                 mkNum(8, pos), pos),
+                        pos);
+                    copy.thenBody.push_back(mkExprStmt(
+                        mkCallArgs("store_i64",
+                                   {mkCast(std::move(dst), Ty::Ptr,
+                                           pos),
+                                    mkCallArgs(
+                                        "load_i64",
+                                        {mkCast(std::move(src),
+                                                Ty::Ptr, pos)},
+                                        pos)},
+                                   pos),
+                        pos));
+                    copy.thenBody.push_back(mkAssignStmt(
+                        "__aster_cn_t_exc_i",
+                        mkBinary(Expr::Add,
+                                 mkVar("__aster_cn_t_exc_i", pos),
+                                 mkNum(1, pos), pos),
+                        pos));
+                    grow.thenBody.push_back(std::move(copy));
+                }
+                grow.thenBody.push_back(mkAssignStmt(
+                    "__aster_cn_t_exc_table",
+                    mkVar("__aster_cn_t_exc_new", pos), pos));
+                grow.thenBody.push_back(mkAssignStmt(
+                    "__aster_cn_t_exc_cap",
+                    mkVar("__aster_cn_t_exc_newcap", pos), pos));
+                fn.body.push_back(std::move(grow));
+            }
+            fn.body.push_back(mkAssignStmt(
+                "__aster_cn_t_exc_entry",
+                mkCast(mkBinary(
+                           Expr::Add,
+                           mkCast(mkVar("__aster_cn_t_exc_table",
+                                        pos),
+                                  Ty::I64, pos),
+                           mkBinary(Expr::Mul,
+                                    mkVar("__aster_cn_t_exc_count",
+                                          pos),
+                                    mkNum(32, pos), pos),
+                           pos),
+                       Ty::Ptr, pos),
+                pos));
+            fn.body.push_back(storeAt("__aster_cn_t_exc_entry", 0,
+                                      mkVar("__aster_cn_t_exc_tid",
+                                            pos)));
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 8, mkNum(0, pos)));
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 16, mkNum(0, pos)));
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 24, mkNum(0, pos)));
+            fn.body.push_back(mkAssignStmt(
+                "__aster_cn_t_exc_count",
+                mkBinary(Expr::Add,
+                         mkVar("__aster_cn_t_exc_count", pos),
+                         mkNum(1, pos), pos),
+                pos));
+            fn.body.push_back(lockRelease());
+            fn.body.push_back(mkReturnStmt(
+                mkVar("__aster_cn_t_exc_entry", pos), pos));
+            finishPrimitive(ctx, std::move(fn));
+        }
+        auto slotLet = [&](Function& fn) {
+            fn.body.push_back(mkLetStmt(
+                "__aster_cn_t_exc_entry", Ty::Ptr,
+                mkCall("__aster_cn_t_exc_slot", pos), pos));
+        };
+        {
+            Function fn = makePrimitive(
+                "__aster_cn_t_exc_is_pending", Ty::I32, {}, pos);
+            slotLet(fn);
+            fn.body.push_back(mkReturnStmt(
+                mkCast(loadAt("__aster_cn_t_exc_entry", 8), Ty::I32,
+                       pos),
+                pos));
+            finishPrimitive(ctx, std::move(fn));
+        }
+        {
+            Function fn = makePrimitive(
+                "__aster_cn_t_exc_object_peek", Ty::Ptr, {}, pos);
+            slotLet(fn);
+            fn.body.push_back(mkReturnStmt(
+                mkCast(loadAt("__aster_cn_t_exc_entry", 16), Ty::Ptr,
+                       pos),
+                pos));
+            finishPrimitive(ctx, std::move(fn));
+        }
+        {
+            Function fn = makePrimitive(
+                "__aster_cn_t_exc_message_get", Ty::Ptr, {}, pos);
+            slotLet(fn);
+            fn.body.push_back(mkReturnStmt(
+                mkCast(loadAt("__aster_cn_t_exc_entry", 24), Ty::Ptr,
+                       pos),
+                pos));
+            finishPrimitive(ctx, std::move(fn));
+        }
+        {
+            Function fn = makePrimitive(
+                "__aster_cn_t_exc_set_message", Ty::Void,
+                {{"__aster_cn_t_msg", Ty::Ptr}}, pos);
+            slotLet(fn);
+            fn.body.push_back(storeAt("__aster_cn_t_exc_entry", 24,
+                                      mkVar("__aster_cn_t_msg",
+                                            pos)));
+            fn.body.push_back(mkStmt(Stmt::Return, pos));
+            finishPrimitive(ctx, std::move(fn));
+        }
+        {
+            Function fn = makePrimitive(
+                "__aster_cn_t_exc_set", Ty::Void,
+                {{"__aster_cn_t_obj", Ty::Ptr}}, pos);
+            slotLet(fn);
+            fn.body.push_back(storeAt("__aster_cn_t_exc_entry", 16,
+                                      mkVar("__aster_cn_t_obj",
+                                            pos)));
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 8, mkNum(1, pos)));
+            fn.body.push_back(mkStmt(Stmt::Return, pos));
+            finishPrimitive(ctx, std::move(fn));
+        }
+        {
+            Function fn = makePrimitive(
+                "__aster_cn_t_exc_clear_pending", Ty::Void, {}, pos);
+            slotLet(fn);
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 8, mkNum(0, pos)));
+            fn.body.push_back(mkStmt(Stmt::Return, pos));
+            finishPrimitive(ctx, std::move(fn));
+        }
+        {
+            Function fn = makePrimitive("__aster_cn_t_exc_clear",
+                                        Ty::Void, {}, pos);
+            slotLet(fn);
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 8, mkNum(0, pos)));
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 16, mkNum(0, pos)));
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 24, mkNum(0, pos)));
+            fn.body.push_back(mkStmt(Stmt::Return, pos));
+            finishPrimitive(ctx, std::move(fn));
+        }
+        {
+            Function fn = makePrimitive("__aster_cn_t_exc_take",
+                                        Ty::Ptr, {}, pos);
+            slotLet(fn);
+            fn.body.push_back(mkLetStmt(
+                "__aster_cn_t_obj", Ty::Ptr,
+                mkCast(loadAt("__aster_cn_t_exc_entry", 16), Ty::Ptr,
+                       pos),
+                pos));
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 8, mkNum(0, pos)));
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 16, mkNum(0, pos)));
+            fn.body.push_back(
+                storeAt("__aster_cn_t_exc_entry", 24, mkNum(0, pos)));
+            fn.body.push_back(
+                mkReturnStmt(mkVar("__aster_cn_t_obj", pos), pos));
+            finishPrimitive(ctx, std::move(fn));
+        }
+        {
+            Function fn = makePrimitive(
+                "__aster_cn_t_exc_restore", Ty::Void,
+                {{"__aster_cn_t_pending", Ty::I32},
+                 {"__aster_cn_t_obj", Ty::Ptr},
+                 {"__aster_cn_t_msg", Ty::Ptr}},
+                pos);
+            slotLet(fn);
+            fn.body.push_back(storeAt(
+                "__aster_cn_t_exc_entry", 8,
+                mkVar("__aster_cn_t_pending", pos)));
+            fn.body.push_back(storeAt("__aster_cn_t_exc_entry", 16,
+                                      mkVar("__aster_cn_t_obj",
+                                            pos)));
+            fn.body.push_back(storeAt("__aster_cn_t_exc_entry", 24,
+                                      mkVar("__aster_cn_t_msg",
+                                            pos)));
+            fn.body.push_back(mkStmt(Stmt::Return, pos));
+            finishPrimitive(ctx, std::move(fn));
+        }
+        return;
+    }
     // P7g: the pending-exception slot is thread-local. Await
     // workers run synchronous calls concurrently; a global slot
     // let one worker's exception fail another worker's task.
@@ -5688,6 +6060,13 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
             rendered = substType(enclosing->second,
                                  std::move(rendered));
         std::string className = concreteClassName(ctx, rendered);
+        if (baseTypeNameView(className) == "任务组") {
+            // Opaque group identity object (R6 registry key); the
+            // runtime supplies it on both carriers.
+            ensureExternal(ctx, "td_task_group_new", {}, Ty::Ptr,
+                           "任务组");
+            return mkCall("td_task_group_new", e->pos);
+        }
         auto cls = ctx.classes.find(className);
         if (cls == ctx.classes.end())
             cls = ctx.classes.find(baseTypeNameView(className));
@@ -16580,6 +16959,7 @@ TRegisterSnapshot regCapture(TLoweringContext& ctx,
     TRegisterSnapshot snap;
     snap.valid = true;
     snap.strictUnresolved = ctx.options.strictUnresolved;
+    snap.linuxTaskRuntime = ctx.options.linuxTaskRuntime;
     for (size_t i = mark.classOrderSize; i < ctx.classOrder.size();
          ++i)
         snap.classOrderAdds.push_back(ctx.classOrder[i]);
@@ -16718,7 +17098,8 @@ const TMember& regMemberAt(const TLoweringContext& ctx, int cls,
 void regApply(TLoweringContext& ctx, TRegisterSnapshot&& snap,
               bool prelude) {
     if (!snap.valid) segFail("register snapshot invalid");
-    if (snap.strictUnresolved != ctx.options.strictUnresolved)
+    if (snap.strictUnresolved != ctx.options.strictUnresolved ||
+        snap.linuxTaskRuntime != ctx.options.linuxTaskRuntime)
         segFail("register snapshot options mismatch");
     if (!ctx.program) segFail("register snapshot without program");
     for (auto& rc : snap.classes) {

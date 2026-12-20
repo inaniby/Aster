@@ -1581,6 +1581,15 @@ fn td_task_group_cancel_all(group: ptr) : void {
     free(members);
 }
 
+// Group identity object for 创建 任务组: the registry keys groups
+// by this pointer; contents are unused.
+fn td_task_group_new() : ptr {
+    let obj: ptr = td_alloc(16);
+    if (obj == ptr(0)) { td_panic_alloc(0, 0); }
+    memset(obj, 0, 16);
+    return obj;
+}
+
 // Worker pool: TdPoolWorker 120 bytes (thread +0, started +8,
 // stop +12, lock +16 [40], cond +56 [48], head +104, tail +112).
 let g_td_rt_pool_workers: ptr = ptr(0);
