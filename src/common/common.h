@@ -110,6 +110,12 @@ struct DiagEntry {
     long col = 0;
     std::string message;
     std::string level = "error";
+    // Structured-diagnostics extensions (--diagnostics-json):
+    // end position and diagnostic code when the producer knows
+    // them, 0 / "" when it does not.
+    long endLine = 0;
+    long endCol = 0;
+    std::string code;
 };
 
 DiagEntry diagFromException(const std::string& msg);

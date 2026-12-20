@@ -8634,7 +8634,9 @@ std::vector<Stmt> lowerSubmitSequence(TLoweringContext& ctx,
     fn.sourceName = ctx.frame.methodName + " 提交";
     fn.line = pos.line;
     fn.col = pos.column;
-    fn.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+    fn.sourceFile = !ctx.currentFile.empty()
+                        ? ctx.currentFile
+                        : (ctx.program ? ctx.program->sourceFile : "");
     fn.retType = Ty::Void;
     {
         auto owner = ctx.classes.find(ctx.frame.className);
@@ -8864,7 +8866,9 @@ std::vector<Stmt> lowerNetworkSequence(
         fn.sourceName = sourceName;
         fn.line = pos.line;
         fn.col = pos.column;
-        fn.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+        fn.sourceFile = !ctx.currentFile.empty()
+                        ? ctx.currentFile
+                        : (ctx.program ? ctx.program->sourceFile : "");
         fn.retType = Ty::Void;
         auto owner = ctx.classes.find(ctx.frame.className);
         Ty receiver = (owner != ctx.classes.end() &&
@@ -9900,7 +9904,9 @@ Function makeFunction(TLoweringContext& ctx, const std::string& symbol,
     fn.sourceName = sourceName;
     fn.line = pos.line;
     fn.col = pos.column;
-    fn.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+    fn.sourceFile = !ctx.currentFile.empty()
+                        ? ctx.currentFile
+                        : (ctx.program ? ctx.program->sourceFile : "");
     fn.retType = returnTypeName.empty()
                      ? Ty::Void
                      : resolveTy(ctx, returnTypeName, pos);
@@ -10233,7 +10239,9 @@ struct AsyncTransform {
         fn.sourceName = method.name + " 等待同步调用";
         fn.line = pos.line;
         fn.col = pos.column;
-        fn.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+        fn.sourceFile = !ctx.currentFile.empty()
+                        ? ctx.currentFile
+                        : (ctx.program ? ctx.program->sourceFile : "");
         fn.retType = Ty::Void;
         addParam(fn, "__aster_cn_frame", Ty::Ptr);
         {
@@ -11026,7 +11034,9 @@ void lowerAsyncMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
     entry.sourceName = decl.name;
     entry.line = decl.pos.line;
     entry.col = decl.pos.column;
-    entry.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+    entry.sourceFile = !ctx.currentFile.empty()
+                        ? ctx.currentFile
+                        : (ctx.program ? ctx.program->sourceFile : "");
     entry.retType = Ty::Void;
     addParam(entry, "__aster_cn_frame", Ty::Ptr);
     for (const auto& local : transform.locals) {
@@ -11484,7 +11494,9 @@ std::string tLowerEventBlock(TLoweringContext& ctx, const TClassDecl* owner,
     fn.sourceName = "事件 " + block.eventName;
     fn.line = block.pos.line;
     fn.col = block.pos.column;
-    fn.sourceFile = ctx.program ? ctx.program->sourceFile : "";
+    fn.sourceFile = !ctx.currentFile.empty()
+                        ? ctx.currentFile
+                        : (ctx.program ? ctx.program->sourceFile : "");
     fn.retType = returnTypeName.empty()
                      ? Ty::Void
                      : resolveTy(ctx, returnTypeName, block.pos);

@@ -88,6 +88,7 @@ std::string sha256Hex(const std::vector<uint8_t>& v);
 #include "cli/cli.h"
 #include "ir/ir.h"  // P2: Cn* types + g_cn* registry externs (namespace aster)
 #include "parser/t_frontend/t_frontend.h"  // P3: .t frontend (diagnose-t)
+#include "parser/t_frontend/t_lexer.h"  // TParseError (structured diagnostics)
 #include "ir/t_lowering.h"  // P3: .t lowering (lower-t / build-t)
 #include "backend-web/t_web.h"  // build-t --web: .t webpage -> single-file HTML
 #include "parser/t_frontend/t_code_a.h"
@@ -11285,23 +11286,168 @@ static int runBilingualProjectBuild(const ProjectSpec& spec,
 }
 
 // ---- Phase 3: structured-diagnostic rendering (needs pkgJsonQuote) ----
+// --diagnostics-json (build-t / build-t-apk / lower-t): the same
+// schema `aster diagnose --format json` emits, extended with
+// severity (alias of level), endLine/endColumn and code (0 / ""
+// when unknown), plus a top-level success flag. The JSON document
+// is one line on stderr; stdout keeps the normal build output and
+// the artifact bytes are untouched. Without the flag every text
+// diagnostic is byte-identical to before.
+static bool g_diagJsonMode = false;
+static std::vector<DiagEntry> g_diagCollected;
+// An error that already knows its structured form (parse errors
+// carry code/line/column; mergeTProgramFiles adds the file).
+// what() is the original message, so text rendering is unchanged.
+struct DiagError : Error {
+    DiagEntry entry;
+    DiagError(DiagEntry e, const std::string& msg)
+        : Error(msg), entry(std::move(e)) {}
+};
 static std::string diagEntryJson(const DiagEntry& d) {
     std::ostringstream o;
-    o << "{\"file\": " << pkgJsonQuote(d.file)
+    o << "{\"severity\": " << pkgJsonQuote(d.level)
+      << ", \"level\": " << pkgJsonQuote(d.level)
+      << ", \"message\": " << pkgJsonQuote(d.message)
+      << ", \"file\": " << pkgJsonQuote(d.file)
       << ", \"line\": " << d.line
       << ", \"column\": " << d.col
-      << ", \"message\": " << pkgJsonQuote(d.message)
-      << ", \"level\": " << pkgJsonQuote(d.level) << "}";
+      << ", \"endLine\": " << d.endLine
+      << ", \"endColumn\": " << d.endCol
+      << ", \"code\": " << pkgJsonQuote(d.code) << "}";
     return o.str();
 }
 static std::string diagListJson(const std::vector<DiagEntry>& diags) {
-    std::string out = "{\"diagnostics\": [";
+    bool success = true;
+    for (const auto& d : diags)
+        if (d.level == "error") success = false;
+    std::string out = "{\"success\": ";
+    out += success ? "true" : "false";
+    out += ", \"diagnostics\": [";
     for (size_t i = 0; i < diags.size(); ++i) {
         if (i) out += ", ";
         out += diagEntryJson(diags[i]);
     }
     out += "]}\n";
     return out;
+}
+// One lowering note as a structured entry. Note shape:
+// "TD-F-301 unresolved type 'x' at <file>:<line>:<col> (...)";
+// anything else keeps the whole text as the message.
+static DiagEntry diagFromNote(const std::string& note) {
+    DiagEntry d;
+    d.level = "warning";
+    d.message = note;
+    size_t sp = note.find(' ');
+    if (sp != std::string::npos &&
+        note.compare(0, 3, "TD-") == 0)
+        d.code = note.substr(0, sp);
+    size_t at = note.rfind(" at ");
+    if (at != std::string::npos) {
+        size_t colon2 = note.rfind(':', at + 4);
+        // file:line:col — walk back over :col and :line.
+        size_t end = at + 4;
+        while (end < note.size() &&
+               (std::isalnum((unsigned char)note[end]) ||
+                note[end] == ':' || note[end] == '/' ||
+                note[end] == '.' || note[end] == '_' ||
+                note[end] == '-' || (unsigned char)note[end] >= 0x80))
+            ++end;
+        std::string loc = note.substr(at + 4, end - (at + 4));
+        size_t c2 = loc.rfind(':');
+        size_t c1 = c2 == std::string::npos
+                        ? c2 : loc.rfind(':', c2 - 1);
+        if (c1 != std::string::npos && c1 > 0) {
+            char* e1 = nullptr;
+            char* e2 = nullptr;
+            long line = std::strtol(loc.c_str() + c1 + 1, &e1, 10);
+            long col = std::strtol(loc.c_str() + c2 + 1, &e2, 10);
+            if (e1 && *e1 == ':' && e2 && *e2 == '\0' &&
+                line > 0 && col > 0) {
+                d.file = loc.substr(0, c1);
+                d.line = line;
+                d.col = col;
+            }
+        }
+        (void)colon2;
+    }
+    return d;
+}
+// Notes channel: text form by default; collected as warnings
+// under --diagnostics-json (the JSON line replaces the notes).
+// Command wrapper for --diagnostics-json: strips the flag,
+// runs the command, and prints exactly one JSON line (the last
+// stderr line) — collected warnings plus the error entry on
+// failure, warnings only (possibly none) on success. Normal
+// stdout output and artifact bytes are untouched; informational
+// stderr notes may precede the JSON line. Usage errors (exit 2,
+// text already on stderr) get a generic error entry. The
+// build-t-apk daemon-client path runs inside the wrapper: its
+// streamed text diagnostics stay text, the JSON carries the
+// generic entry only.
+template <typename Fn>
+static int runWithDiagnosticsJson(int argc, char** argv, Fn&& fn) {
+    bool want = false, help = false;
+    std::vector<char*> args;
+    args.push_back(argv[0]);
+    if (argc > 1) args.push_back(argv[1]);
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--diagnostics-json") want = true;
+        else {
+            if (a == "-h" || a == "--help") help = true;
+            args.push_back(argv[i]);
+        }
+    }
+    if (!want || help) return fn(argc, argv);
+    g_diagJsonMode = true;
+    g_diagCollected.clear();
+    int rc = 0;
+    try {
+        rc = fn((int)args.size(), args.data());
+    } catch (const DiagError& e) {
+        g_diagCollected.push_back(e.entry);
+        std::cerr << diagListJson(g_diagCollected);
+        return 1;
+    } catch (const aster::tfrontend::TParseError& e) {
+        DiagEntry entry;
+        entry.line = (long)e.line();
+        entry.col = (long)e.column();
+        entry.message = e.message();
+        entry.level = "error";
+        entry.code = e.code();
+        g_diagCollected.push_back(std::move(entry));
+        std::cerr << diagListJson(g_diagCollected);
+        return 1;
+    } catch (const std::exception& e) {
+        g_diagCollected.push_back(diagFromException(e.what()));
+        std::cerr << diagListJson(g_diagCollected);
+        return 1;
+    }
+    if (rc != 0) {
+        bool hasError = false;
+        for (const auto& d : g_diagCollected)
+            if (d.level == "error") hasError = true;
+        if (!hasError) {
+            DiagEntry entry;
+            entry.message = "command failed with exit code " +
+                            std::to_string(rc) +
+                            " (see preceding stderr text)";
+            entry.level = "error";
+            g_diagCollected.push_back(std::move(entry));
+        }
+    }
+    std::cerr << diagListJson(g_diagCollected);
+    return rc;
+}
+static void diagEmitNotes(const std::vector<std::string>& notes,
+                          const char* prefix) {
+    if (g_diagJsonMode) {
+        for (const auto& note : notes)
+            g_diagCollected.push_back(diagFromNote(note));
+        return;
+    }
+    for (const auto& note : notes)
+        std::cerr << prefix << note << "\n";
 }
 // Text form mirrors build's first diagnostic line, without the source echo.
 static std::string diagListText(const std::vector<DiagEntry>& diags) {
@@ -13499,9 +13645,31 @@ static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
     // parse error rethrows for the lowest file index, exactly
     // the error the serial loop reported first.
     std::vector<aster::TProgram> programs(files.size());
+    std::vector<std::optional<DiagError>> parseErrors(files.size());
     tapkParallelFor(files.size(),4,[&](size_t i){
-        programs[i]=aster::tfrontend::parseTFile(files[i]);
+        try {
+            programs[i]=aster::tfrontend::parseTFile(files[i]);
+        } catch (const aster::tfrontend::TParseError& e) {
+            DiagEntry entry;
+            entry.file=files[i];
+            entry.line=(long)e.line();
+            entry.col=(long)e.column();
+            entry.message=e.message();
+            entry.level="error";
+            entry.code=e.code();
+            parseErrors[i].emplace(std::move(entry), e.what());
+        } catch (const std::exception& e) {
+            DiagEntry entry;
+            entry.file=files[i];
+            entry.message=e.what();
+            entry.level="error";
+            parseErrors[i].emplace(std::move(entry), e.what());
+        }
     });
+    // Lowest file index first, exactly the error the serial loop
+    // reported; what() is the original message either way.
+    for (auto& parseError : parseErrors)
+        if (parseError) throw *parseError;
     aster::TProgram merged;
     for(auto& program:programs){
         if(merged.sourceFile.empty()){
@@ -13667,7 +13835,7 @@ static P7DegradeSummary p7DegradeSummary(
 static int runLowerT(int argc,char**argv){
     bool dump=false,program=false;std::vector<std::string> files;
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster lower-t: lower .t (Tiecode) files to classic AST and print the lowering summary.\nusage: aster lower-t [--dump] <file.t>...\n       aster lower-t --program [--dump] <file.t>...  (one program, cross-file resolution)\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster lower-t: lower .t (Tiecode) files to classic AST and print the lowering summary.\nusage: aster lower-t [--dump] [--diagnostics-json] <file.t>...\n       aster lower-t --program [--dump] [--diagnostics-json] <file.t>...  (one program, cross-file resolution)\n";return 0;}
         else if(a=="--dump")dump=true;
         else if(a=="--program")program=true;
         else if(a.rfind("--",0)==0){std::cerr<<"aster lower-t: usage: aster lower-t [--program] [--dump] <file.t>...\n";return 2;}
@@ -13768,8 +13936,13 @@ static int runLowerT(int argc,char**argv){
             for(const auto& line:degrade.extraJavaFailureLines)
                 std::cout<<"extra-java-failure "<<line<<"\n";
         }
-        for(const auto& note:result.notes)
-            std::cout<<"note "<<note<<"\n";
+        if(g_diagJsonMode){
+            for(const auto& note:result.notes)
+                g_diagCollected.push_back(diagFromNote(note));
+        }else{
+            for(const auto& note:result.notes)
+                std::cout<<"note "<<note<<"\n";
+        }
         for(const auto& fn:result.functions)
             if(fn.external)
                 std::cout<<"external "<<tExternalClass(fn)<<" "<<fn.name
@@ -13798,9 +13971,31 @@ static int runLowerT(int argc,char**argv){
                      <<result.resolvedAnnotationConstants
                      <<" notes="<<result.notes.size()<<"\n";
             if(dump)std::cout<<aster::tLoweringDump(program,result);
+        }catch(const aster::tfrontend::TParseError& e){
+            allOk=false;
+            if(g_diagJsonMode){
+                DiagEntry entry;
+                entry.file=file;
+                entry.line=(long)e.line();
+                entry.col=(long)e.column();
+                entry.message=e.message();
+                entry.level="error";
+                entry.code=e.code();
+                g_diagCollected.push_back(std::move(entry));
+            }else{
+                std::cout<<"FAIL "<<file<<" "<<e.what()<<"\n";
+            }
         }catch(const std::exception& e){
             allOk=false;
-            std::cout<<"FAIL "<<file<<" "<<e.what()<<"\n";
+            if(g_diagJsonMode){
+                DiagEntry entry;
+                entry.file=file;
+                entry.message=e.what();
+                entry.level="error";
+                g_diagCollected.push_back(std::move(entry));
+            }else{
+                std::cout<<"FAIL "<<file<<" "<<e.what()<<"\n";
+            }
         }
     }
     return allOk?0:1;
@@ -14775,9 +14970,9 @@ fn td_task_group_cancel_all(group: ptr) : void {
 )LXRT";
 static int runBuildT(int argc,char**argv){
     bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false,web=false;std::string output;std::vector<std::string> files;
-    const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
+    const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so] [--strict] [--placeholder-externals] [--diagnostics-json] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t,\n           系统操作.t, 网络操作.t, 动态库.t;\n           found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t,\n           系统操作.t, 网络操作.t, 动态库.t;\n           found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n  --diagnostics-json  structured diagnostics: one JSON line\n           (last stderr line) {success, diagnostics[{severity,\n           message, file, line, column, endLine, endColumn,\n           code}]}; stdout and artifact bytes unchanged\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
         else if(a=="--so")shared=true;
         else if(a=="--linux")linuxStdlib=true;
         else if(a=="--linux-static"){linuxStdlib=true;staticPie=true;}
@@ -14984,7 +15179,7 @@ static int runBuildT(int argc,char**argv){
     // named-failure primitives instead of unresolvable imports.
     options.linuxDlImport=shared||(linuxStdlib&&!staticPie);
     aster::TLoweringResult result=aster::tLowerProgram(merged,options);
-    for(const auto& note:result.notes)std::cerr<<"aster build-t: note: "<<note<<"\n";
+    diagEmitNotes(result.notes,"aster build-t: note: ");
     if(placeholder){
         for(const auto& t:trapTPlaceholderExternals(result.functions))
             std::cerr<<"aster build-t: placeholder trap "<<t<<"\n";
@@ -31949,8 +32144,13 @@ static int runBuildTApk(int argc,char**argv){
     // trap lines). Same bytes, same order, one write.
     {
         std::string log;
-        for(const auto& note:result.notes)
-            log+="aster build-t-apk: note: "+note+"\n";
+        if(g_diagJsonMode){
+            for(const auto& note:result.notes)
+                g_diagCollected.push_back(diagFromNote(note));
+        }else{
+            for(const auto& note:result.notes)
+                log+="aster build-t-apk: note: "+note+"\n";
+        }
         if(placeholder){
             for(const auto& t:trapTPlaceholderExternals(
                     result.functions,true)){
@@ -43755,13 +43955,17 @@ int main(int argc,char**argv){
         }
         if(cmd=="lower-t"){
             // P3: .t lowering对照 — lower each file, print counts.
-            return runLowerT(argc,argv);
+            return runWithDiagnosticsJson(argc,argv,
+                [](int a,char**v){return runLowerT(a,v);});
         }
         if(cmd=="build-t"){
             // P3: .t lowering + existing backend -> ELF/.so.
-            return runBuildT(argc,argv);
+            return runWithDiagnosticsJson(argc,argv,
+                [](int a,char**v){return runBuildT(a,v);});
         }
         if(cmd=="build-t-apk"){
+          return runWithDiagnosticsJson(argc,argv,
+            [](int argc,char**argv){
             // Resident daemon client: --daemon-socket <path>
             // forwards the remaining args to serve-t-apk.
             for(int i=2;i<argc;++i){
@@ -43782,6 +43986,7 @@ int main(int argc,char**argv){
             }
             // P4: .t lowering + carrier DEX + binding/manifest -> APK.
             return runBuildTApk(argc,argv);
+            });
         }
         if(cmd=="serve-t-apk"){
             // Resident build-t-apk daemon (NDJSON socket/stdio).
@@ -43853,7 +44058,7 @@ int main(int argc,char**argv){
             }
             if(spec.sources.empty()){
                 printDiags(std::vector<DiagEntry>{
-                    DiagEntry{"",0,0,"aster.proj lists no sources","error"}});
+                    DiagEntry{"",0,0,"aster.proj lists no sources","error",0,0,""}});
                 return 1;
             }
             std::vector<aster_cn::Program> parsedSources;
@@ -43861,7 +44066,7 @@ int main(int argc,char**argv){
             std::vector<DiagEntry> diags;
             for(const auto& sourcePath:spec.sources){
                 if(!fileExists(sourcePath)){
-                    diags.push_back(DiagEntry{sourcePath,0,0,"missing source "+sourcePath,"error"});
+                    diags.push_back(DiagEntry{sourcePath,0,0,"missing source "+sourcePath,"error",0,0,""});
                     printDiags(diags);
                     return 1;
                 }
