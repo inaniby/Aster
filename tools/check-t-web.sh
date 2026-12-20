@@ -7,11 +7,13 @@
 # 弹出提示 -> alert and 控制台.输出行 -> console.log, plus
 # multi-page hash routing, code-embedded JS, @自定义组件,
 # user-class events/closures/exceptions and the gen2 sample
-# superset （线性布局/可视化组件/自定义组件继承/异步调度器）.
+# superset （线性布局/可视化组件/自定义组件继承/异步调度器）,
+# plus form completion （富文本框/文件读取/下拉选项/颜色/时间
+# 等表单控件/最大长度/最小值/最大值/步长）.
 # Unsupported shapes must fail closed with a named error. Old
-# binary (ASTER_OLD, main dc47c7c) must fail the new multi-page
-# and gen2 probes while producing byte-identical single-page
-# template HTML; ASTER_OLD_WEB likewise rejects app4.
+# binary (ASTER_OLD, previous main bb12e9d) must fail the form
+# probe while producing byte-identical single-page template
+# HTML; ASTER_OLD_WEB likewise rejects app4.
 # Usage: sh tools/check-t-web.sh [aster-binary]
 set -eu
 BIN="${1:-build-web/aster}"
@@ -820,6 +822,342 @@ EOF
 fi
 
 
+# 表单补齐：富文本框（innerHTML/纯文本/可编辑）、下拉选项、
+# 文件上传（accept/multiple/取文件*/异步读取文件文本）、
+# 颜色/时间/日期时间/月份/周/搜索/电话/邮箱/网址框、
+# 最大长度、数字/日期系最小值/最大值/步长
+cat >"$TMP/app-form.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真,布局方向="纵向"]])
+    变量 根 : 弹性布局
+    @布局配置([[父布局=根,内容="<b>粗</b>字"]])
+    变量 富文本1 : 富文本框
+    @布局配置([[父布局=根]])
+    变量 下拉1 : 下拉框
+    @布局配置([[父布局=根,接受类型="image/*,.txt",允许多选=真]])
+    变量 文件1 : 文件上传框
+    @布局配置([[父布局=根,内容="读取文件"]])
+    变量 读取钮 : 按钮
+    @布局配置([[父布局=根,内容="#ff0000"]])
+    变量 颜色1 : 颜色框
+    @布局配置([[父布局=根,内容="12:30",最小值="09:00",最大值="18:00",步长=60]])
+    变量 时间1 : 时间框
+    @布局配置([[父布局=根,内容="2026-12-21T10:00"]])
+    变量 日期时间1 : 日期时间框
+    @布局配置([[父布局=根,内容="2026-12",最小值="2026-01",最大值="2026-12"]])
+    变量 月份1 : 月份框
+    @布局配置([[父布局=根,内容="2026-W52"]])
+    变量 周1 : 周框
+    @布局配置([[父布局=根,内容="关键词",最大长度=10]])
+    变量 搜索1 : 搜索框
+    @布局配置([[父布局=根,内容="13800000000",最大长度=11]])
+    变量 电话1 : 电话框
+    @布局配置([[父布局=根,内容="a@example.com"]])
+    变量 邮箱1 : 邮箱框
+    @布局配置([[父布局=根,内容="https://example.com"]])
+    变量 网址1 : 网址框
+    @布局配置([[父布局=根,数值=42,最小值=0,最大值=100,步长=0.5]])
+    变量 数字1 : 数字框
+    @布局配置([[父布局=根,内容="2026-12-21",最小值="2026-01-01",最大值="2026-12-31",步长=1]])
+    变量 日期1 : 日期框
+    @布局配置([[父布局=根,最大长度=5]])
+    变量 文本1 : 文本框
+    @布局配置([[父布局=根,最大长度=20]])
+    变量 多行1 : 多行文本框
+
+    事件 启动页:创建完毕()
+        控制台.输出行([[富内容]] + 富文本1.内容)
+        控制台.输出行([[富纯文本]] + 富文本1.纯文本)
+        控制台.输出行([[可编辑]] + 富文本1.可编辑.到文本())
+        富文本1.纯文本 = [[纯字]]
+        控制台.输出行([[纯写后]] + 富文本1.内容)
+        富文本1.内容 = [[<i>斜</i>]]
+        富文本1.可编辑 = 假
+        控制台.输出行([[改后]] + 富文本1.纯文本 + 富文本1.可编辑.到文本())
+        下拉1.添加选项([[苹果]])
+        下拉1.添加选项值([[香蕉]], [[banana]])
+        控制台.输出行([[选项数]] + 下拉1.取选项个数() + [[选中]] + 下拉1.选中索引 + [[值]] + 下拉1.内容)
+        下拉1.选中索引 = 1
+        控制台.输出行([[选香蕉]] + 下拉1.内容)
+        下拉1.清空选项()
+        控制台.输出行([[清空后]] + 下拉1.取选项个数() + [[索引]] + 下拉1.选中索引)
+        下拉1.添加选项([[橙子]])
+        控制台.输出行([[重加]] + 下拉1.内容 + 下拉1.选中索引)
+        控制台.输出行([[接受]] + 文件1.接受类型 + [[多选]] + 文件1.允许多选.到文本() + [[文件数]] + 文件1.取文件个数())
+        控制台.输出行([[越界名]] + 文件1.取文件名(9) + [[大小]] + 文件1.取文件大小(9))
+        控制台.输出行([[颜色]] + 颜色1.内容)
+        控制台.输出行([[时间]] + 时间1.内容 + [[范围]] + 时间1.最小值 + [[~]] + 时间1.最大值 + [[步]] + 时间1.步长)
+        控制台.输出行([[日期时间]] + 日期时间1.内容 + [[月份]] + 月份1.内容 + 月份1.最小值 + [[周]] + 周1.内容)
+        控制台.输出行([[搜索]] + 搜索1.内容 + 搜索1.最大长度 + [[电话]] + 电话1.内容 + 电话1.最大长度)
+        控制台.输出行([[邮箱]] + 邮箱1.内容 + [[网址]] + 网址1.内容)
+        控制台.输出行([[数字]] + 数字1.数值 + [[范围]] + 数字1.最小值 + [[~]] + 数字1.最大值 + [[步]] + 数字1.步长 + [[内容]] + 数字1.内容)
+        控制台.输出行([[日期]] + 日期1.内容 + [[范围]] + 日期1.最小值 + [[~]] + 日期1.最大值 + [[步]] + 日期1.步长)
+        控制台.输出行([[最大长度]] + 文本1.最大长度 + [[,]] + 多行1.最大长度)
+        变量 动态富 : 富文本框 = 创建 富文本框()
+        动态富.内容 = [[<u>下划线</u>]]
+        根.添加组件(动态富)
+        控制台.输出行([[动态富]] + 动态富.纯文本 + 动态富.可编辑.到文本())
+    结束 事件
+
+    事件 读取钮:被单击()
+        读取文件()
+    结束 事件
+
+    @异步方法
+    方法 读取文件()
+        控制台.输出行([[文件数]] + 文件1.取文件个数())
+        控制台.输出行([[文件名]] + 文件1.取文件名(0) + [[大小]] + 文件1.取文件大小(0))
+        变量 文件文本 : 文本 = 等待 文件1.读取文件文本(0)
+        控制台.输出行([[文件文本]] + 文件文本)
+        尝试
+            变量 无 : 文本 = 等待 文件1.读取文件文本(9)
+            控制台.输出行([[不该到]] + 无)
+        捕获(错误 : 异常)
+            控制台.输出行([[读越界]] + 错误.取异常信息())
+        结束 尝试
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --web "$TMP/app-form.t" -o "$TMP/app-form.html" >"$TMP/build-form.log" 2>&1 || {
+    echo "FAIL form build"; cat "$TMP/build-form.log"; exit 1; }
+if command -v node >/dev/null 2>&1; then
+    cat >"$TMP/run-form.js" <<'EOF'
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const js = html.match(/<script>([\s\S]*)<\/script>/)[1];
+const strip = (h) => String(h).replace(/<[^>]*>/g, "");
+class El {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = [];
+    this.style = {}; this.listeners = {}; this.id = ""; this.className = "";
+    this.name = ""; this.placeholder = ""; this.disabled = false;
+    this.parentNode = null; this.checked = false;
+    this.min = ""; this.max = ""; this.step = "";
+    this.maxLength = -1; this.accept = ""; this.multiple = false;
+    this.files = []; this.contentEditable = undefined;
+    this._text = ""; this._html = ""; this._value = "";
+    this._selectedIndex = -1;
+    const self = this;
+    this.classList = { _s: new Set(),
+      add(...n) { n.forEach(x => this._s.add(x)); self.className = [...this._s].join(" "); },
+      remove(...n) { n.forEach(x => this._s.delete(x)); self.className = [...this._s].join(" "); },
+      contains(n) { return this._s.has(n); } }; }
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = String(v); this._html = String(v); }
+  get innerHTML() { return this._html; }
+  set innerHTML(v) { this._html = String(v); this._text = strip(v); }
+  get innerText() { return strip(this._html); }
+  get options() { return this.children.filter(c => c.tagName === "OPTION"); }
+  get selectedIndex() { return this._selectedIndex; }
+  set selectedIndex(v) { this._selectedIndex = v; }
+  get value() {
+    if (this.tagName === "SELECT") {
+      const o = this.options[this._selectedIndex];
+      return o ? o.value : "";
+    }
+    return this._value;
+  }
+  set value(v) {
+    if (this.tagName === "SELECT") {
+      this._selectedIndex =
+        this.options.findIndex(o => o.value === String(v));
+    } else this._value = v;
+  }
+  get firstChild() { return this.children[0] || null; }
+  appendChild(c) { c.parentNode = this; this.children.push(c);
+    if (this.tagName === "SELECT" && c.tagName === "OPTION" &&
+        this._selectedIndex < 0) this._selectedIndex = 0;
+    return c; }
+  removeChild(c) { this.children = this.children.filter(x => x !== c);
+    c.parentNode = null;
+    if (this.tagName === "SELECT") {
+      if (!this.options.length) this._selectedIndex = -1;
+      else if (this._selectedIndex >= this.options.length)
+        this._selectedIndex = this.options.length - 1;
+    }
+    return c; }
+  addEventListener(n, f) { (this.listeners[n] ||= []).push(f); }
+  fire(n, e) { for (const fn of this.listeners[n] || []) fn(e || {}); }
+  click() { this.fire("click"); }
+  focus() {} blur() {}
+}
+const body = new El("body");
+global.document = { body, title: "", createElement: (t) => new El(t) };
+global.alert = () => {};
+const logs = []; const origLog = console.log;
+console.log = (m) => logs.push(String(m));
+eval(js);
+function assert(c, m) { if (!c) { console.error("FAIL " + m + " logs=" + logs.join(",")); process.exit(1); } }
+for (const w of ["富内容<b>粗</b>字", "富纯文本粗字", "可编辑true",
+  "纯写后纯字", "改后斜false", "选项数2选中0值苹果", "选香蕉banana",
+  "清空后0索引-1", "重加橙子0", "接受image/*,.txt多选true文件数0",
+  "越界名大小0", "颜色#ff0000", "时间12:30范围09:00~18:00步60",
+  "日期时间2026-12-21T10:00月份2026-122026-01周2026-W52",
+  "搜索关键词10电话1380000000011", "邮箱a@example.com网址https://example.com",
+  "数字42范围0~100步0.5内容42",
+  "日期2026-12-21范围2026-01-01~2026-12-31步1", "最大长度5,20",
+  "动态富下划线true"])
+  assert(logs.includes(w), "want log " + w);
+const root = body.children[0];
+assert(root.children.length === 18, "18 children, got " + root.children.length);
+const [rich, sel, file, readBtn, color, time, dt, month, week,
+  search, tel, email, url, num, date, text, multi, dynRich] =
+  root.children;
+assert(rich.tagName === "DIV" && rich.innerHTML === "<i>斜</i>" &&
+  rich.contentEditable === false, "富文本框 innerHTML/可编辑=假");
+assert(sel.tagName === "SELECT" && sel.options.length === 1 &&
+  sel.options[0].textContent === "橙子" && sel.value === "橙子",
+  "下拉框选项");
+assert(file.tagName === "INPUT" && file.type === "file" &&
+  file.accept === "image/*,.txt" && file.multiple === true,
+  "文件框 accept/multiple");
+assert(color.type === "color" && color.value === "#ff0000", "颜色框");
+assert(time.type === "time" && time.min === "09:00" &&
+  time.max === "18:00" && Number(time.step) === 60, "时间框范围");
+assert(dt.type === "datetime-local" && month.type === "month" &&
+  week.type === "week", "日期时间/月份/周框 type");
+assert(search.type === "search" && search.maxLength === 10 &&
+  tel.type === "tel" && tel.maxLength === 11 &&
+  email.type === "email" && url.type === "url", "搜索/电话/邮箱/网址框");
+assert(num.type === "number" && Number(num.value) === 42 &&
+  Number(num.min) === 0 && Number(num.max) === 100, "数字框数值/范围");
+assert(date.type === "date" && date.min === "2026-01-01" &&
+  date.max === "2026-12-31", "日期框范围文本");
+assert(text.maxLength === 5 && multi.tagName === "TEXTAREA" &&
+  multi.maxLength === 20, "最大长度");
+assert(dynRich.tagName === "DIV" && dynRich.contentEditable === true &&
+  dynRich.innerHTML === "<u>下划线</u>", "创建 富文本框默认可编辑");
+file.files = [
+  { name: "a.txt", size: 5, text: async () => "你好文件" },
+  { name: "b.png", size: 99, text: async () => "" },
+];
+readBtn.click();
+setTimeout(() => {
+  console.log = origLog;
+  for (const w of ["文件数2", "文件名a.txt大小5", "文件文本你好文件",
+    "读越界文件上传框：没有第 9 个文件（共 2 个）"])
+    if (!logs.includes(w)) { console.error("FAIL file want " + w + " got " + logs.join(",")); process.exit(1); }
+  if (logs.some((l) => l.includes("不该到"))) { console.error("FAIL 读取越界未抛错"); process.exit(1); }
+  console.log("PASS node form （富文本/下拉选项/文件读取/表单控件）");
+}, 50);
+EOF
+    node "$TMP/run-form.js" "$TMP/app-form.html"
+fi
+
+
+# 表单补齐二：自定义组件继承富文本框/下拉框（裸名与字段
+# 访问）、局部变量创建下拉/文件框、文件上传别名
+cat >"$TMP/app-form2.t" <<'EOF'
+@自定义组件
+类 我的富文本 : 富文本框
+    方法 设纯文本(值 : 文本)
+        纯文本 = 值
+        可编辑 = 假
+    结束 方法
+    方法 取纯文本() : 文本
+        返回 本对象.纯文本
+    结束 方法
+结束 类
+
+@自定义组件
+类 我的下拉 : 下拉框
+    方法 加两项()
+        添加选项([[甲]])
+        本对象.添加选项值([[乙]], [[b]])
+    结束 方法
+结束 类
+
+类 启动页 : 网页
+    @布局配置([[根布局=真,布局方向="纵向"]])
+    变量 根 : 弹性布局
+    @布局配置([[父布局=根,内容="<b>始</b>"]])
+    变量 富1 : 我的富文本
+    @布局配置([[父布局=根]])
+    变量 下拉1 : 我的下拉
+    @布局配置([[父布局=根,接受类型=".txt"]])
+    变量 文件1 : 文件上传
+
+    事件 启动页:创建完毕()
+        控制台.输出行([[始纯]] + 富1.纯文本 + 富1.可编辑.到文本())
+        富1.设纯文本([[新纯]])
+        控制台.输出行([[新纯]] + 富1.取纯文本() + 富1.内容 + 富1.可编辑.到文本())
+        下拉1.加两项()
+        下拉1.选中索引 = 1
+        控制台.输出行([[下拉]] + 下拉1.取选项个数() + 下拉1.内容)
+        变量 局部下拉 : 下拉框 = 创建 下拉框()
+        局部下拉.添加选项([[局部]])
+        根.添加组件(局部下拉)
+        控制台.输出行([[局部]] + 局部下拉.内容 + 局部下拉.选中索引)
+        控制台.输出行([[别名]] + 文件1.接受类型 + 文件1.取文件个数())
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --web "$TMP/app-form2.t" -o "$TMP/app-form2.html" >"$TMP/build-form2.log" 2>&1 || {
+    echo "FAIL form2 build"; cat "$TMP/build-form2.log"; exit 1; }
+if command -v node >/dev/null 2>&1; then
+    cat >"$TMP/run-form2.js" <<'EOF'
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const js = html.match(/<script>([\s\S]*)<\/script>/)[1];
+const strip = (h) => String(h).replace(/<[^>]*>/g, "");
+class El {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = [];
+    this.style = {}; this.listeners = {}; this.className = "";
+    this._text = ""; this._html = ""; this._value = "";
+    this._selectedIndex = -1; this.files = []; this.accept = "";
+    this.contentEditable = undefined; }
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = String(v); this._html = String(v); }
+  get innerHTML() { return this._html; }
+  set innerHTML(v) { this._html = String(v); this._text = strip(v); }
+  get innerText() { return strip(this._html); }
+  get options() { return this.children.filter(c => c.tagName === "OPTION"); }
+  get selectedIndex() { return this._selectedIndex; }
+  set selectedIndex(v) { this._selectedIndex = v; }
+  get value() {
+    if (this.tagName === "SELECT") {
+      const o = this.options[this._selectedIndex];
+      return o ? o.value : "";
+    }
+    return this._value;
+  }
+  set value(v) {
+    if (this.tagName === "SELECT")
+      this._selectedIndex = this.options.findIndex(o => o.value === String(v));
+    else this._value = v;
+  }
+  get firstChild() { return this.children[0] || null; }
+  appendChild(c) { c.parentNode = this; this.children.push(c);
+    if (this.tagName === "SELECT" && c.tagName === "OPTION" &&
+        this._selectedIndex < 0) this._selectedIndex = 0;
+    return c; }
+  removeChild(c) { this.children = this.children.filter(x => x !== c);
+    return c; }
+  addEventListener(n, f) { (this.listeners[n] ||= []).push(f); }
+  focus() {} blur() {}
+}
+const body = new El("body");
+global.document = { body, title: "", createElement: (t) => new El(t) };
+global.alert = () => {};
+const logs = []; const o = console.log;
+console.log = (m) => logs.push(String(m));
+eval(js); console.log = o;
+function assert(c, m) { if (!c) { console.error("FAIL " + m + " logs=" + logs.join(",")); process.exit(1); } }
+for (const w of ["始纯始true", "新纯新纯新纯false", "下拉2b",
+  "局部局部0", "别名.txt0"])
+  assert(logs.includes(w), "want log " + w);
+const root = body.children[0];
+assert(root.children[0].tagName === "DIV" &&
+  root.children[0].contentEditable === false, "自定义富文本根元素");
+assert(root.children[1].tagName === "SELECT" &&
+  root.children[1].options.length === 2, "自定义下拉根元素");
+assert(root.children[2].type === "file", "文件上传别名");
+assert(root.children[3].tagName === "SELECT", "局部下拉挂载");
+console.log("PASS node form2 （自定义继承/局部变量/别名）");
+EOF
+    node "$TMP/run-form2.js" "$TMP/app-form2.html"
+fi
+
+
 # 负例：不支持形态具名报错，不静默吞
 expect_fail() {
     name="$1"; needle="$2"; file="$3"
@@ -1247,19 +1585,82 @@ EOF
     echo "FAIL code/plain-class event block rejected"; exit 1; }
 echo "PASS code + plain-class event block accepted"
 
-# 旧二进制（main dc47c7c）旧败新过：多页探针须具名失败，
+cat >"$TMP/neg-form-prop.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 按钮1 : 按钮
+    事件 启动页:创建完毕()
+        按钮1.纯文本 = [[x]]
+    结束 事件
+结束 类
+EOF
+expect_fail "纯文本 on 按钮" "纯文本" "$TMP/neg-form-prop.t"
+cat >"$TMP/neg-form-accept.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 文本1 : 文本框
+    事件 启动页:创建完毕()
+        文本1.接受类型 = [[image/*]]
+    结束 事件
+结束 类
+EOF
+expect_fail "接受类型 on 文本框" "接受类型" "$TMP/neg-form-accept.t"
+cat >"$TMP/neg-form-maxlen.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真,最大长度=5]])
+    变量 颜色1 : 颜色框
+结束 类
+EOF
+expect_fail "最大长度 on 颜色框" "最大长度" "$TMP/neg-form-maxlen.t"
+cat >"$TMP/neg-form-method.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 下拉1 : 下拉框
+    事件 启动页:创建完毕()
+        控制台.输出行(下拉1.取文件个数())
+    结束 事件
+结束 类
+EOF
+expect_fail "取文件个数 on 下拉框" "取文件个数" "$TMP/neg-form-method.t"
+cat >"$TMP/neg-form-method2.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 文件1 : 文件上传框
+    事件 启动页:创建完毕()
+        文件1.添加选项([[x]])
+    结束 事件
+结束 类
+EOF
+expect_fail "添加选项 on 文件上传框" "添加选项" "$TMP/neg-form-method2.t"
+cat >"$TMP/neg-form-arity.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 下拉1 : 下拉框
+    事件 启动页:创建完毕()
+        下拉1.添加选项([[x]], [[y]])
+    结束 事件
+结束 类
+EOF
+expect_fail "添加选项 arity" "添加选项 takes 1" "$TMP/neg-form-arity.t"
+cat >"$TMP/neg-form-index.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 富文本1 : 富文本框
+    事件 启动页:创建完毕()
+        富文本1.选中索引 = 1
+    结束 事件
+结束 类
+EOF
+expect_fail "选中索引 on 富文本框" "选中索引" "$TMP/neg-form-index.t"
+
+# 旧二进制（上一版 main bb12e9d）旧败新过：表单探针须具名失败，
 # 单页模板产物与新版逐字节一致（旧行为回归）
 if [ -n "${ASTER_OLD:-}" ]; then
-    if "$ASTER_OLD" build-t --web examples/t-webpage/multi.t \
-            -o "$TMP/old-multi.html" >"$TMP/old.log" 2>&1; then
-        echo "FAIL old binary accepted multi-page probe"; exit 1
+    if "$ASTER_OLD" build-t --web "$TMP/app-form.t" \
+            -o "$TMP/old-form.html" >"$TMP/old-form.log" 2>&1; then
+        echo "FAIL old binary accepted form probe"; exit 1
     fi
-    echo "PASS old binary rejects multi-page probe"
-    if "$ASTER_OLD" build-t --web "$TMP/app-gen2.t" \
-            -o "$TMP/old-gen2.html" >"$TMP/old-gen2.log" 2>&1; then
-        echo "FAIL old binary accepted gen2 superset app"; exit 1
-    fi
-    echo "PASS old binary rejects gen2 app (old FAIL / new PASS)"
+    echo "PASS old binary rejects form app (old FAIL / new PASS)"
     "$ASTER_OLD" build-t --web examples/t-webpage/main.t \
         -o "$TMP/old-template.html" >"$TMP/old2.log" 2>&1
     cmp "$TMP/old-template.html" "$TMP/index.html" || {

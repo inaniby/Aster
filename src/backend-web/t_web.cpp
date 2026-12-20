@@ -114,6 +114,18 @@ const std::map<std::string, ComponentInfo>& componentTable() {
         {"滑杆", {"input", "range", "value"}},
         {"图片", {"img", "", "src"}},
         {"链接", {"a", "", "text"}},
+        // Form completion: rich text (div contenteditable, 内容
+        // is innerHTML) and the remaining input types.
+        {"富文本框", {"div", "", "richtext"}},
+        {"颜色框", {"input", "color", "value"}},
+        {"时间框", {"input", "time", "value"}},
+        {"日期时间框", {"input", "datetime-local", "value"}},
+        {"月份框", {"input", "month", "value"}},
+        {"周框", {"input", "week", "value"}},
+        {"搜索框", {"input", "search", "value"}},
+        {"电话框", {"input", "tel", "value"}},
+        {"邮箱框", {"input", "email", "value"}},
+        {"网址框", {"input", "url", "value"}},
     };
     return table;
 }
@@ -148,6 +160,26 @@ bool isFlexProp(const std::string& prop) {
            prop == "对齐方式" || prop == "间距" || prop == "换行";
 }
 
+// Date/time input types whose min/max are text （日期框
+// 最小值="2026-01-01"); 数字框/滑杆/进度条 min/max/step are
+// 小数, consistent with the existing 滑杆/进度条 declarations.
+bool isDateTimeType(const std::string& type) {
+    return type == "日期框" || type == "时间框" ||
+           type == "日期时间框" || type == "月份框" || type == "周框";
+}
+bool isFileType(const std::string& type) {
+    return type == "文件上传框" || type == "文件上传";
+}
+// Text-like inputs + textarea honour maxLength; number/date/
+// color/file/select do not in browsers, so 最大长度 is refused
+// there by name instead of silently doing nothing.
+bool isMaxLengthType(const std::string& type) {
+    return type == "文本框" || type == "密码框" ||
+           type == "密码输入框" || type == "密码文本框" ||
+           type == "多行文本框" || type == "搜索框" ||
+           type == "电话框" || type == "邮箱框" || type == "网址框";
+}
+
 bool propAllowed(const std::string& type, const std::string& prop) {
     if (baseProps().count(prop)) return true;
     auto it = componentTable().find(type);
@@ -156,13 +188,66 @@ bool propAllowed(const std::string& type, const std::string& prop) {
     if (prop == "提交地址" || prop == "提交方式") return it->second.form;
     if (prop == "链接地址") return type == "超链接" || type == "链接";
     if (prop == "图片地址") return type == "图片框" || type == "图片";
-    if (prop == "数值" || prop == "最小值" || prop == "最大值")
-        return type == "进度条" || type == "滑杆";
-    if (prop == "步长") return type == "滑杆";
+    if (prop == "数值")
+        return type == "进度条" || type == "滑杆" || type == "数字框";
+    if (prop == "最小值" || prop == "最大值")
+        return type == "进度条" || type == "滑杆" || type == "数字框" ||
+               isDateTimeType(type);
+    if (prop == "步长")
+        return type == "滑杆" || type == "数字框" ||
+               isDateTimeType(type);
     if (prop == "选中")
         return std::string(it->second.inputType) == "radio" ||
                std::string(it->second.inputType) == "checkbox";
+    if (prop == "纯文本" || prop == "可编辑") return type == "富文本框";
+    if (prop == "接受类型" || prop == "允许多选")
+        return isFileType(type);
+    if (prop == "最大长度") return isMaxLengthType(type);
+    if (prop == "选中索引") return type == "下拉框";
     return false;
+}
+
+// Form-completion runtime (kFormJs) is emitted only when the
+// program uses it, so pages written against the previous
+// library stay byte-identical. A property use needs it when it
+// is one of the new properties, a min/max/step on the newly
+// allowed types, or any property of a 富文本框 （内容 is
+// innerHTML there, which the base wrapper does not know).
+bool formPropUse(const std::string& type, const std::string& prop) {
+    if (type == "富文本框") return true;
+    if ((prop == "接受类型" || prop == "允许多选") &&
+        isFileType(type))
+        return true;
+    if (prop == "最大长度" && isMaxLengthType(type)) return true;
+    if (prop == "选中索引" && type == "下拉框") return true;
+    if ((prop == "最小值" || prop == "最大值" || prop == "步长") &&
+        (type == "数字框" || isDateTimeType(type)))
+        return true;
+    return false;
+}
+
+// Form methods and their exact arities, by receiver type:
+// 下拉框 options and 文件上传框/文件上传 file access. Returns
+// -1 when the method is not a form method for that type.
+// 添加选项（文本）/添加选项值（文本，值） are two names because
+// --web has no method overloads.
+int formMethodArity(const std::string& type, const std::string& method) {
+    if (type == "下拉框") {
+        if (method == "添加选项") return 1;
+        if (method == "添加选项值") return 2;
+        if (method == "清空选项" || method == "取选项个数") return 0;
+    }
+    if (isFileType(type)) {
+        if (method == "取文件个数") return 0;
+        if (method == "取文件名" || method == "取文件大小" ||
+            method == "读取文件文本")
+            return 1;
+    }
+    return -1;
+}
+bool isFormMethodName(const std::string& method) {
+    return formMethodArity("下拉框", method) >= 0 ||
+           formMethodArity("文件上传框", method) >= 0;
 }
 
 // Non-component value/object types the webpage library declares
@@ -344,6 +429,10 @@ struct ClassModel {
     std::string componentTag; // root element tag (custom component)
     std::string componentInputType;
     std::string componentContentKind = "text";
+    // Builtin component this class directly/transitively extends
+    // ("" for visual/custom/annotation-tag forms); decides which
+    // form properties/methods the wrapper exposes on it.
+    std::string componentBaseType;
     std::map<std::string, std::string> fieldTypes; // name -> type name
     std::set<std::string> componentFields;
     std::set<std::string> methods;
@@ -421,6 +510,11 @@ struct Emitter {
     std::map<std::string, std::string> localTypes;
     std::set<std::string> seenHandlers;
     bool inStatic = false;
+    // Set when the program uses the form-completion runtime
+    // (rich text / file / options / new form properties); the
+    // kFormJs chunk is then emitted. Mutable: layoutOf and the
+    // property checks take the emitter by const reference.
+    mutable bool usesFormRuntime = false;
 
     std::string expr(const TExprPtr& e);
     std::string stmts(const std::vector<TStmtPtr>& body, int indent);
@@ -455,8 +549,23 @@ bool propAllowedFor(const Emitter& em, const std::string& type,
     if (it == em.classes.end() || !it->second.isComponentClass)
         return false;
     if (baseProps().count(prop) || prop == "布局方向") return true;
+    if (!it->second.componentBaseType.empty() &&
+        propAllowed(it->second.componentBaseType, prop))
+        return true;
     return it->second.fieldTypes.count(prop) != 0 ||
            it->second.properties.count(prop) != 0;
+}
+
+// Builtin component type behind a receiver type: itself for
+// builtin components, the extended builtin for a custom
+// component subclass, "" otherwise.
+std::string effectiveComponentType(const Emitter& em,
+                                   const std::string& type) {
+    if (componentTable().count(type)) return type;
+    auto it = em.classes.find(type);
+    if (it != em.classes.end() && it->second.isComponentClass)
+        return it->second.componentBaseType;
+    return "";
 }
 
 std::string pad(int indent) { return std::string(indent * 2, ' '); }
@@ -967,6 +1076,14 @@ std::string Emitter::expr(const TExprPtr& e) {
                                  "' referenced from a @静态 method");
             return "((...__参数) => this." + e->name + "(...__参数))";
         }
+        if (curClass && !inStatic &&
+            !curClass->componentBaseType.empty() &&
+            propAllowed(curClass->componentBaseType, e->name) &&
+            !baseProps().count(e->name)) {
+            if (formPropUse(curClass->componentBaseType, e->name))
+                usesFormRuntime = true;
+            return "this." + e->name;
+        }
         if (classes.count(e->name)) return e->name;
         if (e->name == "异步调度器") return "__异步调度器";
         // Method reference as a task value (gen2 scheduler):
@@ -990,6 +1107,10 @@ std::string Emitter::expr(const TExprPtr& e) {
             fail(e->pos, "component property '" + e->name +
                              "' is not in the webpage mapping for " +
                              recvType);
+        if (!recvType.empty() &&
+            formPropUse(effectiveComponentType(*this, recvType),
+                        e->name))
+            usesFormRuntime = true;
         if (e->name == "标题" && e->object->kind == TExprKind::This &&
             curClass && curClass->isPage)
             return "document.title";
@@ -1043,10 +1164,17 @@ std::string Emitter::expr(const TExprPtr& e) {
         // Known-typed receivers are checked by name so a typo is a
         // named error, not a silent undefined read.
         if (e->object->kind == TExprKind::This && curClass &&
+            !curClass->componentBaseType.empty() &&
+            propAllowed(curClass->componentBaseType, e->name) &&
+            formPropUse(curClass->componentBaseType, e->name))
+            usesFormRuntime = true;
+        if (e->object->kind == TExprKind::This && curClass &&
             !curClass->fieldTypes.count(e->name) &&
             !curClass->properties.count(e->name) &&
             !(curClass->isComponentClass &&
-              wrapperMembers().count(e->name)))
+              wrapperMembers().count(e->name)) &&
+            !(!curClass->componentBaseType.empty() &&
+              propAllowed(curClass->componentBaseType, e->name)))
             fail(e->pos, "本对象." + e->name + " is not a field or "
                          "property of '" + curClass->decl->name +
                          "' in --web");
@@ -1126,6 +1254,25 @@ std::string Emitter::expr(const TExprPtr& e) {
                 if (inStatic)
                     fail(e->pos, "instance method '" + n +
                                      "' called from a @静态 method");
+                return "this." + n + "(" + args(e->args, e->pos) + ")";
+            }
+            if (curClass && !inStatic && isFormMethodName(n)) {
+                int arity = formMethodArity(
+                    curClass->componentBaseType, n);
+                if (arity < 0)
+                    fail(e->pos, "component method '" + n +
+                                     "' is not supported on '" +
+                                     curClass->decl->name +
+                                     "' in --web （添加选项/添加选项值/"
+                                     "清空选项/取选项个数 are 下拉框 "
+                                     "methods; 取文件个数/取文件名/"
+                                     "取文件大小/读取文件文本 are "
+                                     "文件上传框 methods)");
+                if (static_cast<int>(e->args.size()) != arity)
+                    fail(e->pos, n + " takes " +
+                                     std::to_string(arity) +
+                                     " argument(s) in --web");
+                usesFormRuntime = true;
                 return "this." + n + "(" + args(e->args, e->pos) + ")";
             }
             fail(e->pos, "unknown function '" + n +
@@ -1230,6 +1377,28 @@ std::string Emitter::expr(const TExprPtr& e) {
                      wrapperMembers().count(m)))
                     return "this." + m + "(" + args(e->args, e->pos) +
                            ")";
+                if (isFormMethodName(m)) {
+                    int arity = formMethodArity(
+                        curClass->componentBaseType, m);
+                    if (arity < 0)
+                        fail(e->pos, "component method '" + m +
+                                         "' is not supported on '" +
+                                         curClass->decl->name +
+                                         "' in --web （添加选项/"
+                                         "添加选项值/清空选项/"
+                                         "取选项个数 are 下拉框 "
+                                         "methods; 取文件个数/"
+                                         "取文件名/取文件大小/"
+                                         "读取文件文本 are 文件上传框 "
+                                         "methods)");
+                    if (static_cast<int>(e->args.size()) != arity)
+                        fail(e->pos, m + " takes " +
+                                         std::to_string(arity) +
+                                         " argument(s) in --web");
+                    usesFormRuntime = true;
+                    return "this." + m + "(" +
+                           args(e->args, e->pos) + ")";
+                }
                 fail(e->pos, "本对象." + m + " is not a method of '" +
                                  curClass->decl->name + "' in --web");
             }
@@ -1284,6 +1453,30 @@ std::string Emitter::expr(const TExprPtr& e) {
                        args(e->args, e->pos) + ").__el)";
             std::string recvType = componentFieldType(*this, recv);
             if (!recvType.empty()) {
+                if (isFormMethodName(callee->name)) {
+                    std::string eff =
+                        effectiveComponentType(*this, recvType);
+                    int arity = formMethodArity(eff, callee->name);
+                    if (arity < 0)
+                        fail(e->pos, "component method '" +
+                                         callee->name +
+                                         "' is not supported on " +
+                                         recvType +
+                                         " in --web （添加选项/"
+                                         "添加选项值/清空选项/"
+                                         "取选项个数 are 下拉框 "
+                                         "methods; 取文件个数/"
+                                         "取文件名/取文件大小/"
+                                         "读取文件文本 are 文件上传框 "
+                                         "methods)");
+                    if (static_cast<int>(e->args.size()) != arity)
+                        fail(e->pos, callee->name + " takes " +
+                                         std::to_string(arity) +
+                                         " argument(s) in --web");
+                    usesFormRuntime = true;
+                    return expr(recv) + "." + callee->name + "(" +
+                           args(e->args, e->pos) + ")";
+                }
                 if (callee->name == "单击" || callee->name == "被单击")
                     return expr(recv) + ".__el.click()";
                 if (callee->name == "添加组件" ||
@@ -1504,10 +1697,16 @@ std::string Emitter::expr(const TExprPtr& e) {
         if (it != componentTable().end()) {
             if (!e->args.empty())
                 fail(e->pos, "创建 " + type + " takes no arguments in --web");
-            return "new __网页组件(document.createElement(" +
-                   jsString(it->second.tag) + "), " +
-                   jsString(it->second.inputType) + ", " +
-                   jsString(it->second.contentKind) + ")";
+            std::string created =
+                "new __网页组件(document.createElement(" +
+                jsString(it->second.tag) + "), " +
+                jsString(it->second.inputType) + ", " +
+                jsString(it->second.contentKind) + ")";
+            if (std::string(it->second.contentKind) == "richtext") {
+                usesFormRuntime = true;
+                return "__网页富文本(" + created + ")";
+            }
+            return created;
         }
         if (type == "异常") {
             if (e->args.size() > 1)
@@ -1589,6 +1788,15 @@ std::string Emitter::expr(const TExprPtr& e) {
                 fail(e->pos, "component property '" + e->object->name +
                                  "' is not in the webpage mapping for " +
                                  recvType);
+            if (!recvType.empty() &&
+                formPropUse(effectiveComponentType(*this, recvType),
+                            e->object->name))
+                usesFormRuntime = true;
+            if (e->object->object->kind == TExprKind::This &&
+                curClass &&
+                formPropUse(curClass->componentBaseType,
+                            e->object->name))
+                usesFormRuntime = true;
         }
         return "(" + expr(e->object) + " = " + expr(e->rhs) + ")";
     }
@@ -1996,6 +2204,8 @@ LayoutConfig layoutOf(const Emitter& em, const TFieldDecl& field,
                 !(userFlex && isFlexProp(e.name)))
                 fail(e.pos, "@布局配置 property '" + e.name +
                                 "' is not in the webpage mapping for " + type);
+            if (formPropUse(effectiveComponentType(em, type), e.name))
+                em.usesFormRuntime = true;
             cfg.props.push_back(e);
         }
     }
@@ -2234,13 +2444,19 @@ const char* kGen2PropsJs = R"JS(Object.defineProperties(__网页组件.prototype
     set(v) { this.__el.style.flexWrap = v ? "wrap" : "nowrap"; } },
   数值: { get() { return Number(this.__el.value || 0); },
     set(v) { this.__el.value = v; } },
-  最小值: { get() { return Number(this.__el.min || 0); },
+)JS";
+// Split out so form pages can skip it: defineProperties
+// descriptors are not configurable, and the form runtime
+// defines type-aware 最小值/最大值/步长 instead. Concatenated
+// head+this+tail is byte-identical to the previous chunk.
+const char* kGen2MinMaxStepJs = R"JS(  最小值: { get() { return Number(this.__el.min || 0); },
     set(v) { this.__el.min = v; } },
   最大值: { get() { return Number(this.__el.max || 0); },
     set(v) { this.__el.max = v; } },
   步长: { get() { return Number(this.__el.step || 0); },
     set(v) { this.__el.step = v; } },
-});
+)JS";
+const char* kGen2PropsTailJs = R"JS(});
 __网页组件.prototype.添加CSS样式 = function (样式) {
   const names = String(样式 || "").split(/\s+/).filter(Boolean);
   if (names.length) this.__el.classList.add(...names);
@@ -2267,6 +2483,111 @@ const char* kGen2MountJs = R"JS(__网页组件.prototype.添加组件 = function
   this.__el.appendChild(子.__el);
   if (子.__挂载) 子.__挂载();
   return 子;
+};
+)JS";
+
+// Form-completion runtime, emitted only when the program uses
+// it (Emitter::usesFormRuntime): rich text （内容 is innerHTML,
+// 纯文本/可编辑）, file access （接受类型/允许多选/取文件*/
+ // 读取文件文本）, select options （添加选项/选中索引/...),
+// 最大长度, and type-aware 最小值/最大值/步长 (text for
+// date/time inputs, number otherwise; replaces the gen2
+// number-only accessors, which are then not emitted).
+const char* kFormJs = R"JS(function __网页富文本(组件) {
+  组件.__el.contentEditable = true;
+  return 组件;
+}
+Object.defineProperties(__网页组件.prototype, {
+  内容: {
+    get() {
+      if (this.__contentKind === "richtext") return this.__el.innerHTML;
+      if (this.__contentKind === "value") return this.__el.value;
+      if (this.__contentKind === "src") return this.__el.src;
+      return this.__el.textContent;
+    },
+    set(v) {
+      if (this.__contentKind === "richtext") this.__el.innerHTML = v;
+      else if (this.__contentKind === "value") {
+        if (this.__el.type !== "file") this.__el.value = v;
+      } else if (this.__contentKind === "src") this.__el.src = v;
+      else this.__el.textContent = v;
+    } },
+  纯文本: {
+    get() {
+      return this.__el.innerText !== undefined
+        ? this.__el.innerText : this.__el.textContent;
+    },
+    set(v) { this.__el.textContent = v; } },
+  可编辑: {
+    get() {
+      return this.__el.contentEditable === true ||
+        this.__el.contentEditable === "true";
+    },
+    set(v) { this.__el.contentEditable = !!v; } },
+  接受类型: { get() { return this.__el.accept || ""; },
+    set(v) { this.__el.accept = v; } },
+  允许多选: { get() { return !!this.__el.multiple; },
+    set(v) { this.__el.multiple = !!v; } },
+  最大长度: {
+    get() {
+      return typeof this.__el.maxLength === "number"
+        ? this.__el.maxLength : -1;
+    },
+    set(v) { this.__el.maxLength = v; } },
+  选中索引: { get() { return this.__el.selectedIndex; },
+    set(v) { this.__el.selectedIndex = v; } },
+  最小值: {
+    get() {
+      return ["date", "time", "datetime-local", "month", "week"]
+          .includes(this.__el.type)
+        ? (this.__el.min || "") : Number(this.__el.min || 0);
+    },
+    set(v) { this.__el.min = v; } },
+  最大值: {
+    get() {
+      return ["date", "time", "datetime-local", "month", "week"]
+          .includes(this.__el.type)
+        ? (this.__el.max || "") : Number(this.__el.max || 0);
+    },
+    set(v) { this.__el.max = v; } },
+  步长: { get() { return Number(this.__el.step || 0); },
+    set(v) { this.__el.step = v; } },
+});
+__网页组件.prototype.添加选项 = function (文本) {
+  this.添加选项值(文本, 文本);
+};
+__网页组件.prototype.添加选项值 = function (文本, 值) {
+  const 选项 = document.createElement("option");
+  选项.textContent = 文本;
+  选项.value = 值;
+  this.__el.appendChild(选项);
+};
+__网页组件.prototype.清空选项 = function () {
+  while (this.__el.firstChild)
+    this.__el.removeChild(this.__el.firstChild);
+};
+__网页组件.prototype.取选项个数 = function () {
+  return this.__el.options ? this.__el.options.length
+                            : this.__el.children.length;
+};
+__网页组件.prototype.取文件个数 = function () {
+  return this.__el.files ? this.__el.files.length : 0;
+};
+__网页组件.prototype.取文件名 = function (索引) {
+  const 文件 = this.__el.files && this.__el.files[索引];
+  return 文件 ? 文件.name : "";
+};
+__网页组件.prototype.取文件大小 = function (索引) {
+  const 文件 = this.__el.files && this.__el.files[索引];
+  return 文件 ? 文件.size : 0;
+};
+__网页组件.prototype.读取文件文本 = function (索引) {
+  const 文件 = this.__el.files && this.__el.files[索引];
+  if (!文件)
+    return Promise.reject(new Error(
+      "文件上传框：没有第 " + 索引 + " 个文件（共 " +
+      this.取文件个数() + " 个）"));
+  return 文件.text();
 };
 )JS";
 
@@ -2526,6 +2847,7 @@ std::string emitWebHtml(const TProgram& prog) {
             model.componentTag = info.tag;
             model.componentInputType = info.inputType;
             model.componentContentKind = info.contentKind;
+            model.componentBaseType = base;
         } else if (!base.empty() && base != "对象" &&
                    !em.classes.count(base)) {
             fail(cls->pos, "base class '" + base + "' of '" + cls->name +
@@ -2539,6 +2861,7 @@ std::string emitWebHtml(const TProgram& prog) {
         }
         if (!annTag.empty()) {
             model.componentTag = annTag;
+            model.componentBaseType = "";
             model.componentInputType = "";
             model.componentContentKind =
                 annTag == "img" ? "src"
@@ -2679,6 +3002,9 @@ std::string emitWebHtml(const TProgram& prog) {
                                      "' in --web (the root element "
                                      "is created by the base class)");
                         model.isComponentClass = true;
+                        if (model.componentBaseType.empty())
+                            model.componentBaseType =
+                                base.componentBaseType;
                         if (model.componentTag.empty()) {
                             model.componentTag = base.componentTag;
                             model.componentInputType =
@@ -3008,6 +3334,10 @@ std::string emitWebHtml(const TProgram& prog) {
                     jsString(model.componentTag) + "), " +
                     jsString(model.componentInputType) + ", " +
                     jsString(model.componentContentKind) + ");\n";
+            if (model.componentContentKind == "richtext") {
+                em.usesFormRuntime = true;
+                ctor += "    this.__el.contentEditable = true;\n";
+            }
             if (model.flexBase)
                 ctor += "    this.__el.style.display = \"flex\";\n";
         }
@@ -3054,6 +3384,11 @@ std::string emitWebHtml(const TProgram& prog) {
                             jsString(info.tag) + "), " +
                             jsString(info.inputType) + ", " +
                             jsString(info.contentKind) + ");\n";
+                    if (std::string(info.contentKind) == "richtext") {
+                        em.usesFormRuntime = true;
+                        ctor += "    this." + f.name +
+                                ".__el.contentEditable = true;\n";
+                    }
                     if (info.flex)
                         ctor += "    this." + f.name +
                                 ".__el.style.display = \"flex\";\n";
@@ -3541,7 +3876,12 @@ __网页解析哈希();
         bool needProps = false;
         for (const char* m : markers)
             if (body.find(m) != std::string::npos) needProps = true;
-        if (needProps) chunks += kGen2PropsJs;
+        if (needProps) {
+            chunks += kGen2PropsJs;
+            if (!em.usesFormRuntime) chunks += kGen2MinMaxStepJs;
+            chunks += kGen2PropsTailJs;
+        }
+        if (em.usesFormRuntime) chunks += kFormJs;
         if (body.find("__挂载") != std::string::npos)
             chunks += kGen2MountJs;
         if (body.find("__异步调度器") != std::string::npos)
