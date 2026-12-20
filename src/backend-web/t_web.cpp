@@ -103,6 +103,17 @@ const std::map<std::string, ComponentInfo>& componentTable() {
         {"文件上传", {"input", "file", "value"}},
         {"重置按钮", {"input", "reset", "value"}},
         {"提交按钮", {"input", "submit", "value"}},
+        // Second-generation sample (superset): visual/layout base
+        // components, linear layout, container; plus 进度条/滑杆
+        // and 图片/链接 aliases. Existing mappings unchanged.
+        {"可视化组件", {"div", "", "text"}},
+        {"布局组件", {"div", "", "text", true}},
+        {"线性布局", {"div", "", "text", true}},
+        {"组件容器", {"div", "", "text"}},
+        {"进度条", {"progress", "", "value"}},
+        {"滑杆", {"input", "range", "value"}},
+        {"图片", {"img", "", "src"}},
+        {"链接", {"a", "", "text"}},
     };
     return table;
 }
@@ -125,22 +136,50 @@ const std::set<std::string>& baseProps() {
         "内边距", "上内边距", "下内边距", "左内边距", "右内边距",
         "宽度", "高度", "内联样式", "类名", "名称", "提示文本",
         "禁用", "可见", "只读", "背景颜色", "文字颜色", "字体大小",
+        // Gen2 sample: 边距 (padding), CSS样式 (class set),
+        // 权重 (flex-grow).
+        "边距", "CSS样式", "权重",
     };
     return props;
+}
+
+bool isFlexProp(const std::string& prop) {
+    return prop == "布局方向" || prop == "纵向布局" ||
+           prop == "对齐方式" || prop == "间距" || prop == "换行";
 }
 
 bool propAllowed(const std::string& type, const std::string& prop) {
     if (baseProps().count(prop)) return true;
     auto it = componentTable().find(type);
     if (it == componentTable().end()) return false;
-    if (prop == "布局方向") return it->second.flex;
+    if (isFlexProp(prop)) return it->second.flex;
     if (prop == "提交地址" || prop == "提交方式") return it->second.form;
-    if (prop == "链接地址") return type == "超链接";
-    if (prop == "图片地址") return type == "图片框";
+    if (prop == "链接地址") return type == "超链接" || type == "链接";
+    if (prop == "图片地址") return type == "图片框" || type == "图片";
+    if (prop == "数值" || prop == "最小值" || prop == "最大值")
+        return type == "进度条" || type == "滑杆";
+    if (prop == "步长") return type == "滑杆";
     if (prop == "选中")
         return std::string(it->second.inputType) == "radio" ||
                std::string(it->second.inputType) == "checkbox";
     return false;
+}
+
+// Non-component value/object types the webpage library declares
+// (gen2: scheduler, iterators, CSS/image values).
+bool isWebValueType(const std::string& type) {
+    static const std::set<std::string> types = {
+        "集合", "哈希表", "任务", "变体型", "异步调度器",
+        "遍历器", "集合遍历器", "键值表条目", "CSS样式", "图片资源",
+    };
+    return types.count(type) != 0;
+}
+std::string defaultInitFor(const std::string& type) {
+    if (type == "集合") return "[]";
+    if (type == "哈希表") return "new Map()";
+    if (type == "异步调度器") return "new __异步调度器()";
+    if (type == "CSS样式" || type == "图片资源") return "\"\"";
+    return "null";
 }
 
 bool isStdlibClass(const TClassDecl& cls) {
@@ -282,14 +321,25 @@ struct HandlerInfo {
     TNodePos pos;
 };
 
+// Entry: page （网页/页面/HTML网页）; Visual: gen2 可视化组件/
+// 布局组件/线性布局/弹性布局 inheritance (mount lifecycle);
+// Custom: gen2 自定义组件 inheritance (root-layout form);
+// AnnCustom: routing @自定义组件 annotation form (wrapper root
+// element, immediate 创建完毕）. All component kinds share
+// isComponentClass; pages share isPage/isEntry.
+enum class ClassKind { Plain, Entry, Visual, Custom, AnnCustom };
+
 struct ClassModel {
     const TClassDecl* decl = nullptr;
     bool isPage = false; // : 网页 / : 页面, transitively
+    bool isEntry = false; // gen2 spelling of isPage
+    ClassKind kind = ClassKind::Plain;
+    bool flexBase = false; // extends 线性/弹性/布局组件
     bool isRoutablePage = false;
     bool hasPageNameAnn = false;
     bool isDefaultPage = false;
-    std::string pageName; // routable name (class name unless @页面名)
-    bool isComponentClass = false; // @自定义组件 (or subclass of one)
+    std::string pageName; // routable name (class name unless @页面名）
+    bool isComponentClass = false; // any component kind
     bool hasComponentAnn = false;
     std::string componentTag; // root element tag (custom component)
     std::string componentInputType;
@@ -892,6 +942,12 @@ std::string Emitter::expr(const TExprPtr& e) {
                          "网页路由.返回() / 网页路由.取参数（名称） in --web");
         if (e->name == "标题" && curClass && curClass->isPage)
             return "document.title";
+        if (curClass && curClass->kind == ClassKind::Visual &&
+            !inStatic &&
+            (baseProps().count(e->name) ||
+             (curClass->flexBase && isFlexProp(e->name))) &&
+            !curClass->fieldTypes.count(e->name))
+            return "this." + e->name;
         if (curClass && curClass->staticFields.count(e->name))
             return curClass->decl->name + "." + e->name;
         if (curClass && curClass->fieldTypes.count(e->name)) {
@@ -912,6 +968,17 @@ std::string Emitter::expr(const TExprPtr& e) {
             return "((...__参数) => this." + e->name + "(...__参数))";
         }
         if (classes.count(e->name)) return e->name;
+        if (e->name == "异步调度器") return "__异步调度器";
+        // Method reference as a task value (gen2 scheduler):
+        // bare method name binds 本对象.
+        if (curClass && curClass->methods.count(e->name)) {
+            if (curClass->staticMethods.count(e->name))
+                return curClass->decl->name + "." + e->name;
+            if (inStatic)
+                fail(e->pos, "instance method '" + e->name +
+                                 "' referenced from a @静态 method");
+            return "this." + e->name + ".bind(this)";
+        }
         fail(e->pos, "unknown name '" + e->name +
                          "' (not a local, field, or class in --web subset)");
     }
@@ -926,6 +993,10 @@ std::string Emitter::expr(const TExprPtr& e) {
         if (e->name == "标题" && e->object->kind == TExprKind::This &&
             curClass && curClass->isPage)
             return "document.title";
+        if (e->object->kind == TExprKind::This && curClass &&
+            curClass->methods.count(e->name) &&
+            !curClass->fieldTypes.count(e->name))
+            return "this." + e->name + ".bind(this)";
         if (e->object->kind == TExprKind::Name &&
             (e->object->name == "控制台" ||
              e->object->name == "网页路由" ||
@@ -1021,6 +1092,18 @@ std::string Emitter::expr(const TExprPtr& e) {
                 return "__事件触发(this, " + jsString(n.substr(6)) +
                        ", [" + args(e->args, e->pos) + "])";
             }
+            if (curClass && n == "设置根布局" && curClass->isEntry)
+                return "document.body.appendChild((" +
+                       args(e->args, e->pos) + ").__el)";
+            if (curClass && !inStatic &&
+                (curClass->kind == ClassKind::Visual ||
+                 curClass->kind == ClassKind::Custom ||
+                 curClass->kind == ClassKind::AnnCustom) &&
+                (n == "添加组件" || n == "移除组件" ||
+                 n == "设置根布局" || n == "取根布局" ||
+                 n == "添加CSS样式" || n == "移除CSS样式" ||
+                 n == "添加到" || n == "获得焦点" || n == "失去焦点"))
+                return "this." + n + "(" + args(e->args, e->pos) + ")";
             if (locals.count(n))
                 return n + "(" + args(e->args, e->pos) + ")";
             if (curClass && curClass->events.count(n)) {
@@ -1170,6 +1253,35 @@ std::string Emitter::expr(const TExprPtr& e) {
                 if (m == "清空") return "localStorage.clear()";
                 fail(e->pos, "本地存储." + m + " is not supported in --web");
             }
+            if (recv->kind == TExprKind::Name &&
+                recv->name == "异步调度器") {
+                const std::string& m = callee->name;
+                std::string a = args(e->args, e->pos);
+                if (m == "创建单线程调度器")
+                    return "new __异步调度器()";
+                if (m == "提交到全局调度器运行" ||
+                    m == "提交到主线程运行" || m == "提交到主线程")
+                    return "__异步调度器.全局().提交(" + a + ")";
+                if (m == "延时提交到主线程")
+                    return "__异步调度器.全局().延时提交(" + a + ")";
+                fail(e->pos, "异步调度器." + m +
+                                 " is not supported in --web");
+            }
+            if (recv->kind == TExprKind::Name &&
+                recv->name == "基本工具") {
+                const std::string& m = callee->name;
+                std::string a = args(e->args, e->pos);
+                if (m == "调试输出") return "console.log(" + a + ")";
+                if (m == "取数组长度")
+                    return "(" + a + ").length";
+                fail(e->pos, "基本工具." + m +
+                                 " is not supported in --web");
+            }
+            if (recv->kind == TExprKind::This &&
+                callee->name == "设置根布局" && curClass &&
+                curClass->isEntry)
+                return "document.body.appendChild((" +
+                       args(e->args, e->pos) + ").__el)";
             std::string recvType = componentFieldType(*this, recv);
             if (!recvType.empty()) {
                 if (callee->name == "单击" || callee->name == "被单击")
@@ -1177,7 +1289,12 @@ std::string Emitter::expr(const TExprPtr& e) {
                 if (callee->name == "添加组件" ||
                     callee->name == "移除组件" ||
                     callee->name == "获得焦点" ||
-                    callee->name == "失去焦点")
+                    callee->name == "失去焦点" ||
+                    callee->name == "添加CSS样式" ||
+                    callee->name == "移除CSS样式" ||
+                    callee->name == "设置根布局" ||
+                    callee->name == "取根布局" ||
+                    callee->name == "添加到")
                     return expr(recv) + "." + callee->name + "(" +
                            args(e->args, e->pos) + ")";
                 auto cit = classes.find(recvType);
@@ -1237,6 +1354,28 @@ std::string Emitter::expr(const TExprPtr& e) {
                     return "__异常信息(" + expr(recv) + ")";
                 }
             }
+            // User-class receiver: never hijack its methods with
+            // basic-type lowering below.
+            {
+                std::string ut;
+                if (recv->kind == TExprKind::Name) {
+                    auto lt = localTypes.find(recv->name);
+                    if (lt != localTypes.end()) ut = lt->second;
+                    else if (curClass) {
+                        auto ft = curClass->fieldTypes.find(recv->name);
+                        if (ft != curClass->fieldTypes.end())
+                            ut = ft->second;
+                    }
+                } else if (recv->kind == TExprKind::Field &&
+                           recv->object->kind == TExprKind::This &&
+                           curClass) {
+                    auto ft = curClass->fieldTypes.find(recv->name);
+                    if (ft != curClass->fieldTypes.end()) ut = ft->second;
+                }
+                if (!ut.empty() && classes.count(ut))
+                    return expr(recv) + "." + callee->name + "(" +
+                           args(e->args, e->pos) + ")";
+            }
             // Basic-type members (原版 对象.到文本 / 文本.取文本长度
             // plus the scalar conversions the other libraries have):
             // lower at the call site so values never need wrappers.
@@ -1286,6 +1425,21 @@ std::string Emitter::expr(const TExprPtr& e) {
                     return r + ".get(" + a + ")";
                 if (m == "清空成员" || m == "清空")
                     return "(" + r + ".length = 0)";
+                if (m == "取遍历器")
+                    return "new __集合遍历器(" + r + ")";
+                if (m == "插入成员")
+                    return r + ".splice(" +
+                           (e->args.size() > 0 ? expr(e->args[0].expr)
+                                               : std::string("0")) +
+                           ", 0, " +
+                           (e->args.size() > 1 ? expr(e->args[1].expr)
+                                               : std::string("null")) +
+                           ")";
+                if (m == "移除成员")
+                    return r + ".splice(" + a + ", 1)";
+                if (m == "是否包含成员")
+                    return r + ".includes(" + a + ")";
+                if (m == "取长度") return r + ".length";
                 if (m == "取类名")
                     return "(" + r + " && " + r +
                            ".constructor ? " + r + ".constructor.name : \"\")";
@@ -1365,6 +1519,23 @@ std::string Emitter::expr(const TExprPtr& e) {
                          "anonymous 方法(...) ... 结束 方法 instead");
         if (type == "集合") return "[]";
         if (type == "哈希表") return "new Map()";
+        if (type == "异步调度器") {
+            if (!e->args.empty())
+                fail(e->pos, "创建 异步调度器 takes no arguments in --web");
+            return "new __异步调度器()";
+        }
+        if (type == "集合遍历器" || type == "遍历器") {
+            if (e->args.size() != 1)
+                fail(e->pos, "创建 " + type +
+                                 " takes one 集合/哈希表 argument in --web");
+            return "new __集合遍历器(" + args(e->args, e->pos) + ")";
+        }
+        if (type == "自定义组件" || type == "网页" ||
+            type == "HTML网页")
+            fail(e->pos, "创建 " + type +
+                             " is not supported in --web (subclass it: "
+                             "类 我的组件 : " +
+                             type + ")");
         if (type == "网页" || type == "页面")
             fail(e->pos, "创建 " + type +
                              " is not supported in --web; declare the "
@@ -1506,13 +1677,13 @@ std::string Emitter::stmt(const TStmtPtr& s, int indent) {
         if (!type.empty() && !basicTypes().count(type) &&
             !componentTable().count(type) && !classes.count(type) &&
             type != "集合" && type != "哈希表" && type != "任务" &&
-            type != "变体型" && type != "闭包" && type != "异常")
+            type != "变体型" && type != "闭包" && type != "异常" &&
+            type != "HTML网页" && type != "自定义组件" &&
+            !isWebValueType(type))
             fail(s->pos, "local variable type '" + type +
                              "' is not supported in --web");
         std::string init = f.hasInit ? expr(f.init)
-                                     : (type == "集合" ? "[]"
-                                        : type == "哈希表" ? "new Map()"
-                                                           : "null");
+                                     : defaultInitFor(type);
         locals.insert(f.name);
         localTypes[f.name] = type;
         return p + (f.isConst ? "const " : "let ") + f.name + " = " + init +
@@ -1758,8 +1929,16 @@ struct LayoutConfig {
     std::vector<TTableEntry> props;
 };
 
+struct LayoutItem {
+    const TFieldDecl* field;
+    LayoutConfig cfg;
+    bool userComp;
+};
+
 LayoutConfig layoutOf(const Emitter& em, const TFieldDecl& field,
-                      const std::string& type) {
+                      const std::string& type,
+                      bool userComponent = false,
+                      bool userFlex = false) {
     LayoutConfig cfg;
     const TAnnotation* ann = nullptr;
     for (const auto& a : field.annotations) {
@@ -1812,7 +1991,9 @@ LayoutConfig layoutOf(const Emitter& em, const TFieldDecl& field,
                 fail(e.pos, "父布局 value must be a component field name");
             cfg.parent = e.value->name;
         } else {
-            if (!propAllowedFor(em, type, e.name))
+            if (!propAllowedFor(em, type, e.name) &&
+                !(userComponent && baseProps().count(e.name)) &&
+                !(userFlex && isFlexProp(e.name)))
                 fail(e.pos, "@布局配置 property '" + e.name +
                                 "' is not in the webpage mapping for " + type);
             cfg.props.push_back(e);
@@ -2014,6 +2195,146 @@ std::string annotationStringArg(const TAnnotation& ann,
     return ann.args[0].value->literalValue;
 }
 
+// Gen2 runtime, emitted only when the program uses it, so pages
+// written against the previous library stay byte-identical.
+const char* kGen2PropsJs = R"JS(Object.defineProperties(__网页组件.prototype, {
+  边距: { get() { return this.__el.style.padding; },
+    set(v) { this.__el.style.padding = __网页尺寸(v); } },
+  CSS样式: { get() { return this.__cssStyle || ""; },
+    set(v) {
+      const old = String(this.__cssStyle || "").split(/\s+/).filter(Boolean);
+      if (old.length) this.__el.classList.remove(...old);
+      this.__cssStyle = v;
+      const names = String(v || "").split(/\s+/).filter(Boolean);
+      if (names.length) this.__el.classList.add(...names);
+    } },
+  权重: { get() { return Number(this.__el.style.flexGrow || 0); },
+    set(v) { this.__el.style.flexGrow = String(v); } },
+  纵向布局: { get() { return this.__el.style.flexDirection === "column"; },
+    set(v) { this.__el.style.display = "flex";
+      this.__el.style.flexDirection = v ? "column" : "row"; } },
+  对齐方式: { get() { return this.__对齐方式 || ""; },
+    set(v) {
+      this.__对齐方式 = v;
+      const col = this.__el.style.flexDirection === "column";
+      const st = this.__el.style;
+      if (v === "居中") { st.justifyContent = "center"; st.alignItems = "center"; }
+      else if (v === "水平居中") { if (col) st.alignItems = "center"; else st.justifyContent = "center"; }
+      else if (v === "垂直居中") { if (col) st.justifyContent = "center"; else st.alignItems = "center"; }
+      else if (v === "起始") st.justifyContent = "flex-start";
+      else if (v === "末端") st.justifyContent = "flex-end";
+      else if (v === "两端对齐") st.justifyContent = "space-between";
+      else if (v === "均匀分布") st.justifyContent = "space-around";
+      else if (v === "拉伸") st.alignItems = "stretch";
+      else st.justifyContent = v;
+    } },
+  间距: { get() { return this.__el.style.gap || ""; },
+    set(v) { this.__el.style.gap = __网页尺寸(v); } },
+  换行: { get() { return this.__el.style.flexWrap === "wrap"; },
+    set(v) { this.__el.style.flexWrap = v ? "wrap" : "nowrap"; } },
+  数值: { get() { return Number(this.__el.value || 0); },
+    set(v) { this.__el.value = v; } },
+  最小值: { get() { return Number(this.__el.min || 0); },
+    set(v) { this.__el.min = v; } },
+  最大值: { get() { return Number(this.__el.max || 0); },
+    set(v) { this.__el.max = v; } },
+  步长: { get() { return Number(this.__el.step || 0); },
+    set(v) { this.__el.step = v; } },
+});
+__网页组件.prototype.添加CSS样式 = function (样式) {
+  const names = String(样式 || "").split(/\s+/).filter(Boolean);
+  if (names.length) this.__el.classList.add(...names);
+};
+__网页组件.prototype.移除CSS样式 = function (样式) {
+  const names = String(样式 || "").split(/\s+/).filter(Boolean);
+  if (names.length) this.__el.classList.remove(...names);
+};
+__网页组件.prototype.设置根布局 = function (子) {
+  while (this.__el.firstChild) this.__el.removeChild(this.__el.firstChild);
+  this.__根子组件 = 子;
+  if (子) {
+    this.__el.appendChild(子.__el);
+    if (子.__挂载) 子.__挂载();
+  }
+};
+__网页组件.prototype.取根布局 = function () {
+  return this.__根子组件 || null;
+};
+__网页组件.prototype.添加到 = function (父) { 父.添加组件(this); };
+)JS";
+
+const char* kGen2MountJs = R"JS(__网页组件.prototype.添加组件 = function (子) {
+  this.__el.appendChild(子.__el);
+  if (子.__挂载) 子.__挂载();
+  return 子;
+};
+)JS";
+
+const char* kSchedulerJs = R"JS(class __异步调度器 {
+  constructor() { this.__timers = new Map(); this.__next = 1; }
+  static 全局() {
+    if (!__异步调度器.__global)
+      __异步调度器.__global = new __异步调度器();
+    return __异步调度器.__global;
+  }
+  提交(任务) { return this.延时提交(任务, 0); }
+  提交到调度器运行(任务) { return this.提交(任务); }
+  延时提交(任务, 毫秒) {
+    const id = this.__next++;
+    const timer = setTimeout(() => {
+      this.__timers.delete(id);
+      任务();
+    }, 毫秒);
+    this.__timers.set(id, { task: 任务, timer, interval: false });
+    return id;
+  }
+  立即提交(任务) {
+    const id = this.__next++;
+    let cancelled = false;
+    this.__timers.set(id, { task: 任务, timer: null, interval: false,
+      cancel: () => { cancelled = true; } });
+    const run = () => {
+      if (cancelled) return;
+      this.__timers.delete(id);
+      任务();
+    };
+    if (typeof queueMicrotask === "function") queueMicrotask(run);
+    else Promise.resolve().then(run);
+    return id;
+  }
+  定时提交(任务, 间隔毫秒) {
+    const id = this.__next++;
+    const timer = setInterval(任务, 间隔毫秒);
+    this.__timers.set(id, { task: 任务, timer, interval: true });
+    return id;
+  }
+  取消(编号或任务) {
+    for (const [id, e] of Array.from(this.__timers)) {
+      if (id !== 编号或任务 && e.task !== 编号或任务) continue;
+      if (e.interval) clearInterval(e.timer);
+      else if (e.timer) clearTimeout(e.timer);
+      if (e.cancel) e.cancel();
+      this.__timers.delete(id);
+    }
+  }
+  取消全部() {
+    for (const id of Array.from(this.__timers.keys())) this.取消(id);
+  }
+}
+)JS";
+
+const char* kIteratorJs = R"JS(class __集合遍历器 {
+  constructor(源) {
+    this.__items = 源 instanceof Map
+      ? Array.from(源.entries()).map(([键, 值]) => ({ 键, 值 }))
+      : Array.from(源 ?? []);
+    this.__index = 0;
+  }
+  还有下一个() { return this.__index < this.__items.length; }
+  下一个() { return this.__items[this.__index++]; }
+}
+)JS";
+
 std::string emitMethod(Emitter& em, const ClassModel& model,
                        const TMethodDecl& m) {
     if (m.isOperator)
@@ -2091,7 +2412,11 @@ std::string emitWebHtml(const TProgram& prog) {
             cls.name == "网页工具" || cls.name == "本地存储" ||
             cls.name == "JSON" || cls.name == "集合" ||
             cls.name == "哈希表" || cls.name == "异常" ||
-            cls.name == "闭包")
+            cls.name == "闭包" || cls.name == "自定义组件" ||
+            cls.name == "HTML网页" || cls.name == "异步调度器" ||
+            cls.name == "基本工具" || cls.name == "CSS样式" ||
+            cls.name == "图片资源" || cls.name == "遍历器" ||
+            cls.name == "集合遍历器" || cls.name == "键值表条目")
             fail(cls.pos, "class name '" + cls.name +
                               "' collides with the webpage 基本库");
         if (em.classes.count(cls.name))
@@ -2163,17 +2488,40 @@ std::string emitWebHtml(const TProgram& prog) {
             fail(cls->pos, "generic class '" + cls->name +
                                "' is not supported in --web");
         std::string base = cls->hasBase ? baseTypeName(cls->base) : "";
-        if (base == "网页" || base == "页面") {
+        if (base == "网页" || base == "页面" || base == "HTML网页") {
             model.isPage = true;
+            model.isEntry = true;
+            model.kind = ClassKind::Entry;
+        } else if (base == "自定义组件") {
+            // Gen2 root-layout form; @自定义组件 annotation is
+            // accepted as redundant, a tag argument is not.
+            if (!annTag.empty())
+                fail(cls->pos, "@自定义组件([[tag]]) on class '" +
+                                   cls->name +
+                                   "' extending 自定义组件 in --web "
+                                   "(the root element comes from "
+                                   "设置根布局/根布局 field)");
+            model.isComponentClass = true;
+            model.kind = ClassKind::Custom;
+            model.componentTag = "div";
         } else if (componentTable().count(base)) {
-            // : 组件 / : 按钮 ... only as a custom component.
-            if (!model.hasComponentAnn)
+            bool visualBase = base == "可视化组件" ||
+                              base == "组件" || base == "布局组件" ||
+                              base == "线性布局" || base == "弹性布局";
+            // Gen2 visual bases need no annotation; other builtin
+            // components only as @自定义组件 (routing form).
+            if (!model.hasComponentAnn && !visualBase)
                 fail(cls->pos, "base class '" + base + "' of '" +
                                    cls->name +
                                    "' needs @自定义组件 in --web "
                                    "(custom components extend 组件 or "
                                    "a builtin component)");
             model.isComponentClass = true;
+            model.kind = model.hasComponentAnn
+                             ? ClassKind::AnnCustom
+                             : ClassKind::Visual;
+            model.flexBase = base == "布局组件" ||
+                             base == "线性布局" || base == "弹性布局";
             const ComponentInfo& info = componentTable().at(base);
             model.componentTag = info.tag;
             model.componentInputType = info.inputType;
@@ -2182,8 +2530,10 @@ std::string emitWebHtml(const TProgram& prog) {
                    !em.classes.count(base)) {
             fail(cls->pos, "base class '" + base + "' of '" + cls->name +
                                "' is not supported in --web (pages "
-                               "extend 网页/页面, custom components "
-                               "extend 组件 with @自定义组件, plain "
+                               "extend 网页/页面/HTML网页, components "
+                               "extend 可视化组件/布局组件/线性布局/"
+                               "弹性布局/自定义组件 or a builtin "
+                               "component with @自定义组件, plain "
                                "classes extend 对象 or another user "
                                "class)");
         }
@@ -2213,7 +2563,7 @@ std::string emitWebHtml(const TProgram& prog) {
                 checkIdent(member.pos, member.field.name, "field");
                 if (member.field.hasType &&
                     !member.field.type.genericArgs.empty() &&
-                    type != "集合" && type != "哈希表" && type != "任务")
+                    !isWebValueType(type))
                     fail(member.pos, "field '" + member.field.name +
                                          "' generic type '" + type +
                                          "' is not supported in --web");
@@ -2337,6 +2687,14 @@ std::string emitWebHtml(const TProgram& prog) {
                                 base.componentContentKind;
                         }
                     }
+                    if (base.isEntry) model.isEntry = true;
+                    if (model.kind == ClassKind::Plain &&
+                        base.kind != ClassKind::Plain) {
+                        model.kind = base.kind;
+                        model.isEntry = model.kind == ClassKind::Entry;
+                        model.isPage = model.isEntry;
+                    }
+                    if (base.flexBase) model.flexBase = true;
                     for (const auto& kv : base.fieldTypes)
                         model.fieldTypes.emplace(kv.first, kv.second);
                     model.methods.insert(base.methods.begin(),
@@ -2369,9 +2727,10 @@ std::string emitWebHtml(const TProgram& prog) {
         ClassModel& model = em.classes[cls->name];
         if (model.hasComponentAnn && !model.isComponentClass)
             fail(cls->pos, "@自定义组件 class '" + cls->name +
-                               "' must extend 组件, a builtin "
-                               "component, or another custom "
-                               "component in --web");
+                               "' must extend 组件, 可视化组件, "
+                               "自定义组件, a builtin component, or "
+                               "another custom component in --web");
+        model.isEntry = model.isPage;
         if (model.isPage && model.isComponentClass)
             fail(cls->pos, "class '" + cls->name +
                                "' is both a page and a custom "
@@ -2383,6 +2742,9 @@ std::string emitWebHtml(const TProgram& prog) {
                                "in --web");
         if (model.isComponentClass) {
             em.anyCustomComponent = true;
+            if (model.kind == ClassKind::Custom) {
+                // root-layout form: no wrapper members to shadow
+            } else
             for (const auto& member : cls->members) {
                 if (member.kind != TMemberKind::Field) continue;
                 if (wrapperMembers().count(member.field.name))
@@ -2509,10 +2871,17 @@ std::string emitWebHtml(const TProgram& prog) {
                           em.classes[model.baseName].isPage;
         bool baseIsComponent = !model.baseName.empty() &&
                                em.classes[model.baseName].isComponentClass;
+        std::string baseName =
+            cls->hasBase ? baseTypeName(cls->base) : "";
+        bool directVisual = baseName == "可视化组件" ||
+                            baseName == "组件" || baseName == "布局组件" ||
+                            baseName == "线性布局" || baseName == "弹性布局";
+        bool directCustom = baseName == "自定义组件";
         std::string extendsClause;
         if (!model.baseName.empty())
             extendsClause = " extends " + model.baseName;
-        else if (model.isComponentClass)
+        else if (model.isComponentClass &&
+                 model.kind != ClassKind::Custom)
             extendsClause = " extends __网页组件";
         js += "class " + cls->name + extendsClause + " {\n";
 
@@ -2633,28 +3002,43 @@ std::string emitWebHtml(const TProgram& prog) {
         std::string ctor = "  constructor() {\n";
         if (!model.baseName.empty()) {
             ctor += "    super();\n";
-        } else if (model.isComponentClass) {
+        } else if (model.isComponentClass &&
+                   model.kind != ClassKind::Custom) {
             ctor += "    super(document.createElement(" +
                     jsString(model.componentTag) + "), " +
                     jsString(model.componentInputType) + ", " +
                     jsString(model.componentContentKind) + ");\n";
+            if (model.flexBase)
+                ctor += "    this.__el.style.display = \"flex\";\n";
         }
         if (model.isComponentClass && !baseIsComponent)
             ctor += "    this.__事件表 = {};\n";
+        if (directVisual && model.kind == ClassKind::Visual)
+            ctor += "    this.__已挂载 = false;\n"
+                    "    this.__待挂载子组件 = [];\n";
+        if (directCustom)
+            ctor += "    this.__root = null;\n"
+                    "    this.__已挂载 = false;\n"
+                    "    this.__待挂载子组件 = [];\n";
         if (em.routerMode && model.isPage && !baseIsPage) {
             ctor += "    this.__容器 = document.createElement(\"div\");\n";
             ctor += "    this.__容器.style.display = \"none\";\n";
             ctor += "    document.body.appendChild(this.__容器);\n";
         }
-        std::vector<std::pair<const TFieldDecl*, LayoutConfig>> layout;
+        std::vector<LayoutItem> layout;
         for (const auto& member : cls->members) {
             if (member.kind != TMemberKind::Field) continue;
             const TFieldDecl& f = member.field;
             std::string type = f.hasType ? baseTypeName(f.type) : "";
-            bool isComponent = isComponentType(em, type);
-            if (hasAnn(f.annotations, "静态") && !isComponent)
+            bool isComponent = componentTable().count(type) != 0;
+            auto typeIt = em.classes.find(type);
+            bool userComp = typeIt != em.classes.end() &&
+                            typeIt->second.isComponentClass;
+            bool userFlex =
+                typeIt != em.classes.end() && typeIt->second.flexBase;
+            if (hasAnn(f.annotations, "静态") && !isComponent && !userComp)
                 continue; // emitted as a JS static field below
-            LayoutConfig cfg = layoutOf(em, f, type);
+            LayoutConfig cfg = layoutOf(em, f, type, userComp, userFlex);
             if (isComponent) {
                 if (f.hasInit)
                     fail(f.pos, "component field '" + f.name +
@@ -2673,11 +3057,17 @@ std::string emitWebHtml(const TProgram& prog) {
                     if (info.flex)
                         ctor += "    this." + f.name +
                                 ".__el.style.display = \"flex\";\n";
-                } else {
-                    ctor += "    this." + f.name + " = new " + type +
-                            "();\n";
                 }
-                layout.push_back({&f, cfg});
+                layout.push_back({&f, cfg, false});
+            } else if (userComp) {
+                if (hasAnn(f.annotations, "静态"))
+                    fail(f.pos, "component field '" + f.name +
+                                    "' must not be @静态 in --web");
+                ctor += "    this." + f.name + " = " +
+                        (f.hasInit ? em.expr(f.init)
+                                   : "new " + type + "()") +
+                        ";\n";
+                layout.push_back({&f, cfg, true});
             } else {
                 if (!cfg.props.empty() || cfg.isRoot || !cfg.parent.empty())
                     fail(f.pos, "@布局配置 on non-component field '" +
@@ -2692,29 +3082,27 @@ std::string emitWebHtml(const TProgram& prog) {
                     !em.classes.count(type) && type != "集合" &&
                     type != "哈希表" && type != "任务" &&
                     type != "变体型" && type != "闭包" &&
-                    type != "异常")
+                    type != "异常" && !isWebValueType(type) &&
+                    type != "自定义组件" && type != "HTML网页")
                     fail(f.pos, "field '" + f.name + "' type '" + type +
                                     "' is not supported in --web");
                 ctor += "    this." + f.name + " = " +
                         (f.hasInit ? em.expr(f.init)
-                                   : (type == "集合" ? std::string("[]")
-                                      : type == "哈希表"
-                                          ? std::string("new Map()")
-                                          : std::string("null"))) +
+                                   : defaultInitFor(type)) +
                         ";\n";
             }
         }
         if (model.isPage || model.isComponentClass) {
             std::string rootName;
             for (const auto& item : layout)
-                if (item.second.isRoot && rootName.empty())
-                    rootName = item.first->name;
+                if (item.cfg.isRoot && rootName.empty())
+                    rootName = item.field->name;
             for (const auto& item : layout) {
-                const TFieldDecl& f = *item.first;
-                const LayoutConfig& cfg = item.second;
-                if (cfg.isRoot && model.isComponentClass)
+                const TFieldDecl& f = *item.field;
+                const LayoutConfig& cfg = item.cfg;
+                if (cfg.isRoot && model.kind == ClassKind::AnnCustom)
                     fail(f.pos, "根布局 on field '" + f.name +
-                                    "' inside custom component '" +
+                                    "' inside @自定义组件 '" +
                                     cls->name +
                                     "' in --web (internal components "
                                     "attach to the component root "
@@ -2722,9 +3110,22 @@ std::string emitWebHtml(const TProgram& prog) {
                 for (const auto& prop : cfg.props)
                     ctor += "    this." + f.name + "." + prop.name + " = " +
                             em.expr(prop.value) + ";\n";
+                if (model.kind == ClassKind::Custom && cfg.isRoot) {
+                    ctor += "    this.__root = this." + f.name + ";\n";
+                    continue;
+                }
                 std::string parentEl;
                 if (!cfg.parent.empty()) {
-                    if (!model.componentFields.count(cfg.parent))
+                    bool parentOk = model.componentFields.count(cfg.parent);
+                    if (!parentOk) {
+                        auto pf = model.fieldTypes.find(cfg.parent);
+                        if (pf != model.fieldTypes.end()) {
+                            auto pc = em.classes.find(pf->second);
+                            parentOk = pc != em.classes.end() &&
+                                       pc->second.isComponentClass;
+                        }
+                    }
+                    if (!parentOk)
                         fail(f.pos, "父布局 '" + cfg.parent + "' of '" +
                                         f.name +
                                         "' is not a component field");
@@ -2734,27 +3135,40 @@ std::string emitWebHtml(const TProgram& prog) {
                 } else if (!cfg.isRoot && !rootName.empty() &&
                            rootName != f.name) {
                     parentEl = "this." + rootName + ".__el";
-                } else if (model.isComponentClass) {
+                } else if (model.isComponentClass &&
+                           model.kind != ClassKind::Custom) {
                     parentEl = "this.__el";
+                } else if (model.kind == ClassKind::Custom) {
+                    parentEl = ""; // detached until mounted / root set
                 } else if (em.routerMode) {
                     parentEl = "this.__容器";
                 } else {
                     parentEl = "document.body";
                 }
+                if (parentEl.empty()) continue; // detached until mounted
                 ctor += "    " + parentEl + ".appendChild(this." + f.name +
                         ".__el);\n";
+                if (item.userComp) {
+                    if (model.kind == ClassKind::Entry)
+                        ctor += "    if (this." + f.name +
+                                ".__挂载) this." + f.name +
+                                ".__挂载();\n";
+                    else
+                        ctor += "    this.__待挂载子组件.push(this." +
+                                f.name + ");\n";
+                }
             }
         } else {
             for (const auto& item : layout)
-                if (item.second.isRoot || !item.second.parent.empty() ||
-                    !item.second.props.empty())
-                    fail(item.first->pos,
+                if (item.cfg.isRoot || !item.cfg.parent.empty() ||
+                    !item.cfg.props.empty())
+                    fail(item.field->pos,
                          "@布局配置 is only supported on page "
-                         "（: 网页/页面） and @自定义组件 classes "
+                         "（: 网页/页面） and component classes "
                          "in --web");
         }
         for (const std::string& line : ctorListeners) ctor += line;
-        if (model.isComponentClass) {
+        if (model.kind == ClassKind::AnnCustom) {
             // 创建完毕： method form runs once, in the most-derived
             // component constructor; event form runs per class,
             // base first (subclass fields are not yet initialized
@@ -2765,6 +3179,28 @@ std::string emitWebHtml(const TProgram& prog) {
             if (ownReadyEvent)
                 ctor += "    this.__事件_" + cls->name +
                         "_创建完毕();\n";
+        } else if (model.kind == ClassKind::Visual ||
+                   model.kind == ClassKind::Custom) {
+            // Gen2 mount lifecycle: 创建完毕 runs on __挂载 (a
+            // rootless Custom sets its root inside 创建完毕, so
+            // it runs at construction instead).
+            bool hasReadyMethod = model.methods.count("创建完毕") != 0;
+            if (hasReadyMethod || ownReadyEvent) {
+                ctor += "    this.__创建完毕回调 = () => {\n";
+                if (hasReadyMethod)
+                    ctor += "      if (typeof this.创建完毕 === "
+                            "\"function\") this.创建完毕();\n";
+                if (ownReadyEvent)
+                    ctor += "      this.__事件_" + cls->name +
+                            "_创建完毕();\n";
+                ctor += "    };\n";
+                bool hasRootField = false;
+                for (const auto& item : layout)
+                    if (item.cfg.isRoot) hasRootField = true;
+                if (model.kind == ClassKind::Custom && !hasRootField)
+                    ctor += "    this.__创建完毕已调用 = true;\n"
+                            "    this.__创建完毕回调();\n";
+            }
         }
         ctor += "  }\n";
         js += ctor;
@@ -2930,7 +3366,53 @@ std::string emitWebHtml(const TProgram& prog) {
             }
             }
         }
-        js += "}\n";
+        std::string injected;
+        {
+            std::set<std::string> ownMethods;
+            for (const auto& member : cls->members)
+                if (member.kind == TMemberKind::Method)
+                    ownMethods.insert(member.method.name);
+            if (directCustom) {
+                if (!ownMethods.count("设置根布局"))
+                    injected += "  设置根布局(根) { this.__root = 根; }\n";
+                if (!ownMethods.count("取根布局"))
+                    injected +=
+                        "  取根布局() { return this.__root; }\n";
+                if (!ownMethods.count("添加到"))
+                    injected +=
+                        "  添加到(父) { 父.添加组件(this); }\n";
+                injected +=
+                    "  get __el() { if (!this.__root) throw new "
+                    "Error(\"自定义组件未设置根布局\"); return "
+                    "this.__root.__el; }\n";
+                if (!ownMethods.count("__挂载"))
+                    injected +=
+                        "  __挂载() { if (this.__已挂载) return; "
+                        "this.__已挂载 = true; if (this.__root && "
+                        "this.__root.__挂载) this.__root.__挂载(); "
+                        "for (const 子 of this.__待挂载子组件 || []) "
+                        "if (子.__挂载) 子.__挂载(); "
+                        "this.__待挂载子组件 = []; "
+                        "if (this.__创建完毕回调 && "
+                        "!this.__创建完毕已调用) { "
+                        "this.__创建完毕已调用 = true; "
+                        "this.__创建完毕回调(); } }\n";
+            } else if (directVisual &&
+                       model.kind == ClassKind::Visual &&
+                       !ownMethods.count("__挂载")) {
+                injected +=
+                    "  __挂载() { if (this.__已挂载) return; "
+                    "this.__已挂载 = true; "
+                    "for (const 子 of this.__待挂载子组件 || []) "
+                    "if (子.__挂载) 子.__挂载(); "
+                    "this.__待挂载子组件 = []; "
+                    "if (this.__创建完毕回调 && "
+                    "!this.__创建完毕已调用) { "
+                    "this.__创建完毕已调用 = true; "
+                    "this.__创建完毕回调(); } }\n";
+            }
+        }
+        js += injected + "}\n";
     }
 
     if (em.anyCustomComponent) {
@@ -3043,12 +3525,37 @@ __网页解析哈希();
 )JS";
     }
 
-    if (js.find("__事件订阅(") != std::string::npos ||
-        js.find("__事件取消(") != std::string::npos ||
-        js.find("__事件触发(") != std::string::npos ||
-        js.find("__抛出值(") != std::string::npos ||
-        js.find("__异常信息(") != std::string::npos)
-        js.insert(helpersPos, kEventHelpersJs);
+    {
+        // Conditional runtime chunks (gen2 props/mount/scheduler/
+        // iterator + event/exception helpers): searched in the
+        // generated body only, inserted after the wrapper, so
+        // pages using none of them stay byte-identical.
+        std::string body = js.substr(helpersPos);
+        std::string chunks;
+        static const char* markers[] = {
+            "边距", "CSS样式", "权重", "纵向布局", "对齐方式",
+            "间距", "换行", "数值", "最小值", "最大值", "步长",
+            "添加CSS样式", "移除CSS样式", "设置根布局", "取根布局",
+            "添加到",
+        };
+        bool needProps = false;
+        for (const char* m : markers)
+            if (body.find(m) != std::string::npos) needProps = true;
+        if (needProps) chunks += kGen2PropsJs;
+        if (body.find("__挂载") != std::string::npos)
+            chunks += kGen2MountJs;
+        if (body.find("__异步调度器") != std::string::npos)
+            chunks += kSchedulerJs;
+        if (body.find("__集合遍历器") != std::string::npos)
+            chunks += kIteratorJs;
+        if (body.find("__事件订阅(") != std::string::npos ||
+            body.find("__事件取消(") != std::string::npos ||
+            body.find("__事件触发(") != std::string::npos ||
+            body.find("__抛出值(") != std::string::npos ||
+            body.find("__异常信息(") != std::string::npos)
+            chunks += kEventHelpersJs;
+        js.insert(helpersPos, chunks);
+    }
     std::string html = "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n"
                        "<meta charset=\"utf-8\">\n"
                        "<meta name=\"viewport\" content=\"width=device-width, "
