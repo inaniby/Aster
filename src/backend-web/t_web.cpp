@@ -114,6 +114,12 @@ const std::map<std::string, ComponentInfo>& componentTable() {
         {"滑杆", {"input", "range", "value"}},
         {"图片", {"img", "", "src"}},
         {"链接", {"a", "", "text"}},
+        // Canvas/media/embed: 内容 falls to src for audio/video/
+        // iframe (like 图片框); canvas keeps textContent fallback.
+        {"画布", {"canvas", "", "text"}},
+        {"音频框", {"audio", "", "src"}},
+        {"视频框", {"video", "", "src"}},
+        {"嵌入框", {"iframe", "", "src"}},
     };
     return table;
 }
@@ -148,10 +154,50 @@ bool isFlexProp(const std::string& prop) {
            prop == "对齐方式" || prop == "间距" || prop == "换行";
 }
 
+// Canvas/media/embed members: only the matching component type
+// may use them (wrong-type use fails by name, like 图片地址).
+bool isCanvasProp(const std::string& prop) {
+    static const std::set<std::string> props = {
+        "画布宽度", "画布高度", "填充颜色", "描边颜色", "线宽", "字体"};
+    return props.count(prop) != 0;
+}
+bool isMediaProp(const std::string& prop) {
+    static const std::set<std::string> props = {
+        "媒体地址", "显示控件", "循环播放", "自动播放", "静音",
+        "当前时间", "总时长", "是否播放中"};
+    return props.count(prop) != 0;
+}
+bool isEmbedProp(const std::string& prop) {
+    return prop == "嵌入地址" || prop == "允许全屏";
+}
+bool isTypeSpecificProp(const std::string& prop) {
+    return isCanvasProp(prop) || isMediaProp(prop) || isEmbedProp(prop);
+}
+// Read-only media properties: writing them (assignment or
+// @布局配置) fails by name instead of a strict-mode TypeError.
+bool isReadOnlyMediaProp(const std::string& prop) {
+    return prop == "总时长" || prop == "是否播放中";
+}
+// Canvas method name -> argument count (-1: not a canvas method).
+int canvasMethodArity(const std::string& name) {
+    static const std::map<std::string, int> methods = {
+        {"清除画布", 0}, {"填充矩形", 4}, {"描边矩形", 4},
+        {"绘制线条", 4}, {"填充圆形", 3}, {"绘制文本", 3},
+        {"设置字体", 1}};
+    auto it = methods.find(name);
+    return it == methods.end() ? -1 : it->second;
+}
+bool isMediaMethod(const std::string& name) {
+    return name == "播放" || name == "暂停";
+}
+
 bool propAllowed(const std::string& type, const std::string& prop) {
     if (baseProps().count(prop)) return true;
     auto it = componentTable().find(type);
     if (it == componentTable().end()) return false;
+    if (isCanvasProp(prop)) return type == "画布";
+    if (isMediaProp(prop)) return type == "音频框" || type == "视频框";
+    if (isEmbedProp(prop)) return type == "嵌入框";
     if (isFlexProp(prop)) return it->second.flex;
     if (prop == "提交地址" || prop == "提交方式") return it->second.form;
     if (prop == "链接地址") return type == "超链接" || type == "链接";
@@ -367,8 +413,15 @@ const std::map<std::string, std::string>& domEventTable() {
         {"提交", "submit"}, {"改变", "change"}, {"输入", "input"},
         {"获得焦点", "focus"}, {"失去焦点", "blur"},
         {"鼠标移入", "mouseenter"}, {"鼠标移出", "mouseleave"},
-        {"按键按下", "keydown"}, {"按键松开", "keyup"}};
+        {"按键按下", "keydown"}, {"按键松开", "keyup"},
+        {"开始播放", "play"}, {"播放结束", "ended"}};
     return table;
+}
+
+// Media events only fire on audio/video; subscribing them on
+// another component is a named error, not a dead listener.
+bool isMediaEvent(const std::string& name) {
+    return name == "开始播放" || name == "播放结束";
 }
 
 // Members the __网页组件 wrapper already provides; a custom
@@ -455,8 +508,33 @@ bool propAllowedFor(const Emitter& em, const std::string& type,
     if (it == em.classes.end() || !it->second.isComponentClass)
         return false;
     if (baseProps().count(prop) || prop == "布局方向") return true;
+    // A custom component rooted at canvas/audio/video/iframe
+    // (subclass or @自定义组件([[canvas]]) etc.) exposes that
+    // element's type-specific properties.
+    const std::string& tag = it->second.componentTag;
+    if (tag == "canvas" && isCanvasProp(prop)) return true;
+    if ((tag == "audio" || tag == "video") && isMediaProp(prop))
+        return true;
+    if (tag == "iframe" && isEmbedProp(prop)) return true;
     return it->second.fieldTypes.count(prop) != 0 ||
            it->second.properties.count(prop) != 0;
+}
+
+// Root element tag of a builtin or custom component type.
+std::string componentTagOf(const Emitter& em, const std::string& type) {
+    auto builtin = componentTable().find(type);
+    if (builtin != componentTable().end()) return builtin->second.tag;
+    auto it = em.classes.find(type);
+    return it == em.classes.end() ? "" : it->second.componentTag;
+}
+bool isMediaTag(const std::string& tag) {
+    return tag == "audio" || tag == "video";
+}
+bool propMatchesTag(const std::string& tag, const std::string& prop) {
+    if (tag == "canvas") return isCanvasProp(prop);
+    if (isMediaTag(tag)) return isMediaProp(prop);
+    if (tag == "iframe") return isEmbedProp(prop);
+    return false;
 }
 
 std::string pad(int indent) { return std::string(indent * 2, ' '); }
@@ -948,6 +1026,13 @@ std::string Emitter::expr(const TExprPtr& e) {
              (curClass->flexBase && isFlexProp(e->name))) &&
             !curClass->fieldTypes.count(e->name))
             return "this." + e->name;
+        if (curClass && !inStatic &&
+            (curClass->kind == ClassKind::Visual ||
+             curClass->kind == ClassKind::AnnCustom) &&
+            propMatchesTag(curClass->componentTag, e->name) &&
+            !curClass->fieldTypes.count(e->name) &&
+            !curClass->properties.count(e->name))
+            return "this." + e->name;
         if (curClass && curClass->staticFields.count(e->name))
             return curClass->decl->name + "." + e->name;
         if (curClass && curClass->fieldTypes.count(e->name)) {
@@ -990,6 +1075,15 @@ std::string Emitter::expr(const TExprPtr& e) {
             fail(e->pos, "component property '" + e->name +
                              "' is not in the webpage mapping for " +
                              recvType);
+        if (e->object->kind == TExprKind::This && curClass &&
+            curClass->isComponentClass &&
+            isTypeSpecificProp(e->name) &&
+            !propMatchesTag(curClass->componentTag, e->name) &&
+            !curClass->fieldTypes.count(e->name) &&
+            !curClass->properties.count(e->name))
+            fail(e->pos, "component property '" + e->name +
+                             "' is not in the webpage mapping for " +
+                             curClass->decl->name);
         if (e->name == "标题" && e->object->kind == TExprKind::This &&
             curClass && curClass->isPage)
             return "document.title";
@@ -1046,7 +1140,8 @@ std::string Emitter::expr(const TExprPtr& e) {
             !curClass->fieldTypes.count(e->name) &&
             !curClass->properties.count(e->name) &&
             !(curClass->isComponentClass &&
-              wrapperMembers().count(e->name)))
+              (wrapperMembers().count(e->name) ||
+               propMatchesTag(curClass->componentTag, e->name))))
             fail(e->pos, "本对象." + e->name + " is not a field or "
                          "property of '" + curClass->decl->name +
                          "' in --web");
@@ -1104,6 +1199,25 @@ std::string Emitter::expr(const TExprPtr& e) {
                  n == "添加CSS样式" || n == "移除CSS样式" ||
                  n == "添加到" || n == "获得焦点" || n == "失去焦点"))
                 return "this." + n + "(" + args(e->args, e->pos) + ")";
+            if (curClass && !inStatic &&
+                (curClass->kind == ClassKind::Visual ||
+                 curClass->kind == ClassKind::AnnCustom) &&
+                !curClass->methods.count(n) &&
+                ((curClass->componentTag == "canvas" &&
+                  canvasMethodArity(n) >= 0) ||
+                 (isMediaTag(curClass->componentTag) &&
+                  isMediaMethod(n)))) {
+                int arity = canvasMethodArity(n);
+                if (arity >= 0 &&
+                    static_cast<int>(e->args.size()) != arity)
+                    fail(e->pos, "canvas method '" + n + "' takes " +
+                                     std::to_string(arity) +
+                                     " arguments in --web");
+                if (isMediaMethod(n) && !e->args.empty())
+                    fail(e->pos, "media method '" + n +
+                                     "' takes no arguments in --web");
+                return "this." + n + "(" + args(e->args, e->pos) + ")";
+            }
             if (locals.count(n))
                 return n + "(" + args(e->args, e->pos) + ")";
             if (curClass && curClass->events.count(n)) {
@@ -1224,6 +1338,33 @@ std::string Emitter::expr(const TExprPtr& e) {
                 if (curClass->staticMethods.count(m))
                     return curClass->decl->name + "." + m + "(" +
                            args(e->args, e->pos) + ")";
+                if ((canvasMethodArity(m) >= 0 || isMediaMethod(m)) &&
+                    !curClass->methods.count(m)) {
+                    bool tagOk =
+                        canvasMethodArity(m) >= 0
+                            ? curClass->componentTag == "canvas"
+                            : isMediaTag(curClass->componentTag);
+                    if (!tagOk)
+                        fail(e->pos, "component method '" + m +
+                                         "' is only for " +
+                                         (canvasMethodArity(m) >= 0
+                                              ? "画布"
+                                              : "音频框/视频框") +
+                                         " in --web, not '" +
+                                         curClass->decl->name + "'");
+                    int arity = canvasMethodArity(m);
+                    if (arity >= 0 &&
+                        static_cast<int>(e->args.size()) != arity)
+                        fail(e->pos, "canvas method '" + m +
+                                         "' takes " +
+                                         std::to_string(arity) +
+                                         " arguments in --web");
+                    if (isMediaMethod(m) && !e->args.empty())
+                        fail(e->pos, "media method '" + m +
+                                         "' takes no arguments in --web");
+                    return "this." + m + "(" + args(e->args, e->pos) +
+                           ")";
+                }
                 if (curClass->methods.count(m) ||
                     curClass->events.count(m) ||
                     (curClass->isComponentClass &&
@@ -1297,6 +1438,45 @@ std::string Emitter::expr(const TExprPtr& e) {
                     callee->name == "添加到")
                     return expr(recv) + "." + callee->name + "(" +
                            args(e->args, e->pos) + ")";
+                if (canvasMethodArity(callee->name) >= 0 ||
+                    isMediaMethod(callee->name)) {
+                    auto ownCls = classes.find(recvType);
+                    bool ownMethod =
+                        ownCls != classes.end() &&
+                        ownCls->second.methods.count(callee->name);
+                    if (!ownMethod) {
+                        std::string tag = componentTagOf(*this, recvType);
+                        bool tagOk =
+                            canvasMethodArity(callee->name) >= 0
+                                ? tag == "canvas"
+                                : isMediaTag(tag);
+                        if (!tagOk)
+                            fail(e->pos, "component method '" +
+                                             callee->name +
+                                             "' is only for " +
+                                             (canvasMethodArity(
+                                                  callee->name) >= 0
+                                                  ? "画布"
+                                                  : "音频框/视频框") +
+                                             " in --web, not " +
+                                             recvType);
+                        int arity = canvasMethodArity(callee->name);
+                        if (arity >= 0 &&
+                            static_cast<int>(e->args.size()) != arity)
+                            fail(e->pos, "canvas method '" +
+                                             callee->name + "' takes " +
+                                             std::to_string(arity) +
+                                             " arguments in --web");
+                        if (isMediaMethod(callee->name) &&
+                            !e->args.empty())
+                            fail(e->pos, "media method '" +
+                                             callee->name +
+                                             "' takes no arguments "
+                                             "in --web");
+                        return expr(recv) + "." + callee->name + "(" +
+                               args(e->args, e->pos) + ")";
+                    }
+                }
                 auto cit = classes.find(recvType);
                 if (cit != classes.end() &&
                     cit->second.isComponentClass) {
@@ -1589,7 +1769,30 @@ std::string Emitter::expr(const TExprPtr& e) {
                 fail(e->pos, "component property '" + e->object->name +
                                  "' is not in the webpage mapping for " +
                                  recvType);
+            if (!recvType.empty() &&
+                isReadOnlyMediaProp(e->object->name) &&
+                isMediaTag(componentTagOf(*this, recvType)))
+                fail(e->pos, "component property '" + e->object->name +
+                                 "' is read-only for " + recvType +
+                                 " in --web");
+            if (e->object->object->kind == TExprKind::This &&
+                curClass && isReadOnlyMediaProp(e->object->name) &&
+                isMediaTag(curClass->componentTag) &&
+                !curClass->fieldTypes.count(e->object->name) &&
+                !curClass->properties.count(e->object->name))
+                fail(e->pos, "component property '" + e->object->name +
+                                 "' is read-only for " +
+                                 curClass->decl->name + " in --web");
         }
+        if (e->object && e->object->kind == TExprKind::Name &&
+            curClass && !locals.count(e->object->name) &&
+            isReadOnlyMediaProp(e->object->name) &&
+            isMediaTag(curClass->componentTag) &&
+            !curClass->fieldTypes.count(e->object->name) &&
+            !curClass->properties.count(e->object->name))
+            fail(e->pos, "component property '" + e->object->name +
+                             "' is read-only for " +
+                             curClass->decl->name + " in --web");
         return "(" + expr(e->object) + " = " + expr(e->rhs) + ")";
     }
     case TExprKind::Binary: {
@@ -1811,8 +2014,16 @@ std::string Emitter::stmt(const TStmtPtr& s, int indent) {
                  {"获得焦点", "focus"}, {"失去焦点", "blur"},
                  {"鼠标移入", "mouseenter"},
                  {"鼠标移出", "mouseleave"},
-                 {"按键按下", "keydown"}, {"按键松开", "keyup"}};
+                 {"按键按下", "keydown"}, {"按键松开", "keyup"},
+                 {"开始播放", "play"}, {"播放结束", "ended"}};
             auto dit = domEvents.find(ev.eventName);
+            if (!compType.empty() && dit != domEvents.end() &&
+                isMediaEvent(ev.eventName) &&
+                !isMediaTag(componentTagOf(*this, compType)))
+                fail(s->pos, "component event '" + ev.eventName +
+                                 "' is only for 音频框/视频框 in --web, "
+                                 "not " +
+                                 compType);
             if (!compType.empty() && dit != domEvents.end()) {
                 dom = true;
                 domName = dit->second;
@@ -1996,6 +2207,11 @@ LayoutConfig layoutOf(const Emitter& em, const TFieldDecl& field,
                 !(userFlex && isFlexProp(e.name)))
                 fail(e.pos, "@布局配置 property '" + e.name +
                                 "' is not in the webpage mapping for " + type);
+            if (isReadOnlyMediaProp(e.name) &&
+                isMediaTag(componentTagOf(em, type)))
+                fail(e.pos, "@布局配置 property '" + e.name +
+                                "' is read-only for " + type +
+                                " in --web");
             cfg.props.push_back(e);
         }
     }
@@ -2268,6 +2484,84 @@ const char* kGen2MountJs = R"JS(__网页组件.prototype.添加组件 = function
   if (子.__挂载) 子.__挂载();
   return 子;
 };
+)JS";
+
+// Canvas/media/embed runtime, emitted only when the program
+// creates that element (createElement marker in the generated
+// body), so pages using none of them stay byte-identical.
+const char* kCanvasJs = R"JS(Object.defineProperties(__网页组件.prototype, {
+  画布宽度: { get() { return Number(this.__el.width || 0); },
+    set(v) { this.__el.width = v; } },
+  画布高度: { get() { return Number(this.__el.height || 0); },
+    set(v) { this.__el.height = v; } },
+  填充颜色: { get() { return this.__画布上下文().fillStyle; },
+    set(v) { this.__画布上下文().fillStyle = v; } },
+  描边颜色: { get() { return this.__画布上下文().strokeStyle; },
+    set(v) { this.__画布上下文().strokeStyle = v; } },
+  线宽: { get() { return Number(this.__画布上下文().lineWidth || 0); },
+    set(v) { this.__画布上下文().lineWidth = v; } },
+  字体: { get() { return this.__画布上下文().font; },
+    set(v) { this.__画布上下文().font = v; } },
+});
+__网页组件.prototype.__画布上下文 = function () {
+  return this.__ctx ?? (this.__ctx = this.__el.getContext("2d"));
+};
+__网页组件.prototype.清除画布 = function () {
+  this.__画布上下文().clearRect(0, 0, this.__el.width, this.__el.height);
+};
+__网页组件.prototype.填充矩形 = function (x, y, 宽, 高) {
+  this.__画布上下文().fillRect(x, y, 宽, 高);
+};
+__网页组件.prototype.描边矩形 = function (x, y, 宽, 高) {
+  this.__画布上下文().strokeRect(x, y, 宽, 高);
+};
+__网页组件.prototype.绘制线条 = function (x1, y1, x2, y2) {
+  const 上下文 = this.__画布上下文();
+  上下文.beginPath();
+  上下文.moveTo(x1, y1);
+  上下文.lineTo(x2, y2);
+  上下文.stroke();
+};
+__网页组件.prototype.填充圆形 = function (x, y, 半径) {
+  const 上下文 = this.__画布上下文();
+  上下文.beginPath();
+  上下文.arc(x, y, 半径, 0, Math.PI * 2);
+  上下文.fill();
+};
+__网页组件.prototype.绘制文本 = function (文本, x, y) {
+  this.__画布上下文().fillText(文本, x, y);
+};
+__网页组件.prototype.设置字体 = function (字体) {
+  this.__画布上下文().font = 字体;
+};
+)JS";
+
+const char* kMediaJs = R"JS(Object.defineProperties(__网页组件.prototype, {
+  媒体地址: { get() { return this.__el.src || ""; },
+    set(v) { this.__el.src = v; } },
+  显示控件: { get() { return !!this.__el.controls; },
+    set(v) { this.__el.controls = !!v; } },
+  循环播放: { get() { return !!this.__el.loop; },
+    set(v) { this.__el.loop = !!v; } },
+  自动播放: { get() { return !!this.__el.autoplay; },
+    set(v) { this.__el.autoplay = !!v; } },
+  静音: { get() { return !!this.__el.muted; },
+    set(v) { this.__el.muted = !!v; } },
+  当前时间: { get() { return Number(this.__el.currentTime || 0); },
+    set(v) { this.__el.currentTime = v; } },
+  总时长: { get() { return Number(this.__el.duration || 0); } },
+  是否播放中: { get() { return !this.__el.paused && !this.__el.ended; } },
+});
+__网页组件.prototype.播放 = function () { return this.__el.play(); };
+__网页组件.prototype.暂停 = function () { this.__el.pause(); };
+)JS";
+
+const char* kEmbedJs = R"JS(Object.defineProperties(__网页组件.prototype, {
+  嵌入地址: { get() { return this.__el.src || ""; },
+    set(v) { this.__el.src = v; } },
+  允许全屏: { get() { return !!this.__el.allowFullscreen; },
+    set(v) { this.__el.allowFullscreen = !!v; } },
+});
 )JS";
 
 const char* kSchedulerJs = R"JS(class __异步调度器 {
@@ -2957,9 +3251,17 @@ std::string emitWebHtml(const TProgram& prog) {
                                      "' is not supported in --web "
                                      "（被单击/单击/双击/提交/改变/输入/"
                                      "获得焦点/失去焦点/鼠标移入/"
-                                     "鼠标移出/按键按下/按键松开， or a "
+                                     "鼠标移出/按键按下/按键松开/"
+                                     "开始播放/播放结束， or a "
                                      "定义事件 of " +
                                      targetType + ")");
+            if (dom != domEventTable().end() &&
+                isMediaEvent(ev.eventName) &&
+                !isMediaTag(componentTagOf(em, targetType)))
+                fail(member.pos, "component event '" + ev.eventName +
+                                     "' is only for 音频框/视频框 in "
+                                     "--web, not " +
+                                     targetType);
             std::string prevent = ev.eventName == "提交"
                                       ? "e.preventDefault(); "
                                       : "";
@@ -3544,6 +3846,17 @@ __网页解析哈希();
         if (needProps) chunks += kGen2PropsJs;
         if (body.find("__挂载") != std::string::npos)
             chunks += kGen2MountJs;
+        if (body.find("createElement(\"canvas\")") !=
+            std::string::npos)
+            chunks += kCanvasJs;
+        if (body.find("createElement(\"audio\")") !=
+                std::string::npos ||
+            body.find("createElement(\"video\")") !=
+                std::string::npos)
+            chunks += kMediaJs;
+        if (body.find("createElement(\"iframe\")") !=
+            std::string::npos)
+            chunks += kEmbedJs;
         if (body.find("__异步调度器") != std::string::npos)
             chunks += kSchedulerJs;
         if (body.find("__集合遍历器") != std::string::npos)

@@ -9,9 +9,11 @@
 # user-class events/closures/exceptions and the gen2 sample
 # superset （线性布局/可视化组件/自定义组件继承/异步调度器）.
 # Unsupported shapes must fail closed with a named error. Old
-# binary (ASTER_OLD, main dc47c7c) must fail the new multi-page
-# and gen2 probes while producing byte-identical single-page
-# template HTML; ASTER_OLD_WEB likewise rejects app4.
+# binary (ASTER_OLD, main dc47c7c) must fail the new multi-page,
+# gen2 and canvas/media probes while producing byte-identical
+# single-page template HTML; ASTER_OLD_WEB likewise rejects
+# app4; ASTER_OLD_CANVAS (bb12e9d, before canvas/media) must
+# fail the canvas/media probe with byte-identical template.
 # Usage: sh tools/check-t-web.sh [aster-binary]
 set -eu
 BIN="${1:-build-web/aster}"
@@ -820,6 +822,266 @@ EOF
 fi
 
 
+# 画布与媒体组件：画布（canvas 2d 绘制）/音频框/视频框
+# （src/控件/播放暂停/当前时间/总时长/开始播放/播放结束）/
+# 嵌入框（iframe src/允许全屏），含动态创建形态
+cat >"$TMP/app-media.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真,布局方向="纵向"]])
+    变量 根 : 弹性布局
+    @布局配置([[父布局=根,画布宽度=200,画布高度=120,填充颜色="red"]])
+    变量 画布1 : 画布
+    @布局配置([[父布局=根,媒体地址="a.mp3",显示控件=真,循环播放=真]])
+    变量 音频1 : 音频框
+    @布局配置([[父布局=根,显示控件=真,自动播放=真]])
+    变量 视频1 : 视频框
+    @布局配置([[父布局=根,嵌入地址="https://example.com/embed",允许全屏=真]])
+    变量 嵌入1 : 嵌入框
+
+    事件 音频1:开始播放()
+        控制台.输出行([[音频开始播放]])
+    结束 事件
+
+    事件 视频1:播放结束()
+        控制台.输出行([[视频播放结束]])
+    结束 事件
+
+    事件 启动页:创建完毕()
+        画布1.填充矩形(10, 10, 50, 30)
+        画布1.描边颜色 = [[blue]]
+        画布1.线宽 = 2.5
+        画布1.描边矩形(5, 5, 60, 40)
+        画布1.绘制线条(0, 0, 200, 120)
+        画布1.填充圆形(100, 60, 20)
+        画布1.字体 = [[16px sans-serif]]
+        画布1.绘制文本([[你好]], 10, 20)
+        画布1.设置字体([[20px serif]])
+        控制台.输出行([[画布]] + 画布1.画布宽度 + [[x]] + 画布1.画布高度 + [[ ]] + 画布1.填充颜色 + [[ ]] + 画布1.字体)
+        画布1.清除画布()
+        音频1.静音 = 真
+        音频1.播放()
+        控制台.输出行([[播放中]] + 音频1.是否播放中.到文本())
+        音频1.当前时间 = 3.5
+        控制台.输出行([[时间]] + 音频1.当前时间 + [[/]] + 音频1.总时长)
+        音频1.暂停()
+        控制台.输出行([[暂停后]] + 音频1.是否播放中.到文本() + 音频1.媒体地址)
+        视频1.内容 = [[v.mp4]]
+        控制台.输出行([[视频]] + 视频1.媒体地址 + [[ ]] + 视频1.总时长)
+        控制台.输出行([[嵌入]] + 嵌入1.嵌入地址 + [[ ]] + 嵌入1.允许全屏.到文本())
+        变量 动态画布 : 画布 = 创建 画布()
+        动态画布.画布宽度 = 64
+        动态画布.画布高度 = 48
+        动态画布.填充圆形(32, 24, 10)
+        根.添加组件(动态画布)
+        变量 动态音频 : 音频框 = 创建 音频框()
+        动态音频.媒体地址 = [[b.mp3]]
+        动态音频.显示控件 = 真
+        根.添加组件(动态音频)
+        动态音频.播放()
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --web "$TMP/app-media.t" -o "$TMP/app-media.html" >"$TMP/build-media.log" 2>&1 || {
+    echo "FAIL canvas/media build"; cat "$TMP/build-media.log"; exit 1; }
+if command -v node >/dev/null 2>&1; then
+    cat >"$TMP/run-media.js" <<'EOF'
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const js = html.match(/<script>([\s\S]*)<\/script>/)[1];
+class Ctx {
+  constructor() { this.calls = []; this.fillStyle = "#000";
+    this.strokeStyle = "#000"; this.lineWidth = 1;
+    this.font = "10px sans-serif"; }
+  fillRect(...a) { this.calls.push(["fillRect", ...a]); }
+  strokeRect(...a) { this.calls.push(["strokeRect", ...a]); }
+  clearRect(...a) { this.calls.push(["clearRect", ...a]); }
+  beginPath() { this.calls.push(["beginPath"]); }
+  moveTo(...a) { this.calls.push(["moveTo", ...a]); }
+  lineTo(...a) { this.calls.push(["lineTo", ...a]); }
+  stroke() { this.calls.push(["stroke"]); }
+  arc(...a) { this.calls.push(["arc", ...a]); }
+  fill() { this.calls.push(["fill"]); }
+  fillText(...a) { this.calls.push(["fillText", ...a]); }
+}
+class El {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = [];
+    this.style = {}; this.listeners = {}; this.textContent = "";
+    this.value = ""; this.id = ""; this.className = ""; this.parentNode = null;
+    this.src = ""; this.controls = false; this.loop = false;
+    this.autoplay = false; this.muted = false;
+    this.allowFullscreen = false; this.currentTime = 0;
+    this.paused = true; this.ended = false;
+    this.duration = this.tagName === "AUDIO" ? 12.5
+      : this.tagName === "VIDEO" ? 30 : NaN;
+    if (this.tagName === "CANVAS") { this.width = 300; this.height = 150; } }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  removeChild(c) { this.children = this.children.filter(x => x !== c); return c; }
+  addEventListener(n, f) { (this.listeners[n] ||= []).push(f); }
+  fire(n, e) { for (const fn of this.listeners[n] || []) fn(e || {}); }
+  getContext(kind) { this.ctxKind = kind;
+    return this._ctx ||= new Ctx(); }
+  play() { this.paused = false; this.ended = false; this.fire("play"); }
+  pause() { this.paused = true; }
+  focus() {} blur() {}
+}
+const body = new El("body");
+global.document = { body, title: "", createElement: (t) => new El(t) };
+global.alert = () => {};
+const logs = []; const o = console.log;
+console.log = (m) => logs.push(String(m));
+eval(js);
+function assert(c, m) { if (!c) { console.error("FAIL " + m + " logs=" + logs.join(",")); process.exit(1); } }
+const root = body.children[0];
+assert(root.children.length === 6, "six children, got " + root.children.length);
+const [canvas, audio, video, frame, dynCanvas, dynAudio] = root.children;
+assert(canvas.tagName === "CANVAS" && canvas.width === 200 &&
+  canvas.height === 120, "画布尺寸 el.width/height");
+assert(canvas.ctxKind === "2d", "getContext 2d");
+const ctx = canvas._ctx;
+assert(ctx.fillStyle === "red" && ctx.strokeStyle === "blue" &&
+  ctx.lineWidth === 2.5 && ctx.font === "20px serif",
+  "填充/描边颜色/线宽/字体落 ctx");
+const calls = JSON.stringify(ctx.calls);
+const wantCalls = JSON.stringify([
+  ["fillRect", 10, 10, 50, 30], ["strokeRect", 5, 5, 60, 40],
+  ["beginPath"], ["moveTo", 0, 0], ["lineTo", 200, 120], ["stroke"],
+  ["beginPath"], ["arc", 100, 60, 20, 0, Math.PI * 2], ["fill"],
+  ["fillText", "你好", 10, 20], ["clearRect", 0, 0, 200, 120]]);
+assert(calls === wantCalls, "canvas ctx calls: " + calls);
+assert(audio.tagName === "AUDIO" && audio.src === "a.mp3" &&
+  audio.controls === true && audio.loop === true &&
+  audio.autoplay === false && audio.muted === true, "音频属性落 el");
+assert(audio.paused === true && audio.currentTime === 3.5,
+  "暂停后状态/当前时间写入");
+assert(video.tagName === "VIDEO" && video.src === "v.mp4" &&
+  video.controls === true && video.autoplay === true,
+  "视频内容落 src/显示控件/自动播放");
+assert(frame.tagName === "IFRAME" &&
+  frame.src === "https://example.com/embed" &&
+  frame.allowFullscreen === true, "嵌入地址/允许全屏");
+assert(dynCanvas.tagName === "CANVAS" && dynCanvas.width === 64 &&
+  dynCanvas.height === 48 &&
+  JSON.stringify(dynCanvas._ctx.calls) === JSON.stringify(
+    [["beginPath"], ["arc", 32, 24, 10, 0, Math.PI * 2], ["fill"]]),
+  "动态创建画布");
+assert(dynAudio.tagName === "AUDIO" && dynAudio.src === "b.mp3" &&
+  dynAudio.controls === true && dynAudio.paused === false,
+  "动态创建音频框+播放");
+for (const w of ["画布200x120 red 20px serif", "音频开始播放",
+    "播放中true", "时间3.5/12.5", "暂停后falsea.mp3",
+    "视频v.mp4 30", "嵌入https://example.com/embed true"])
+  assert(logs.includes(w), "log " + w);
+assert(logs.indexOf("音频开始播放") < logs.indexOf("播放中true"),
+  "开始播放事件先于播放中读回");
+video.fire("ended");
+assert(logs.includes("视频播放结束"), "播放结束事件");
+console.log = o;
+console.log("PASS node canvas/media/embed （画布/音频框/视频框/嵌入框）");
+EOF
+    node "$TMP/run-media.js" "$TMP/app-media.html"
+fi
+
+
+# 画布/媒体自定义子类：@自定义组件 继承 画布/音频框，
+# 裸名与本对象专有成员、外部专有方法、局部事件块媒体事件
+cat >"$TMP/app-media2.t" <<'EOF'
+@自定义组件
+类 我的画布 : 画布
+    方法 画圆()
+        填充颜色 = [[green]]
+        填充圆形(10, 10, 5)
+        本对象.描边矩形(1, 1, 8, 8)
+        控制台.输出行([[我的画布]] + 本对象.画布宽度)
+    结束 方法
+结束 类
+
+@自定义组件
+类 我的播放器 : 音频框
+    方法 开始()
+        媒体地址 = [[c.mp3]]
+        播放()
+        控制台.输出行([[播放器]] + 是否播放中.到文本() + [[/]] + 总时长)
+    结束 方法
+结束 类
+
+类 启动页 : 网页
+    @布局配置([[根布局=真,布局方向="纵向"]])
+    变量 根 : 弹性布局
+    @布局配置([[父布局=根,画布宽度=40,画布高度=30]])
+    变量 画布1 : 我的画布
+    @布局配置([[父布局=根,显示控件=真]])
+    变量 播放器1 : 我的播放器
+
+    事件 启动页:创建完毕()
+        画布1.画圆()
+        画布1.填充矩形(0, 0, 2, 2)
+        事件 播放器1:播放结束()
+            控制台.输出行([[播放器结束]])
+        结束 事件
+        播放器1.开始()
+        播放器1.暂停()
+        控制台.输出行([[已暂停]] + 播放器1.是否播放中.到文本() + 播放器1.媒体地址)
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --web "$TMP/app-media2.t" -o "$TMP/app-media2.html" >"$TMP/build-media2.log" 2>&1 || {
+    echo "FAIL canvas/media subclass build"; cat "$TMP/build-media2.log"; exit 1; }
+if command -v node >/dev/null 2>&1; then
+    cat >"$TMP/run-media2.js" <<'EOF'
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const js = html.match(/<script>([\s\S]*)<\/script>/)[1];
+class El {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = [];
+    this.style = {}; this.listeners = {}; this.textContent = "";
+    this.value = ""; this.className = ""; this.src = "";
+    this.controls = false; this.currentTime = 0; this.paused = true;
+    this.ended = false; this.duration = 9;
+    if (this.tagName === "CANVAS") { this.width = 300; this.height = 150; } }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  removeChild(c) { this.children = this.children.filter(x => x !== c); return c; }
+  addEventListener(n, f) { (this.listeners[n] ||= []).push(f); }
+  fire(n, e) { for (const fn of this.listeners[n] || []) fn(e || {}); }
+  getContext(kind) { this.ctxKind = kind;
+    return this._ctx ||= { calls: [], fillStyle: "", strokeStyle: "",
+      lineWidth: 1, font: "",
+      fillRect(...a) { this.calls.push(["fillRect", ...a]); },
+      strokeRect(...a) { this.calls.push(["strokeRect", ...a]); },
+      beginPath() { this.calls.push(["beginPath"]); },
+      arc(...a) { this.calls.push(["arc", ...a]); },
+      fill() { this.calls.push(["fill"]); } }; }
+  play() { this.paused = false; this.fire("play"); }
+  pause() { this.paused = true; }
+  focus() {} blur() {}
+}
+const body = new El("body");
+global.document = { body, title: "", createElement: (t) => new El(t) };
+global.alert = () => {};
+const logs = []; const o = console.log;
+console.log = (m) => logs.push(String(m));
+eval(js);
+function assert(c, m) { if (!c) { console.error("FAIL " + m + " logs=" + logs.join(",")); process.exit(1); } }
+const [canvas, player] = body.children[0].children;
+assert(canvas.tagName === "CANVAS" && canvas.width === 40 &&
+  canvas.height === 30 && canvas._ctx.fillStyle === "green",
+  "我的画布布局尺寸+裸填充颜色");
+assert(JSON.stringify(canvas._ctx.calls) === JSON.stringify([
+  ["beginPath"], ["arc", 10, 10, 5, 0, Math.PI * 2], ["fill"],
+  ["strokeRect", 1, 1, 8, 8], ["fillRect", 0, 0, 2, 2]]),
+  "裸/本对象/外部画布方法: " + JSON.stringify(canvas._ctx.calls));
+assert(player.tagName === "AUDIO" && player.src === "c.mp3" &&
+  player.controls === true && player.paused === true,
+  "我的播放器裸媒体地址/播放/外部暂停");
+for (const w of ["我的画布40", "播放器true/9", "已暂停falsec.mp3"])
+  assert(logs.includes(w), "log " + w);
+player.fire("ended");
+assert(logs.includes("播放器结束"), "局部事件块播放结束");
+console.log = o;
+console.log("PASS node canvas/media subclass （自定义子类裸名/本对象）");
+EOF
+    node "$TMP/run-media2.js" "$TMP/app-media2.html"
+fi
+
 # 负例：不支持形态具名报错，不静默吞
 expect_fail() {
     name="$1"; needle="$2"; file="$3"
@@ -1204,6 +1466,95 @@ cat >"$TMP/neg-event-conflict.t" <<'EOF'
 EOF
 expect_fail "event/method conflict" "collides" "$TMP/neg-event-conflict.t"
 
+cat >"$TMP/neg-canvas-prop.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 按钮1 : 按钮
+    事件 启动页:创建完毕()
+        按钮1.填充颜色 = [[red]]
+    结束 事件
+结束 类
+EOF
+expect_fail "填充颜色 on 按钮" "填充颜色" "$TMP/neg-canvas-prop.t"
+cat >"$TMP/neg-media-prop.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 画布1 : 画布
+    事件 启动页:创建完毕()
+        画布1.媒体地址 = [[a.mp3]]
+    结束 事件
+结束 类
+EOF
+expect_fail "媒体地址 on 画布" "媒体地址" "$TMP/neg-media-prop.t"
+cat >"$TMP/neg-embed-prop.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 音频1 : 音频框
+    事件 启动页:创建完毕()
+        音频1.嵌入地址 = [[https://example.com]]
+    结束 事件
+结束 类
+EOF
+expect_fail "嵌入地址 on 音频框" "嵌入地址" "$TMP/neg-embed-prop.t"
+cat >"$TMP/neg-canvas-method.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 按钮1 : 按钮
+    事件 启动页:创建完毕()
+        按钮1.填充矩形(1, 2, 3, 4)
+    结束 事件
+结束 类
+EOF
+expect_fail "填充矩形 on 按钮" "填充矩形" "$TMP/neg-canvas-method.t"
+cat >"$TMP/neg-play-canvas.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 画布1 : 画布
+    事件 启动页:创建完毕()
+        画布1.播放()
+    结束 事件
+结束 类
+EOF
+expect_fail "播放 on 画布" "播放" "$TMP/neg-play-canvas.t"
+cat >"$TMP/neg-canvas-unknown.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 画布1 : 画布
+    事件 启动页:创建完毕()
+        画布1.旋转画布()
+    结束 事件
+结束 类
+EOF
+expect_fail "unknown canvas method" "旋转画布" "$TMP/neg-canvas-unknown.t"
+cat >"$TMP/neg-canvas-arity.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 画布1 : 画布
+    事件 启动页:创建完毕()
+        画布1.填充矩形(1, 2)
+    结束 事件
+结束 类
+EOF
+expect_fail "填充矩形 arity" "填充矩形" "$TMP/neg-canvas-arity.t"
+cat >"$TMP/neg-duration-write.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 音频1 : 音频框
+    事件 启动页:创建完毕()
+        音频1.总时长 = 5
+    结束 事件
+结束 类
+EOF
+expect_fail "总时长 read-only write" "总时长" "$TMP/neg-duration-write.t"
+cat >"$TMP/neg-media-event.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 按钮1 : 按钮
+    事件 按钮1:播放结束()
+    结束 事件
+结束 类
+EOF
+expect_fail "播放结束 on 按钮" "播放结束" "$TMP/neg-media-event.t"
 # 旧二进制须拒绝 --web（旧败新过）
 cat >"$TMP/neg-custom.t" <<'EOF'
 类 启动页 : 网页
@@ -1260,6 +1611,11 @@ if [ -n "${ASTER_OLD:-}" ]; then
         echo "FAIL old binary accepted gen2 superset app"; exit 1
     fi
     echo "PASS old binary rejects gen2 app (old FAIL / new PASS)"
+    if "$ASTER_OLD" build-t --web "$TMP/app-media.t" \
+            -o "$TMP/old-media.html" >"$TMP/old-media.log" 2>&1; then
+        echo "FAIL old binary accepted canvas/media app"; exit 1
+    fi
+    echo "PASS old binary rejects canvas/media app (old FAIL / new PASS)"
     "$ASTER_OLD" build-t --web examples/t-webpage/main.t \
         -o "$TMP/old-template.html" >"$TMP/old2.log" 2>&1
     cmp "$TMP/old-template.html" "$TMP/index.html" || {
@@ -1277,6 +1633,26 @@ if [ -n "${ASTER_OLD_WEB:-}" ]; then
         exit 1
     fi
     echo "PASS old-web binary rejects events/closure/exception (old-fail)"
+fi
+
+# 旧败新过：画布/媒体线上一版（bb12e9d）二进制对画布媒体
+# 探针必须 FAIL，单页模板产物与新版逐字节一致（新运行时
+# 按需发射，不用新组件的旧页面不变）。
+if [ -n "${ASTER_OLD_CANVAS:-}" ]; then
+    if "$ASTER_OLD_CANVAS" build-t --web "$TMP/app-media.t" \
+            -o "$TMP/old-canvas-media.html" \
+            >"$TMP/old-canvas-media.log" 2>&1; then
+        echo "FAIL old-canvas binary accepted canvas/media app"
+        exit 1
+    fi
+    echo "PASS old-canvas binary rejects canvas/media app (old FAIL / new PASS)"
+    "$ASTER_OLD_CANVAS" build-t --web examples/t-webpage/main.t \
+        -o "$TMP/old-canvas-template.html" \
+        >"$TMP/old-canvas-template.log" 2>&1
+    cmp "$TMP/old-canvas-template.html" "$TMP/index.html" || {
+        echo "FAIL single-page template HTML differs from old-canvas binary"
+        exit 1; }
+    echo "PASS single-page template byte-identical to old-canvas binary"
 fi
 
 echo "PASS check-t-web"
