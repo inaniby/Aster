@@ -1880,6 +1880,100 @@ struct Codegen {
                     if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"nanosleep second argument must be ptr"));
                     return syscallInsn(101,e.args,std::vector<Ty>{Ty::Ptr,Ty::Ptr});
                 }
+                // Linux 基本库 network/signal syscalls
+                // (asm-generic numbers, typing as in sema):
+                // socket 198, bind 200, listen 201, accept 202,
+                // connect 203, getsockname 204, sendto 206,
+                // recvfrom 207, setsockopt 208, kill 129,
+                // rt_sigaction 134, getpid 172.
+                if(e.name=="socket"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"socket expects (domain: i32, type: i32, protocol: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"socket first argument must be i32"));
+                    if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"socket second argument must be i32"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"socket third argument must be i32"));
+                    return syscallInsn(198,e.args,std::vector<Ty>{Ty::I32,Ty::I32,Ty::I32});
+                }
+                if(e.name=="bind"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"bind expects (fd: i32, addr: ptr, addrlen: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"bind first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"bind second argument must be ptr"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"bind third argument must be i32"));
+                    return syscallInsn(200,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::I32});
+                }
+                if(e.name=="listen"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=2)throw Error(loc(e.line,e.col,"listen expects (fd: i32, backlog: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"listen first argument must be i32"));
+                    if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"listen second argument must be i32"));
+                    return syscallInsn(201,e.args,std::vector<Ty>{Ty::I32,Ty::I32});
+                }
+                if(e.name=="accept"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"accept expects (fd: i32, addr: ptr, addrlen: ptr)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"accept first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"accept second argument must be ptr"));
+                    if(!exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"accept third argument must be ptr"));
+                    return syscallInsn(202,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::Ptr});
+                }
+                if(e.name=="connect"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"connect expects (fd: i32, addr: ptr, addrlen: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"connect first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"connect second argument must be ptr"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"connect third argument must be i32"));
+                    return syscallInsn(203,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::I32});
+                }
+                if(e.name=="getsockname"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=3)throw Error(loc(e.line,e.col,"getsockname expects (fd: i32, addr: ptr, addrlen: ptr)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"getsockname first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"getsockname second argument must be ptr"));
+                    if(!exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"getsockname third argument must be ptr"));
+                    return syscallInsn(204,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::Ptr});
+                }
+                if(e.name=="sendto"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=6)throw Error(loc(e.line,e.col,"sendto expects (fd: i32, buf: ptr, len: i32, flags: i32, addr: ptr, addrlen: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"sendto first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"sendto second argument must be ptr"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"sendto third argument must be i32"));
+                    if(exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"sendto fourth argument must be i32"));
+                    if(!exprIsPtr(*e.args[4]))throw Error(loc(e.line,e.col,"sendto fifth argument must be ptr"));
+                    if(exprIsPtr(*e.args[5]))throw Error(loc(e.line,e.col,"sendto sixth argument must be i32"));
+                    return syscallInsn(206,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::I32,Ty::I32,Ty::Ptr,Ty::I32});
+                }
+                if(e.name=="recvfrom"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=6)throw Error(loc(e.line,e.col,"recvfrom expects (fd: i32, buf: ptr, len: i32, flags: i32, addr: ptr, addrlen: ptr)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"recvfrom first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"recvfrom second argument must be ptr"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"recvfrom third argument must be i32"));
+                    if(exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"recvfrom fourth argument must be i32"));
+                    if(!exprIsPtr(*e.args[4]))throw Error(loc(e.line,e.col,"recvfrom fifth argument must be ptr"));
+                    if(!exprIsPtr(*e.args[5]))throw Error(loc(e.line,e.col,"recvfrom sixth argument must be ptr"));
+                    return syscallInsn(207,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::I32,Ty::I32,Ty::Ptr,Ty::Ptr});
+                }
+                if(e.name=="setsockopt"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=5)throw Error(loc(e.line,e.col,"setsockopt expects (fd: i32, level: i32, optname: i32, optval: ptr, optlen: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"setsockopt first argument must be i32"));
+                    if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"setsockopt second argument must be i32"));
+                    if(exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"setsockopt third argument must be i32"));
+                    if(!exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"setsockopt fourth argument must be ptr"));
+                    if(exprIsPtr(*e.args[4]))throw Error(loc(e.line,e.col,"setsockopt fifth argument must be i32"));
+                    return syscallInsn(208,e.args,std::vector<Ty>{Ty::I32,Ty::I32,Ty::I32,Ty::Ptr,Ty::I32});
+                }
+                if(e.name=="kill"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=2)throw Error(loc(e.line,e.col,"kill expects (pid: i32, sig: i32)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"kill first argument must be i32"));
+                    if(exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"kill second argument must be i32"));
+                    return syscallInsn(129,e.args,std::vector<Ty>{Ty::I32,Ty::I32});
+                }
+                if(e.name=="rt_sigaction"&&!functionArities.count(e.name)){
+                    if(e.args.size()!=4)throw Error(loc(e.line,e.col,"rt_sigaction expects (sig: i32, act: ptr, oact: ptr, sigsetsize: i64)"));
+                    if(exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"rt_sigaction first argument must be i32"));
+                    if(!exprIsPtr(*e.args[1]))throw Error(loc(e.line,e.col,"rt_sigaction second argument must be ptr"));
+                    if(!exprIsPtr(*e.args[2]))throw Error(loc(e.line,e.col,"rt_sigaction third argument must be ptr"));
+                    if(exprIsPtr(*e.args[3]))throw Error(loc(e.line,e.col,"rt_sigaction fourth argument must be i64"));
+                    return syscallInsn(134,e.args,std::vector<Ty>{Ty::I32,Ty::Ptr,Ty::Ptr,Ty::I64});
+                }
+                if(e.name=="getpid"&&!functionArities.count(e.name)){
+                    if(!e.args.empty())throw Error(loc(e.line,e.col,"getpid expects no arguments"));
+                    return syscallInsn(172,e.args,std::vector<Ty>{});
+                }
                 if(e.name=="__aster_cn_t_futex"&&!functionArities.count(e.name)){
                     if(e.args.size()!=4)throw Error(loc(e.line,e.col,"__aster_cn_t_futex expects (uaddr: ptr, op: i32, val: i32, timeout: ptr)"));
                     if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_futex first argument must be ptr"));

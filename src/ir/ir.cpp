@@ -4218,6 +4218,80 @@ static Ty cnExpressionType(const aster_cn::Expression& source,
                                     builtin + " expects (req: ptr, rem: ptr)"));
                 return Ty::I32;
             }
+            // Linux 基本库 network/signal syscalls; all
+            // answer i32 (fd / 0 / byte count / -errno).
+            if (builtin == "socket") {
+                if (actual != 3)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (domain: i32, type: i32, protocol: i32)"));
+                return Ty::I32;
+            }
+            if (builtin == "bind") {
+                if (actual != 3)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fd: i32, addr: ptr, addrlen: i32)"));
+                return Ty::I32;
+            }
+            if (builtin == "listen") {
+                if (actual != 2)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fd: i32, backlog: i32)"));
+                return Ty::I32;
+            }
+            if (builtin == "accept") {
+                if (actual != 3)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fd: i32, addr: ptr, addrlen: ptr)"));
+                return Ty::I32;
+            }
+            if (builtin == "connect") {
+                if (actual != 3)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fd: i32, addr: ptr, addrlen: i32)"));
+                return Ty::I32;
+            }
+            if (builtin == "getsockname") {
+                if (actual != 3)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fd: i32, addr: ptr, addrlen: ptr)"));
+                return Ty::I32;
+            }
+            if (builtin == "sendto") {
+                if (actual != 6)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fd: i32, buf: ptr, len: i32, flags: i32, addr: ptr, addrlen: i32)"));
+                return Ty::I32;
+            }
+            if (builtin == "recvfrom") {
+                if (actual != 6)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fd: i32, buf: ptr, len: i32, flags: i32, addr: ptr, addrlen: ptr)"));
+                return Ty::I32;
+            }
+            if (builtin == "setsockopt") {
+                if (actual != 5)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (fd: i32, level: i32, optname: i32, optval: ptr, optlen: i32)"));
+                return Ty::I32;
+            }
+            if (builtin == "kill") {
+                if (actual != 2)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (pid: i32, sig: i32)"));
+                return Ty::I32;
+            }
+            if (builtin == "rt_sigaction") {
+                if (actual != 4)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects (sig: i32, act: ptr, oact: ptr, sigsetsize: i64)"));
+                return Ty::I32;
+            }
+            if (builtin == "getpid") {
+                if (actual != 0)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects no arguments"));
+                return Ty::I32;
+            }
             if (builtin == "clock_gettime") {
                 if (actual != 2)
                     throw Error(loc(source.line, source.column,
