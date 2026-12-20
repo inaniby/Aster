@@ -632,7 +632,11 @@ cat >"$TMP/neg-event-plain.t" <<'EOF'
 类 启动页 : 网页
 结束 类
 EOF
-expect_fail "定义事件 plain class" "only supported on" "$TMP/neg-event-plain.t"
+# 普通用户类定义事件已由 events 线全支持（原 routing 负例改
+# 正例）：触发<名> 与 <名>() 两形态同表分发，见 app4 与综合探针。
+"$BIN" build-t --web "$TMP/neg-event-plain.t" -o "$TMP/plain-event.html" || {
+    echo "FAIL plain-class 定义事件 rejected"; exit 1; }
+echo "PASS plain-class 定义事件 accepted"
 cat >"$TMP/neg-event-dom.t" <<'EOF'
 @自定义组件
 类 坏组件 : 组件
@@ -722,6 +726,189 @@ cat >"$TMP/neg-overload.t" <<'EOF'
 EOF
 expect_fail "method overload" "overload" "$TMP/neg-overload.t"
 
+
+# 用户类定义事件/订阅事件/闭包/异常（网页扩展形态）
+cat >"$TMP/app4.t" <<'EOF'
+类 计数器
+    定义事件 变化(新值 : 整数) : 整数
+    变量 值 : 整数 = 0
+    方法 增加() : 整数
+        值 = 值 + 1
+        返回 变化(值)
+    结束 方法
+结束 类
+
+类 观察者
+    变量 收到 : 整数 = 0
+    变量 目标 : 计数器
+    事件 目标:变化(新值 : 整数) : 整数
+        收到 = 收到 + 新值
+        返回 新值 * 10
+    结束 事件
+    方法 开始观察(对象 : 计数器)
+        目标 = 对象
+        订阅事件 目标
+    结束 方法
+    方法 停止观察()
+        取消订阅事件 目标
+    结束 方法
+结束 类
+
+类 启动页 : 网页
+    变量 计数器1 : 计数器
+    变量 观察者1 : 观察者
+    变量 总和 : 整数 = 0
+
+    事件 计数器1:变化(新值 : 整数) : 整数
+        总和 = 总和 + 新值
+        返回 新值
+    结束 事件
+
+    方法 执行回调(回调 : 闭包, 值 : 整数) : 整数
+        返回 回调(值)
+    结束 方法
+
+    方法 加倍(值 : 整数) : 整数
+        返回 值 * 2
+    结束 方法
+
+    事件 启动页:创建完毕()
+        计数器1 = 创建 计数器()
+        观察者1 = 创建 观察者()
+        订阅事件 计数器1
+        订阅事件 计数器1
+        观察者1.开始观察(计数器1)
+        控制台.输出行([[触发]] + 计数器1.增加())
+        控制台.输出行([[总和]] + 总和 + [[收到]] + 观察者1.收到)
+        取消订阅事件 计数器1
+        计数器1.增加()
+        控制台.输出行([[取消后]] + 总和 + [[收到]] + 观察者1.收到)
+        观察者1.停止观察()
+        计数器1.增加()
+        控制台.输出行([[全取消]] + 观察者1.收到)
+
+        变量 基数 : 整数 = 10
+        变量 累加 : 闭包 = 方法(增量 : 整数) : 整数
+            基数 = 基数 + 增量
+            返回 基数
+        结束 方法
+        控制台.输出行([[闭包]] + 累加(5) + [[基数]] + 基数)
+        控制台.输出行([[传参]] + 执行回调(累加, 1))
+        控制台.输出行([[方法引用]] + 执行回调(加倍, 21))
+        变量 引用 : 闭包 = 观察者1.开始观察
+        控制台.输出行([[引用类型]] + 引用.取类名())
+
+        变量 本地收到 : 整数 = 0
+        事件 计数器1:变化(新值 : 整数) : 整数
+            本地收到 = 本地收到 + 新值
+            返回 新值
+        结束 事件
+        计数器1.增加()
+        控制台.输出行([[本地事件]] + 本地收到)
+
+        变量 监听收到 : 整数 = 0
+        变量 监听回调 : 闭包 = 方法(新值 : 整数) : 整数
+            监听收到 = 监听收到 + 新值
+            返回 新值
+        结束 方法
+        计数器1.添加事件监听([[变化]], 监听回调)
+        计数器1.增加()
+        计数器1.移除事件监听([[变化]], 监听回调)
+        计数器1.增加()
+        控制台.输出行([[监听]] + 监听收到)
+
+        尝试
+            抛出 [[出错了]]
+        捕获(错误 : 异常)
+            控制台.输出行([[捕获]] + 错误.取异常信息())
+        最终
+            控制台.输出行([[最终]])
+        结束 尝试
+        尝试
+            变量 解析 : 对象 = JSON.解析文本([[不是JSON]])
+            控制台.输出行([[不该到]])
+        捕获(错误2 : 异常)
+            控制台.输出行([[解析失败]] + (错误2.异常信息.取文本长度() > 0))
+        结束 尝试
+        尝试
+            抛出 42
+        捕获(错误3 : 异常)
+            控制台.输出行([[原始值]] + 错误3.原始值)
+        结束 尝试
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --web "$TMP/app4.t" -o "$TMP/app4.html" >"$TMP/build5.log" 2>&1 || {
+    echo "FAIL events/closure/exception build"; cat "$TMP/build5.log"; exit 1; }
+if command -v node >/dev/null 2>&1; then
+    cat >"$TMP/run4.js" <<'EOF'
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const js = html.match(/<script>([\s\S]*)<\/script>/)[1];
+class El { constructor(t){this.tagName=t.toUpperCase();this.children=[];
+  this.style={};this.listeners={};this.textContent="";this.value="";}
+  appendChild(c){this.children.push(c);return c;}
+  addEventListener(n,f){(this.listeners[n]||=[]).push(f);} }
+global.document = { body: new El("body"), title: "",
+  createElement: (t) => new El(t) };
+global.alert = () => {};
+const logs = []; const o = console.log;
+console.log = (m) => logs.push(String(m));
+eval(js); console.log = o;
+const want = ["触发10", "总和1收到1", "取消后1收到3", "全取消3",
+  "闭包15基数15", "传参16", "方法引用42", "引用类型Function",
+  "本地事件4", "监听5", "捕获出错了", "最终", "解析失败true",
+  "原始值42"];
+for (const w of want)
+  if (!logs.includes(w)) { console.error("FAIL want " + w + " got " + logs.join(",")); process.exit(1); }
+if (logs.some((l) => l.includes("不该到"))) { console.error("FAIL throw not caught"); process.exit(1); }
+console.log("PASS node events/closure/exception");
+EOF
+    node "$TMP/run4.js" "$TMP/app4.html"
+fi
+
+cat >"$TMP/neg-event-unknown.t" <<'EOF'
+类 计数器
+    定义事件 变化(新值 : 整数)
+结束 类
+类 启动页 : 网页
+    变量 计数器1 : 计数器
+    事件 计数器1:没这个事件(新值 : 整数)
+    结束 事件
+结束 类
+EOF
+expect_fail "unknown user event" "没这个事件" "$TMP/neg-event-unknown.t"
+cat >"$TMP/neg-subscribe.t" <<'EOF'
+类 启动页 : 网页
+    事件 启动页:创建完毕()
+        订阅事件 没这个变量
+    结束 事件
+结束 类
+EOF
+expect_fail "subscribe unknown target" "没这个变量" "$TMP/neg-subscribe.t"
+cat >"$TMP/neg-catch-type.t" <<'EOF'
+类 启动页 : 网页
+    事件 启动页:创建完毕()
+        尝试
+            抛出 [[x]]
+        捕获(错误 : 文本)
+        结束 尝试
+    结束 事件
+结束 类
+EOF
+expect_fail "catch type" "捕获" "$TMP/neg-catch-type.t"
+cat >"$TMP/neg-event-conflict.t" <<'EOF'
+类 计数器
+    定义事件 变化(新值 : 整数)
+    方法 变化(新值 : 整数)
+    结束 方法
+结束 类
+类 启动页 : 网页
+结束 类
+EOF
+expect_fail "event/method conflict" "collides" "$TMP/neg-event-conflict.t"
+
+# 旧二进制须拒绝 --web（旧败新过）
 # 旧二进制（main dc47c7c）旧败新过：多页探针须具名失败，
 # 单页模板产物与新版逐字节一致（旧行为回归）
 if [ -n "${ASTER_OLD:-}" ]; then
@@ -736,6 +923,17 @@ if [ -n "${ASTER_OLD:-}" ]; then
         echo "FAIL single-page template HTML differs from old binary"
         exit 1; }
     echo "PASS single-page template byte-identical to old binary"
+fi
+
+# 旧败新过：上一版（dc47c7c，已有 --web）二进制对
+# 事件/闭包/异常用例必须 FAIL，新二进制 PASS（上方 app4）。
+if [ -n "${ASTER_OLD_WEB:-}" ]; then
+    if "$ASTER_OLD_WEB" build-t --web "$TMP/app4.t" \
+            -o "$TMP/old4.html" >"$TMP/old4.log" 2>&1; then
+        echo "FAIL old-web binary accepted events/closure/exception"
+        exit 1
+    fi
+    echo "PASS old-web binary rejects events/closure/exception (old-fail)"
 fi
 
 echo "PASS check-t-web"

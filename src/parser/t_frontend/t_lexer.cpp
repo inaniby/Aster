@@ -36,6 +36,7 @@ bool isKeywordText(std::string_view text) {
                text == "真" || text == "假" || text == "空";
     case 6:  // 包名 继承 变量 常量 属于 创建 返回 结束 属性
              // 事件 方法 假如 如果 否则 循环 等待
+             // 尝试 捕获 最终 抛出 (web-only extension keywords)
         return text == "包名" || text == "继承" ||
                text == "变量" || text == "常量" ||
                text == "属于" || text == "创建" ||
@@ -43,13 +44,17 @@ bool isKeywordText(std::string_view text) {
                text == "属性" || text == "事件" ||
                text == "方法" || text == "假如" ||
                text == "如果" || text == "否则" ||
-               text == "循环" || text == "等待";
+               text == "循环" || text == "等待" ||
+               text == "尝试" || text == "捕获" ||
+               text == "最终" || text == "抛出";
     case 9:  // 本对象 父对象 属性读 属性写
         return text == "本对象" || text == "父对象" ||
                text == "属性读" || text == "属性写";
     case 12:  // 定义事件 订阅事件 退出循环 跳过循环
         return text == "定义事件" || text == "订阅事件" ||
                text == "退出循环" || text == "跳过循环";
+    case 18:  // 取消订阅事件 (web-only extension keyword)
+        return text == "取消订阅事件";
     default:
         return false;
     }

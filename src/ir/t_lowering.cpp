@@ -6766,6 +6766,9 @@ E lowerExpr(TLoweringContext& ctx, const TExprPtr& e,
         ensureExternal(ctx, symbol, {}, ret, "code");
         return mkCall(symbol, e->pos);
     }
+    case TExprKind::Closure:
+        fail(e->pos, "匿名方法（闭包）is only supported in --web; "
+                     "this target has no closure lowering");
     case TExprKind::TypeName: {
         E name = mkExpr(Expr::String, e->pos);
         name->name = internString(ctx, renderTypeName(e->type));
@@ -7969,6 +7972,14 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
     case TStmtKind::CodeBlock:
     case TStmtKind::CodeStmt:
         return lowerCodeStmt(ctx, stmt);
+    case TStmtKind::Try:
+        fail(stmt.pos, "尝试/捕获/最终 is only supported in --web; "
+                       "use @code Java try/catch on this target");
+    case TStmtKind::Throw:
+        fail(stmt.pos, "抛出 is only supported in --web; "
+                       "use @code Java throw on this target");
+    case TStmtKind::UnsubscribeEvent:
+        fail(stmt.pos, "取消订阅事件 is only supported in --web");
     case TStmtKind::SubscribeEvent: {
         // S-10 / U-05-3: 订阅事件() registers every handler of the
         // current class. The target form 订阅事件 <变量> (P6 batch
