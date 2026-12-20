@@ -1259,7 +1259,17 @@ struct Codegen {
             // staging already in flight — and restored after. LR needs
             // no extra save: the prologue already parks X30 for every
             // non-main function, and main never runs shared.
-            if(shared){
+            // The dynamic PIE shape (extVarGat, build-t --linux)
+            // takes the same TLSDESC path: the interpreter owns
+            // TPIDR_EL0 and the TLS layout (its TCB size is not
+            // ours to guess), so local-exec offsets cannot name
+            // either our own thread-locals or an imported one
+            // (@外部变量 线程局部=真, e.g. errno). The linker
+            // materializes a descriptor per thread-local —
+            // defined STT_TLS for our own block, undefined
+            // STT_TLS for an import — exactly as the .so writer
+            // does. Static shapes keep local-exec below.
+            if(shared||extVarGat){
                 usesCallScratch=true;
                 const bool outerRec=recordingScratch;recordingScratch=true;
                 const int live=nextTemp;
@@ -2606,15 +2616,24 @@ struct Codegen {
                 // type (its two arms agree) instead of recomputing exprType.
                 const Ty armTy=tyIs64(want)?Ty::I64:e.type;
                 const bool wide=tyIs64(armTy);
+                // A float arm lives in the FP bank: the result
+                // move is FMOV, not the integer MOV (which left
+                // the result temporary's D/S register stale).
                 int t=temp();
+                auto moveArm=[&](int from){
+                    if(tyIsFloat(armTy))
+                        emit((armTy==Ty::F64?0x1e604000u:0x1e204000u)|(uint32_t(from)<<5)|uint32_t(t));
+                    else
+                        emit((wide?0xaa0003e0u:0x2a0003e0u)|(uint32_t(from)<<16)|uint32_t(t)); // MOV Tt, Wx
+                };
                 size_t toElse;const int cond=emitCondition(*e.a,toElse);
                 int x=gen(*e.b,armTy);
-                emit((wide?0xaa0003e0u:0x2a0003e0u)|(uint32_t(x)<<16)|uint32_t(t)); // MOV Tt, Wx
+                moveArm(x);
                 releaseTemp(x);
                 size_t toEnd=code.size();emit(0);
                 patchCond(toElse,cond,code.size());
                 int y=gen(*e.args[0],armTy);
-                emit((wide?0xaa0003e0u:0x2a0003e0u)|(uint32_t(y)<<16)|uint32_t(t));
+                moveArm(y);
                 releaseTemp(y);
                 patchBranch(toEnd,code.size());
                 return t;
@@ -2801,17 +2820,66 @@ struct Codegen {
     // and X1, because building it can clobber both.
     static constexpr uint32_t kRetBuf           = 8168;   // 16 bytes
     // How many eight-byte registers one argument of this type takes under
-    // AAPCS64. Aster has no floating-point types, so there is no HFA case, and
-    // a composite is classified by size alone: 1..8 bytes is one register,
-    // 9..16 is two, and anything larger never travels in registers at all.
+    // AAPCS64. A non-HFA composite is classified by size alone: 1..8 bytes
+    // is one register, 9..16 is two, and anything larger never travels in
+    // registers at all.
     static uint32_t aapcs64Slots(Ty t){ return (tyIsStruct(t)&&tySize(t)>8u)?2u:1u; }
+    // AAPCS64 homogeneous floating-point aggregate (HFA): a composite
+    // whose flattened members are 1..4 values of one floating-point
+    // type. It travels in consecutive S/D registers (v0-v7 bank),
+    // never in the integer bank and never by indirect copy — four
+    // doubles are 32 bytes and still register-passed. Nested structs
+    // and array fields flatten in declaration order; a union is not
+    // an HFA here (its members overlap, so the flattened-member rule
+    // does not apply the same way). Classification checked against
+    // aarch64-linux-gnu-gcc probes (2026-12-20): {double,double} in
+    // d0/d1, {float,float,float} in s0/s1/s2 and 16 stack bytes when
+    // spilled, a partial-register HFA spilling whole with NSRN
+    // pinned to 8, {double,long} (non-HFA) in an X register pair.
+    struct HfaInfo { bool is=false; Ty elem=Ty::F64; int count=0; uint32_t offsets[4]={0,0,0,0}; };
+    static bool hfaFlatten(int sid,uint32_t base,Ty& elem,int& count,uint32_t* offsets,int depth){
+        if(depth>8)return false;
+        const StructDef& sd=structOf(sid);
+        if(sd.isUnion||sd.fields.empty())return false;
+        for(const StructField& f:sd.fields){
+            const uint64_t n=f.dims.empty()?(f.len?f.len:1u):dimsProduct(f.dims);
+            if(n==0||n>4)return false;
+            for(uint64_t i=0;i<n;++i){
+                const uint32_t off=base+f.offset+uint32_t(i)*tySize(f.ty);
+                if(tyIsStruct(f.ty)){
+                    if(!hfaFlatten(f.ty.sid,off,elem,count,offsets,depth+1))return false;
+                }else if(tyIsFloat(f.ty)){
+                    if(count==0)elem=f.ty;
+                    else if(elem!=f.ty)return false;
+                    if(count>=4)return false;
+                    offsets[count++]=off;
+                }else return false;
+            }
+        }
+        return count>0;
+    }
+    static HfaInfo hfaOf(Ty t){
+        HfaInfo h;
+        if(!tyIsStruct(t))return h;
+        Ty elem=Ty::F64;int count=0;uint32_t offsets[4]={0,0,0,0};
+        if(!hfaFlatten(t.sid,0,elem,count,offsets,0))return h;
+        h.is=true;h.elem=elem;h.count=count;
+        for(int i=0;i<count;++i)h.offsets[i]=offsets[i];
+        return h;
+    }
     // A composite too large for two registers: passed as a pointer to a
     // caller-made copy, and returned through the hidden pointer in X8.
-    static bool structInMemory(Ty t){ return tyIsStruct(t)&&tySize(t)>16u; }
+    // An HFA is exempt however large it is (four doubles: 32 bytes in
+    // d0-d3).
+    static bool structInMemory(Ty t){ return tyIsStruct(t)&&tySize(t)>16u&&!hfaOf(t).is; }
     // Bytes one argument occupies, in the scratch grid and on the stack: a
     // register pair takes sixteen, and a memory composite only the eight of
-    // the address that replaces it.
-    static uint32_t argBytes(Ty t){ return structInMemory(t)?8u:aapcs64Slots(t)*8u; }
+    // the address that replaces it. An HFA occupies its size rounded up
+    // to eight ({float,float,float} spills into a 16-byte stack slot).
+    static uint32_t argBytes(Ty t){
+        if(hfaOf(t).is)return (tySize(t)+7u)&~uint32_t(7u);
+        return structInMemory(t)?8u:aapcs64Slots(t)*8u;
+    }
     // Where every argument lands, under AAPCS64. One definition, shared by the
     // caller that marshals the arguments and the callee that receives them, so
     // the two cannot disagree about which register holds which value.
@@ -2839,6 +2907,21 @@ struct Codegen {
         int ngrn=0,fpreg=0;uint32_t nsaa=0;
         for(size_t i=0;i<n;++i){
             const Ty t=i<ts.size()?ts[i]:Ty::I32;
+            // An HFA takes consecutive FP registers for all its
+            // members, or spills whole to the stack when they do
+            // not all fit — never split across the boundary — and
+            // a spill pins NSRN to 8 so every later FP argument
+            // also goes to the stack (AAPCS64 C.12/C.13, the FP
+            // twin of the integer rule below; gcc probe: seven
+            // doubles then {float,float} puts the pair and the
+            // following double on the stack, a following long
+            // still in x0).
+            const HfaInfo hfa=hfaOf(t);
+            if(hfa.is){
+                if(fpreg+hfa.count<=8){l.fp[i]=fpreg;l.count[i]=hfa.count;fpreg+=hfa.count;}
+                else { fpreg=8;l.stackOff[i]=nsaa;nsaa+=argBytes(t); }
+                continue;
+            }
             // v0.23.77-dev: an f64 argument takes the next d register, allocated
             // independently of the integer bank (AAPCS64: v0-v7 for the first
             // eight FP arguments, x0-x7 for the integers). Past eight it goes on
@@ -3462,6 +3545,17 @@ struct Codegen {
         // Registers first, while SP still points at the frame: these loads use
         // the offsets every pre-existing call has always used.
         for(size_t i=0;i<nargs;++i){
+            // An HFA argument rides in consecutive S/D registers,
+            // one member each, read from its staging slot at the
+            // member offsets. On the stack (fp<0) the stack-copy
+            // loop below moves its bytes whole.
+            const HfaInfo hfa=hfaOf(at(i));
+            if(hfa.is){
+                if(lay.fp[i]<0)continue;
+                for(int k=0;k<hfa.count;++k)
+                    loadStackOff(lay.fp[i]+k,uint32_t(scratchByte+argOff[i]+hfa.offsets[k]),hfa.elem);
+                continue;
+            }
             // v0.23.77-dev: an f64 argument rides in its d register, read from the
             // staging slot at its own width (LDR D), and never in x0-x7.
             if(tyIsFloat(at(i))){
@@ -3556,12 +3650,23 @@ struct Codegen {
             emitStructCopy(17,kGlobalBase,sretBytes);
         } else {
             d=temp();
+            // An HFA result comes back in v0..v(count-1), one
+            // member each; the members land in consecutive
+            // temporaries starting at d (emitStructStore stores
+            // them from there). Moves run high to low so a
+            // destination cannot overwrite a member not yet read.
+            const HfaInfo hfaRt=hfaOf(rt);
+            if(hfaRt.is){
+                for(int k=1;k<hfaRt.count;++k)(void)temp();
+                for(int k=hfaRt.count-1;k>=0;--k)
+                    emit((hfaRt.elem==Ty::F64?0x1e604000u:0x1e204000u)|(uint32_t(k)<<5)|uint32_t(d+k));
+            }
             // v0.23.77-dev: an f64 result comes back in d0 and moves in the FP
             // bank, with no second register.
             if(tyIsFloat(rt))emit((rt==Ty::F64?0x1e604000u:0x1e204000u)|uint32_t(d));   // FMOV D/Sd, D/S0
             // A struct result is eight bytes a register even when the struct
             // is narrower, so it moves at full width.
-            if(!tyIsFloat(rt)&&aapcs64Slots(rt)==2u){
+            if(!hfaRt.is&&!tyIsFloat(rt)&&aapcs64Slots(rt)==2u){
                 int d2=temp();                               // X1 carries the second half
                 // Preserve X1 before moving X0 when the first destination is
                 // live (for example, a struct call on the right side of an
@@ -3569,7 +3674,7 @@ struct Codegen {
                 // would overwrite the second return half before it is copied.
                 if(d2!=1)emit(movX(d2,1));
                 if(d!=0)emit(movX(d,0));
-            } else if(!tyIsFloat(rt) && d!=0) {
+            } else if(!hfaRt.is&&!tyIsFloat(rt) && d!=0) {
                 emit(((tyIs64(rt)||tyIsStruct(rt))?0xaa0003e0u:0x2a0003e0u)|uint32_t(d));
             }
         }
@@ -3656,6 +3761,16 @@ struct Codegen {
                 // callee is a named function — a direct call — so no signature
                 // rides along here.)
                 emitCallSeq(e,signature,size,dstSlot,indirect);
+            } else if(hfaOf(rt).is){
+                // HFA result: gen() hands back the first of
+                // count consecutive FP temporaries, one member
+                // each; store each at its member offset.
+                const HfaInfo hfa=hfaOf(rt);
+                int d=gen(e);
+                loadStackOff(17,dstSlot,Ty::I64);
+                for(int k=0;k<hfa.count;++k)
+                    emit(storeAtT(d+k,17,hfa.offsets[k],hfa.elem));
+                for(int k=hfa.count-1;k>=0;--k)releaseTemp(d+k);
             } else {
                 // One or two registers. gen() hands back the first one and the
                 // next temporary along, which is where X1 was put.
@@ -4022,7 +4137,18 @@ struct Codegen {
                 throw Error("return type mismatch in function "+functionName+": expected "+
                             tyNameFull(retTy)+", got "+tyNameFull(actual));
             usesStructScratch=true;
-            if(structInMemory(retTy)){
+            if(hfaOf(retTy).is){
+                // HFA result: build it in claimed scratch (up to
+                // 32 bytes, past kRetBuf's 16), then load one
+                // member per S/D register v0..v(count-1).
+                const HfaInfo hfa=hfaOf(retTy);
+                const uint32_t stage=claimScratch(tySize(retTy));
+                emitAddOff(kGlobalBase,31,stage);
+                emitStructStore(e);
+                for(int k=0;k<hfa.count;++k)
+                    loadStackOff(k,stage+hfa.offsets[k],hfa.elem);
+                releaseScratch(stage);
+            } else if(structInMemory(retTy)){
                 // Larger than 16 bytes: the caller handed its buffer over in
                 // X8, which the prologue saved, so the value goes straight
                 // through it and the pointer comes back in X0 either way.
@@ -4051,7 +4177,18 @@ struct Codegen {
             throw Error("return type mismatch in function "+functionName+": expected i32, got bool");
         }
         int v=(currentReturnBool&&isBool)?genBool(e):gen(e,retTy);
-        emit((tyIs64(retTy)||currentReturnPtr?0xaa0003e0u:0x2a0003e0u)|(uint32_t(v)<<16));releaseTemp(v);
+        if(tyIsFloat(retTy)&&v!=0){
+            // A float result returns in D0/S0. The integer MOV
+            // below never touched the FP bank, so a result that
+            // landed in a nonzero temporary (a conditional's
+            // arm, say) returned whatever D0 already held. At
+            // v==0 the value is already in D0/S0 and the
+            // historical MOV stands, byte for byte.
+            emit((retTy==Ty::F64?0x1e604000u:0x1e204000u)|(uint32_t(v)<<5));   // FMOV D/S0, D/Sv
+        }else{
+            emit((tyIs64(retTy)||currentReturnPtr?0xaa0003e0u:0x2a0003e0u)|(uint32_t(v)<<16));
+        }
+        releaseTemp(v);
         // A u8/u16 return is narrowed to its declared width before the caller
         // can consume it, exactly as a u8/u16 store is (v0.23.61-dev).
         if(retTy==Ty::U8||retTy==Ty::Char)emit(0x53001c00u);       // UXTB W0, W0
@@ -4741,7 +4878,13 @@ struct Codegen {
         // ADRP/ADD against __aster_tls_block, materialized into X17 so the MSR
         // can take it directly (no extra move). The stub sits after the frame
         // placeholder so the SUB SP fixup at code[0] (below) leaves it intact.
-        if(isMain&&hasTls){
+        // Never in the dynamic PIE shape (extVarGat): the
+        // interpreter already pointed TPIDR_EL0 at the real TLS
+        // area (libc's errno lives there), and clobbering it
+        // with our own block base would break every libc TLS
+        // access after entry. Our own thread-locals are reached
+        // through TLSDESC descriptors there instead.
+        if(isMain&&hasTls&&!extVarGat){
             size_t adrp=code.size();
             emit(0x90000000u|17u);                            // ADRP X17, __aster_tls_block
             relocations.push_back({uint64_t(adrp)*4,"__aster_tls_block",kRelAdrp});
@@ -4814,7 +4957,13 @@ struct Codegen {
                 // in registers it is one or two eight-byte halves to spill, and
                 // on the stack or behind a pointer it is a copy to make.
                 emit(addImm(17,31,pbase));
-                if(lay.reg[i]>=0&&!structInMemory(pt)){
+                if(hfaOf(pt).is&&lay.fp[i]>=0){
+                    // HFA in FP registers: spill one member per
+                    // S/D register to its slot offset.
+                    const HfaInfo hfa=hfaOf(pt);
+                    for(int k=0;k<hfa.count;++k)
+                        storeStackOff(lay.fp[i]+k,pbase+hfa.offsets[k],hfa.elem);
+                } else if(lay.reg[i]>=0&&!structInMemory(pt)){
                     emit(storeVar64(lay.reg[i],pslot));
                     if(tySize(pt)>8)emit(storeVar64(lay.reg[i]+1,pslot+1));
                 } else if(lay.reg[i]>=0){

@@ -34,6 +34,24 @@
 # positional and named (函数名=/库名=) spellings. The static
 # shape must refuse the declaration by name; unknown types,
 # non-@静态 and non-empty bodies are named compile errors.
+# Cold-item probe (ext3, 2026-12-20 外部函数线): stack-passed
+# arguments (integer/FP/mixed/variadic/callback), @外部结构体
+# pass/return (8/12/24B, HFA double/float/quad, mixed, bool-as-
+# int, composite/HFA spill and stack forms, null as zero),
+# TLS @外部变量 (线程局部=真: TLSDESC + undefined STT_TLS,
+# errno, pthread isolation) against a self-built C probe
+# library (aarch64-linux-gnu-gcc; named SKIP without it), and
+# instance-method context callbacks (qsort_r). The C probe is
+# the independent AAPCS64 witness: it is compiled by GCC from
+# the C declarations, never derived from the emitter. Named
+# refusals cover struct text/nested/array/base/generic fields,
+# struct+variadic, struct external variable, TLS static shape
+# and TLS/non-TLS conflict, virtual instance callback and
+# misplaced @外部结构体. ASTER_OLD (a pre-this-line binary,
+# e.g. built from the base commit in a clean worktree with
+# cmake -S. -B build-cmake -DCMAKE_CXX_FLAGS="-O2 -Werror"
+# && cmake --build build-cmake -j1 --target aster) must fail
+# ext3 and keep hello byte-identical (old-fail / new-pass).
 # Edge probe (ext2, 2026-12-20 dl3): 单精度小数 sqrtf/fabsf
 # (s registers), 逻辑型 isalpha (nonzero normalized to 真) and
 # bool-as-int argument, variadic snprintf （变参=真， mixed
@@ -42,7 +60,7 @@
 # environ/optind/optarg (GOT + GLOB_DAT), and the dynamic
 # 调用单精度函数 shape. Named refusals cover variadic arity/
 # type errors, non-variadic extra arguments, @外部变量 static
-# shape and callback non-@静态/ambiguous overloads; an unused
+# shape and callback virtual/ambiguous overloads; an unused
 # declaration probe proves gc drops the import and DT_NEEDED.
 # --linux-static 档: no interpreter, so 打开 must fail by name
 # (invalid library + 取错误信息 naming the static shape), never
@@ -969,8 +987,691 @@ else
     echo "SKIP qemu @外部函数边角 run: no aarch64 glibc sysroot / qemu-aarch64 on this host"
 fi
 
+
+# ---- 外部函数冷门项 ext3:栈参/结构体/TLS/实例回调 ----
+cat >"$TMP/ext3.t" <<'EOF'
+@外部结构体
+类 点
+    变量 横: 整数
+    变量 纵: 整数
+结束 类
+
+@外部结构体
+类 三元组
+    变量 甲: 整数
+    变量 乙: 整数
+    变量 丙: 整数
+结束 类
+
+@外部结构体
+类 大三元组
+    变量 甲: 长整数
+    变量 乙: 长整数
+    变量 丙: 长整数
+结束 类
+
+@外部结构体
+类 双小数
+    变量 甲: 小数
+    变量 乙: 小数
+结束 类
+
+@外部结构体
+类 三单精度
+    变量 甲: 单精度小数
+    变量 乙: 单精度小数
+    变量 丙: 单精度小数
+结束 类
+
+@外部结构体
+类 双单精度
+    变量 甲: 单精度小数
+    变量 乙: 单精度小数
+结束 类
+
+@外部结构体
+类 混合体
+    变量 值: 小数
+    变量 数: 长整数
+结束 类
+
+@外部结构体
+类 带逻辑
+    变量 标志: 逻辑型
+    变量 值: 长整数
+结束 类
+
+@外部结构体
+类 四小数
+    变量 甲: 小数
+    变量 乙: 小数
+    变量 丙: 小数
+    变量 丁: 小数
+结束 类
+
+类 探针
+    @静态
+    @外部函数([[sum10l]], [[libextprobe.so]])
+    方法 十长和(甲: 长整数, 乙: 长整数, 丙: 长整数, 丁: 长整数, 戊: 长整数, 己: 长整数, 庚: 长整数, 辛: 长整数, 壬: 长整数, 癸: 长整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[mix_stack]], [[libextprobe.so]])
+    方法 混排栈(甲: 长整数, 乙: 长整数, 丙: 长整数, 丁: 长整数, 戊: 长整数, 己: 长整数, 庚: 长整数, 辛: 长整数, 壬: 整数, 小一: 小数, 单一: 单精度小数, 癸: 整数, 小二: 小数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[fsum_stack]], [[libextprobe.so]])
+    方法 浮点栈(小一: 小数, 小二: 小数, 小三: 小数, 小四: 小数, 小五: 小数, 小六: 小数, 小七: 小数, 小八: 小数, 单九: 单精度小数, 长一: 长整数, 小九: 小数, 整一: 整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[snprintf]], [[libc.so]], 变参=真)
+    方法 格式化(缓冲区: 长整数, 大小: 长整数, 格式: 文本): 整数
+    结束 方法
+
+    @静态
+    @外部函数([[malloc]], [[libc.so]])
+    方法 分配内存(大小: 长整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[strdup]], [[libc.so]])
+    方法 指针到文本(指针: 长整数): 文本
+    结束 方法
+
+    @静态
+    @外部函数([[call_cb10]], [[libextprobe.so]])
+    方法 调十参回调(回调: 长整数, 基数: 长整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[call_cb_mix]], [[libextprobe.so]])
+    方法 调混排回调(回调: 长整数, 基数: 长整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[sum_p]], [[libextprobe.so]])
+    方法 点和(值: 点): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[mk_p]], [[libextprobe.so]])
+    方法 造点(值: 整数): 点
+    结束 方法
+
+    @静态
+    @外部函数([[sum_t]], [[libextprobe.so]])
+    方法 三元和(值: 三元组): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[mk_t]], [[libextprobe.so]])
+    方法 造三元(值: 整数): 三元组
+    结束 方法
+
+    @静态
+    @外部函数([[sum_b]], [[libextprobe.so]])
+    方法 大三元和(值: 大三元组): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[mk_b]], [[libextprobe.so]])
+    方法 造大三元(值: 长整数): 大三元组
+    结束 方法
+
+    @静态
+    @外部函数([[sum_h2d]], [[libextprobe.so]])
+    方法 双小数和(值: 双小数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[mk_h2d]], [[libextprobe.so]])
+    方法 造双小数(值: 小数): 双小数
+    结束 方法
+
+    @静态
+    @外部函数([[sum_h3f]], [[libextprobe.so]])
+    方法 三单和(值: 三单精度): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[mk_h3f]], [[libextprobe.so]])
+    方法 造三单(值: 单精度小数): 三单精度
+    结束 方法
+
+    @静态
+    @外部函数([[sum_mix]], [[libextprobe.so]])
+    方法 混合和(值: 混合体): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[mk_mix]], [[libextprobe.so]])
+    方法 造混合(值: 长整数): 混合体
+    结束 方法
+
+    @静态
+    @外部函数([[sum_wb]], [[libextprobe.so]])
+    方法 带逻辑和(值: 带逻辑): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[t_at7]], [[libextprobe.so]])
+    方法 七后三元(甲: 长整数, 乙: 长整数, 丙: 长整数, 丁: 长整数, 戊: 长整数, 己: 长整数, 庚: 长整数, 值: 三元组, 尾: 长整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[h2f_partial]], [[libextprobe.so]])
+    方法 部分双单(小一: 小数, 小二: 小数, 小三: 小数, 小四: 小数, 小五: 小数, 小六: 小数, 小七: 小数, 值: 双单精度, 尾: 小数, 长一: 长整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[t_stack]], [[libextprobe.so]])
+    方法 栈上三元(甲: 长整数, 乙: 长整数, 丙: 长整数, 丁: 长整数, 戊: 长整数, 己: 长整数, 庚: 长整数, 辛: 长整数, 值: 三元组, 尾: 长整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[h3f_stack]], [[libextprobe.so]])
+    方法 栈上三单(小一: 小数, 小二: 小数, 小三: 小数, 小四: 小数, 小五: 小数, 小六: 小数, 小七: 小数, 小八: 小数, 值: 三单精度, 尾: 小数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[sum_h4d]], [[libextprobe.so]])
+    方法 四小数和(值: 四小数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[mk_h4d]], [[libextprobe.so]])
+    方法 造四小数(值: 小数): 四小数
+    结束 方法
+
+    @静态
+    @外部函数([[tls_thread_isolated]], [[libextprobe.so]])
+    方法 线程隔离(): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[tls_set]], [[libextprobe.so]])
+    方法 设置线程计数(值: 整数)
+    结束 方法
+
+    @静态
+    @外部函数([[tls_get]], [[libextprobe.so]])
+    方法 读取线程计数(): 整数
+    结束 方法
+
+    @静态
+    @外部函数([[set_errno42]], [[libextprobe.so]])
+    方法 设置错误号()
+    结束 方法
+
+    @静态
+    @外部函数([[get_errno]], [[libextprobe.so]])
+    方法 读取错误号(): 整数
+    结束 方法
+
+    @静态
+    @外部函数([[call_ctx]], [[libextprobe.so]])
+    方法 调上下文回调(回调: 长整数, 上下文: 长整数, 甲: 长整数, 乙: 长整数): 长整数
+    结束 方法
+
+    @静态
+    @外部函数([[qsort_r]], [[libc.so]])
+    方法 带上下文排序(基址: 长整数, 个数: 长整数, 元素大小: 长整数, 比较器: 长整数, 上下文: 长整数)
+    结束 方法
+
+    @静态
+    @外部函数([[memcmp]], [[libc.so]])
+    方法 比较内存(左: 长整数, 右: 长整数, 个数: 长整数): 整数
+    结束 方法
+结束 类
+
+类 线程变量表
+    @静态
+    @外部变量([[ext_tls_counter]], [[libextprobe.so]], 线程局部=真)
+    变量 线程计数: 整数
+
+    @静态
+    @外部变量([[ext_tls_long]], [[libextprobe.so]], 线程局部=真)
+    变量 线程长数: 长整数
+
+    @静态
+    @外部变量([[errno]], [[libc.so]], 线程局部=真)
+    变量 错误号: 整数
+结束 类
+
+类 回调表
+    @静态
+    方法 十参和(甲: 长整数, 乙: 长整数, 丙: 长整数, 丁: 长整数, 戊: 长整数, 己: 长整数, 庚: 长整数, 辛: 长整数, 壬: 长整数, 癸: 长整数): 长整数
+        返回 甲 + 2 * 乙 + 3 * 丙 + 4 * 丁 + 5 * 戊 + 6 * 己 + 7 * 庚 + 8 * 辛 + 9 * 壬 + 10 * 癸
+    结束 方法
+
+    @静态
+    方法 混排和(小一: 小数, 小二: 小数, 小三: 小数, 小四: 小数, 小五: 小数, 小六: 小数, 小七: 小数, 小八: 小数, 小九: 小数, 长一: 长整数): 长整数
+        如果 小九 != 9.5 则
+            返回 -1
+        结束 如果
+        返回 长一 + 9
+    结束 方法
+结束 类
+
+类 比较器
+    变量 方向: 长整数
+    变量 偏移: 长整数
+
+    方法 比较(左: 长整数, 右: 长整数): 整数
+        变量 结果: 整数 = 探针.比较内存(左, 右, 1)
+        如果 本对象.方向 < 0 则
+            结果 = 0 - 结果
+        结束 如果
+        返回 结果
+    结束 方法
+
+    方法 相加(甲: 长整数, 乙: 长整数): 长整数
+        返回 甲 + 乙 + 本对象.偏移
+    结束 方法
+结束 类
+
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        // 栈上传参:10 个长整数,第 9/10 个在栈上
+        如果 探针.十长和(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) != 385 则
+            返回 101
+        结束 如果
+        控制台.输出行([[ext3-stack10-ok]])
+        // 混排:整数栈槽与浮点寄存器独立
+        变量 单一: 单精度小数 = 2.5
+        如果 探针.混排栈(1, 2, 3, 4, 5, 6, 7, 8, 9, 1.5, 单一, 10, 2.5) != 8 + 900 + 10000 + 15 + 250 + 2500 则
+            返回 102
+        结束 如果
+        控制台.输出行([[ext3-stack-mix-ok]])
+        // 浮点栈:第 9 个浮点在栈上,整数仍走寄存器
+        变量 单九: 单精度小数 = 3.5
+        如果 探针.浮点栈(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 单九, 7, 1.5, 9) != 36 + 35 + 700 + 1500 + 90000 则
+            返回 103
+        结束 如果
+        控制台.输出行([[ext3-stack-fp-ok]])
+        // 变参栈部分:8 个长整数变参,后 3 个在栈上;小数走 d 寄存器
+        变量 缓冲区: 长整数 = 探针.分配内存(256)
+        如果 缓冲区 == 0 则
+            返回 104
+        结束 如果
+        探针.格式化(缓冲区, 256, [[%d %d %d %d %d %d %d %d %.1f %.1f]], 1, 2, 3, 4, 5, 6, 7, 8, 2.5, 3.5)
+        如果 探针.指针到文本(缓冲区) != [[1 2 3 4 5 6 7 8 2.5 3.5]] 则
+            控制台.输出行([[ext3-variadic-stack=]] + 探针.指针到文本(缓冲区))
+            返回 105
+        结束 如果
+        控制台.输出行([[ext3-variadic-stack-ok]])
+        // 回调栈参:C 调 .t 十参方法
+        变量 回调地址: 长整数 = 动态库.取方法地址(回调表.十参和)
+        如果 探针.调十参回调(回调地址, 0) != 385 则
+            返回 106
+        结束 如果
+        变量 混排回调地址: 长整数 = 动态库.取方法地址(回调表.混排和)
+        如果 探针.调混排回调(混排回调地址, 100) != 109 则
+            返回 107
+        结束 如果
+        控制台.输出行([[ext3-callback-stack-ok]])
+        // 结构体:8 字节寄存器
+        变量 点值: 点 = 创建 点
+        点值.横 = 3
+        点值.纵 = 4
+        如果 探针.点和(点值) != 34 则
+            返回 111
+        结束 如果
+        变量 新点: 点 = 探针.造点(5)
+        如果 新点.横 != 5 或 新点.纵 != 6 则
+            返回 112
+        结束 如果
+        // 结构体:12 字节寄存器对
+        变量 三元值: 三元组 = 创建 三元组
+        三元值.甲 = 1
+        三元值.乙 = 2
+        三元值.丙 = 3
+        如果 探针.三元和(三元值) != 123 则
+            返回 113
+        结束 如果
+        变量 新三元: 三元组 = 探针.造三元(4)
+        如果 新三元.甲 != 4 或 新三元.乙 != 5 或 新三元.丙 != 6 则
+            返回 114
+        结束 如果
+        // 结构体:24 字节间接传参 + sret 返回
+        变量 大值: 大三元组 = 创建 大三元组
+        大值.甲 = 1
+        大值.乙 = 2
+        大值.丙 = 3
+        如果 探针.大三元和(大值) != 123 则
+            返回 115
+        结束 如果
+        变量 新大值: 大三元组 = 探针.造大三元(7)
+        如果 新大值.甲 != 7 或 新大值.乙 != 8 或 新大值.丙 != 9 则
+            返回 116
+        结束 如果
+        控制台.输出行([[ext3-struct-basic-ok]])
+        // HFA:双小数走 d0/d1
+        变量 双值: 双小数 = 创建 双小数
+        双值.甲 = 1.5
+        双值.乙 = 2.0
+        如果 探针.双小数和(双值) != 17 则
+            返回 117
+        结束 如果
+        变量 新双值: 双小数 = 探针.造双小数(3.0)
+        如果 新双值.甲 != 3.0 或 新双值.乙 != 3.5 则
+            返回 118
+        结束 如果
+        // HFA:三单精度走 s0/s1/s2
+        变量 三单值: 三单精度 = 创建 三单精度
+        三单值.甲 = 1.0
+        三单值.乙 = 2.0
+        三单值.丙 = 3.0
+        如果 探针.三单和(三单值) != 123 则
+            返回 119
+        结束 如果
+        变量 单基: 单精度小数 = 4.0
+        变量 新三单: 三单精度 = 探针.造三单(单基)
+        如果 新三单.甲 != 4.0 或 新三单.乙 != 5.0 或 新三单.丙 != 6.0 则
+            返回 120
+        结束 如果
+        // 非 HFA 混合:小数+长整数走 x 寄存器对
+        变量 混合值: 混合体 = 创建 混合体
+        混合值.值 = 1.5
+        混合值.数 = 7
+        如果 探针.混合和(混合值) != 22 则
+            返回 121
+        结束 如果
+        变量 新混合: 混合体 = 探针.造混合(10)
+        如果 新混合.值 != 10.5 或 新混合.数 != 20 则
+            返回 122
+        结束 如果
+        // 逻辑型字段按 C int 占 4 字节
+        变量 逻辑值: 带逻辑 = 创建 带逻辑
+        逻辑值.标志 = 真
+        逻辑值.值 = 5
+        如果 探针.带逻辑和(逻辑值) != 1005 则
+            返回 123
+        结束 如果
+        // HFA:四小数 32 字节仍走 d0-d3,不走 sret
+        变量 四值: 四小数 = 创建 四小数
+        四值.甲 = 1.0
+        四值.乙 = 2.0
+        四值.丙 = 3.0
+        四值.丁 = 4.0
+        如果 探针.四小数和(四值) != 1234 则
+            返回 129
+        结束 如果
+        变量 新四值: 四小数 = 探针.造四小数(5.0)
+        如果 新四值.甲 != 5.0 或 新四值.乙 != 6.0 或 新四值.丙 != 7.0 或 新四值.丁 != 8.0 则
+            返回 130
+        结束 如果
+        控制台.输出行([[ext3-struct-hfa-ok]])
+        // 复合溢出:ngrn=7 时 12 字节结构体整块上栈,尾参也上栈
+        如果 探针.七后三元(1, 2, 3, 4, 5, 6, 7, 三元值, 9) != 7 + 123 + 90000 则
+            返回 124
+        结束 如果
+        // HFA 部分溢出:NSRN=7 时双单精度整块上栈,尾小数也上栈
+        变量 双单值: 双单精度 = 创建 双单精度
+        双单值.甲 = 1.0
+        双单值.乙 = 2.0
+        如果 探针.部分双单(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 双单值, 2.5, 9) != 7 + 12 + 250 + 90000 则
+            返回 125
+        结束 如果
+        // 结构体在栈上
+        如果 探针.栈上三元(1, 2, 3, 4, 5, 6, 7, 8, 三元值, 9) != 8 + 123 + 90000 则
+            返回 126
+        结束 如果
+        如果 探针.栈上三单(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 三单值, 2.5) != 8 + 123 + 2500 则
+            返回 127
+        结束 如果
+        // 空对象按零结构体传入
+        变量 空点: 点 = 空
+        如果 探针.点和(空点) != 0 则
+            返回 128
+        结束 如果
+        控制台.输出行([[ext3-struct-stack-ok]])
+        // TLS 外部变量:C 写 .t 读,.t 写 C 读
+        探针.设置线程计数(111)
+        如果 线程变量表.线程计数 != 111 则
+            返回 131
+        结束 如果
+        线程变量表.线程计数 = 222
+        如果 探针.读取线程计数() != 222 则
+            返回 132
+        结束 如果
+        线程变量表.线程长数 = 1234567890123
+        如果 线程变量表.线程长数 != 1234567890123 则
+            返回 133
+        结束 如果
+        探针.设置错误号()
+        如果 线程变量表.错误号 != 42 则
+            返回 134
+        结束 如果
+        线程变量表.错误号 = 7
+        如果 探针.读取错误号() != 7 则
+            返回 135
+        结束 如果
+        // 子线程改自己的 TLS/errno,主线程不受影响
+        如果 探针.线程隔离() != 1 则
+            返回 136
+        结束 如果
+        如果 线程变量表.线程计数 != 222 或 线程变量表.错误号 != 7 则
+            返回 137
+        结束 如果
+        控制台.输出行([[ext3-tls-ok]])
+        // 实例方法回调:上下文即对象地址
+        变量 比较器实例: 比较器 = 创建 比较器
+        比较器实例.方向 = 1
+        比较器实例.偏移 = 1000
+        变量 实例回调: 长整数 = 动态库.取方法地址(比较器.相加, [[上下文在前]])
+        如果 探针.调上下文回调(实例回调, 比较器实例.取地址(), 3, 4) != 1007 则
+            返回 141
+        结束 如果
+        // qsort_r:方向字段决定升降序
+        探针.格式化(缓冲区, 256, [[edcba]])
+        变量 比较地址: 长整数 = 动态库.取方法地址(比较器.比较)
+        比较器实例.方向 = 1
+        探针.带上下文排序(缓冲区, 5, 1, 比较地址, 比较器实例.取地址())
+        如果 探针.指针到文本(缓冲区) != [[abcde]] 则
+            返回 142
+        结束 如果
+        探针.格式化(缓冲区, 256, [[edcba]])
+        比较器实例.方向 = -1
+        探针.带上下文排序(缓冲区, 5, 1, 比较地址, 比较器实例.取地址())
+        如果 探针.指针到文本(缓冲区) != [[edcba]] 则
+            返回 143
+        结束 如果
+        控制台.输出行([[ext3-instance-callback-ok]])
+        返回 0
+    结束 方法
+结束 类
+EOF
+cat >"$TMP/extprobe.c" <<'EOF'
+#include <errno.h>
+#include <stdlib.h>
+long sum10l(long a1,long a2,long a3,long a4,long a5,long a6,long a7,long a8,long a9,long a10){
+  return a1+2*a2+3*a3+4*a4+5*a5+6*a6+7*a7+8*a8+9*a9+10*a10; }
+long mix_stack(long a1,long a2,long a3,long a4,long a5,long a6,long a7,long a8,
+               int i9, double d1, float f1, int i10, double d2){
+  return a8 + i9*100 + i10*1000 + (long)(d1*10) + (long)(f1*100) + (long)(d2*1000); }
+long fsum_stack(double d1,double d2,double d3,double d4,double d5,double d6,double d7,double d8,
+                float f9, long l1, double d9, int i1){
+  return (long)(d1+d2+d3+d4+d5+d6+d7+d8) + (long)(f9*10) + l1*100 + (long)(d9*1000) + i1*10000; }
+long call_cb10(long (*cb)(long,long,long,long,long,long,long,long,long,long), long base){
+  return cb(base+1,base+2,base+3,base+4,base+5,base+6,base+7,base+8,base+9,base+10); }
+long call_cb_mix(long (*cb)(double,double,double,double,double,double,double,double,double,long), long base){
+  return cb(1,2,3,4,5,6,7,8,9.5,base); }
+struct P { int x, y; };
+struct T { int a, b, c; };
+struct B { long a, b, c; };
+struct H2d { double a, b; };
+struct H3f { float a, b, c; };
+struct H2f { float a, b; };
+struct Mix { double d; long l; };
+struct WithBool { int flag; long v; };
+long sum_p(struct P p){ return p.x*10+p.y; }
+struct P mk_p(int v){ struct P p={v, v+1}; return p; }
+long sum_t(struct T t){ return t.a*100+t.b*10+t.c; }
+struct T mk_t(int v){ struct T t={v, v+1, v+2}; return t; }
+long sum_b(struct B b){ return b.a*100+b.b*10+b.c; }
+struct B mk_b(long v){ struct B b={v, v+1, v+2}; return b; }
+long sum_h2d(struct H2d h){ return (long)(h.a*10+h.b); }
+struct H2d mk_h2d(double v){ struct H2d h={v, v+0.5}; return h; }
+long sum_h3f(struct H3f h){ return (long)(h.a*100+h.b*10+h.c); }
+struct H3f mk_h3f(float v){ struct H3f h={v, v+1, v+2}; return h; }
+long sum_mix(struct Mix m){ return (long)(m.d*10)+m.l; }
+struct Mix mk_mix(long v){ struct Mix m={v+0.5, v*2}; return m; }
+long sum_wb(struct WithBool w){ return w.flag*1000+w.v; }
+long t_at7(long a1,long a2,long a3,long a4,long a5,long a6,long a7, struct T t, long tail){
+  return a7 + t.a*100+t.b*10+t.c + tail*10000; }
+long h2f_partial(double d1,double d2,double d3,double d4,double d5,double d6,double d7,
+                 struct H2f h, double tail, long l){
+  return (long)(d7) + (long)(h.a*10+h.b) + (long)(tail*100) + l*10000; }
+long t_stack(long a1,long a2,long a3,long a4,long a5,long a6,long a7,long a8, struct T t, long tail){
+  return a8 + t.a*100+t.b*10+t.c + tail*10000; }
+long h3f_stack(double d1,double d2,double d3,double d4,double d5,double d6,double d7,double d8,
+               struct H3f h, double tail){
+  return (long)d8 + (long)(h.a*100+h.b*10+h.c) + (long)(tail*1000); }
+__thread int ext_tls_counter;
+__thread long ext_tls_long;
+void tls_set(int v){ ext_tls_counter=v; }
+int tls_get(void){ return ext_tls_counter; }
+void set_errno42(void){ errno=42; }
+int get_errno(void){ return errno; }
+long call_ctx(long (*cb)(void*,long,long), void* ctx, long a, long b){ return cb(ctx,a,b); }
+#include <pthread.h>
+static void* tls_worker(void* arg){ (void)arg; ext_tls_counter=999; errno=99; return 0; }
+long tls_thread_isolated(void){
+  int before_c=ext_tls_counter; int before_e=errno;
+  pthread_t th; if(pthread_create(&th,0,tls_worker,0)!=0) return -1;
+  pthread_join(th,0);
+  return (ext_tls_counter==before_c && errno==before_e) ? 1 : 0;
+}
+struct H4d { double a,b,c,d; };
+long sum_h4d(struct H4d h){ return (long)(h.a*1000+h.b*100+h.c*10+h.d); }
+struct H4d mk_h4d(double v){ struct H4d h={v,v+1,v+2,v+3}; return h; }
+EOF
+"$BIN" build-t --linux "$TMP/ext3.t" -o "$TMP/ext3" >"$TMP/build-ext3.log" 2>&1
+python3 - "$TMP/ext3" <<'PY'
+import struct, sys
+path = sys.argv[1]
+data = open(path, "rb").read()
+assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1
+e_phoff, = struct.unpack_from("<Q", data, 32)
+e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+ph = [struct.unpack_from("<IIQQQQQQ", data, e_phoff + i * 56)
+      for i in range(e_phnum)]
+def off_of(vaddr):
+    for t, f, off, va, pa, fsz, msz, al in ph:
+        if t == 1 and va <= vaddr < va + fsz:
+            return off + (vaddr - va)
+    raise AssertionError(f"vaddr {vaddr:#x} not in any PT_LOAD")
+dyn = [p for p in ph if p[0] == 2]
+assert dyn, "missing PT_DYNAMIC"
+_, _, doff, _, _, dfsz, _, _ = dyn[0]
+tagmap = {}
+for i in range(dfsz // 16):
+    tag, val = struct.unpack_from("<qQ", data, doff + i * 16)
+    tagmap.setdefault(tag, []).append(val)
+    if tag == 0:
+        break
+strtab = off_of(tagmap[5][0])
+def dynstr(n):
+    end = data.index(b"\0", strtab + n)
+    return data[strtab + n:end].decode()
+needed = [dynstr(v) for v in tagmap.get(1, [])]
+assert set(needed) == {"libc.so", "libextprobe.so"}, \
+    f"DT_NEEDED={needed}, want libc.so+libextprobe.so"
+symtab = off_of(tagmap[6][0])
+ghoff = off_of(tagmap[0x6FFFFEF5][0])
+nbuckets, symoffset, bloom_size, bloom_shift = struct.unpack_from(
+    "<IIII", data, ghoff)
+buckets_at = ghoff + 16 + bloom_size * 8
+buckets = struct.unpack_from("<%dI" % nbuckets, data, buckets_at)
+chain_at = buckets_at + nbuckets * 4
+count = symoffset
+for b in buckets:
+    if b == 0:
+        continue
+    i = b
+    while True:
+        h, = struct.unpack_from("<I", data, chain_at + (i - symoffset) * 4)
+        i += 1
+        if h & 1:
+            break
+    count = max(count, i)
+syms = []
+for i in range(count):
+    name, info, other, shndx, value, size = struct.unpack_from(
+        "<IBBHQQ", data, symtab + i * 24)
+    syms.append((dynstr(name) if name else "", info, shndx, size))
+undef = {n for n, info, shndx, size in syms if n and shndx == 0}
+want_func = {"sum10l", "mix_stack", "fsum_stack", "snprintf",
+             "malloc", "strdup", "call_cb10", "call_cb_mix",
+             "sum_p", "mk_p", "sum_t", "mk_t", "sum_b", "mk_b",
+             "sum_h2d", "mk_h2d", "sum_h3f", "mk_h3f", "sum_mix",
+             "mk_mix", "sum_wb", "t_at7", "h2f_partial", "t_stack",
+             "h3f_stack", "sum_h4d", "mk_h4d", "tls_thread_isolated",
+             "tls_set", "tls_get", "set_errno42", "get_errno",
+             "call_ctx", "qsort_r", "memcmp"}
+want_tls = {"ext_tls_counter", "ext_tls_long", "errno"}
+assert undef == want_func | want_tls, \
+    f"undefined dynsym={sorted(undef)}"
+for n, info, shndx, size in syms:
+    if n in want_func:
+        assert info == 0x12, f"{n} st_info={info:#x}, want GLOBAL FUNC"
+    if n in want_tls:
+        assert info == 0x16, f"{n} st_info={info:#x}, want GLOBAL TLS"
+rela = off_of(tagmap[7][0]); relasz = tagmap[8][0]
+jump, glob, tlsdesc = set(), set(), {}
+for i in range(relasz // 24):
+    r_off, r_info, r_add = struct.unpack_from("<QQq", data, rela + i * 24)
+    r_sym, r_type = r_info >> 32, r_info & 0xFFFFFFFF
+    if r_type == 1026:
+        jump.add(syms[r_sym][0])
+    elif r_type == 1025:
+        glob.add(syms[r_sym][0])
+    elif r_type == 1031:
+        tlsdesc[syms[r_sym][0]] = r_off
+        assert r_add == 0, f"TLSDESC {syms[r_sym][0]} addend={r_add}"
+assert jump == want_func, f"JUMP_SLOT symbols={sorted(jump)}"
+assert not (glob & want_tls), f"TLS via GLOB_DAT: {sorted(glob & want_tls)}"
+assert set(tlsdesc) == want_tls, f"TLSDESC symbols={sorted(tlsdesc)}"
+for n, slot in tlsdesc.items():
+    ok = any(t == 1 and (f & 2) and va <= slot and slot + 16 <= va + fsz
+             for t, f, off, va, pa, fsz, msz, al in ph)
+    assert ok, f"TLSDESC descriptor for {n} at {slot:#x} not in a writable PT_LOAD"
+print(f"ext3 structure ok: DT_NEEDED={needed} func={len(jump)} tls={sorted(tlsdesc)}")
+PY
+echo "PASS ext3 结构 (DT_NEEDED libc.so+libextprobe.so, STT_TLS+TLSDESC, 无 TLS GLOB_DAT)"
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 \
+   && [ -f "$SYSROOT_SRC/ld-linux-aarch64.so.1" ] \
+   && [ -f "$SYSROOT_SRC/libc.so.6" ] \
+   && command -v qemu-aarch64 >/dev/null 2>&1; then
+    aarch64-linux-gnu-gcc -O2 -fPIC -shared \
+        -o "$SYS/lib/libextprobe.so" "$TMP/extprobe.c"
+    set +e
+    out=$(qemu-aarch64 -L "$SYS" "$TMP/ext3" 2>"$TMP/ext3.err")
+    code=$?
+    set -e
+    echo "$out"
+    [ "$code" = 0 ] || { echo "FAIL ext3 exit=$code"; cat "$TMP/ext3.err"; exit 1; }
+    for want in "ext3-stack10-ok" "ext3-stack-mix-ok" "ext3-stack-fp-ok" \
+                "ext3-variadic-stack-ok" "ext3-callback-stack-ok" \
+                "ext3-struct-basic-ok" "ext3-struct-hfa-ok" \
+                "ext3-struct-stack-ok" "ext3-tls-ok" \
+                "ext3-instance-callback-ok"; do
+        case "$out" in
+            *"$want"*) ;;
+            *) echo "FAIL ext3 output missing: $want"; exit 1 ;;
+        esac
+    done
+    echo "PASS ext3 qemu 真跑 (栈参/结构体 HFA/TLS errno/实例回调 qsort_r)"
+else
+    echo "SKIP qemu ext3 run: no aarch64-linux-gnu-gcc / glibc sysroot / qemu-aarch64 on this host"
+fi
+
 # 边角具名拒绝:变参少参/变参坏类型/非变参多参/外部变量静态档/
-# 回调非静态/回调重载歧义
+# 回调虚方法/回调重载歧义
 cat >"$TMP/ext2-bad-varargs.t" <<'EOF'
 类 外部C
     @静态
@@ -1024,6 +1725,7 @@ expect_fail "外部变量静态档" "动态链接器" \
     "$BIN" build-t --linux-static "$TMP/ext2.t" -o "$TMP/ext2-static"
 cat >"$TMP/ext2-bad-callback.t" <<'EOF'
 类 排序
+    @虚拟方法
     方法 比较(左: 长整数, 右: 长整数): 整数
         返回 0
     结束 方法
@@ -1039,7 +1741,7 @@ cat >"$TMP/ext2-bad-callback.t" <<'EOF'
     结束 方法
 结束 类
 EOF
-expect_fail "回调非静态" "静态" \
+expect_fail "回调虚方法" "virtual" \
     "$BIN" build-t --linux "$TMP/ext2-bad-callback.t" -o "$TMP/ext2-bad-callback"
 cat >"$TMP/ext2-bad-overload.t" <<'EOF'
 类 排序
@@ -1065,6 +1767,187 @@ cat >"$TMP/ext2-bad-overload.t" <<'EOF'
 EOF
 expect_fail "回调重载歧义" "ambiguous" \
     "$BIN" build-t --linux "$TMP/ext2-bad-overload.t" -o "$TMP/ext2-bad-overload"
+
+
+# ext3 具名拒绝:结构体坏字段/变参组合/结构体变量/TLS 冲突等
+cat >"$TMP/ext3-bad-struct-text.t" <<'EOF'
+@外部结构体
+类 坏体
+    变量 名: 文本
+结束 类
+类 外部C
+    @静态
+    @外部函数([[sum_p]], [[libextprobe.so]])
+    方法 和(值: 坏体): 长整数
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "结构体文本字段" "外部结构体" \
+    "$BIN" build-t --linux "$TMP/ext3-bad-struct-text.t" -o "$TMP/ext3-bad-struct-text"
+cat >"$TMP/ext3-bad-struct-nested.t" <<'EOF'
+@外部结构体
+类 内体
+    变量 甲: 整数
+结束 类
+@外部结构体
+类 坏体
+    变量 内: 内体
+结束 类
+类 外部C
+    @静态
+    @外部函数([[sum_p]], [[libextprobe.so]])
+    方法 和(值: 坏体): 长整数
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "结构体嵌套字段" "外部结构体" \
+    "$BIN" build-t --linux "$TMP/ext3-bad-struct-nested.t" -o "$TMP/ext3-bad-struct-nested"
+cat >"$TMP/ext3-bad-struct-array.t" <<'EOF'
+@外部结构体
+类 坏体
+    变量 甲: 整数[]
+结束 类
+类 外部C
+    @静态
+    @外部函数([[sum_p]], [[libextprobe.so]])
+    方法 和(值: 坏体): 长整数
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "结构体数组字段" "外部结构体" \
+    "$BIN" build-t --linux "$TMP/ext3-bad-struct-array.t" -o "$TMP/ext3-bad-struct-array"
+cat >"$TMP/ext3-bad-struct-base.t" <<'EOF'
+类 父类
+    变量 甲: 整数
+结束 类
+@外部结构体
+类 坏体: 父类
+    变量 乙: 整数
+结束 类
+类 外部C
+    @静态
+    @外部函数([[sum_p]], [[libextprobe.so]])
+    方法 和(值: 坏体): 长整数
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "结构体父类" "外部结构体" \
+    "$BIN" build-t --linux "$TMP/ext3-bad-struct-base.t" -o "$TMP/ext3-bad-struct-base"
+cat >"$TMP/ext3-bad-struct-generic.t" <<'EOF'
+@外部结构体
+类 坏体<模板类型1>
+    变量 甲: 整数
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "结构体泛型" "外部结构体" \
+    "$BIN" build-t --linux "$TMP/ext3-bad-struct-generic.t" -o "$TMP/ext3-bad-struct-generic"
+cat >"$TMP/ext3-bad-struct-variadic.t" <<'EOF'
+@外部结构体
+类 点
+    变量 横: 整数
+    变量 纵: 整数
+结束 类
+类 外部C
+    @静态
+    @外部函数([[snprintf]], [[libc.so]], 变参=真)
+    方法 格式化(值: 点, 格式: 文本): 整数
+    结束 方法
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "结构体变参组合" "变参" \
+    "$BIN" build-t --linux "$TMP/ext3-bad-struct-variadic.t" -o "$TMP/ext3-bad-struct-variadic"
+cat >"$TMP/ext3-bad-struct-var.t" <<'EOF'
+@外部结构体
+类 点
+    变量 横: 整数
+    变量 纵: 整数
+结束 类
+类 外部C
+    @静态
+    @外部变量([[ext_point]], [[libextprobe.so]])
+    变量 全局点: 点
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "结构体外部变量" "外部变量" \
+    "$BIN" build-t --linux "$TMP/ext3-bad-struct-var.t" -o "$TMP/ext3-bad-struct-var"
+expect_fail "TLS 外部变量静态档" "动态链接器" \
+    "$BIN" build-t --linux-static "$TMP/ext3.t" -o "$TMP/ext3-static"
+cat >"$TMP/ext3-bad-tls-conflict.t" <<'EOF'
+类 甲表
+    @静态
+    @外部变量([[errno]], [[libc.so]], 线程局部=真)
+    变量 错误号: 整数
+结束 类
+类 乙表
+    @静态
+    @外部变量([[errno]], [[libc.so]])
+    变量 错误号: 整数
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 甲表.错误号 + 乙表.错误号
+    结束 方法
+结束 类
+EOF
+expect_fail "TLS 与非 TLS 同符号冲突" "errno" \
+    "$BIN" build-t --linux "$TMP/ext3-bad-tls-conflict.t" -o "$TMP/ext3-bad-tls-conflict"
+cat >"$TMP/ext3-bad-struct-place.t" <<'EOF'
+类 坏类
+    @外部结构体
+    变量 甲: 整数
+结束 类
+类 启动类
+    @静态
+    方法 启动方法(): 整数
+        返回 0
+    结束 方法
+结束 类
+EOF
+expect_fail "外部结构体错位" "外部结构体" \
+    "$BIN" build-t --linux "$TMP/ext3-bad-struct-place.t" -o "$TMP/ext3-bad-struct-place"
 
 # 未调用声明 gc:未用的 @外部函数/@外部变量 不带导入与 DT_NEEDED
 cat >"$TMP/ext2-unused.t" <<'EOF'
@@ -1137,12 +2020,26 @@ if [ -n "${ASTER_OLD:-}" ]; then
         echo "FAIL hello 静态档字节有差"; exit 1
     fi
     # 旧败新过:边角探针 (单精度/逻辑型/变参/回调/外部变量)
-    # 旧二进制 (dl2 基线,已有基础 @外部函数) 编不过。
+    # 只对 dl2 基线旧二进制成立 (已有基础 @外部函数、未有
+    # 边角);本线基底已含边角,故以 ASTER_OLD_PRE_EDGE=1
+    # 显式声明旧二进制早于边角线时才断言。
+    if [ -n "${ASTER_OLD_PRE_EDGE:-}" ]; then
+        set +e
+        "$ASTER_OLD" build-t --linux "$TMP/ext2.t" -o "$TMP/ext2-old" >"$TMP/build-ext2-old.log" 2>&1
+        code=$?
+        set -e
+        [ "$code" != 0 ] || { echo "FAIL old binary built the edge probe"; exit 1; }
+        echo "PASS 旧二进制编边角探针失败 (exit $code), 新二进制过"
+    else
+        echo "SKIP ext2 旧败腿: ASTER_OLD 未声明为边角线之前 (ASTER_OLD_PRE_EDGE)"
+    fi
+    # 旧败新过:冷门项探针 (栈参/结构体/TLS/实例回调)
+    # 旧二进制 (本线基底) 编不过 @外部结构体。
     set +e
-    "$ASTER_OLD" build-t --linux "$TMP/ext2.t" -o "$TMP/ext2-old" >"$TMP/build-ext2-old.log" 2>&1
+    "$ASTER_OLD" build-t --linux "$TMP/ext3.t" -o "$TMP/ext3-old" >"$TMP/build-ext3-old.log" 2>&1
     code=$?
     set -e
-    [ "$code" != 0 ] || { echo "FAIL old binary built the edge probe"; exit 1; }
-    echo "PASS 旧二进制编边角探针失败 (exit $code), 新二进制过"
+    [ "$code" != 0 ] || { echo "FAIL old binary built the ext3 probe"; exit 1; }
+    echo "PASS 旧二进制编 ext3 探针失败 (exit $code), 新二进制过"
 fi
 echo "PASS check-t-linux-dl all"

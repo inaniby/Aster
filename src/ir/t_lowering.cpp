@@ -335,6 +335,9 @@ struct TFieldInfo {
     bool externalVar = false;
     bool externalText = false;
     bool externalBool = false;
+    // 线程局部=真: the C variable is __thread storage, reached
+    // through a TLSDESC descriptor instead of a GOT slot.
+    bool externalTls = false;
 };
 struct TPropInfo {
     std::string owner;
@@ -1384,7 +1387,8 @@ void checkAnnotations(TLoweringContext& ctx,
                       const std::vector<TAnnotation>& anns,
                       const std::string& owner, const std::string& member,
                       const TEmbeddedInfo* embedded = nullptr,
-                      const std::string& fieldInitText = "");
+                      const std::string& fieldInitText = "",
+                      bool classLevel = false);
 bool annSkipsDecl(const std::vector<TAnnotation>& anns);
 
 // --- annotation dispatch (T-ANNOTATION-TABLE.md) ---
@@ -1836,7 +1840,8 @@ void checkAnnotations(TLoweringContext& ctx,
                       const std::vector<TAnnotation>& anns,
                       const std::string& owner, const std::string& member,
                       const TEmbeddedInfo* embedded,
-                      const std::string& fieldInitText) {
+                      const std::string& fieldInitText,
+                      bool classLevel) {
     // Flat view tables (energy4): the std::set/std::map
     // forms tree-probed with string compares per annotation.
     static const FlatStrMap<char> kDigested = [] {
@@ -1924,6 +1929,26 @@ void checkAnnotations(TLoweringContext& ctx,
     }();
     for (const auto& a : anns) {
         if (kDigested.find(a.name)) continue;
+        if (a.name == "外部结构体") {
+            // @外部结构体 on a class declares the C struct
+            // layout its instance fields map to (Linux 动态库
+            // 线): @外部函数 parameters/returns of this class
+            // type cross the C boundary by value. Registration
+            // validates the field set; any other placement is
+            // fail-closed here.
+            if (!classLevel)
+                fail(a.pos, "@外部结构体 on '" + owner +
+                                (member.empty() ? std::string()
+                                                : "." + member) +
+                                "' is not a class; only a class "
+                                "declaration is supported, "
+                                "refusing to drop it");
+            if (!a.args.empty() || !a.chain.empty())
+                fail(a.pos, "@外部结构体 on '" + owner +
+                                "' takes no arguments; write "
+                                "@外部结构体 above the class");
+            continue;
+        }
         if (a.name == "外部变量") {
             // @外部变量([[environ]], [[libc.so]]) on a @静态 field
             // declares a direct import of a C global variable
@@ -6124,7 +6149,7 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             // the 控制台 dispatches above) and answers the address
             // of a generated C-convention trampoline.
             if (className == "动态库" && member == "取方法地址" &&
-                e->args.size() == 1 &&
+                (e->args.size() == 1 || e->args.size() == 2) &&
                 findMethod(ctx, className, member, 1))
                 return lowerCallbackAddress(ctx, e);
             if (const TMethodInfo* method =
@@ -9936,14 +9961,25 @@ namespace {
 // NUL-terminated UTF-8 in, arena copy out), 小数 (double, d
 // registers), 单精度小数 (float, s registers), 逻辑型 (C int,
 // normalized at the boundary: 真/假 pass as 1/0, any nonzero
-// return reads as 真） and 空 / no return type (void return
-// only). 变参=真 declares a C variadic function: the declared
-// parameters are the fixed prefix and call sites pass extra
-// arguments under C default promotions, lowered straight to
-// the C symbol. @外部变量 is the data counterpart on a @静态
-// field (GOT + GLOB_DAT), and 动态库.取方法地址（类.方法）
-// answers a C-convention trampoline address for a @静态 method
-// (callback pointer). Anything else is a
+// return reads as 真）, 空 / no return type (void return
+// only), and an @外部结构体 class passed/returned by value
+// under AAPCS64 (HFA in S/D registers, other composites in an
+// X register pair up to 16 bytes, larger by caller-made copy
+// with an X8 result buffer). Parameters past the register
+// banks spill to the stack in argument order, integer and FP
+// counters independent, variadic arguments included — the
+// backend's layoutArgs is the one definition both the wrapper
+// and the C callee follow. 变参=真 declares a C variadic
+// function: the declared parameters are the fixed prefix and
+// call sites pass extra arguments under C default promotions,
+// lowered straight to the C symbol. @外部变量 is the data
+// counterpart on a @静态 field (GOT + GLOB_DAT, or a TLSDESC
+// descriptor with 线程局部=真 for a __thread variable such as
+// errno), and 动态库.取方法地址（类.方法） answers a
+// C-convention trampoline address: for a @静态 method the
+// trampoline is the method itself, for an instance method it
+// takes the object address as its first (context) argument,
+// the qsort_r shape. Anything else is a
 // named error at registration, never a silent placeholder. The
 // declaration only lowers where a dynamic linker loads the image
 // (options.linuxDlImport: build-t --linux / --so); the static
@@ -9955,6 +9991,7 @@ struct ExternalFunctionDecl {
     std::string symbol;  // C function/variable name
     std::string library; // DT_NEEDED name, "" = derive from symbol
     bool variadic = false; // @外部函数 变参=真 only
+    bool tls = false;      // @外部变量 线程局部=真 only
 };
 
 // Map a .t type name to the C ABI type of an @外部函数
@@ -10002,15 +10039,158 @@ std::string externalTypeSig(Ty ty, bool isText, bool isBool) {
     return tyName(ty);
 }
 
+// @外部结构体 (Linux 动态库线): a class whose instance fields, in
+// declaration order, spell a C struct layout:
+//
+//   @外部结构体
+//   类 点
+//       变量 横: 整数
+//       变量 纵: 整数
+//   结束 类
+//
+// .t classes are heap objects (vptr first, fields stored by
+// name), so no existing class value can be reinterpreted as a
+// C struct; this annotation is the minimal explicit form. An
+// @外部函数 parameter of this class type packs the object's
+// current field values into the C layout and passes it by
+// value (a null object packs as the zero struct; the callee's
+// copy is its own, nothing writes back). A struct return
+// unpacks into a fresh object. Fields are flat scalars only:
+// 整数/长整数/小数/单精度小数, and 逻辑型 as a C int field
+// (normalized 1/0 out, nonzero 真 in — not _Bool). Text,
+// nested, array and base-class fields are named errors, as
+// are generic/proxy/value-type/no-create classes and an empty
+// field set. Static members and methods are ordinary class
+// members and do not enter the C layout.
+struct ExternalStructField {
+    std::string name;
+    Ty ty;       // C storage type (逻辑型 -> I32)
+    bool isBool;
+};
+struct ExternalStructInfo {
+    std::string className;
+    std::vector<ExternalStructField> fields;
+    int sid = -1; // synthetic StructDef, filled on demand
+};
+
+bool isExternalStructClass(TLoweringContext& ctx,
+                           std::string_view typeName) {
+    auto it = ctx.classes.find(baseTypeNameView(typeName));
+    return it != ctx.classes.end() && it->second.decl &&
+           hasAnn(it->second.decl->annotations, "外部结构体");
+}
+
+// Validate an @外部结构体 class and answer its C field list.
+// `where` names the referencing declaration for diagnostics.
+ExternalStructInfo externalStructInfo(TLoweringContext& ctx,
+                                      const std::string& className,
+                                      const std::string& where,
+                                      const TNodePos& pos) {
+    auto it = ctx.classes.find(className);
+    if (it == ctx.classes.end() || !it->second.decl ||
+        !hasAnn(it->second.decl->annotations, "外部结构体"))
+        fail(pos, where + " type '" + className +
+                      "' is not an @外部结构体 class");
+    const TClassInfo& cls = it->second;
+    const TClassDecl& decl = *cls.decl;
+    const std::string at = "@外部结构体 '" + className + "'";
+    if (!decl.genericParams.empty())
+        fail(decl.pos, at + " cannot be generic （泛型）; the C "
+                            "layout must be one concrete field set");
+    if (cls.isProxy || !cls.valueTypeName.empty() || cls.noCreate ||
+        cls.sid < 0)
+        fail(decl.pos, at + " must be an ordinary constructible "
+                            "class (not @指代类/@常量类型/"
+                            "@禁止创建对象）; a struct return "
+                            "unpacks into a fresh object");
+    if (decl.hasBase)
+        fail(decl.pos, at + " cannot declare a base class "
+                            "（父类）; base fields have no place "
+                            "in the flat C layout");
+    ExternalStructInfo info;
+    info.className = className;
+    for (const auto& member : decl.members) {
+        if (member.kind != TMemberKind::Field) continue;
+        const TFieldDecl& field = member.field;
+        if (annSkipsDecl(field.annotations)) continue;
+        if (hasAnn(field.annotations, "静态")) continue;
+        if (field.isConst)
+            fail(field.pos, at + " field '" + field.name +
+                                "' is 常量； C struct fields are "
+                                "writable storage, declare 变量");
+        if (!field.hasType)
+            fail(field.pos, at + " field '" + field.name +
+                                "' has no declared type; the C "
+                                "layout needs one of 整数/长整数/"
+                                "小数/单精度小数/逻辑型");
+        if (!field.type.arrayDims.empty() ||
+            !field.type.genericArgs.empty() || field.type.nullable)
+            fail(field.pos, at + " field '" + field.name +
+                                "' type '" +
+                                renderTypeName(field.type) +
+                                "' is not a flat scalar; array/"
+                                "generic/nullable fields do not "
+                                "cross the C struct boundary");
+        Ty ty;
+        bool isText, isBool;
+        if (!externalTypeTy(field.type.name, false, ty, isText,
+                            isBool) ||
+            isText)
+            fail(field.pos, at + " field '" + field.name +
+                                "' type '" + field.type.name +
+                                "' is not supported; only 整数/"
+                                "长整数/小数/单精度小数/逻辑型 "
+                                "fields cross the C struct "
+                                "boundary （文本/嵌套结构体/对象 "
+                                "do not)");
+        info.fields.push_back({field.name, ty, isBool});
+    }
+    if (info.fields.empty())
+        fail(decl.pos, at + " declares no instance field; an "
+                            "empty C struct has no AAPCS64 "
+                            "passing form");
+    return info;
+}
+
+// The synthetic StructDef carrying the C layout, allocated
+// once per class and recorded for segment replay like every
+// other struct-table write.
+int externalStructSid(TLoweringContext& ctx,
+                      const ExternalStructInfo& info,
+                      const TNodePos& pos) {
+    const std::string name =
+        "__aster_cn_ext_struct_" + hexPart(info.className);
+    auto existing = g_structIndex.find(name);
+    if (existing != g_structIndex.end()) return existing->second;
+    StructDef def;
+    def.name = name;
+    for (const auto& field : info.fields) {
+        StructField native{};
+        native.name = field.name;
+        native.ty = field.ty;
+        def.fields.push_back(std::move(native));
+    }
+    Token token{TK::Ident, name, pos.line, pos.column};
+    layoutStruct(def, token);
+    const int sid = static_cast<int>(g_structs.size());
+    g_structs.push_back(def);
+    segNoteStructWrite(ctx, sid, def);
+    g_structIndex[name] = sid;
+    segNoteStructIndex(ctx, name, sid);
+    return sid;
+}
+
 // Parse @外部函数 / @外部变量 annotation arguments. `kind` is the
 // annotation name, `nameArg` its named symbol argument （函数名 or
-// 变量名）; variadic declarations (@外部函数 变参=真） are the only
-// form that may mix positional symbol/library arguments with a
-// named argument, because the flag has no positional spelling.
+// 变量名）; the flag arguments (@外部函数 变参=真, @外部变量
+// 线程局部=真） are the only forms that may mix positional
+// symbol/library arguments with a named argument, because the
+// flags have no positional spelling.
 ExternalFunctionDecl parseExternalDecl(
     const std::vector<TAnnotation>& annotations,
     const std::string& owner, const std::string& member,
-    const char* kind, const char* nameArg, bool allowVariadic) {
+    const char* kind, const char* nameArg, bool allowVariadic,
+    bool allowTls = false) {
     const TAnnotation* ann = nullptr;
     for (const auto& a : annotations) {
         if (a.name != kind) continue;
@@ -10039,7 +10219,8 @@ ExternalFunctionDecl parseExternalDecl(
         fail(ann->pos, at + " on '" + owner + "." + member +
                            "' takes no chained suffix; write " +
                            at + "([[符号名]], [[库名]])");
-    bool sawPositional = false, sawNamed = false, sawVariadic = false;
+    bool sawPositional = false, sawNamed = false, sawVariadic = false,
+         sawTls = false;
     for (const auto& arg : ann->args) {
         if (arg.name.empty()) {
             sawPositional = true;
@@ -10076,20 +10257,37 @@ ExternalFunctionDecl parseExternalDecl(
             decl.variadic = arg.value->literalValue == "真" ||
                             arg.value->literalText == "真" ||
                             arg.value->literalText == "true";
+        } else if (allowTls && arg.name == "线程局部") {
+            if (sawTls)
+                fail(arg.pos, at + " 线程局部 on '" + owner + "." +
+                                  member + "' is given twice");
+            sawTls = true;
+            if (!arg.value ||
+                arg.value->kind != TExprKind::Literal ||
+                arg.value->literalKind != TLiteralKind::Bool)
+                fail(arg.pos, at + " 线程局部 on '" + owner + "." +
+                                  member +
+                                  "' must be 真 or 假， e.g. " + at +
+                                  "([[errno]], [[libc.so]], "
+                                  "线程局部=真）");
+            decl.tls = arg.value->literalValue == "真" ||
+                       arg.value->literalText == "真" ||
+                       arg.value->literalText == "true";
         } else {
             fail(arg.pos, at + " on '" + owner + "." + member +
                               "' has unknown named argument '" +
                               arg.name + "'; only " + nameArg +
                               "=/库名=" +
                               (allowVariadic ? "/变参=" : "") +
+                              (allowTls ? "/线程局部=" : "") +
                               " are supported");
         }
     }
     if (sawPositional && sawNamed)
         fail(ann->pos, at + " on '" + owner + "." + member +
                            "' mixes positional and named "
-                           "arguments; use one form （变参= may "
-                           "accompany either)");
+                           "arguments; use one form （变参=/线程局部= "
+                           "may accompany either)");
     if (decl.symbol.empty())
         fail(ann->pos, at + " on '" + owner + "." + member +
                            "' names no C symbol; write " + at +
@@ -10247,52 +10445,58 @@ void validateExternalFunction(TLoweringContext& ctx,
                            " is 变参 but declares no fixed "
                            "parameter; a C variadic function has "
                            "at least one named parameter");
-    int intSlots = 0, floatSlots = 0;
-    std::string signature;
-    for (size_t i = 0; i < info.paramTypeNames.size(); ++i) {
+    // Parameters past the AAPCS64 register banks spill to the
+    // stack (integer and FP counters independent); there is no
+    // register-count refusal any more. The backend layout is
+    // the one definition the wrapper, variadic call sites and
+    // callback trampolines all follow.
+    bool hasStruct = false;
+    auto sigOf = [&](const std::string& typeName, bool isReturn,
+                     const std::string& what) -> std::string {
         Ty ty;
         bool isText, isBool;
-        if (!externalTypeTy(info.paramTypeNames[i], false, ty,
-                            isText, isBool))
-            fail(ann->pos,
-                 "@外部函数 " + where + " parameter " +
-                     std::to_string(i + 1) + " type '" +
-                     info.paramTypeNames[i] +
-                     "' is not supported; only 整数/长整数/文本/"
-                     "小数/单精度小数/逻辑型 cross the C boundary");
-        if (ty == Ty::F64 || ty == Ty::F32) ++floatSlots;
-        else ++intSlots;
+        if (externalTypeTy(typeName, isReturn, ty, isText, isBool))
+            return externalTypeSig(ty, isText, isBool);
+        const std::string base(baseTypeNameView(typeName));
+        if (isExternalStructClass(ctx, typeName) ||
+            (!ctx.classes.count(base) &&
+             ctx.programClassNames.count(base))) {
+            // A struct class declared later in the program is
+            // not registered yet; accept provisionally and let
+            // wrapper lowering (all classes registered) run the
+            // full @外部结构体 validation by name.
+            hasStruct = true;
+            return "struct:" + base;
+        }
+        fail(ann->pos,
+             "@外部函数 " + where + " " + what + " type '" +
+                 typeName +
+                 "' is not supported; only 整数/长整数/文本/"
+                 "小数/单精度小数/逻辑型 and @外部结构体 "
+                 "classes cross the C boundary");
+        return std::string();
+    };
+    std::string signature;
+    for (size_t i = 0; i < info.paramTypeNames.size(); ++i) {
         if (!signature.empty()) signature += ",";
-        signature += externalTypeSig(ty, isText, isBool);
+        signature += sigOf(info.paramTypeNames[i], false,
+                           "parameter " + std::to_string(i + 1));
     }
-    Ty retTy;
-    bool retText, retBool;
-    if (!externalTypeTy(info.returnTypeName, true, retTy, retText,
-                        retBool))
-        fail(ann->pos, "@外部函数 " + where + " return type '" +
-                           info.returnTypeName +
-                           "' is not supported; only 整数/长整数/"
-                           "文本/小数/单精度小数/逻辑型/空 cross "
-                           "the C boundary");
-    // AAPCS64 register arguments only: stack-passed C arguments
-    // are not modelled, so refuse them by name instead of
-    // emitting an Aster-convention call the callee misreads.
-    // Variadic call sites re-check with their extra arguments.
-    if (intSlots > 8 || floatSlots > 8)
-        fail(ann->pos, "@外部函数 " + where + " has " +
-                           std::to_string(intSlots) +
-                           " integer/text/逻辑型 and " +
-                           std::to_string(floatSlots) +
-                           " 小数/单精度小数 parameters; at most "
-                           "8 of each fit AAPCS64 registers "
-                           "(stack-passed C arguments are not "
-                           "supported)");
+    const std::string retSig =
+        sigOf(info.returnTypeName, true, "return");
+    if (decl.variadic && hasStruct)
+        fail(ann->pos, "@外部函数 " + where +
+                           " is 变参 with an @外部结构体 "
+                           "parameter/return; a variadic call "
+                           "site lowers straight to the C symbol "
+                           "and cannot pack/unpack the struct, "
+                           "refusing instead of passing the "
+                           "object pointer");
     if (decl.variadic) {
         if (!signature.empty()) signature += ",";
         signature += "...";
     }
-    signature = externalTypeSig(retTy, retText, retBool) + "(" +
-                signature + ")";
+    signature = retSig + "(" + signature + ")";
     if (externalDeclConflict(ctx, ann, "外部函数", owner,
                              method.name, decl, signature))
         return;
@@ -10312,7 +10516,7 @@ void validateExternalVariable(TLoweringContext& ctx,
                               TFieldInfo& info) {
     ExternalFunctionDecl decl = parseExternalDecl(
         field.annotations, owner, field.name, "外部变量", "变量名",
-        false);
+        false, true);
     const TAnnotation* ann = findAnn(field.annotations, "外部变量");
     const std::string where = "'" + owner + "." + field.name +
                               "' (@外部变量 " + decl.symbol + ")";
@@ -10341,12 +10545,21 @@ void validateExternalVariable(TLoweringContext& ctx,
                            info.typeName +
                            "' is not supported; only 整数/长整数/"
                            "文本/小数/单精度小数/逻辑型 cross the "
-                           "C boundary");
+                           "C boundary (@外部结构体 variables "
+                           "are not supported; read the fields "
+                           "through @外部函数 accessors)");
     info.externalVar = true;
     info.externalText = isText;
     info.externalBool = isBool;
+    info.externalTls = decl.tls;
     info.globalName = decl.symbol;
-    const std::string signature = externalTypeSig(ty, isText, isBool);
+    // The ":tls" suffix is how the build-t driver knows to
+    // emit a TLSDESC descriptor + undefined STT_TLS instead of
+    // a GLOB_DAT slot; it also makes a TLS and a non-TLS
+    // declaration of one symbol conflict by name.
+    const std::string signature =
+        externalTypeSig(ty, isText, isBool) +
+        (decl.tls ? ":tls" : "");
     if (externalDeclConflict(ctx, ann, "外部变量", owner, field.name,
                              decl, signature))
         return;
@@ -10425,6 +10638,113 @@ E externalResultFromC(TLoweringContext& ctx, E call, bool isText,
     return call;
 }
 
+// One resolved C-boundary type: a scalar from externalTypeTy,
+// or an @外部结构体 class whose C form is the synthetic struct.
+struct ExternalBoundary {
+    Ty ty = Ty::Void;
+    bool isText = false;
+    bool isBool = false;
+    bool isStruct = false;
+    ExternalStructInfo info;
+};
+
+bool resolveExternalBoundary(TLoweringContext& ctx,
+                             const std::string& typeName,
+                             bool isReturn,
+                             const std::string& where,
+                             const TNodePos& pos,
+                             ExternalBoundary& out) {
+    if (externalTypeTy(typeName, isReturn, out.ty, out.isText,
+                       out.isBool))
+        return true;
+    if (!isExternalStructClass(ctx, typeName)) return false;
+    out.info = externalStructInfo(
+        ctx, std::string(baseTypeNameView(typeName)), where, pos);
+    out.info.sid = externalStructSid(ctx, out.info, pos);
+    out.ty = Ty::ofStruct(out.info.sid);
+    out.isStruct = true;
+    return true;
+}
+
+E externalFieldAccess(const std::string& object,
+                      const std::string& field,
+                      const TNodePos& pos) {
+    E access = mkExpr(Expr::Field, pos);
+    access->a = mkVar(object, pos);
+    access->name = field;
+    return access;
+}
+
+Stmt externalFieldStore(const std::string& object,
+                        const std::string& field, E value,
+                        const TNodePos& pos) {
+    Stmt store = mkStmt(Stmt::FieldAssign, pos);
+    store.idx = externalFieldAccess(object, field, pos);
+    store.expr = std::move(value);
+    return store;
+}
+
+// Pack an @外部结构体 object (a variable) into a fresh
+// synthetic-struct local. The local starts zero-filled, so a
+// null object packs as the zero struct.
+void appendExternalStructPack(std::vector<Stmt>& body,
+                              const ExternalStructInfo& info,
+                              const std::string& object,
+                              const std::string& packed,
+                              const TNodePos& pos) {
+    Stmt let = mkStmt(Stmt::Let, pos);
+    let.name = packed;
+    let.ty = Ty::ofStruct(info.sid);
+    body.push_back(std::move(let));
+    std::vector<Stmt> stores;
+    for (const auto& field : info.fields)
+        stores.push_back(externalFieldStore(
+            packed, field.name,
+            externalArgToC(
+                externalFieldAccess(object, field.name, pos),
+                false, field.isBool, pos),
+            pos));
+    Stmt guard = mkStmt(Stmt::If, pos);
+    E nonzero = mkExpr(Expr::Ne, pos);
+    nonzero->a = mkVar(object, pos);
+    nonzero->b = mkNum(0, pos);
+    guard.expr = std::move(nonzero);
+    guard.thenBody = std::move(stores);
+    body.push_back(std::move(guard));
+}
+
+// Unpack a synthetic-struct local into a fresh object of the
+// @外部结构体 class (constructor defaults run first, then the
+// C field values overwrite them).
+void appendExternalStructUnpack(TLoweringContext& ctx,
+                                std::vector<Stmt>& body,
+                                const ExternalStructInfo& info,
+                                const std::string& packed,
+                                const std::string& object,
+                                const TNodePos& pos) {
+    auto cls = ctx.classes.find(info.className);
+    Stmt let = mkStmt(Stmt::Let, pos);
+    let.name = object;
+    let.ty = (cls != ctx.classes.end() && cls->second.sid >= 0)
+                 ? Ty::ptrTo(cls->second.sid)
+                 : Ty::Ptr;
+    let.isPtr = true;
+    let.expr = mkCall(
+        "__aster_cn_new_class_" + hexPart(info.className), pos);
+    body.push_back(std::move(let));
+    for (const auto& field : info.fields) {
+        E value = externalFieldAccess(packed, field.name, pos);
+        if (field.isBool) {
+            E cmp = mkExpr(Expr::Ne, pos);
+            cmp->a = std::move(value);
+            cmp->b = mkNum(0, pos);
+            value = std::move(cmp);
+        }
+        body.push_back(externalFieldStore(object, field.name,
+                                          std::move(value), pos));
+    }
+}
+
 // Variadic @外部函数 call site: fixed arguments convert as in
 // the wrapper; extra arguments take C default argument
 // promotions （单精度小数 -> 小数， 逻辑型/字符/字节/短整数 ->
@@ -10445,21 +10765,27 @@ E lowerExternalVariadicCall(TLoweringContext& ctx,
     std::vector<Ty> fixedTys;
     E call = mkCall(ext.symbol, pos);
     call->sourceName = method.decl->name;
-    int intSlots = 0, floatSlots = 0;
+    // Arguments past the register banks spill to the stack in
+    // argument order (AAPCS64); no register-count refusal.
     for (size_t i = 0; i < method.paramTypeNames.size(); ++i) {
-        Ty ty;
-        bool isText, isBool;
-        externalTypeTy(method.paramTypeNames[i], false, ty, isText,
-                       isBool);
-        fixedTys.push_back(ty);
-        if (ty == Ty::F64 || ty == Ty::F32) ++floatSlots;
-        else ++intSlots;
+        ExternalBoundary boundary;
+        if (!resolveExternalBoundary(ctx, method.paramTypeNames[i],
+                                     false, where, pos, boundary) ||
+            boundary.isStruct)
+            fail(pos, "@外部函数 " + where + " is 变参 with fixed "
+                      "parameter " + std::to_string(i + 1) +
+                      " type '" + method.paramTypeNames[i] +
+                      "'; a variadic call lowers straight to the "
+                      "C symbol and cannot pack an @外部结构体 "
+                      "(or an unsupported type) there");
+        fixedTys.push_back(boundary.ty);
         E value = expandCallArg(
             ctx, method, args, planCallArg(ctx, method, args, i),
             pos);
-        call->args.push_back(
-            externalArgToC(std::move(value), isText, isBool, pos));
-        call->callSig.params.push_back(ty);
+        call->args.push_back(externalArgToC(
+            std::move(value), boundary.isText, boundary.isBool,
+            pos));
+        call->callSig.params.push_back(boundary.ty);
     }
     for (size_t i = method.paramTypeNames.size(); i < args.size();
          ++i) {
@@ -10482,19 +10808,16 @@ E lowerExternalVariadicCall(TLoweringContext& ctx,
             value = convertValue(
                 ctx, lowerExpr(ctx, args[i].expr, "整数"), argType,
                 "整数", pos);
-            ++intSlots;
         } else if (argType == "长整数" || argType == "长整型" ||
                    argType == "long") {
             ty = Ty::I64;
             value = convertValue(
                 ctx, lowerExpr(ctx, args[i].expr, "长整数"), argType,
                 "长整数", pos);
-            ++intSlots;
         } else if (isStringTypeName(argType)) {
             ty = tyPtrToElem(Ty::U8);
             value = mkCast(lowerExpr(ctx, args[i].expr, "文本"),
                            ty, pos);
-            ++intSlots;
         } else if (argType == "小数" || argType == "双精度小数" ||
                    argType == "double" ||
                    argType == "单精度小数" || argType == "float") {
@@ -10503,18 +10826,15 @@ E lowerExternalVariadicCall(TLoweringContext& ctx,
             value = convertValue(
                 ctx, lowerExpr(ctx, args[i].expr, "小数"), argType,
                 "小数", pos);
-            ++floatSlots;
         } else if (argType == "逻辑型" || argType == "布尔" ||
                    argType == "bool" || argType == "boolean") {
             ty = Ty::I32;
             value = externalArgToC(
                 lowerExpr(ctx, args[i].expr, "逻辑型"), false, true,
                 pos);
-            ++intSlots;
         } else if (argType == "空" || argType == "void") {
             ty = Ty::Ptr;
             value = mkCast(mkNum(0, pos), Ty::Ptr, pos);
-            ++intSlots;
         } else {
             fail(pos, "@外部函数 " + where + " variadic argument " +
                           std::to_string(i + 1) + " type '" +
@@ -10523,23 +10843,24 @@ E lowerExternalVariadicCall(TLoweringContext& ctx,
                           "' is not supported; only 整数/长整数/"
                           "文本/小数/单精度小数（提升为小数）/"
                           "逻辑型/字符/字节/短整数/空 cross a "
-                          "variadic C boundary");
+                          "variadic C boundary (@外部结构体 "
+                          "variadic arguments do not)");
         }
         call->args.push_back(std::move(value));
         call->callSig.params.push_back(ty);
     }
-    if (intSlots > 8 || floatSlots > 8)
-        fail(pos, "@外部函数 " + where + " call has " +
-                      std::to_string(intSlots) +
-                      " integer/text/逻辑型 and " +
-                      std::to_string(floatSlots) +
-                      " 小数 arguments; at most 8 of each fit "
-                      "AAPCS64 registers (stack-passed C arguments "
-                      "are not supported)");
-    Ty retTy;
-    bool retText, retBool;
-    externalTypeTy(method.returnTypeName, true, retTy, retText,
-                   retBool);
+    ExternalBoundary retBoundary;
+    if (!resolveExternalBoundary(ctx, method.returnTypeName, true,
+                                 where, pos, retBoundary) ||
+        retBoundary.isStruct)
+        fail(pos, "@外部函数 " + where + " is 变参 with return "
+                  "type '" + method.returnTypeName +
+                  "'; a variadic call lowers straight to the C "
+                  "symbol and cannot unpack an @外部结构体 "
+                  "(or an unsupported type) there");
+    const Ty retTy = retBoundary.ty;
+    const bool retText = retBoundary.isText;
+    const bool retBool = retBoundary.isBool;
     ensureExternal(ctx, ext.symbol, fixedTys, retTy,
                    method.owner + "." + method.decl->name);
     call->callSig.ret = retTy;
@@ -10550,17 +10871,29 @@ E lowerExternalVariadicCall(TLoweringContext& ctx,
 }
 
 // 动态库.取方法地址（类.方法）: answer the address of a generated
-// C-convention trampoline for a @静态 method, so C code (qsort's
-// comparator, a signal-style handler) can call back into .t.
-// The trampoline converts at the same boundary as @外部函数
-// （逻辑型 normalized both ways, 文本 as char*), which the raw
-// method symbol would not. Limits, named at the call site:
-// @静态 only (no receiver, no closure capture), one overload
-// only (the reference carries no signature to pick with),
-// parameter/return types from the @外部函数 set. A .t exception
-// raised inside the callback does not unwind through C frames:
-// it stays in the pending-exception slot and surfaces at the
-// next .t check point, so callbacks must not throw across C.
+// C-convention trampoline, so C code (qsort's comparator, a
+// signal-style handler) can call back into .t. A @静态 method's
+// trampoline is the method's own C signature. An instance
+// method's trampoline takes the object address as an extra
+// context argument -- last by default, the qsort_r comparator
+// shape (compar(a, b, arg)); a second literal argument
+// [[上下文在前]] puts it first for C APIs of that shape, and
+// [[上下文在后]] spells the default out. Pass 对象.取地址()
+// where C expects the context pointer, and the object's
+// fields are the captured state. There is no captured
+// local and no dynamic dispatch: the named class's method is
+// called directly, the context must be an object of that class
+// (or a layout-compatible subclass) that outlives every C use,
+// and a virtual method is refused by name rather than silently
+// bypassing overrides. The trampoline converts at the same
+// boundary as @外部函数 （逻辑型 normalized both ways, 文本 as
+// char*, @外部结构体 packed/unpacked, stack arguments past the
+// register banks), which the raw method symbol would not. One
+// overload only (the reference carries no signature to pick
+// with). A .t exception raised inside the callback does not
+// unwind through C frames: it stays in the pending-exception
+// slot and surfaces at the next .t check point, so callbacks
+// must not throw across C.
 E lowerCallbackAddress(TLoweringContext& ctx, const TExprPtr& e) {
     const TNodePos& pos = e->pos;
     if (!ctx.options.linuxTaskRuntime)
@@ -10616,59 +10949,79 @@ E lowerCallbackAddress(TLoweringContext& ctx, const TExprPtr& e) {
                       "reference carries no signature to pick "
                       "with; rename one");
     const TMethodInfo& method = candidates[0];
-    if (!method.isStatic)
-        fail(pos, "动态库.取方法地址 " + where +
-                      " must be @静态 (a C callback has no "
-                      "receiver and captures nothing)");
+    bool contextFirst = false;
+    if (e->args.size() == 2) {
+        const TExprPtr& mode = e->args[1].expr;
+        if (!mode || mode->kind != TExprKind::Literal ||
+            (mode->literalKind != TLiteralKind::String &&
+             mode->literalKind != TLiteralKind::LongString) ||
+            (mode->literalValue != "上下文在前" &&
+             mode->literalValue != "上下文在后"))
+            fail(pos, "动态库.取方法地址 " + where +
+                          " second argument must be the literal "
+                          "[[上下文在前]] or [[上下文在后]] "
+                          "(instance-method context position; "
+                          "default is 上下文在后, the qsort_r "
+                          "shape)");
+        contextFirst = mode->literalValue == "上下文在前";
+        if (method.isStatic)
+            fail(pos, "动态库.取方法地址 " + where +
+                          " is @静态 and has no context "
+                          "argument; drop the context-position "
+                          "argument");
+    }
     if (method.isOperator || method.async || method.isVirtual ||
         method.codeMember || !method.decl)
         fail(pos, "动态库.取方法地址 " + where +
-                      " must be an ordinary @静态 method (not an "
-                      "operator/async/virtual/@code method)");
+                      " must be an ordinary method (not an "
+                      "operator/async/virtual/@code method; a "
+                      "virtual instance callback would bypass "
+                      "overrides, refusing instead)");
+    auto ownerCls = ctx.classes.find(method.owner);
+    if (!method.isStatic &&
+        (ownerCls == ctx.classes.end() ||
+         ownerCls->second.sid < 0 || ownerCls->second.isProxy ||
+         !ownerCls->second.valueTypeName.empty()))
+        fail(pos, "动态库.取方法地址 " + where +
+                      " is an instance method of a class with "
+                      "no object layout (@指代类/@常量类型）; "
+                      "the context pointer must be a real "
+                      "object address");
     if (hasAnn(method.decl->annotations, "外部函数"))
         fail(pos, "动态库.取方法地址 " + where +
                       " is an @外部函数 declaration; take the C "
                       "function's address with 取函数地址 instead");
-    std::vector<Ty> paramTys;
-    std::vector<bool> paramText, paramBool;
-    int intSlots = 0, floatSlots = 0;
+    std::vector<ExternalBoundary> params;
     for (size_t i = 0; i < method.paramTypeNames.size(); ++i) {
-        Ty ty;
-        bool isText, isBool;
-        if (!externalTypeTy(method.paramTypeNames[i], false, ty,
-                            isText, isBool))
+        ExternalBoundary boundary;
+        if (!resolveExternalBoundary(ctx, method.paramTypeNames[i],
+                                     false, where, pos, boundary))
             fail(pos, "动态库.取方法地址 " + where + " parameter " +
                           std::to_string(i + 1) + " type '" +
                           method.paramTypeNames[i] +
                           "' is not supported; only 整数/长整数/"
-                          "文本/小数/单精度小数/逻辑型 cross the "
-                          "C callback boundary");
-        paramTys.push_back(ty);
-        paramText.push_back(isText);
-        paramBool.push_back(isBool);
-        if (ty == Ty::F64 || ty == Ty::F32) ++floatSlots;
-        else ++intSlots;
+                          "文本/小数/单精度小数/逻辑型 and "
+                          "@外部结构体 classes cross the C "
+                          "callback boundary");
+        params.push_back(std::move(boundary));
     }
-    Ty retTy;
-    bool retText, retBool;
-    if (!externalTypeTy(method.returnTypeName, true, retTy, retText,
-                        retBool))
+    ExternalBoundary retBoundary;
+    if (!resolveExternalBoundary(ctx, method.returnTypeName, true,
+                                 where, pos, retBoundary))
         fail(pos, "动态库.取方法地址 " + where + " return type '" +
                           method.returnTypeName +
                           "' is not supported; only 整数/长整数/"
-                          "文本/小数/单精度小数/逻辑型/空 cross "
-                          "the C callback boundary");
-    if (intSlots > 8 || floatSlots > 8)
-        fail(pos, "动态库.取方法地址 " + where + " has " +
-                      std::to_string(intSlots) +
-                      " integer/text/逻辑型 and " +
-                      std::to_string(floatSlots) +
-                      " 小数/单精度小数 parameters; at most 8 "
-                      "of each fit AAPCS64 registers");
+                          "文本/小数/单精度小数/逻辑型/空 and "
+                          "@外部结构体 classes cross the C "
+                          "callback boundary");
+    const Ty retTy = retBoundary.ty;
     const std::string trampoline =
         "__aster_cn_t_callback_" + hexPart(method.owner) + "_" +
         hexPart(methodName) + "_" +
-        std::to_string(method.paramTypeNames.size());
+        std::to_string(method.paramTypeNames.size()) +
+        (method.isStatic ? ""
+                         : (contextFirst ? "_ctx_first"
+                                         : "_ctx_last"));
     if (ctx.functionNames.insert(trampoline)) {
         Function fn;
         fn.name = trampoline;
@@ -10677,14 +11030,35 @@ E lowerCallbackAddress(TLoweringContext& ctx, const TExprPtr& e) {
         fn.returnPtr = retTy.k == Ty::Ptr;
         E call = mkCall(method.symbol, pos);
         call->sourceName = methodName;
-        for (size_t i = 0; i < paramTys.size(); ++i) {
+        if (!method.isStatic) {
+            // The receiver is the context argument (object
+            // address from 对象.取地址()); its position in the
+            // trampoline signature is first or last per the
+            // call site, and it counts as an integer argument
+            // for register/stack allocation either way.
+            if (contextFirst)
+                addParam(fn, "__aster_cn_cb_context", Ty::Ptr);
+            call->args.push_back(mkCast(
+                mkVar("__aster_cn_cb_context", pos),
+                Ty::ptrTo(ownerCls->second.sid), pos));
+        }
+        for (size_t i = 0; i < params.size(); ++i) {
             const std::string argName =
                 "__aster_cn_cb_arg_" + std::to_string(i);
-            addParam(fn, argName, paramTys[i]);
+            addParam(fn, argName, params[i].ty);
+            if (params[i].isStruct) {
+                const std::string object =
+                    "__aster_cn_cb_obj_" + std::to_string(i);
+                appendExternalStructUnpack(ctx, fn.body,
+                                           params[i].info,
+                                           argName, object, pos);
+                call->args.push_back(mkVar(object, pos));
+                continue;
+            }
             E arg = mkVar(argName, pos);
-            if (paramText[i])
+            if (params[i].isText)
                 arg = mkCast(std::move(arg), Ty::string(), pos);
-            else if (paramBool[i]) {
+            else if (params[i].isBool) {
                 E cmp = mkExpr(Expr::Ne, pos);
                 cmp->a = std::move(arg);
                 cmp->b = mkNum(0, pos);
@@ -10692,15 +11066,35 @@ E lowerCallbackAddress(TLoweringContext& ctx, const TExprPtr& e) {
             }
             call->args.push_back(std::move(arg));
         }
+        if (!method.isStatic && !contextFirst)
+            addParam(fn, "__aster_cn_cb_context", Ty::Ptr);
         if (retTy == Ty::Void) {
             Stmt invoke = mkStmt(Stmt::Expr, pos);
             invoke.expr = std::move(call);
             fn.body.push_back(std::move(invoke));
             fn.body.push_back(mkStmt(Stmt::Return, pos));
+        } else if (retBoundary.isStruct) {
+            auto retCls = ctx.classes.find(retBoundary.info.className);
+            Stmt let = mkStmt(Stmt::Let, pos);
+            let.name = "__aster_cn_cb_ret_obj";
+            let.ty = (retCls != ctx.classes.end() &&
+                      retCls->second.sid >= 0)
+                         ? Ty::ptrTo(retCls->second.sid)
+                         : Ty::Ptr;
+            let.isPtr = true;
+            let.expr = std::move(call);
+            fn.body.push_back(std::move(let));
+            appendExternalStructPack(fn.body, retBoundary.info,
+                                     "__aster_cn_cb_ret_obj",
+                                     "__aster_cn_cb_ret", pos);
+            Stmt ret = mkStmt(Stmt::Return, pos);
+            ret.expr = mkVar("__aster_cn_cb_ret", pos);
+            fn.body.push_back(std::move(ret));
         } else {
             Stmt ret = mkStmt(Stmt::Return, pos);
-            ret.expr = externalArgToC(std::move(call), retText,
-                                      retBool, pos);
+            ret.expr = externalArgToC(std::move(call),
+                                      retBoundary.isText,
+                                      retBoundary.isBool, pos);
             fn.body.push_back(std::move(ret));
         }
         ctx.result.functions.push_back(std::move(fn));
@@ -10729,7 +11123,8 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
         ctx.note("class '" + cls.name + "' skipped by @编译条件");
         return;
     }
-    checkAnnotations(ctx, cls.annotations, registryName, "");
+    checkAnnotations(ctx, cls.annotations, registryName, "", nullptr,
+                     "", true);
     TClassInfo info;
     info.name = registryName;
     info.decl = &cls;
@@ -11008,6 +11403,13 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
         }
         }
     }
+    // @外部结构体: validate the C field set at registration, so
+    // a bad layout is refused by name even when nothing crosses
+    // the boundary with it yet.
+    if (hasAnn(cls.annotations, "外部结构体"))
+        (void)externalStructInfo(ctx, registryName,
+                                 "@外部结构体 declaration",
+                                 cls.pos);
     // AN-2: statement-block openers still open at class end are
     // alternative openers sharing a later close (GET/POST异步请求
     // -> 结束网络请求) or genuinely unpaired; note them, never
@@ -12371,24 +12773,51 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
         // already validated the declaration and the shape gate.
         ExternalFunctionDecl ext =
             parseExternalFunctionDecl(decl, cls.name);
+        const std::string where = "'" + cls.name + "." + decl.name +
+                                  "' (@外部函数 " + ext.symbol + ")";
         std::vector<std::pair<std::string, std::string>> params;
         std::vector<Ty> paramTys;
-        std::vector<bool> paramText, paramBool;
+        std::vector<ExternalBoundary> boundaries;
+        bool hasStruct = false;
         for (size_t i = 0; i < decl.params.size(); ++i) {
             params.push_back(
                 {decl.params[i].name, method.paramTypeNames[i]});
-            Ty ty;
-            bool isText, isBool;
-            externalTypeTy(method.paramTypeNames[i], false, ty,
-                           isText, isBool);
-            paramTys.push_back(ty);
-            paramText.push_back(isText);
-            paramBool.push_back(isBool);
+            ExternalBoundary boundary;
+            if (!resolveExternalBoundary(
+                    ctx, method.paramTypeNames[i], false, where,
+                    decl.pos, boundary))
+                fail(decl.pos,
+                     "@外部函数 " + where + " parameter " +
+                         std::to_string(i + 1) + " type '" +
+                         method.paramTypeNames[i] +
+                         "' is not supported; only 整数/长整数/"
+                         "文本/小数/单精度小数/逻辑型 and "
+                         "@外部结构体 classes cross the C "
+                         "boundary");
+            hasStruct = hasStruct || boundary.isStruct;
+            paramTys.push_back(boundary.ty);
+            boundaries.push_back(std::move(boundary));
         }
-        Ty retTy;
-        bool retText, retBool;
-        externalTypeTy(method.returnTypeName, true, retTy, retText,
-                       retBool);
+        ExternalBoundary retBoundary;
+        if (!resolveExternalBoundary(ctx, method.returnTypeName,
+                                     true, where, decl.pos,
+                                     retBoundary))
+            fail(decl.pos, "@外部函数 " + where + " return type '" +
+                               method.returnTypeName +
+                               "' is not supported; only 整数/"
+                               "长整数/文本/小数/单精度小数/"
+                               "逻辑型/空 and @外部结构体 "
+                               "classes cross the C boundary");
+        hasStruct = hasStruct || retBoundary.isStruct;
+        if (ext.variadic && hasStruct)
+            fail(decl.pos, "@外部函数 " + where +
+                               " is 变参 with an @外部结构体 "
+                               "parameter/return; a variadic call "
+                               "site lowers straight to the C "
+                               "symbol and cannot pack/unpack "
+                               "the struct, refusing instead of "
+                               "passing the object pointer");
+        const Ty retTy = retBoundary.ty;
         ensureExternal(ctx, ext.symbol, paramTys, retTy,
                        cls.name + "." + decl.name);
         Function fn = makeFunction(ctx, method.symbol, decl.name,
@@ -12397,27 +12826,51 @@ void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
         E call = mkCall(ext.symbol, decl.pos);
         call->sourceName = decl.name;
         for (size_t i = 0; i < decl.params.size(); ++i) {
+            if (boundaries[i].isStruct) {
+                const std::string packed =
+                    "__aster_cn_ext_arg_" + std::to_string(i);
+                appendExternalStructPack(fn.body, boundaries[i].info,
+                                         decl.params[i].name,
+                                         packed, decl.pos);
+                call->args.push_back(mkVar(packed, decl.pos));
+                continue;
+            }
             // 文本 rides as char* (only the type tag changes);
             // 逻辑型 passes as int 1/0. 单精度小数 rides the s
             // registers at its own Ty, like 小数 in d.
             call->args.push_back(externalArgToC(
-                mkVar(decl.params[i].name, decl.pos), paramText[i],
-                paramBool[i], decl.pos));
+                mkVar(decl.params[i].name, decl.pos),
+                boundaries[i].isText, boundaries[i].isBool,
+                decl.pos));
         }
         if (retTy == Ty::Void) {
             Stmt invoke = mkStmt(Stmt::Expr, decl.pos);
             invoke.expr = std::move(call);
             fn.body.push_back(std::move(invoke));
             fn.body.push_back(mkStmt(Stmt::Return, decl.pos));
+        } else if (retBoundary.isStruct) {
+            Stmt let = mkStmt(Stmt::Let, decl.pos);
+            let.name = "__aster_cn_ext_ret";
+            let.ty = retTy;
+            let.expr = std::move(call);
+            fn.body.push_back(std::move(let));
+            appendExternalStructUnpack(ctx, fn.body,
+                                       retBoundary.info,
+                                       "__aster_cn_ext_ret",
+                                       "__aster_cn_ext_ret_obj",
+                                       decl.pos);
+            Stmt ret = mkStmt(Stmt::Return, decl.pos);
+            ret.expr = mkVar("__aster_cn_ext_ret_obj", decl.pos);
+            fn.body.push_back(std::move(ret));
         } else {
             Stmt ret = mkStmt(Stmt::Return, decl.pos);
             // 文本 out is copied to the arena (null answers "");
             // freeing the original stays the caller's business,
             // per the callee's contract. 逻辑型 normalizes any
             // nonzero C int to 真.
-            ret.expr = externalResultFromC(ctx, std::move(call),
-                                           retText, retBool,
-                                           decl.pos);
+            ret.expr = externalResultFromC(
+                ctx, std::move(call), retBoundary.isText,
+                retBoundary.isBool, decl.pos);
             fn.body.push_back(std::move(ret));
         }
         ctx.result.functions.push_back(std::move(fn));
@@ -13228,15 +13681,17 @@ void lowerStaticGlobals(TLoweringContext& ctx, const TClassInfo& cls) {
         if (field.externalVar) {
             // @外部变量: no storage of our own; the external
             // Global is bound by the linker through a GOT slot +
-            // R_AARCH64_GLOB_DAT (DT_NEEDED from the binding
-            // record). C storage type: 逻辑型 is an int, 文本 a
-            // char*; reads/writes convert in externalFieldRead /
+            // R_AARCH64_GLOB_DAT, or a TLSDESC descriptor when
+            // 线程局部=真 (DT_NEEDED from the binding record).
+            // C storage type: 逻辑型 is an int, 文本 a char*;
+            // reads/writes convert in externalFieldRead /
             // externalFieldWriteValue.
             Ty ty;
             bool isText, isBool;
             externalTypeTy(field.typeName, false, ty, isText,
                            isBool);
             global.external = true;
+            global.tls = field.externalTls;
             global.ty = ty;
             global.align = tyAlign(ty);
             global.isBool = false;
@@ -27499,6 +27954,10 @@ TRegisterClass regCaptureClass(TLoweringContext& ctx,
         rf.hidden = f.hidden;
         rf.typeName = f.typeName;
         rf.globalName = f.globalName;
+        rf.externalVar = f.externalVar;
+        rf.externalText = f.externalText;
+        rf.externalBool = f.externalBool;
+        rf.externalTls = f.externalTls;
         auto at = regDeclAt(ctx, f.decl);
         rf.declClass = at.first;
         rf.declMember = at.second;
@@ -27819,6 +28278,10 @@ void regApply(TLoweringContext& ctx, TRegisterSnapshot&& snap,
             f.hidden = rf.hidden;
             f.typeName = std::move(rf.typeName);
             f.globalName = std::move(rf.globalName);
+            f.externalVar = rf.externalVar;
+            f.externalText = rf.externalText;
+            f.externalBool = rf.externalBool;
+            f.externalTls = rf.externalTls;
             if (rf.declClass >= 0) {
                 const TMember& member = regMemberAt(
                     ctx, rf.declClass, rf.declMember, "field");

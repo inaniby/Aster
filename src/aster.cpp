@@ -4001,9 +4001,11 @@ static int buildSoFromSource(const std::string& src, const std::string& output,
     // reached through a TLSDESC descriptor + loader resolver call
     // (P5 device rounds 1-3: bionic dlopen refuses initial-exec
     // TPREL64, and trad global-dynamic returned a small integer).
-    // `extern tls let` still has no meaning here: there is no way to name
-    // another module's thread-local through .dynsym, so it stays rejected above.
-    for(const auto& g:p.globals)if(g.tls&&g.external)throw Error("an external thread-local (`extern tls let`) is not supported in a shared object: global '"+g.name+"'");
+    // `extern tls let` names another module's thread-local:
+    // the classification below turns its undefined descriptor
+    // slot into an undefined STT_TLS import + TLSDESC
+    // relocation (the same shape @外部变量 线程局部=真 takes),
+    // so it is supported here rather than rejected.
     auto funcs=compileProgram(p.functions,p.globals,true,false,boundsCheck,debugLine,compactFrames);
     if(funcs.empty())throw Error("shared object must define at least one function");
     ObjectLayout L=layoutObject(funcs,p.globals);
@@ -4020,7 +4022,7 @@ static int buildSoFromSource(const std::string& src, const std::string& output,
     // v0.23.52-dev: the thread-local block, handed to the writer the same way a
     // link-so does — .tdata bytes plus the size of the .tbss tail behind them.
     spec.tls=L.tls;spec.tbssSize=L.tbssSize;spec.tlsAlign=L.tlsAlign;
-    std::set<std::string> defFuncs,defObjs,ifSeen,ioSeen,funcAddrSeen;
+    std::set<std::string> defFuncs,defObjs,ifSeen,ioSeen,itSeen,funcAddrSeen;
     for(const auto& e:exports)defFuncs.insert(e.name);
     for(const auto& g:L.globals)defObjs.insert(g.name);
     for(const auto& r:pending){
@@ -4040,6 +4042,10 @@ static int buildSoFromSource(const std::string& src, const std::string& output,
             const std::string base=(src.compare(0,12,"__aster_tls_")==0)?src.substr(12):src;
             if(defObjs.count(base))continue;
             if(defFuncs.count(base)){ if(funcAddrSeen.insert(base).second) spec.funcAddrRefs.push_back(base); continue; }
+            if(src.compare(0,12,"__aster_tls_")==0){
+                if(itSeen.insert(base).second)spec.importTlsObjects.push_back(base);
+                continue;
+            }
             if(ioSeen.insert(base).second)spec.importObjects.push_back(base);
         }
     }
@@ -4082,8 +4088,9 @@ static int buildSoFromSource(const std::string& src, const std::string& output,
         auto addNeeded=[&](const std::string& lib){ if(have.insert(lib).second) spec.needed.push_back(lib); };
         for (const auto& s : spec.importFuncs) addNeeded(ndkLibraryFor(s));
         for (const auto& s : spec.importObjects) addNeeded(ndkLibraryFor(s));
+        for (const auto& s : spec.importTlsObjects) addNeeded(ndkLibraryFor(s));
     }
-    const bool dynamic=!spec.importFuncs.empty()||!spec.importObjects.empty()||!spec.needed.empty()||!soname.empty()||!spec.rodata.empty();
+    const bool dynamic=!spec.importFuncs.empty()||!spec.importObjects.empty()||!spec.importTlsObjects.empty()||!spec.needed.empty()||!soname.empty()||!spec.rodata.empty();
     if(dynamic){
         if(spec.soname.empty())spec.soname=baseNameOf(output);
         writeSharedObjectDyn(output,text,pending,spec,pageSize);
@@ -15311,6 +15318,10 @@ static int runBuildT(int argc,char**argv){
     // of a PLT stub (codegen addresses the variable through
     // its __aster_gat_ slot in this shape).
     std::map<std::string,uint64_t> importObjectSizes;
+    // @外部变量 线程局部=真: signature carries a ":tls"
+    // suffix; the PIE linker emits a TLSDESC descriptor +
+    // undefined STT_TLS instead of a GLOB_DAT slot.
+    std::map<std::string,uint64_t> importTlsSizes;
     for(const auto& record:result.bindings){
         if(record.kind!="binding:外部函数"&&
            record.kind!="binding:外部变量")continue;
@@ -15325,14 +15336,18 @@ static int runBuildT(int argc,char**argv){
             record.value.substr(sp1+1,sp2-sp1-1);
         if(library!="-")importLibraries[symbol]=library;
         if(record.kind=="binding:外部变量"){
-            const std::string sig=record.value.substr(sp2+1);
+            std::string sig=record.value.substr(sp2+1);
+            bool tls=false;
+            if(sig.size()>4&&sig.compare(sig.size()-4,4,":tls")==0){
+                tls=true;sig=sig.substr(0,sig.size()-4);
+            }
             uint64_t size=0;
             if(sig=="i32"||sig=="f32"||sig=="bool")size=4;
             else if(sig=="i64"||sig=="f64"||sig=="text")size=8;
             if(size==0)
                 throw Error("build-t: malformed @外部变量 record '"+
                             record.value+"'");
-            importObjectSizes[symbol]=size;
+            (tls?importTlsSizes:importObjectSizes)[symbol]=size;
         }
         std::cerr<<"aster build-t: note: @"
                  <<(record.kind=="binding:外部变量"?"外部变量":"外部函数")
@@ -15670,7 +15685,8 @@ static int runBuildT(int argc,char**argv){
             runtimeParser.parse();
             auto runtimeFuncs=compileProgram(
                 runtimeParser.functions,runtimeParser.globals,
-                shared,!shared,false,false,false,nullptr,false,
+                shared,!shared,false,false,false,nullptr,
+                linuxStdlib&&!staticPie&&!shared,
                 sigAltstackForRuntime);
             if(runtimeFuncs.empty())
                 throw Error("build-t: Linux task runtime produced no functions");
@@ -15695,7 +15711,7 @@ static int runBuildT(int argc,char**argv){
         // five-file library (2026-12-20: 17.3 KB text without,
         // the conversion/format primitives alone ~8 KB).
         else if(staticPie)linkObjects(linkObjs,output,0,3,linuxStdlib?16384:4096,linuxStdlib,false,{},{},"",true);
-        else if(linuxStdlib)linkObjects(linkObjs,output,0,3,16384,true,false,{},{},"/system/bin/linker64",true,importLibraries,importObjectSizes);
+        else if(linuxStdlib)linkObjects(linkObjs,output,0,3,16384,true,false,{},{},"/system/bin/linker64",true,importLibraries,importObjectSizes,importTlsSizes);
         else linkObjects(linkObjs,output,0x400000,2);
     }catch(...){std::remove(temp.c_str());std::remove(tempRuntime.c_str());throw;}
     std::remove(temp.c_str());

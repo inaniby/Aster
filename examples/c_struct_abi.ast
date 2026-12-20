@@ -7,8 +7,12 @@
 //   9..16 bytes  two consecutive general-purpose registers
 //   > 16 bytes   the caller makes a copy and passes its address; a >16-byte
 //                result comes back through the hidden pointer in X8
+//   HFA          1-4 members of one FP type (nested/array members
+//                flatten) ride consecutive S/D registers, even at
+//                32 bytes (four doubles); an HFA that does not fit
+//                the remaining FP registers goes wholly to the stack
 //
-// The three structs below are one of each. The C side of this test is
+// The structs below cover each class. The C side of this test is
 // tests/c-struct-host.c, which both calls these functions and supplies the
 // imports they call back into.
 //
@@ -18,6 +22,11 @@
 struct P { x: i32, y: i32 }           //  8 bytes: one register
 struct T { a: i32, b: i32, c: i32 }   // 12 bytes: a register pair
 struct B { a: i64, b: i64, c: i64 }   // 24 bytes: a copy, and X8 on return
+struct H2d { a: f64, b: f64 }         // HFA: d0/d1
+struct H3f { a: f32, b: f32, c: f32 } // HFA: s0/s1/s2
+struct H4d { a: f64, b: f64, c: f64, d: f64 } // HFA: d0-d3, no sret
+struct HArr { v: f64[2] }             // HFA through an array member
+struct HNest { h: H2d, c: f64 }       // HFA through a nested member
 
 // C -> Aster: a composite argument in each size class.
 fn aster_sum_p(p: P) : i32 { return p.x + p.y; }
@@ -29,12 +38,22 @@ fn aster_sum_b(b: B) : i64 { return b.a + b.b + b.c; }
 fn aster_mk_p(v: i32) : P { return P { v, v + 1 }; }
 fn aster_mk_t(v: i32) : T { return T { v, v + 1, v + 2 }; }
 fn aster_mk_b(v: i64) : B { return B { v, v + 1, v + 2 }; }
+fn aster_sum_h2d(h: H2d) : i64 { return i64(h.a * 10.0 + h.b); }
+fn aster_mk_h2d(v: f64) : H2d { return H2d { v, v + 0.5 }; }
+fn aster_sum_h3f(h: H3f) : i64 { return i64(h.a * f32(100.0) + h.b * f32(10.0) + h.c); }
+fn aster_mk_h3f(v: f32) : H3f { return H3f { v, v + f32(1.0), v + f32(2.0) }; }
+fn aster_sum_h4d(h: H4d) : i64 { return i64(h.a * 1000.0 + h.b * 100.0 + h.c * 10.0 + h.d); }
+fn aster_mk_h4d(v: f64) : H4d { return H4d { v, v + 1.0, v + 2.0, v + 3.0 }; }
+fn aster_sum_harr(h: HArr) : i64 { return i64(h.v[0] * 10.0 + h.v[1]); }
+fn aster_sum_hnest(h: HNest) : i64 { return i64(h.h.a * 100.0 + h.h.b * 10.0 + h.c); }
 
 // Aster -> C: the same three classes going the other way.
 extern fn c_sum_p(p: P) : i32;
 extern fn c_sum_t(t: T) : i32;
 extern fn c_sum_b(b: B) : i64;
 extern fn c_mk_b(v: i64) : B;
+extern fn c_sum_h2d(h: H2d) : i64;
+extern fn c_mk_h4d(v: f64) : H4d;
 
 fn aster_call_c_p() : i32 { return c_sum_p(P { 3, 4 }); }
 fn aster_call_c_t() : i32 { return c_sum_t(T { 5, 6, 7 }); }
@@ -42,4 +61,9 @@ fn aster_call_c_b() : i64 { return c_sum_b(B { 100, 200, 300 }); }
 fn aster_call_c_mk_b(v: i64) : i64 {
     let b: B = c_mk_b(v);
     return b.a + b.b + b.c;
+}
+fn aster_call_c_h2d() : i64 { return c_sum_h2d(H2d { 1.5, 2.0 }); }
+fn aster_call_c_mk_h4d(v: f64) : i64 {
+    let h: H4d = c_mk_h4d(v);
+    return i64(h.a * 1000.0 + h.b * 100.0 + h.c * 10.0 + h.d);
 }
