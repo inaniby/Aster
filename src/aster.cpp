@@ -13809,7 +13809,7 @@ static int runBuildT(int argc,char**argv){
     bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false,web=false;std::string output;std::vector<std::string> files;
     const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so] [--strict] [--placeholder-externals] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (stdlib-t-linux/控制台.t,\n           文件操作.t, 时间操作.t, found from the cwd or the\n           compiler directory upward);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t; found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
         else if(a=="--so")shared=true;
         else if(a=="--linux")linuxStdlib=true;
         else if(a=="--linux-static"){linuxStdlib=true;staticPie=true;}
@@ -13886,50 +13886,125 @@ static int runBuildT(int argc,char**argv){
     if(linuxStdlib){
         // --linux: bring in the self-written Linux 基本库 so a
         // template-shaped program (启动类.启动方法 + 控制台.输出)
-        // builds as-is. Fail closed when the library is not found;
-        // never silently build without it.
-        bool already=false;
-        for(const auto& f:files)
-            if(f.size()>=std::string("控制台.t").size()&&
-               f.compare(f.size()-std::string("控制台.t").size(),
-                         std::string::npos,"控制台.t")==0)already=true;
-        if(!already){
+        // builds as-is. Two library shapes are recognised:
+        //   绳包/Linux基本库/源代码/  (project rope-package copy,
+        //                              TieHuxer layout)
+        //   stdlib-t-linux/           (compiler tree copy)
+        // searched upward from each input file's directory, then
+        // the cwd, then the compiler directory; the nearest
+        // ancestor wins and the rope copy wins at the same level.
+        // Fail closed when no library is found or a found library
+        // directory is missing a file (named); never silently
+        // build without it or with a partial library. Library
+        // files passed explicitly (either shape) are never
+        // duplicated: missing siblings are filled in from the
+        // same directory when present there.
+        static const char* kLinuxLibFiles[]={
+            "控制台.t","文件操作.t","时间操作.t","工具类.t",
+            "基本类型.t"};
+        auto baseNameOf=[](const std::string& path){
+            size_t slash=path.rfind('/');
+            return slash==std::string::npos?path
+                                           :path.substr(slash+1);
+        };
+        auto dirNameOf=[](const std::string& path){
+            size_t slash=path.rfind('/');
+            if(slash==std::string::npos)return std::string(".");
+            if(slash==0)return std::string("/");
+            return path.substr(0,slash);
+        };
+        auto isDir=[](const std::string& path){
+            struct stat st;
+            return ::stat(path.c_str(),&st)==0&&S_ISDIR(st.st_mode);
+        };
+        auto isFile=[](const std::string& path){
+            struct stat st;
+            return ::stat(path.c_str(),&st)==0&&S_ISREG(st.st_mode);
+        };
+        auto absoluteOf=[](const std::string& path){
+            std::error_code ec;
+            std::filesystem::path abs=
+                std::filesystem::absolute(path,ec);
+            return ec?path:abs.lexically_normal().string();
+        };
+        // Explicit library files: basename in the library set and
+        // the path carries a library-shape segment (or is the
+        // bare 控制台.t suffix form the old check recognised).
+        std::set<std::string> explicitLib;
+        std::string explicitDir;
+        for(const auto& f:files){
+            std::string base=baseNameOf(f);
+            bool known=false;
+            for(const char* name:kLinuxLibFiles)
+                if(base==name)known=true;
+            if(!known)continue;
+            bool shaped=
+                f.find("stdlib-t-linux/")!=std::string::npos||
+                f.find("绳包/Linux基本库/源代码/")!=
+                    std::string::npos||
+                base=="控制台.t";
+            if(!shaped)continue;
+            explicitLib.insert(base);
+            if(explicitDir.empty())explicitDir=dirNameOf(f);
+        }
+        std::vector<std::string> libFiles;
+        std::string libDir;
+        if(!explicitLib.empty()){
+            libDir=explicitDir;
+            for(const char* name:kLinuxLibFiles){
+                if(explicitLib.count(name))continue;
+                std::string cand=explicitDir+"/"+name;
+                if(isFile(cand))libFiles.push_back(cand);
+            }
+        }else{
             std::vector<std::string> starts;
+            for(const auto& f:files){
+                std::string dir=absoluteOf(dirNameOf(f));
+                if(std::find(starts.begin(),starts.end(),dir)==
+                   starts.end())
+                    starts.push_back(dir);
+            }
             char cwdBuf[4096];
-            if(::getcwd(cwdBuf,sizeof cwdBuf))starts.push_back(cwdBuf);
+            if(::getcwd(cwdBuf,sizeof cwdBuf)){
+                std::string dir=cwdBuf;
+                if(std::find(starts.begin(),starts.end(),dir)==
+                   starts.end())
+                    starts.push_back(dir);
+            }
             std::string exe=daemonExePath();
             if(!exe.empty()){
                 size_t slash=exe.rfind('/');
-                if(slash!=std::string::npos)starts.push_back(exe.substr(0,slash));
+                if(slash!=std::string::npos)
+                    starts.push_back(exe.substr(0,slash));
             }
-            std::string found;
-            for(std::string dir:starts){
-                for(int up=0;up<6&&found.empty();++up){
-                    std::string cand=dir+"/stdlib-t-linux/控制台.t";
-                    struct stat st;
-                    if(::stat(cand.c_str(),&st)==0&&S_ISREG(st.st_mode))found=cand;
+            for(std::string start:starts){
+                std::string dir=start;
+                for(int up=0;up<10&&libDir.empty();++up){
+                    std::string rope=
+                        dir+"/绳包/Linux基本库/源代码";
+                    std::string plain=dir+"/stdlib-t-linux";
+                    if(isDir(rope))libDir=rope;
+                    else if(isDir(plain))libDir=plain;
                     size_t slash=dir.rfind('/');
                     if(slash==std::string::npos||slash==0)break;
                     dir=dir.substr(0,slash);
                 }
-                if(!found.empty())break;
+                if(!libDir.empty())break;
             }
-            if(found.empty())
-                throw Error("build-t --linux: stdlib-t-linux/控制台.t not found from cwd or compiler directory upward");
-            // The 基本库 is three files in one directory; fail
-            // closed naming the missing one rather than building
-            // with a partial library.
-            std::string libDir=found.substr(0,found.size()-std::string("控制台.t").size());
-            std::vector<std::string> libFiles;
-            for(const char* name:{"控制台.t","文件操作.t","时间操作.t"}){
-                std::string cand=libDir+name;
-                struct stat st;
-                if(::stat(cand.c_str(),&st)!=0||!S_ISREG(st.st_mode))
+            if(libDir.empty())
+                throw Error("build-t --linux: Linux 基本库 not found (绳包/Linux基本库/源代码/ or stdlib-t-linux/) from entry file directory, cwd or compiler directory upward");
+            for(const char* name:kLinuxLibFiles){
+                std::string cand=libDir+"/"+name;
+                if(!isFile(cand))
                     throw Error(std::string("build-t --linux: Linux 基本库 file missing: ")+cand);
                 libFiles.push_back(cand);
             }
-            files.insert(files.begin(),libFiles.begin(),libFiles.end());
-            std::cerr<<"aster build-t: note: Linux 基本库 "<<libDir<<" (控制台.t, 文件操作.t, 时间操作.t)\n";
+        }
+        if(!libFiles.empty()){
+            files.insert(files.begin(),libFiles.begin(),
+                         libFiles.end());
+            std::cerr<<"aster build-t: note: Linux 基本库 "<<libDir
+                     <<" (控制台.t, 文件操作.t, 时间操作.t, 工具类.t, 基本类型.t)\n";
         }
     }
     aster::TProgram merged=mergeTProgramFiles(files,"build-t");
@@ -14019,8 +14094,13 @@ static int runBuildT(int argc,char**argv){
         // only, data relocations refused at link), so the same file
         // runs on aarch64 Linux and in an Android terminal. Plain
         // build-t stays fixed-address ET_EXEC for qemu / desktop.
-        else if(staticPie)linkObjects({temp},output,0,3,linuxStdlib?16384:4096,false,false,{},{},"",true);
-        else if(linuxStdlib)linkObjects({temp},output,0,3,16384,false,false,{},{},"/system/bin/linker64",true);
+        // With the Linux 基本库, gc-sections prunes library
+        // methods/primitives the program never reaches from
+        // _start, so a hello-world does not carry the whole
+        // five-file library (2026-12-20: 17.3 KB text without,
+        // the conversion/format primitives alone ~8 KB).
+        else if(staticPie)linkObjects({temp},output,0,3,linuxStdlib?16384:4096,linuxStdlib,false,{},{},"",true);
+        else if(linuxStdlib)linkObjects({temp},output,0,3,16384,true,false,{},{},"/system/bin/linker64",true);
         else linkObjects({temp},output,0x400000,2);
     }catch(...){std::remove(temp.c_str());throw;}
     std::remove(temp.c_str());

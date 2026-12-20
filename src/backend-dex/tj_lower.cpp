@@ -3677,6 +3677,14 @@ struct Compiler {
                     constWide(v.reg, ms);
                     return v;
                 }
+                if (e.refText == "debug") {
+                    // No debug/release mode distinction in this
+                    // compiler; constantly false, matching the
+                    // t_lowering caller-context expansion.
+                    Value v = makeValue("Z");
+                    constInt(v.reg, 0);
+                    return v;
+                }
                 fail("hash-ref", "#sys<" + e.refText + ">");
             }
             default:

@@ -25,6 +25,7 @@
 #include <unordered_set>
 #include <chrono>
 #include <cstdio>
+#include <ctime>
 #include <deque>
 #include <memory>
 #include <string_view>
@@ -833,6 +834,18 @@ void ensureLinuxFileSize(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxTimeMs(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxTimeNs(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxDelayMs(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxLongToText(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxTextToLong(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxDoubleToText(TLoweringContext& ctx,
+                             const TNodePos& pos);
+void ensureLinuxTextLength(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxFindText(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxRFindText(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxTextByteAt(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxFormatText(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxFormatLong(TLoweringContext& ctx, const TNodePos& pos);
+void ensureLinuxFormatDouble(TLoweringContext& ctx,
+                             const TNodePos& pos);
 std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
@@ -1423,12 +1436,27 @@ void registerEmbeddedCode(TLoweringContext& ctx, const TAnnotation& ann,
         form = "paired-block";
         role = blockType == "start" || !next.empty() ? "open" : "close";
     } else if (body.find("#sys<line>") != std::string_view::npos ||
-               body.find("#sys<source>") != std::string_view::npos) {
+               body.find("#sys<source>") != std::string_view::npos ||
+               body.find("#sys<time>") != std::string_view::npos ||
+               body.find("#sys<debug>") != std::string_view::npos) {
+        // #sys<time>/<debug> join line/source as caller-context
+        // (Linux 基本库 杂类操作.取构建时间戳/为调试版, probe
+        // 2026-12-20: the original #[time]/#[debug] spelling does
+        // not parse, and a plain `code return #sys<time>;` leaf
+        // has no native definition). Only @嵌入式代码 methods
+        // classify here; the Android 取构建时间戳 single-code
+        // leaf keeps its DEX expansion untouched.
         form = "caller-context";
         role = "context";
         context = body.find("#sys<line>") != std::string_view::npos
                       ? "#sys<line>"
-                      : "#sys<source>";
+                      : body.find("#sys<source>") !=
+                                std::string_view::npos
+                            ? "#sys<source>"
+                            : body.find("#sys<time>") !=
+                                      std::string_view::npos
+                                  ? "#sys<time>"
+                                  : "#sys<debug>";
     } else if (delta != 0 || startsClose) {
         form = "paired-block";
         role = delta > 0 ? "open" : (delta < 0 ? "close" : "middle");
@@ -4401,6 +4429,28 @@ E lowerEmbeddedExpr(TLoweringContext& ctx, const TExprPtr& e,
             str->isStringValue = true;
             return str;
         }
+        if (method.context == "#sys<time>") {
+            // Build timestamp in milliseconds, same pin as the
+            // DEX leaf expansion (ASTER_BUILD_TIME_MS) so
+            // reproducible builds/tests agree across carriers.
+            int64_t ms = 0;
+            if (const char* pinned =
+                    std::getenv("ASTER_BUILD_TIME_MS"))
+                ms = std::atoll(pinned);
+            else
+                ms = static_cast<int64_t>(std::time(nullptr)) * 1000;
+            E num = mkNum(static_cast<uint64_t>(ms), e->pos);
+            num->suffix = Expr::LSL;
+            return num;
+        }
+        if (method.context == "#sys<debug>") {
+            // build-t has no debug/release mode distinction, so
+            // 为调试版 is constantly 假 (documented deviation in
+            // stdlib-t-linux/README.md).
+            E num = mkNum(0, e->pos);
+            num->boolLit = true;
+            return num;
+        }
         if (method.context == "bare:e") {
             ensureExcPrimitives(ctx, e->pos);
             E value = mkCall("__aster_cn_t_exc_take", e->pos);
@@ -4559,6 +4609,37 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                  {nullptr, nullptr, nullptr}, 0, ensureLinuxTimeNs},
                 {"Linux延时毫秒", "__aster_cn_t_linux_delay_ms",
                  {"长整数", nullptr, nullptr}, 1, ensureLinuxDelayMs},
+                {"Linux长整数到文本",
+                 "__aster_cn_t_linux_long_to_text",
+                 {"长整数", nullptr, nullptr}, 1,
+                 ensureLinuxLongToText},
+                {"Linux文本到长整数",
+                 "__aster_cn_t_linux_text_to_long",
+                 {"文本", nullptr, nullptr}, 1,
+                 ensureLinuxTextToLong},
+                {"Linux小数到文本",
+                 "__aster_cn_t_linux_double_to_text",
+                 {"小数", nullptr, nullptr}, 1,
+                 ensureLinuxDoubleToText},
+                {"Linux文本长度", "__aster_cn_t_linux_text_length",
+                 {"文本", nullptr, nullptr}, 1, ensureLinuxTextLength},
+                {"Linux查找文本", "__aster_cn_t_linux_find_text",
+                 {"文本", "文本", "整数"}, 3, ensureLinuxFindText},
+                {"Linux倒找文本", "__aster_cn_t_linux_rfind_text",
+                 {"文本", "文本", "整数"}, 3, ensureLinuxRFindText},
+                {"Linux文本取字节", "__aster_cn_t_linux_text_byte",
+                 {"文本", "整数", nullptr}, 2, ensureLinuxTextByteAt},
+                {"Linux格式化输出文本",
+                 "__aster_cn_t_linux_format_text",
+                 {"文本", "文本", nullptr}, 2, ensureLinuxFormatText},
+                {"Linux格式化输出长整数",
+                 "__aster_cn_t_linux_format_long",
+                 {"文本", "长整数", nullptr}, 2,
+                 ensureLinuxFormatLong},
+                {"Linux格式化输出小数",
+                 "__aster_cn_t_linux_format_double",
+                 {"文本", "小数", nullptr}, 2,
+                 ensureLinuxFormatDouble},
             };
             for (const LinuxPrim& prim : kLinuxPrims) {
                 if (name != prim.name ||
@@ -4640,6 +4721,69 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             ctx.classes.count(callee->object->name) &&
             !ctx.frame.locals.count(callee->object->name)) {
             const std::string& className = callee->object->name;
+            // Linux 基本库 控制台.格式化输出(格式, 内容): the
+            // original takes one 变体型 content argument, but .t
+            // has no same-arity overload resolution (probe
+            // 2026-12-20: both calls bound the first overload),
+            // so the library declares the 文本 form and lowering
+            // dispatches on the content's static type to the
+            // matching Linux格式化输出* primitive. Only when the
+            // library method is actually in the program; other
+            // 控制台 classes keep ordinary method lookup.
+            if (className == "控制台" && member == "格式化输出" &&
+                e->args.size() == 2 && e->args[0].expr &&
+                e->args[1].expr &&
+                findMethod(ctx, className, member, 2)) {
+                std::string contentType(baseTypeNameView(
+                    typeOfExpr(ctx, e->args[1].expr)));
+                const char* primName = nullptr;
+                const char* primSymbol = nullptr;
+                const char* contentArgType = nullptr;
+                void (*ensure)(TLoweringContext&, const TNodePos&) =
+                    nullptr;
+                if (isStringTypeName(contentType)) {
+                    primName = "Linux格式化输出文本";
+                    primSymbol = "__aster_cn_t_linux_format_text";
+                    contentArgType = "文本";
+                    ensure = ensureLinuxFormatText;
+                } else if (contentType == "整数" ||
+                           contentType == "长整数" ||
+                           contentType == "字符" ||
+                           contentType == "逻辑型") {
+                    primName = "Linux格式化输出长整数";
+                    primSymbol = "__aster_cn_t_linux_format_long";
+                    contentArgType = "长整数";
+                    ensure = ensureLinuxFormatLong;
+                } else if (contentType == "小数" ||
+                           contentType == "单精度小数") {
+                    primName = "Linux格式化输出小数";
+                    primSymbol = "__aster_cn_t_linux_format_double";
+                    contentArgType = "小数";
+                    ensure = ensureLinuxFormatDouble;
+                } else {
+                    fail(e->pos,
+                         "控制台.格式化输出 content type '" +
+                             (contentType.empty()
+                                  ? std::string("?")
+                                  : contentType) +
+                             "' is not supported (文本/整数/长整数/"
+                             "小数; the original 变体型 form has no "
+                             "native equivalent)");
+                }
+                ensure(ctx, e->pos);
+                E call = mkCall(primSymbol, e->pos);
+                call->sourceName = primName;
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[0].expr, "文本"),
+                    tyPtrToElem(Ty::U8), e->pos));
+                E content = lowerExpr(ctx, e->args[1].expr,
+                                      contentArgType);
+                if (std::string(contentArgType) == "文本")
+                    content = mkCast(std::move(content),
+                                     tyPtrToElem(Ty::U8), e->pos);
+                call->args.push_back(std::move(content));
+                return call;
+            }
             if (const TMethodInfo* method =
                     findMethod(ctx, className, member, e->args.size())) {
                 TMethodInfo copy = *method;
@@ -12036,6 +12180,1195 @@ void ensureLinuxDelayMs(TLoweringContext& ctx, const TNodePos& pos) {
     fn.body.push_back(lxWhile(lxNum(1, pos), std::move(loop), pos));
     fn.body.push_back(returnStmt(lxNum(1, pos), pos));
     lxFinish(ctx, fn);
+}
+
+// ---------------------------------------------------------------------------
+// Linux 基本库 conversion / text / format primitives (stdlib-t-linux
+// 工具类.t + 基本类型.t + 控制台.格式化输出): integer/decimal to
+// text, text to integer, byte length, substring search, byte access,
+// substring, and the printf-subset formatter. All arena allocated,
+// zero libc; a program only carries the primitives it calls (same
+// functionNames guard as the primitives above). Text is
+// NUL-terminated UTF-8; lengths and indexes are byte counts.
+// ---------------------------------------------------------------------------
+namespace {
+E lxFloat(double value, const TNodePos& pos) {
+    E e = mkNum(0, pos);
+    e->isFloat = true;
+    e->fv = value;
+    return e;
+}
+Stmt lxInc(const char* name, const TNodePos& pos) {
+    return mkAssignStmt(
+        name,
+        lxBin(Expr::Add, lxVar(name, pos), lxNum(1, pos), pos), pos);
+}
+Stmt lxDec(const char* name, const TNodePos& pos) {
+    return mkAssignStmt(
+        name,
+        lxBin(Expr::Sub, lxVar(name, pos), lxNum(1, pos), pos), pos);
+}
+E lxStrLenCall(const char* name, const TNodePos& pos) {
+    return lxCall("__aster_cn_t_str_length",
+                  ExprList(lxVar(name, pos)), pos);
+}
+} // namespace
+
+// Linux长整数到文本(长整数) -> 文本: decimal, arena buffer.
+void ensureLinuxLongToText(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_long_to_text"))
+        return;
+    ensureArena(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_long_to_text",
+                             "Linux长整数到文本",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_v", Ty::I64);
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(32, pos), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_len", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_tmp", Ty::I64,
+        lxVar("__aster_cn_t_lx_v", pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_d", Ty::I64,
+                                lxNum(0, pos), pos));
+    // v == 0 -> "0"
+    {
+        StmtList zero;
+        zero.v.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                     lxNum(0, pos), lxNum(48, pos),
+                                     pos));
+        zero.v.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                     lxNum(1, pos), lxNum(0, pos),
+                                     pos));
+        zero.v.push_back(
+            returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_v", pos),
+                  lxNum(0, pos), pos),
+            std::move(zero), pos));
+    }
+    // Reversed digits at buf+20 (tmp % 10 keeps the sign, so
+    // INT64_MIN needs no negation).
+    {
+        StmtList loop;
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_d",
+            lxBin(Expr::Mod, lxVar("__aster_cn_t_lx_tmp", pos),
+                  lxNum(10, pos), pos),
+            pos));
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_d", pos),
+                  lxNum(0, pos), pos),
+            StmtList(mkAssignStmt(
+                "__aster_cn_t_lx_d",
+                lxBin(Expr::Sub, lxNum(0, pos),
+                      lxVar("__aster_cn_t_lx_d", pos), pos),
+                pos)),
+            pos));
+        loop.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf",
+            lxBin(Expr::Add, lxNum(20, pos),
+                  lxVar("__aster_cn_t_lx_len", pos), pos),
+            mkCast(lxBin(Expr::Add, lxNum(48, pos),
+                         lxVar("__aster_cn_t_lx_d", pos), pos),
+                   Ty::I32, pos),
+            pos));
+        loop.v.push_back(lxInc("__aster_cn_t_lx_len", pos));
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_tmp",
+            lxBin(Expr::Div, lxVar("__aster_cn_t_lx_tmp", pos),
+                  lxNum(10, pos), pos),
+            pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_tmp", pos),
+                  lxNum(0, pos), pos),
+            std::move(loop), pos));
+    }
+    {
+        StmtList neg;
+        neg.v.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                    lxNum(0, pos), lxNum(45, pos),
+                                    pos));
+        neg.v.push_back(mkAssignStmt("__aster_cn_t_lx_i",
+                                     lxNum(1, pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_v", pos),
+                  lxNum(0, pos), pos),
+            std::move(neg), pos));
+    }
+    {
+        StmtList loop;
+        loop.v.push_back(lxDec("__aster_cn_t_lx_len", pos));
+        loop.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_i", pos),
+            lxByteAt("__aster_cn_t_lx_buf",
+                     lxBin(Expr::Add, lxNum(20, pos),
+                           lxVar("__aster_cn_t_lx_len", pos), pos),
+                     pos),
+            pos));
+        loop.v.push_back(lxInc("__aster_cn_t_lx_i", pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_len", pos),
+                  lxNum(0, pos), pos),
+            std::move(loop), pos));
+    }
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_i", pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux文本到长整数(文本) -> 长整数: skip leading whitespace,
+// optional sign, decimal digits until the first non-digit (the
+// istringstream shape of the original). No digits answers 0;
+// overflow saturates to INT64_MIN/MAX.
+void ensureLinuxTextToLong(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_text_to_long"))
+        return;
+    Function fn = lxFunction("__aster_cn_t_linux_text_to_long",
+                             "Linux文本到长整数", Ty::I64);
+    addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_text", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_neg", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_any", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_acc", Ty::I64,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_d", Ty::I64,
+                                lxNum(0, pos), pos));
+    auto byteAtI = [&]() {
+        return lxByteAt("__aster_cn_t_lx_text",
+                        lxVar("__aster_cn_t_lx_i", pos), pos);
+    };
+    {
+        // while (text[i] is space/tab/LF/CR) i++
+        E cond = lxBin(
+            Expr::Or, lxBin(Expr::Eq, byteAtI(), lxNum(32, pos), pos),
+            lxBin(Expr::Or,
+                  lxBin(Expr::Eq, byteAtI(), lxNum(9, pos), pos),
+                  lxBin(Expr::Or,
+                        lxBin(Expr::Eq, byteAtI(), lxNum(10, pos),
+                              pos),
+                        lxBin(Expr::Eq, byteAtI(), lxNum(13, pos),
+                              pos),
+                        pos),
+                  pos),
+            pos);
+        fn.body.push_back(lxWhile(
+            std::move(cond),
+            StmtList(lxInc("__aster_cn_t_lx_i", pos)), pos));
+    }
+    {
+        StmtList neg;
+        neg.v.push_back(mkAssignStmt("__aster_cn_t_lx_neg",
+                                     lxNum(1, pos), pos));
+        neg.v.push_back(lxInc("__aster_cn_t_lx_i", pos));
+        StmtList plus;
+        plus.v.push_back(lxInc("__aster_cn_t_lx_i", pos));
+        fn.body.push_back(mkIfStmt(
+            lxBin(Expr::Eq, byteAtI(), lxNum(45, pos), pos),
+            std::move(neg),
+            StmtList(lxIf(
+                lxBin(Expr::Eq, byteAtI(), lxNum(43, pos), pos),
+                std::move(plus), pos)),
+            pos));
+    }
+    auto saturated = [&]() {
+        // if (neg) return INT64_MIN; return INT64_MAX;
+        StmtList body;
+        E minV = mkNum(0x8000000000000000ULL, pos);
+        minV->suffix = Expr::LSL;
+        body.v.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_neg", pos),
+                  lxNum(0, pos), pos),
+            StmtList(returnStmt(std::move(minV), pos)), pos));
+        E maxV = mkNum(0x7fffffffffffffffULL, pos);
+        maxV->suffix = Expr::LSL;
+        body.v.push_back(returnStmt(std::move(maxV), pos));
+        return body;
+    };
+    {
+        // Accumulate negatively (acc = acc*10 - digit) so
+        // INT64_MIN is reachable without overflow.
+        StmtList loop;
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_d",
+            mkCast(lxBin(Expr::Sub, byteAtI(), lxNum(48, pos), pos),
+                   Ty::I64, pos),
+            pos));
+        loop.v.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_acc", pos),
+                  lxNum(-922337203685477580LL, pos), pos),
+            saturated(), pos));
+        {
+            E edge = lxBin(
+                Expr::And,
+                lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_acc", pos),
+                      lxNum(-922337203685477580LL, pos), pos),
+                lxBin(Expr::Or,
+                      lxBin(Expr::And,
+                            lxBin(Expr::Eq,
+                                  lxVar("__aster_cn_t_lx_neg", pos),
+                                  lxNum(0, pos), pos),
+                            lxBin(Expr::Gt,
+                                  lxVar("__aster_cn_t_lx_d", pos),
+                                  lxNum(7, pos), pos),
+                            pos),
+                      lxBin(Expr::And,
+                            lxBin(Expr::Ne,
+                                  lxVar("__aster_cn_t_lx_neg", pos),
+                                  lxNum(0, pos), pos),
+                            lxBin(Expr::Gt,
+                                  lxVar("__aster_cn_t_lx_d", pos),
+                                  lxNum(8, pos), pos),
+                            pos),
+                      pos),
+                pos);
+            loop.v.push_back(lxIf(std::move(edge), saturated(), pos));
+        }
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_acc",
+            lxBin(Expr::Sub,
+                  lxBin(Expr::Mul, lxVar("__aster_cn_t_lx_acc", pos),
+                        lxNum(10, pos), pos),
+                  lxVar("__aster_cn_t_lx_d", pos), pos),
+            pos));
+        loop.v.push_back(mkAssignStmt("__aster_cn_t_lx_any",
+                                      lxNum(1, pos), pos));
+        loop.v.push_back(lxInc("__aster_cn_t_lx_i", pos));
+        E cond = lxBin(
+            Expr::And,
+            lxBin(Expr::Ge, byteAtI(), lxNum(48, pos), pos),
+            lxBin(Expr::Le, byteAtI(), lxNum(57, pos), pos), pos);
+        fn.body.push_back(lxWhile(std::move(cond), std::move(loop),
+                                  pos));
+    }
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_any", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_neg", pos),
+              lxNum(0, pos), pos),
+        lxVar("__aster_cn_t_lx_acc", pos), pos));
+    fn.body.push_back(returnStmt(
+        lxBin(Expr::Sub, lxNum(0, pos),
+              lxVar("__aster_cn_t_lx_acc", pos), pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux小数到文本(小数) -> 文本: %g-shaped subset. Fixed form
+// with up to 6 fractional digits (rounded, trailing zeros
+// trimmed) for 0.0001 <= |x| < 1e15, scientific mantissa form
+// (d.dddddd e±XX) outside; NaN/Infinity/-Infinity named. The
+// original called an undefined ToString, so there is no original
+// format to match; this subset is documented in the README.
+void ensureLinuxDoubleToText(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_double_to_text"))
+        return;
+    ensureArena(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_double_to_text",
+                             "Linux小数到文本",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_x", Ty::F64);
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(64, pos), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    auto literalReturn = [&](const char* text) {
+        StmtList body;
+        for (size_t i = 0; text[i]; ++i)
+            body.v.push_back(lxByteStore(
+                "__aster_cn_t_lx_buf",
+                lxNum(static_cast<int64_t>(i), pos),
+                lxNum(static_cast<unsigned char>(text[i]), pos),
+                pos));
+        body.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf",
+            lxNum(static_cast<int64_t>(std::strlen(text)), pos),
+            lxNum(0, pos), pos));
+        body.v.push_back(
+            returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+        return body;
+    };
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_x", pos),
+              lxVar("__aster_cn_t_lx_x", pos), pos),
+        literalReturn("NaN"), pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_x", pos),
+              lxFloat(1.7976931348623157e308, pos), pos),
+        literalReturn("Infinity"), pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_x", pos),
+              lxFloat(-1.7976931348623157e308, pos), pos),
+        literalReturn("-Infinity"), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_neg", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_ax", Ty::F64,
+        lxVar("__aster_cn_t_lx_x", pos), pos));
+    {
+        StmtList neg;
+        neg.v.push_back(mkAssignStmt("__aster_cn_t_lx_neg",
+                                     lxNum(1, pos), pos));
+        E negated = mkExpr(Expr::Neg, pos);
+        negated->a = lxVar("__aster_cn_t_lx_ax", pos);
+        neg.v.push_back(mkAssignStmt("__aster_cn_t_lx_ax",
+                                     std::move(negated), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_x", pos),
+                  lxFloat(0.0, pos), pos),
+            std::move(neg), pos));
+    }
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_sci", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_exp", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::And,
+              lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_ax", pos),
+                    lxFloat(0.0, pos), pos),
+              lxBin(Expr::Or,
+                    lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_ax", pos),
+                          lxFloat(1e15, pos), pos),
+                    lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_ax", pos),
+                          lxFloat(0.0001, pos), pos),
+                    pos),
+              pos),
+        StmtList(mkAssignStmt("__aster_cn_t_lx_sci", lxNum(1, pos),
+                              pos)),
+        pos));
+    {
+        StmtList sci;
+        StmtList down;
+        down.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_ax",
+            lxBin(Expr::Div, lxVar("__aster_cn_t_lx_ax", pos),
+                  lxFloat(10.0, pos), pos),
+            pos));
+        down.v.push_back(lxInc("__aster_cn_t_lx_exp", pos));
+        sci.v.push_back(lxWhile(
+            lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_ax", pos),
+                  lxFloat(10.0, pos), pos),
+            std::move(down), pos));
+        StmtList up;
+        up.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_ax",
+            lxBin(Expr::Mul, lxVar("__aster_cn_t_lx_ax", pos),
+                  lxFloat(10.0, pos), pos),
+            pos));
+        up.v.push_back(lxDec("__aster_cn_t_lx_exp", pos));
+        sci.v.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_ax", pos),
+                  lxFloat(1.0, pos), pos),
+            std::move(up), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_sci", pos),
+                  lxNum(0, pos), pos),
+            std::move(sci), pos));
+    }
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_whole", Ty::I64,
+        mkCast(lxVar("__aster_cn_t_lx_ax", pos), Ty::I64, pos),
+        pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_frac", Ty::I64,
+        mkCast(lxBin(Expr::Add,
+                     lxBin(Expr::Mul,
+                           lxBin(Expr::Sub,
+                                 lxVar("__aster_cn_t_lx_ax", pos),
+                                 mkCast(lxVar("__aster_cn_t_lx_whole",
+                                              pos),
+                                        Ty::F64, pos),
+                                 pos),
+                           lxFloat(1000000.0, pos), pos),
+                     lxFloat(0.5, pos), pos),
+               Ty::I64, pos),
+        pos));
+    {
+        StmtList carry;
+        carry.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_frac",
+            lxBin(Expr::Sub, lxVar("__aster_cn_t_lx_frac", pos),
+                  lxNum(1000000, pos), pos),
+            pos));
+        carry.v.push_back(lxInc("__aster_cn_t_lx_whole", pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_frac", pos),
+                  lxNum(1000000, pos), pos),
+            std::move(carry), pos));
+    }
+    {
+        StmtList carry;
+        carry.v.push_back(mkAssignStmt("__aster_cn_t_lx_whole",
+                                       lxNum(1, pos), pos));
+        carry.v.push_back(mkAssignStmt("__aster_cn_t_lx_frac",
+                                       lxNum(0, pos), pos));
+        carry.v.push_back(lxInc("__aster_cn_t_lx_exp", pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::And,
+                  lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_sci", pos),
+                        lxNum(0, pos), pos),
+                  lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_whole", pos),
+                        lxNum(10, pos), pos),
+                  pos),
+            std::move(carry), pos));
+    }
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_len", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_tmp", Ty::I64,
+        lxVar("__aster_cn_t_lx_whole", pos), pos));
+    {
+        StmtList neg;
+        neg.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+            lxNum(45, pos), pos));
+        neg.v.push_back(lxInc("__aster_cn_t_lx_len", pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_neg", pos),
+                  lxNum(0, pos), pos),
+            std::move(neg), pos));
+    }
+    // Whole digits reversed at buf+40, then copied forward.
+    {
+        StmtList zero;
+        zero.v.push_back(lxByteStore("__aster_cn_t_lx_buf",
+                                     lxNum(40, pos), lxNum(48, pos),
+                                     pos));
+        zero.v.push_back(mkAssignStmt("__aster_cn_t_lx_i",
+                                      lxNum(1, pos), pos));
+        StmtList digits;
+        digits.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf",
+            lxBin(Expr::Add, lxNum(40, pos),
+                  lxVar("__aster_cn_t_lx_i", pos), pos),
+            mkCast(lxBin(Expr::Add, lxNum(48, pos),
+                         lxBin(Expr::Mod,
+                               lxVar("__aster_cn_t_lx_tmp", pos),
+                               lxNum(10, pos), pos),
+                         pos),
+                   Ty::I32, pos),
+            pos));
+        digits.v.push_back(lxInc("__aster_cn_t_lx_i", pos));
+        digits.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_tmp",
+            lxBin(Expr::Div, lxVar("__aster_cn_t_lx_tmp", pos),
+                  lxNum(10, pos), pos),
+            pos));
+        StmtList nonzero;
+        nonzero.v.push_back(lxWhile(
+            lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_tmp", pos),
+                  lxNum(0, pos), pos),
+            std::move(digits), pos));
+        fn.body.push_back(mkIfStmt(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_tmp", pos),
+                  lxNum(0, pos), pos),
+            std::move(zero), std::move(nonzero), pos));
+        StmtList copy;
+        copy.v.push_back(lxDec("__aster_cn_t_lx_i", pos));
+        copy.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+            lxByteAt("__aster_cn_t_lx_buf",
+                     lxBin(Expr::Add, lxNum(40, pos),
+                           lxVar("__aster_cn_t_lx_i", pos), pos),
+                     pos),
+            pos));
+        copy.v.push_back(lxInc("__aster_cn_t_lx_len", pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(0, pos), pos),
+            std::move(copy), pos));
+    }
+    // '.' + six fractional digits, then trim trailing zeros
+    // (and a bare '.'). len >= 2 here, so buf[len-1] is safe.
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+        lxNum(46, pos), pos));
+    fn.body.push_back(lxInc("__aster_cn_t_lx_len", pos));
+    fn.body.push_back(mkAssignStmt("__aster_cn_t_lx_i",
+                                   lxNum(100000, pos), pos));
+    {
+        StmtList loop;
+        loop.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+            mkCast(lxBin(Expr::Add, lxNum(48, pos),
+                         lxBin(Expr::Div,
+                               lxVar("__aster_cn_t_lx_frac", pos),
+                               mkCast(lxVar("__aster_cn_t_lx_i", pos),
+                                      Ty::I64, pos),
+                               pos),
+                         pos),
+                   Ty::I32, pos),
+            pos));
+        loop.v.push_back(lxInc("__aster_cn_t_lx_len", pos));
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_frac",
+            lxBin(Expr::Mod, lxVar("__aster_cn_t_lx_frac", pos),
+                  mkCast(lxVar("__aster_cn_t_lx_i", pos), Ty::I64,
+                         pos),
+                  pos),
+            pos));
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_i",
+            lxBin(Expr::Div, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(10, pos), pos),
+            pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(0, pos), pos),
+            std::move(loop), pos));
+    }
+    fn.body.push_back(lxWhile(
+        lxBin(Expr::Eq,
+              lxByteAt("__aster_cn_t_lx_buf",
+                       lxBin(Expr::Sub,
+                             lxVar("__aster_cn_t_lx_len", pos),
+                             lxNum(1, pos), pos),
+                       pos),
+              lxNum(48, pos), pos),
+        StmtList(lxDec("__aster_cn_t_lx_len", pos)), pos));
+    fn.body.push_back(lxIf(
+        lxBin(Expr::Eq,
+              lxByteAt("__aster_cn_t_lx_buf",
+                       lxBin(Expr::Sub,
+                             lxVar("__aster_cn_t_lx_len", pos),
+                             lxNum(1, pos), pos),
+                       pos),
+              lxNum(46, pos), pos),
+        StmtList(lxDec("__aster_cn_t_lx_len", pos)), pos));
+    {
+        StmtList sci;
+        sci.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+            lxNum(101, pos), pos));
+        sci.v.push_back(lxInc("__aster_cn_t_lx_len", pos));
+        StmtList negExp;
+        negExp.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+            lxNum(45, pos), pos));
+        negExp.v.push_back(lxInc("__aster_cn_t_lx_len", pos));
+        negExp.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_exp",
+            lxBin(Expr::Sub, lxNum(0, pos),
+                  lxVar("__aster_cn_t_lx_exp", pos), pos),
+            pos));
+        StmtList posExp;
+        posExp.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+            lxNum(43, pos), pos));
+        posExp.v.push_back(lxInc("__aster_cn_t_lx_len", pos));
+        sci.v.push_back(mkIfStmt(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_exp", pos),
+                  lxNum(0, pos), pos),
+            std::move(negExp), std::move(posExp), pos));
+        StmtList pad;
+        pad.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+            lxNum(48, pos), pos));
+        pad.v.push_back(lxInc("__aster_cn_t_lx_len", pos));
+        sci.v.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_exp", pos),
+                  lxNum(10, pos), pos),
+            std::move(pad), pos));
+        sci.v.push_back(mkAssignStmt("__aster_cn_t_lx_i",
+                                     lxNum(0, pos), pos));
+        StmtList digits;
+        digits.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf",
+            lxBin(Expr::Add, lxNum(40, pos),
+                  lxVar("__aster_cn_t_lx_i", pos), pos),
+            lxBin(Expr::Add, lxNum(48, pos),
+                  lxBin(Expr::Mod, lxVar("__aster_cn_t_lx_exp", pos),
+                        lxNum(10, pos), pos),
+                  pos),
+            pos));
+        digits.v.push_back(lxInc("__aster_cn_t_lx_i", pos));
+        digits.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_exp",
+            lxBin(Expr::Div, lxVar("__aster_cn_t_lx_exp", pos),
+                  lxNum(10, pos), pos),
+            pos));
+        sci.v.push_back(lxWhile(
+            lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_exp", pos),
+                  lxNum(0, pos), pos),
+            std::move(digits), pos));
+        StmtList copy;
+        copy.v.push_back(lxDec("__aster_cn_t_lx_i", pos));
+        copy.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+            lxByteAt("__aster_cn_t_lx_buf",
+                     lxBin(Expr::Add, lxNum(40, pos),
+                           lxVar("__aster_cn_t_lx_i", pos), pos),
+                     pos),
+            pos));
+        copy.v.push_back(lxInc("__aster_cn_t_lx_len", pos));
+        sci.v.push_back(lxWhile(
+            lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(0, pos), pos),
+            std::move(copy), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_sci", pos),
+                  lxNum(0, pos), pos),
+            std::move(sci), pos));
+    }
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_len", pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_buf", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// Linux文本长度(文本) -> 整数: byte length (null answers 0).
+void ensureLinuxTextLength(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_text_length"))
+        return;
+    ensureStrLength(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_text_length",
+                             "Linux文本长度", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
+    fn.body.push_back(returnStmt(
+        lxStrLenCall("__aster_cn_t_lx_text", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+namespace {
+// Shared substring search: forward (first match at or after
+// start) or reverse (last match starting at or before start;
+// start < 0 means from the end). Byte indexes; empty needle
+// answers the clamped start; no match answers -1.
+void ensureLinuxFindTextImpl(TLoweringContext& ctx,
+                             const TNodePos& pos, bool reverse) {
+    const char* symbol = reverse ? "__aster_cn_t_linux_rfind_text"
+                                 : "__aster_cn_t_linux_find_text";
+    if (ctx.functionNames.count(symbol)) return;
+    ensureStrLength(ctx, pos);
+    Function fn = lxFunction(
+        symbol, reverse ? "Linux倒找文本" : "Linux查找文本", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_needle", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_start", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_text", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_needle", pos),
+                    lxNum(0, pos), pos),
+              pos),
+        lxNum(-1, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_tlen", Ty::I32,
+        lxStrLenCall("__aster_cn_t_lx_text", pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_nlen", Ty::I32,
+        lxStrLenCall("__aster_cn_t_lx_needle", pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_i", Ty::I32,
+        lxVar("__aster_cn_t_lx_start", pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_j", Ty::I32,
+                                lxNum(0, pos), pos));
+    if (!reverse) {
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(0, pos), pos),
+            StmtList(mkAssignStmt("__aster_cn_t_lx_i", lxNum(0, pos),
+                                  pos)),
+            pos));
+        {
+            StmtList empty;
+            empty.v.push_back(lxIf(
+                lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_i", pos),
+                      lxVar("__aster_cn_t_lx_tlen", pos), pos),
+                StmtList(mkAssignStmt(
+                    "__aster_cn_t_lx_i",
+                    lxVar("__aster_cn_t_lx_tlen", pos), pos)),
+                pos));
+            empty.v.push_back(returnStmt(
+                lxVar("__aster_cn_t_lx_i", pos), pos));
+            fn.body.push_back(lxIf(
+                lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_nlen", pos),
+                      lxNum(0, pos), pos),
+                std::move(empty), pos));
+        }
+    } else {
+        {
+            StmtList empty;
+            empty.v.push_back(lxIf(
+                lxBin(Expr::Or,
+                      lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                            lxNum(0, pos), pos),
+                      lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_i", pos),
+                            lxVar("__aster_cn_t_lx_tlen", pos), pos),
+                      pos),
+                StmtList(mkAssignStmt(
+                    "__aster_cn_t_lx_i",
+                    lxVar("__aster_cn_t_lx_tlen", pos), pos)),
+                pos));
+            empty.v.push_back(returnStmt(
+                lxVar("__aster_cn_t_lx_i", pos), pos));
+            fn.body.push_back(lxIf(
+                lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_nlen", pos),
+                      lxNum(0, pos), pos),
+                std::move(empty), pos));
+        }
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Or,
+                  lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_i", pos),
+                        lxNum(0, pos), pos),
+                  lxBin(Expr::Gt, lxVar("__aster_cn_t_lx_i", pos),
+                        lxBin(Expr::Sub,
+                              lxVar("__aster_cn_t_lx_tlen", pos),
+                              lxVar("__aster_cn_t_lx_nlen", pos),
+                              pos),
+                        pos),
+                  pos),
+            StmtList(mkAssignStmt(
+                "__aster_cn_t_lx_i",
+                lxBin(Expr::Sub, lxVar("__aster_cn_t_lx_tlen", pos),
+                      lxVar("__aster_cn_t_lx_nlen", pos), pos),
+                pos)),
+            pos));
+    }
+    {
+        StmtList loop;
+        loop.v.push_back(mkAssignStmt("__aster_cn_t_lx_j",
+                                      lxNum(0, pos), pos));
+        StmtList inner;
+        inner.v.push_back(lxIf(
+            lxBin(Expr::Ne,
+                  lxByteAt("__aster_cn_t_lx_text",
+                           lxBin(Expr::Add,
+                                 lxVar("__aster_cn_t_lx_i", pos),
+                                 lxVar("__aster_cn_t_lx_j", pos),
+                                 pos),
+                           pos),
+                  lxByteAt("__aster_cn_t_lx_needle",
+                           lxVar("__aster_cn_t_lx_j", pos), pos),
+                  pos),
+            StmtList(lxBreak(pos)), pos));
+        inner.v.push_back(lxInc("__aster_cn_t_lx_j", pos));
+        loop.v.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_j", pos),
+                  lxVar("__aster_cn_t_lx_nlen", pos), pos),
+            std::move(inner), pos));
+        loop.v.push_back(ifReturn(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_j", pos),
+                  lxVar("__aster_cn_t_lx_nlen", pos), pos),
+            lxVar("__aster_cn_t_lx_i", pos), pos));
+        loop.v.push_back(reverse ? lxDec("__aster_cn_t_lx_i", pos)
+                                 : lxInc("__aster_cn_t_lx_i", pos));
+        E cond = reverse
+                     ? lxBin(Expr::Ge, lxVar("__aster_cn_t_lx_i", pos),
+                             lxNum(0, pos), pos)
+                     : lxBin(Expr::Le,
+                             lxBin(Expr::Add,
+                                   lxVar("__aster_cn_t_lx_i", pos),
+                                   lxVar("__aster_cn_t_lx_nlen", pos),
+                                   pos),
+                             lxVar("__aster_cn_t_lx_tlen", pos), pos);
+        fn.body.push_back(
+            lxWhile(std::move(cond), std::move(loop), pos));
+    }
+    fn.body.push_back(returnStmt(lxNum(-1, pos), pos));
+    lxFinish(ctx, fn);
+}
+} // namespace
+
+void ensureLinuxFindText(TLoweringContext& ctx,
+                         const TNodePos& pos) {
+    ensureLinuxFindTextImpl(ctx, pos, false);
+}
+void ensureLinuxRFindText(TLoweringContext& ctx,
+                          const TNodePos& pos) {
+    ensureLinuxFindTextImpl(ctx, pos, true);
+}
+
+// Linux文本取字节(文本, 索引) -> 整数: byte at index, 0 when out
+// of range or null (the original 取字符 threw; zero-libc has no
+// exception channel here, documented deviation).
+void ensureLinuxTextByteAt(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_linux_text_byte"))
+        return;
+    ensureStrLength(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_linux_text_byte",
+                             "Linux文本取字节", Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_text", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_index", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_text", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Or,
+                    lxBin(Expr::Lt,
+                          lxVar("__aster_cn_t_lx_index", pos),
+                          lxNum(0, pos), pos),
+                    lxBin(Expr::Ge,
+                          lxVar("__aster_cn_t_lx_index", pos),
+                          lxStrLenCall("__aster_cn_t_lx_text", pos),
+                          pos),
+                    pos),
+              pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(returnStmt(
+        lxByteAt("__aster_cn_t_lx_text",
+                 lxVar("__aster_cn_t_lx_index", pos), pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
+namespace {
+// 控制台.格式化输出 core: printf subset %s/%d/%i/%ld/%lld/%f/%g/%%
+// with a single content argument (kind 0 text / 1 long / 2
+// double). The first consuming placeholder takes the content;
+// later placeholders and unknown specifiers print literally.
+// Output is assembled in an arena buffer and written once.
+void ensureLinuxFormatImpl(TLoweringContext& ctx,
+                           const TNodePos& pos, int kind) {
+    const char* symbol = kind == 0
+                             ? "__aster_cn_t_linux_format_text"
+                             : kind == 1
+                                   ? "__aster_cn_t_linux_format_long"
+                                   : "__aster_cn_t_linux_format_double";
+    if (ctx.functionNames.count(symbol)) return;
+    ensureArena(ctx, pos);
+    ensureStrLength(ctx, pos);
+    ensureLinuxWriteText(ctx, pos);
+    ensureLinuxLongToText(ctx, pos);
+    if (kind == 0) ensureLinuxTextToLong(ctx, pos);
+    if (kind != 0) ensureLinuxDoubleToText(ctx, pos);
+    Function fn = lxFunction(
+        symbol,
+        kind == 0 ? "Linux格式化输出文本"
+                  : kind == 1 ? "Linux格式化输出长整数"
+                              : "Linux格式化输出小数",
+        Ty::I32);
+    addParam(fn, "__aster_cn_t_lx_fmt", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_lx_content",
+             kind == 0 ? tyPtrToElem(Ty::U8)
+                       : kind == 1 ? Ty::I64 : Ty::F64);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_fmt", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    // cap = len(fmt) + (text content length or 64) + 64
+    E cap = lxBin(Expr::Add, lxStrLenCall("__aster_cn_t_lx_fmt", pos),
+                  lxNum(128, pos), pos);
+    if (kind == 0)
+        cap = lxBin(Expr::Add, std::move(cap),
+                    lxStrLenCall("__aster_cn_t_lx_content", pos),
+                    pos);
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(std::move(cap), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_buf", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_i", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_out", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_used", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_spec", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_adv", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_lx_j", Ty::I32,
+                                lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_lx_tmp", tyPtrToElem(Ty::U8), lxNum(0, pos),
+        pos));
+    auto fmtByte = [&](int64_t off) {
+        return lxByteAt(
+            "__aster_cn_t_lx_fmt",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                  lxNum(off, pos), pos),
+            pos);
+    };
+    auto appendByte = [&](E byte) {
+        StmtList body;
+        body.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_out", pos),
+            std::move(byte), pos));
+        body.v.push_back(lxInc("__aster_cn_t_lx_out", pos));
+        return body;
+    };
+    auto appendLiteral = [&]() {
+        // Copy fmt[i .. i+adv) literally.
+        StmtList body;
+        body.v.push_back(mkAssignStmt("__aster_cn_t_lx_j",
+                                      lxNum(0, pos), pos));
+        StmtList loop;
+        loop.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_out", pos),
+            lxByteAt("__aster_cn_t_lx_fmt",
+                     lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                           lxVar("__aster_cn_t_lx_j", pos), pos),
+                     pos),
+            pos));
+        loop.v.push_back(lxInc("__aster_cn_t_lx_out", pos));
+        loop.v.push_back(lxInc("__aster_cn_t_lx_j", pos));
+        body.v.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_lx_j", pos),
+                  lxVar("__aster_cn_t_lx_adv", pos), pos),
+            std::move(loop), pos));
+        return body;
+    };
+    auto appendTmp = [&]() {
+        StmtList body;
+        body.v.push_back(mkAssignStmt("__aster_cn_t_lx_j",
+                                      lxNum(0, pos), pos));
+        StmtList loop;
+        loop.v.push_back(lxByteStore(
+            "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_out", pos),
+            lxByteAt("__aster_cn_t_lx_tmp",
+                     lxVar("__aster_cn_t_lx_j", pos), pos),
+            pos));
+        loop.v.push_back(lxInc("__aster_cn_t_lx_out", pos));
+        loop.v.push_back(lxInc("__aster_cn_t_lx_j", pos));
+        body.v.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_tmp", pos),
+                  lxNum(0, pos), pos),
+            StmtList(lxWhile(
+                lxBin(Expr::Ne,
+                      lxByteAt("__aster_cn_t_lx_tmp",
+                               lxVar("__aster_cn_t_lx_j", pos), pos),
+                      lxNum(0, pos), pos),
+                std::move(loop), pos)),
+            pos));
+        body.v.push_back(mkAssignStmt("__aster_cn_t_lx_used",
+                                      lxNum(1, pos), pos));
+        return body;
+    };
+    auto contentAsText = [&]() -> E {
+        if (kind == 0) return lxVar("__aster_cn_t_lx_content", pos);
+        return lxCall(kind == 1 ? "__aster_cn_t_linux_long_to_text"
+                                : "__aster_cn_t_linux_double_to_text",
+                      ExprList(lxVar("__aster_cn_t_lx_content", pos)),
+                      pos);
+    };
+    auto contentAsLongText = [&]() -> E {
+        E value = kind == 0
+                      ? lxCall("__aster_cn_t_linux_text_to_long",
+                               ExprList(lxVar(
+                                   "__aster_cn_t_lx_content", pos)),
+                               pos)
+                      : kind == 1
+                            ? lxVar("__aster_cn_t_lx_content", pos)
+                            : mkCast(lxVar("__aster_cn_t_lx_content",
+                                           pos),
+                                     Ty::I64, pos);
+        return lxCall("__aster_cn_t_linux_long_to_text",
+                      ExprList(std::move(value)), pos);
+    };
+    auto contentAsDoubleText = [&]() -> E {
+        if (kind == 0) return lxVar("__aster_cn_t_lx_content", pos);
+        E value = kind == 1
+                      ? mkCast(lxVar("__aster_cn_t_lx_content", pos),
+                               Ty::F64, pos)
+                      : lxVar("__aster_cn_t_lx_content", pos);
+        return lxCall("__aster_cn_t_linux_double_to_text",
+                      ExprList(std::move(value)), pos);
+    };
+    {
+        StmtList loop;
+        // Literal byte: copy and advance.
+        {
+            StmtList literal = appendByte(fmtByte(0));
+            literal.v.push_back(lxInc("__aster_cn_t_lx_i", pos));
+            literal.v.push_back(lxContinue(pos));
+            loop.v.push_back(lxIf(
+                lxBin(Expr::Ne, fmtByte(0), lxNum(37, pos), pos),
+                std::move(literal), pos));
+        }
+        // Trailing '%' prints literally.
+        {
+            StmtList tail = appendByte(lxNum(37, pos));
+            tail.v.push_back(lxInc("__aster_cn_t_lx_i", pos));
+            tail.v.push_back(lxBreak(pos));
+            loop.v.push_back(lxIf(
+                lxBin(Expr::Eq, fmtByte(1), lxNum(0, pos), pos),
+                std::move(tail), pos));
+        }
+        // spec/adv: %x, %lx, %llx.
+        loop.v.push_back(mkAssignStmt("__aster_cn_t_lx_spec",
+                                      fmtByte(1), pos));
+        loop.v.push_back(mkAssignStmt("__aster_cn_t_lx_adv",
+                                      lxNum(2, pos), pos));
+        {
+            StmtList longForm;
+            longForm.v.push_back(mkAssignStmt("__aster_cn_t_lx_spec",
+                                              fmtByte(2), pos));
+            longForm.v.push_back(mkAssignStmt("__aster_cn_t_lx_adv",
+                                              lxNum(3, pos), pos));
+            StmtList longLong;
+            longLong.v.push_back(mkAssignStmt("__aster_cn_t_lx_spec",
+                                              fmtByte(3), pos));
+            longLong.v.push_back(mkAssignStmt("__aster_cn_t_lx_adv",
+                                              lxNum(4, pos), pos));
+            longForm.v.push_back(lxIf(
+                lxBin(Expr::Eq, fmtByte(2), lxNum(108, pos), pos),
+                std::move(longLong), pos));
+            loop.v.push_back(lxIf(
+                lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_spec", pos),
+                      lxNum(108, pos), pos),
+                std::move(longForm), pos));
+        }
+        // "%l" / "%ll" at end of format: literal, then done.
+        {
+            StmtList tail;
+            tail.v.push_back(mkAssignStmt(
+                "__aster_cn_t_lx_adv",
+                lxBin(Expr::Sub, lxVar("__aster_cn_t_lx_adv", pos),
+                      lxNum(1, pos), pos),
+                pos));
+            StmtList copy = appendLiteral();
+            for (auto& stmt : copy.v) tail.v.push_back(std::move(stmt));
+            tail.v.push_back(lxBreak(pos));
+            loop.v.push_back(lxIf(
+                lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_spec", pos),
+                      lxNum(0, pos), pos),
+                std::move(tail), pos));
+        }
+        // Dispatch: %% / already used / %s / %d%i / %f%g / other.
+        StmtList dispatch;
+        {
+            StmtList percent = appendByte(lxNum(37, pos));
+            StmtList rest;
+            rest.v.push_back(lxIf(
+                lxBin(Expr::Ne, lxVar("__aster_cn_t_lx_used", pos),
+                      lxNum(0, pos), pos),
+                appendLiteral(), pos));
+            StmtList bySpec;
+            {
+                StmtList asText;
+                asText.v.push_back(mkAssignStmt(
+                    "__aster_cn_t_lx_tmp", contentAsText(), pos));
+                StmtList copy = appendTmp();
+                for (auto& stmt : copy.v)
+                    asText.v.push_back(std::move(stmt));
+                StmtList asLong;
+                asLong.v.push_back(mkAssignStmt(
+                    "__aster_cn_t_lx_tmp", contentAsLongText(), pos));
+                copy = appendTmp();
+                for (auto& stmt : copy.v)
+                    asLong.v.push_back(std::move(stmt));
+                StmtList asDouble;
+                asDouble.v.push_back(mkAssignStmt(
+                    "__aster_cn_t_lx_tmp", contentAsDoubleText(),
+                    pos));
+                copy = appendTmp();
+                for (auto& stmt : copy.v)
+                    asDouble.v.push_back(std::move(stmt));
+                bySpec.v.push_back(mkIfStmt(
+                    lxBin(Expr::Eq,
+                          lxVar("__aster_cn_t_lx_spec", pos),
+                          lxNum(115, pos), pos),
+                    std::move(asText),
+                    StmtList(mkIfStmt(
+                        lxBin(Expr::Or,
+                              lxBin(Expr::Eq,
+                                    lxVar("__aster_cn_t_lx_spec",
+                                          pos),
+                                    lxNum(100, pos), pos),
+                              lxBin(Expr::Eq,
+                                    lxVar("__aster_cn_t_lx_spec",
+                                          pos),
+                                    lxNum(105, pos), pos),
+                              pos),
+                        std::move(asLong),
+                        StmtList(mkIfStmt(
+                            lxBin(Expr::Or,
+                                  lxBin(Expr::Eq,
+                                        lxVar("__aster_cn_t_lx_spec",
+                                              pos),
+                                        lxNum(102, pos), pos),
+                                  lxBin(Expr::Eq,
+                                        lxVar("__aster_cn_t_lx_spec",
+                                              pos),
+                                        lxNum(103, pos), pos),
+                                  pos),
+                            std::move(asDouble),
+                            appendLiteral(), pos)),
+                        pos)),
+                    pos));
+            }
+            rest.v.push_back(lxIf(
+                lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_used", pos),
+                      lxNum(0, pos), pos),
+                std::move(bySpec), pos));
+            dispatch.v.push_back(mkIfStmt(
+                lxBin(Expr::Eq, lxVar("__aster_cn_t_lx_spec", pos),
+                      lxNum(37, pos), pos),
+                std::move(percent), std::move(rest), pos));
+        }
+        for (auto& stmt : dispatch.v)
+            loop.v.push_back(std::move(stmt));
+        loop.v.push_back(mkAssignStmt(
+            "__aster_cn_t_lx_i",
+            lxBin(Expr::Add, lxVar("__aster_cn_t_lx_i", pos),
+                  lxVar("__aster_cn_t_lx_adv", pos), pos),
+            pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Ne, fmtByte(0), lxNum(0, pos), pos),
+            std::move(loop), pos));
+    }
+    fn.body.push_back(lxByteStore(
+        "__aster_cn_t_lx_buf", lxVar("__aster_cn_t_lx_out", pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkExprStmt(
+        lxCall("__aster_cn_t_linux_write_text",
+               ExprList(lxNum(1, pos),
+                        lxVar("__aster_cn_t_lx_buf", pos)),
+               pos),
+        pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_lx_out", pos), pos));
+    lxFinish(ctx, fn);
+}
+} // namespace
+
+void ensureLinuxFormatText(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    ensureLinuxFormatImpl(ctx, pos, 0);
+}
+void ensureLinuxFormatLong(TLoweringContext& ctx,
+                           const TNodePos& pos) {
+    ensureLinuxFormatImpl(ctx, pos, 1);
+}
+void ensureLinuxFormatDouble(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    ensureLinuxFormatImpl(ctx, pos, 2);
 }
 
 void ensureStrConcat(TLoweringContext& ctx, const TNodePos& pos) {

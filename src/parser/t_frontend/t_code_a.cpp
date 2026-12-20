@@ -2607,7 +2607,8 @@ private:
                 expr->refKind = TJRefKind::Sys;
                 expr->refText = innerText;
                 if (innerText != "line" && innerText != "source" &&
-                    innerText != "main_pkg" && innerText != "time")
+                    innerText != "main_pkg" && innerText != "time" &&
+                    innerText != "debug")
                     fail("TD-F-402", "未知的 #sys<" + innerText + ">",
                          posOf(hash));
             }
