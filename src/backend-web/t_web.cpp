@@ -120,6 +120,20 @@ const std::map<std::string, ComponentInfo>& componentTable() {
         {"音频框", {"audio", "", "src"}},
         {"视频框", {"video", "", "src"}},
         {"嵌入框", {"iframe", "", "src"}},
+        // Table/list/dialog/details (extension): rows/cells and
+        // list items are plain text-content components; the
+        // convenience methods live in the on-demand runtime
+        // chunk (kTableListDialogJs).
+        {"表格", {"table", "", "text"}},
+        {"表格行", {"tr", "", "text"}},
+        {"表格单元格", {"td", "", "text"}},
+        {"表头单元格", {"th", "", "text"}},
+        {"无序列表", {"ul", "", "text"}},
+        {"有序列表", {"ol", "", "text"}},
+        {"列表项", {"li", "", "text"}},
+        {"对话框", {"dialog", "", "text"}},
+        {"详情框", {"details", "", "text"}},
+        {"摘要", {"summary", "", "text"}},
     };
     return table;
 }
@@ -208,6 +222,47 @@ bool propAllowed(const std::string& type, const std::string& prop) {
     if (prop == "选中")
         return std::string(it->second.inputType) == "radio" ||
                std::string(it->second.inputType) == "checkbox";
+    if (prop == "边框宽度" || prop == "单元格间距")
+        return type == "表格";
+    if (prop == "是否打开") return type == "对话框";
+    if (prop == "展开") return type == "详情框";
+    return false;
+}
+
+// Table/list/dialog/details members: only the matching
+// component type may use them; anything else is a named
+// compile error (method/property validation below).
+bool isTableListDialogProp(const std::string& prop) {
+    return prop == "是否打开" || prop == "展开" ||
+           prop == "边框宽度" || prop == "单元格间距";
+}
+bool isTableListDialogMethod(const std::string& name) {
+    static const std::set<std::string> methods = {
+        "添加表头行", "添加行", "添加数据行", "清空表格", "取行数",
+        "添加列表项", "清空列表", "取列表项数",
+        "显示对话框", "显示模态对话框", "关闭对话框"};
+    return methods.count(name) != 0;
+}
+// Methods every component receiver may call, plus the
+// type-specific table/list/dialog ones. `type` is the builtin
+// component type (for a custom component, its builtin base).
+bool componentMethodAllowed(const std::string& type,
+                            const std::string& name) {
+    static const std::set<std::string> base = {
+        "添加组件", "移除组件", "获得焦点", "失去焦点",
+        "添加CSS样式", "移除CSS样式", "设置根布局", "取根布局",
+        "添加到"};
+    if (base.count(name)) return true;
+    if (type == "表格")
+        return name == "添加表头行" || name == "添加行" ||
+               name == "添加数据行" || name == "清空表格" ||
+               name == "取行数";
+    if (type == "无序列表" || type == "有序列表")
+        return name == "添加列表项" || name == "清空列表" ||
+               name == "取列表项数";
+    if (type == "对话框")
+        return name == "显示对话框" || name == "显示模态对话框" ||
+               name == "关闭对话框";
     return false;
 }
 
@@ -387,6 +442,10 @@ struct ClassModel {
     std::string pageName; // routable name (class name unless @页面名）
     bool isComponentClass = false; // any component kind
     bool hasComponentAnn = false;
+    // Builtin component base type name ("" when none): a custom
+    // component extending 表格/对话框/... keeps that type's
+    // properties and methods.
+    std::string componentBaseType;
     std::string componentTag; // root element tag (custom component)
     std::string componentInputType;
     std::string componentContentKind = "text";
@@ -414,7 +473,8 @@ const std::map<std::string, std::string>& domEventTable() {
         {"获得焦点", "focus"}, {"失去焦点", "blur"},
         {"鼠标移入", "mouseenter"}, {"鼠标移出", "mouseleave"},
         {"按键按下", "keydown"}, {"按键松开", "keyup"},
-        {"开始播放", "play"}, {"播放结束", "ended"}};
+        {"开始播放", "play"}, {"播放结束", "ended"},
+        {"关闭", "close"}};
     return table;
 }
 
@@ -435,7 +495,11 @@ const std::set<std::string>& wrapperMembers() {
         "内边距", "上内边距", "下内边距", "左内边距", "右内边距",
         "宽度", "高度", "布局方向", "提交地址", "提交方式",
         "链接地址", "图片地址", "选中",
-        "添加组件", "移除组件", "获得焦点", "失去焦点"};
+        "边框宽度", "单元格间距", "是否打开", "展开",
+        "添加组件", "移除组件", "获得焦点", "失去焦点",
+        "添加表头行", "添加行", "添加数据行", "清空表格", "取行数",
+        "添加列表项", "清空列表", "取列表项数",
+        "显示对话框", "显示模态对话框", "关闭对话框"};
     return members;
 }
 
@@ -466,6 +530,11 @@ struct Emitter {
     std::string entryName; // default page class
     bool routerMode = false;
     bool anyCustomComponent = false;
+    // Set when generated code uses a table/list/dialog/details
+    // property or method, so the runtime chunk is emitted only
+    // then (pages not using them stay byte-identical). Mutable:
+    // layout validation runs through a const Emitter&.
+    mutable bool needTableListDialog = false;
     std::vector<std::string> routablePages; // class names, decl order
     std::set<std::string> pageNames;        // routable page names
     // Current method scope.
@@ -516,6 +585,9 @@ bool propAllowedFor(const Emitter& em, const std::string& type,
     if ((tag == "audio" || tag == "video") && isMediaProp(prop))
         return true;
     if (tag == "iframe" && isEmbedProp(prop)) return true;
+    if (!it->second.componentBaseType.empty() &&
+        propAllowed(it->second.componentBaseType, prop))
+        return true;
     return it->second.fieldTypes.count(prop) != 0 ||
            it->second.properties.count(prop) != 0;
 }
@@ -1084,6 +1156,19 @@ std::string Emitter::expr(const TExprPtr& e) {
             fail(e->pos, "component property '" + e->name +
                              "' is not in the webpage mapping for " +
                              curClass->decl->name);
+        if (!recvType.empty() && isTableListDialogProp(e->name))
+            needTableListDialog = true;
+        if (e->object->kind == TExprKind::This && curClass &&
+            curClass->isComponentClass &&
+            isTableListDialogProp(e->name) &&
+            !curClass->fieldTypes.count(e->name) &&
+            !curClass->properties.count(e->name)) {
+            if (!propAllowed(curClass->componentBaseType, e->name))
+                fail(e->pos, "component property '" + e->name +
+                                 "' is not in the webpage mapping for " +
+                                 curClass->decl->name);
+            needTableListDialog = true;
+        }
         if (e->name == "标题" && e->object->kind == TExprKind::This &&
             curClass && curClass->isPage)
             return "document.title";
@@ -1197,7 +1282,12 @@ std::string Emitter::expr(const TExprPtr& e) {
                 (n == "添加组件" || n == "移除组件" ||
                  n == "设置根布局" || n == "取根布局" ||
                  n == "添加CSS样式" || n == "移除CSS样式" ||
-                 n == "添加到" || n == "获得焦点" || n == "失去焦点"))
+                 n == "添加到" || n == "获得焦点" || n == "失去焦点" ||
+                 (isTableListDialogMethod(n) &&
+                  componentMethodAllowed(curClass->componentBaseType,
+                                         n)))) {
+                if (isTableListDialogMethod(n))
+                    needTableListDialog = true;
                 return "this." + n + "(" + args(e->args, e->pos) + ")";
             if (curClass && !inStatic &&
                 (curClass->kind == ClassKind::Visual ||
@@ -1364,6 +1454,19 @@ std::string Emitter::expr(const TExprPtr& e) {
                                          "' takes no arguments in --web");
                     return "this." + m + "(" + args(e->args, e->pos) +
                            ")";
+                if (curClass->isComponentClass &&
+                    isTableListDialogMethod(m) &&
+                    !curClass->methods.count(m)) {
+                    if (!componentMethodAllowed(
+                            curClass->componentBaseType, m))
+                        fail(e->pos, "component method '" + m +
+                                         "' is not in the webpage "
+                                         "mapping for '" +
+                                         curClass->decl->name +
+                                         "' in --web");
+                    needTableListDialog = true;
+                    return "this." + m + "(" +
+                           args(e->args, e->pos) + ")";
                 }
                 if (curClass->methods.count(m) ||
                     curClass->events.count(m) ||
@@ -1427,15 +1530,14 @@ std::string Emitter::expr(const TExprPtr& e) {
             if (!recvType.empty()) {
                 if (callee->name == "单击" || callee->name == "被单击")
                     return expr(recv) + ".__el.click()";
-                if (callee->name == "添加组件" ||
-                    callee->name == "移除组件" ||
-                    callee->name == "获得焦点" ||
-                    callee->name == "失去焦点" ||
-                    callee->name == "添加CSS样式" ||
-                    callee->name == "移除CSS样式" ||
-                    callee->name == "设置根布局" ||
-                    callee->name == "取根布局" ||
-                    callee->name == "添加到")
+                std::string baseType = recvType;
+                auto baseIt = classes.find(recvType);
+                if (baseIt != classes.end() &&
+                    !baseIt->second.componentBaseType.empty())
+                    baseType = baseIt->second.componentBaseType;
+                if (componentMethodAllowed(baseType, callee->name)) {
+                    if (isTableListDialogMethod(callee->name))
+                        needTableListDialog = true;
                     return expr(recv) + "." + callee->name + "(" +
                            args(e->args, e->pos) + ")";
                 if (canvasMethodArity(callee->name) >= 0 ||
@@ -1783,6 +1885,26 @@ std::string Emitter::expr(const TExprPtr& e) {
                 fail(e->pos, "component property '" + e->object->name +
                                  "' is read-only for " +
                                  curClass->decl->name + " in --web");
+            // 是否打开 is read-only (dialog open state changes
+            // through 显示对话框/显示模态对话框/关闭对话框）.
+            if (e->object->name == "是否打开" && !recvType.empty()) {
+                auto cls = classes.find(recvType);
+                if (cls == classes.end() ||
+                    !cls->second.properties.count("是否打开"))
+                    fail(e->pos, "component property '是否打开' is "
+                                 "read-only for " +
+                                     recvType +
+                                     " in --web (use 显示对话框/"
+                                     "显示模态对话框/关闭对话框）");
+            }
+            if (e->object->name == "是否打开" &&
+                e->object->object->kind == TExprKind::This &&
+                curClass && curClass->isComponentClass &&
+                !curClass->properties.count("是否打开") &&
+                !curClass->fieldTypes.count("是否打开"))
+                fail(e->pos, "component property '是否打开' is "
+                             "read-only in --web (use 显示对话框/"
+                             "显示模态对话框/关闭对话框）");
         }
         if (e->object && e->object->kind == TExprKind::Name &&
             curClass && !locals.count(e->object->name) &&
@@ -2015,7 +2137,8 @@ std::string Emitter::stmt(const TStmtPtr& s, int indent) {
                  {"鼠标移入", "mouseenter"},
                  {"鼠标移出", "mouseleave"},
                  {"按键按下", "keydown"}, {"按键松开", "keyup"},
-                 {"开始播放", "play"}, {"播放结束", "ended"}};
+                 {"开始播放", "play"}, {"播放结束", "ended"},
+                 {"关闭", "close"}};
             auto dit = domEvents.find(ev.eventName);
             if (!compType.empty() && dit != domEvents.end() &&
                 isMediaEvent(ev.eventName) &&
@@ -2212,6 +2335,12 @@ LayoutConfig layoutOf(const Emitter& em, const TFieldDecl& field,
                 fail(e.pos, "@布局配置 property '" + e.name +
                                 "' is read-only for " + type +
                                 " in --web");
+            if (e.name == "是否打开")
+                fail(e.pos, "@布局配置 property '是否打开' is "
+                            "read-only in --web (use 显示对话框/"
+                            "显示模态对话框/关闭对话框）");
+            if (isTableListDialogProp(e.name))
+                em.needTableListDialog = true;
             cfg.props.push_back(e);
         }
     }
@@ -2564,6 +2693,99 @@ const char* kEmbedJs = R"JS(Object.defineProperties(__网页组件.prototype, {
 });
 )JS";
 
+// Table/list/dialog/details runtime, emitted only when the
+// program uses one of their properties/methods (tracked by
+// Emitter::needTableListDialog), so pages not using them stay
+// byte-identical. Dialog show/showModal/close are guarded so
+// environments without them (old browsers, fake DOMs) fall
+// back to setting `open` and dispatching close by hand.
+const char* kTableListDialogJs = R"JS(Object.defineProperties(__网页组件.prototype, {
+  是否打开: { get() { return !!this.__el.open; } },
+  展开: { get() { return !!this.__el.open; },
+    set(v) { this.__el.open = !!v; } },
+  边框宽度: { get() { return this.__el.style.borderWidth || ""; },
+    set(v) { this.__el.style.borderWidth = __网页尺寸(v);
+      if (v && !this.__el.style.borderStyle)
+        this.__el.style.borderStyle = "solid"; } },
+  单元格间距: { get() { return this.__el.style.borderSpacing || ""; },
+    set(v) { this.__el.style.borderSpacing = __网页尺寸(v); } },
+});
+function __网页添加行(表格, 单元格集合, 标签) {
+  if (!Array.isArray(单元格集合))
+    throw new Error("表格.添加行/添加表头行 需要 集合参数");
+  const 行 = document.createElement("tr");
+  for (const 值 of 单元格集合) {
+    const 格 = document.createElement(标签);
+    格.textContent = 值 == null ? "" : String(值);
+    行.appendChild(格);
+  }
+  表格.__el.appendChild(行);
+  return new __网页组件(行, "", "text");
+}
+__网页组件.prototype.添加表头行 = function (单元格集合) {
+  return __网页添加行(this, 单元格集合, "th");
+};
+__网页组件.prototype.添加行 = function (单元格集合) {
+  return __网页添加行(this, 单元格集合, "td");
+};
+__网页组件.prototype.添加数据行 = function (单元格集合) {
+  return __网页添加行(this, 单元格集合, "td");
+};
+function __网页移除子元素(父, 标签集) {
+  for (const 子 of Array.from(父.children || []))
+    if (标签集.includes(子.tagName)) 父.removeChild(子);
+}
+__网页组件.prototype.清空表格 = function () {
+  __网页移除子元素(this.__el, ["TR", "THEAD", "TBODY", "TFOOT"]);
+};
+__网页组件.prototype.取行数 = function () {
+  if (this.__el.rows) return this.__el.rows.length;
+  let 数 = 0;
+  for (const 子 of Array.from(this.__el.children || [])) {
+    if (子.tagName === "TR") 数++;
+    else if (["THEAD", "TBODY", "TFOOT"].includes(子.tagName))
+      for (const 行 of Array.from(子.children || []))
+        if (行.tagName === "TR") 数++;
+  }
+  return 数;
+};
+__网页组件.prototype.添加列表项 = function (文本) {
+  const 项 = document.createElement("li");
+  项.textContent = 文本 == null ? "" : String(文本);
+  this.__el.appendChild(项);
+  return new __网页组件(项, "", "text");
+};
+__网页组件.prototype.清空列表 = function () {
+  __网页移除子元素(this.__el, ["LI"]);
+};
+__网页组件.prototype.取列表项数 = function () {
+  let 数 = 0;
+  for (const 子 of Array.from(this.__el.children || []))
+    if (子.tagName === "LI") 数++;
+  return 数;
+};
+__网页组件.prototype.显示对话框 = function () {
+  if (this.__el.open) return;
+  if (typeof this.__el.show === "function") this.__el.show();
+  else this.__el.open = true;
+};
+__网页组件.prototype.显示模态对话框 = function () {
+  if (this.__el.open) return;
+  if (typeof this.__el.showModal === "function") this.__el.showModal();
+  else this.__el.open = true;
+};
+__网页组件.prototype.关闭对话框 = function () {
+  if (!this.__el.open) return;
+  if (typeof this.__el.close === "function") this.__el.close();
+  else {
+    this.__el.open = false;
+    if (typeof this.__el.dispatchEvent === "function" &&
+        typeof Event === "function")
+      this.__el.dispatchEvent(new Event("close"));
+  }
+};
+)JS";
+
 const char* kSchedulerJs = R"JS(class __异步调度器 {
   constructor() { this.__timers = new Map(); this.__next = 1; }
   static 全局() {
@@ -2814,6 +3036,7 @@ std::string emitWebHtml(const TProgram& prog) {
             model.kind = model.hasComponentAnn
                              ? ClassKind::AnnCustom
                              : ClassKind::Visual;
+            model.componentBaseType = base;
             model.flexBase = base == "布局组件" ||
                              base == "线性布局" || base == "弹性布局";
             const ComponentInfo& info = componentTable().at(base);
@@ -2973,6 +3196,9 @@ std::string emitWebHtml(const TProgram& prog) {
                                      "' in --web (the root element "
                                      "is created by the base class)");
                         model.isComponentClass = true;
+                        if (model.componentBaseType.empty())
+                            model.componentBaseType =
+                                base.componentBaseType;
                         if (model.componentTag.empty()) {
                             model.componentTag = base.componentTag;
                             model.componentInputType =
@@ -3251,7 +3477,7 @@ std::string emitWebHtml(const TProgram& prog) {
                                      "' is not supported in --web "
                                      "（被单击/单击/双击/提交/改变/输入/"
                                      "获得焦点/失去焦点/鼠标移入/"
-                                     "鼠标移出/按键按下/按键松开/"
+                                     "鼠标移出/按键按下/按键松开/关闭/"
                                      "开始播放/播放结束， or a "
                                      "定义事件 of " +
                                      targetType + ")");
@@ -3857,6 +4083,7 @@ __网页解析哈希();
         if (body.find("createElement(\"iframe\")") !=
             std::string::npos)
             chunks += kEmbedJs;
+        if (em.needTableListDialog) chunks += kTableListDialogJs;
         if (body.find("__异步调度器") != std::string::npos)
             chunks += kSchedulerJs;
         if (body.find("__集合遍历器") != std::string::npos)
