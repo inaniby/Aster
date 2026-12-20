@@ -162,6 +162,166 @@ print("PASS python HTML assertions (no node)")
 EOF
 fi
 
+
+# P0/P1 完善：密码输入框正名、基本类型成员、样式=class、
+# 名称/提示文本/禁用/可见、添加组件、双击、提交阻止默认、
+# 异步延时、本地存储
+cat >"$TMP/app2.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真,布局方向="纵向"]])
+    变量 根 : 弹性布局
+    @布局配置([[父布局=根,名称="user",提示文本="用户名"]])
+    变量 用户名框 : 文本框
+    @布局配置([[父布局=根,名称="pwd"]])
+    变量 密码框1 : 密码输入框
+    @布局配置([[父布局=根,内容="提交"]])
+    变量 提交钮 : 提交按钮
+    @布局配置([[父布局=根,提交地址="/go",提交方式="POST"]])
+    变量 表单1 : 表单布局
+    变量 计数 : 整数 = 0
+
+    事件 启动页:创建完毕()
+        用户名框.样式 = [[field]]
+        用户名框.内联样式 = [[color:red]]
+        变量 动态钮 : 按钮 = 创建 按钮()
+        动态钮.内容 = [[动态]]
+        根.添加组件(动态钮)
+        本地存储.保存([[k]], [[v1]])
+        控制台.输出行([[长度]] + [[你好世界]].取文本长度())
+        控制台.输出行(([[你好世界]] ? [[世界]]).到文本())
+        控制台.输出行(本地存储.读取([[k]]))
+        控制台.输出行(根.布局方向 + 表单1.提交方式)
+        延时计数()
+    结束 事件
+
+    @异步方法
+    方法 延时计数()
+        等待 网页工具.延时(1)
+        计数 = 计数 + 1
+        控制台.输出行([[异步]] + 计数)
+    结束 方法
+
+    事件 用户名框:双击()
+        用户名框.禁用 = 真
+        密码框1.可见 = 假
+    结束 事件
+
+    事件 表单1:提交()
+        控制台.输出行([[已提交]])
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --web "$TMP/app2.t" -o "$TMP/app2.html" >"$TMP/build3.log" 2>&1
+if command -v node >/dev/null 2>&1; then
+    cat >"$TMP/run2.js" <<'EOF'
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const js = html.match(/<script>([\s\S]*)<\/script>/)[1];
+class El {
+  constructor(tag) { this.tagName = tag.toUpperCase(); this.children = [];
+    this.style = {}; this.listeners = {}; this.textContent = "";
+    this.value = ""; this.id = ""; this.className = ""; this.name = "";
+    this.placeholder = ""; this.disabled = false; this.parentNode = null; }
+  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  removeChild(c) { this.children = this.children.filter(x => x !== c); }
+  addEventListener(n, f) { (this.listeners[n] ||= []).push(f); }
+  fire(n, e) { for (const fn of this.listeners[n] || []) fn(e || {}); }
+  focus() {} blur() {}
+}
+const body = new El("body");
+global.document = { body, title: "", createElement: (t) => new El(t) };
+global.alert = () => {};
+const store = {};
+global.localStorage = { setItem: (k, v) => store[k] = v,
+  getItem: (k) => store[k] ?? null, removeItem: (k) => delete store[k],
+  clear: () => {} };
+const logs = []; const origLog = console.log;
+console.log = (m) => logs.push(String(m));
+eval(js);
+function assert(c, m) { if (!c) { console.error("FAIL " + m); process.exit(1); } }
+const root = body.children[0];
+const [user, pwd, submit, form] = root.children;
+assert(user.name === "user" && user.placeholder === "用户名", "名称/提示文本");
+assert(pwd.type === "password" && pwd.name === "pwd", "密码输入框正名");
+assert(user.className === "field", "样式 -> class, got " + user.className);
+assert(user.style.cssText === "color:red", "内联样式 -> cssText");
+assert(root.children.length === 5 &&
+  root.children[4].textContent === "动态", "添加组件动态挂载");
+assert(logs.includes("长度4"), "取文本长度: " + logs.join(","));
+assert(logs.includes("true"), "? 包含 + 到文本: " + logs.join(","));
+assert(logs.includes("v1"), "本地存储读写");
+assert(logs.includes("纵向POST"), "布局方向/提交方式读回原值: " + logs.join(","));
+user.fire("dblclick");
+assert(user.disabled === true, "双击 -> 禁用");
+assert(pwd.style.display === "none", "可见=假 -> display none");
+let prevented = false;
+form.fire("submit", { preventDefault: () => prevented = true });
+assert(prevented && logs.includes("已提交"), "提交阻止默认跳转");
+setTimeout(() => {
+  console.log = origLog;
+  if (!logs.includes("异步1")) { console.error("FAIL 异步延时: " + logs.join(",")); process.exit(1); }
+  console.log("PASS node P0/P1 web stdlib");
+}, 50);
+EOF
+    node "$TMP/run2.js" "$TMP/app2.html"
+fi
+
+
+# 继承成员裸名/类顺序/集合/JSON/静态字段
+cat >"$TMP/app3.t" <<'EOF'
+类 子页 : 基页
+    事件 子页:创建完毕()
+        控制台.输出行(问候() + 基数)
+        变量 列表 : 集合<文本> = 创建 集合()
+        列表.添加成员([[甲]])
+        列表.添加成员([[乙]])
+        控制台.输出行(列表.取成员(1) + 列表.长度)
+        变量 表 : 哈希表<文本, 整数> = 创建 哈希表()
+        表.置入([[a]], 3)
+        循环(表 -> 键, 值)
+            控制台.输出行(键 + 值)
+        结束 循环
+        控制台.输出行(JSON.转文本(列表))
+        本对象.弹出提示([[hi]])
+    结束 事件
+结束 类
+
+类 基页 : 网页
+    变量 基数 : 整数 = 7
+    @静态
+    变量 计数 : 整数 = 5
+    方法 问候() : 文本
+        返回 [[你好]] + 计数
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --web "$TMP/app3.t" -o "$TMP/app3.html" >"$TMP/build4.log" 2>&1 || {
+    echo "FAIL inheritance build"; cat "$TMP/build4.log"; exit 1; }
+grep -q 'class 基页' "$TMP/app3.html"
+if command -v node >/dev/null 2>&1; then
+    cat >"$TMP/run3.js" <<'EOF'
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const js = html.match(/<script>([\s\S]*)<\/script>/)[1];
+class El { constructor(t){this.tagName=t.toUpperCase();this.children=[];
+  this.style={};this.listeners={};this.textContent="";this.value="";}
+  appendChild(c){this.children.push(c);return c;}
+  addEventListener(n,f){(this.listeners[n]||=[]).push(f);} }
+global.document = { body: new El("body"), title: "",
+  createElement: (t) => new El(t) };
+const alerts = []; global.alert = (m) => alerts.push(String(m));
+const logs = []; const o = console.log;
+console.log = (m) => logs.push(String(m));
+eval(js); console.log = o;
+const want = ["你好57", "乙2", "a3", '["甲","乙"]'];
+for (const w of want)
+  if (!logs.includes(w)) { console.error("FAIL want " + w + " got " + logs.join(",")); process.exit(1); }
+if (alerts.join() !== "hi") { console.error("FAIL 本对象.弹出提示"); process.exit(1); }
+console.log("PASS node inheritance/集合/JSON");
+EOF
+    node "$TMP/run3.js" "$TMP/app3.html"
+fi
+
 # 负例：不支持形态具名报错，不静默吞
 expect_fail() {
     name="$1"; needle="$2"; file="$3"
@@ -211,6 +371,29 @@ cat >"$TMP/neg-event.t" <<'EOF'
 结束 类
 EOF
 expect_fail "unknown event" "被拖动" "$TMP/neg-event.t"
+
+cat >"$TMP/neg-dup.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置([[根布局=真]])
+    变量 按钮1 : 按钮
+    事件 按钮1:被单击()
+    结束 事件
+    事件 按钮1:被单击()
+    结束 事件
+结束 类
+EOF
+expect_fail "duplicate event handler" "duplicate event handler" "$TMP/neg-dup.t"
+cat >"$TMP/neg-overload.t" <<'EOF'
+类 启动页 : 网页
+    方法 算(值 : 整数) : 整数
+        返回 值
+    结束 方法
+    方法 算(值 : 文本) : 文本
+        返回 值
+    结束 方法
+结束 类
+EOF
+expect_fail "method overload" "overload" "$TMP/neg-overload.t"
 
 # 旧二进制须拒绝 --web（旧败新过）
 if [ -n "${ASTER_OLD:-}" ]; then
