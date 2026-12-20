@@ -1976,6 +1976,10 @@ struct Codegen {
                     if(!e.args.empty())throw Error(loc(e.line,e.col,"getpid expects no arguments"));
                     return syscallInsn(172,e.args,std::vector<Ty>{});
                 }
+                if(e.name=="__aster_cn_t_rt_sigreturn"&&!functionArities.count(e.name)){
+                    if(!e.args.empty())throw Error(loc(e.line,e.col,"__aster_cn_t_rt_sigreturn expects no arguments"));
+                    return syscallInsn(139,e.args,std::vector<Ty>{});
+                }
                 if(e.name=="__aster_cn_t_futex"&&!functionArities.count(e.name)){
                     if(e.args.size()!=4)throw Error(loc(e.line,e.col,"__aster_cn_t_futex expects (uaddr: ptr, op: i32, val: i32, timeout: ptr)"));
                     if(!exprIsPtr(*e.args[0]))throw Error(loc(e.line,e.col,"__aster_cn_t_futex first argument must be ptr"));
@@ -4515,6 +4519,23 @@ struct Codegen {
         // the end of its body — there is no value to be missing. Only a
         // value-returning function must definitely return.
         if(f.retType!=Ty::Void&&!definitelyReturns(f.body))throw Error(functionName+" may fall through without returning "+(f.returnPtr?"ptr":f.returnBool?"bool":"i32")+"; add a return or make both if/else branches return");
+        // Linux 信号回调 restorer 跳板 (stdlib-t-linux/网络操作.t
+        // 信号.注册处理): the kernel enters the handler with x30 =
+        // restorer and SP at the sigframe; the handler returns here
+        // with SP back at the sigframe, and rt_sigreturn (139) reads
+        // the ucontext from SP. Any prologue (frame subtract, x30
+        // spill) would move SP off the sigframe and corrupt the
+        // return, so this one function is emitted bare, exactly the
+        // glibc shape: mov x8,#139; svc #0. The trailing branch is
+        // unreachable (sigreturn never returns on success; on failure
+        // the kernel kills the process) and only keeps a fall-through
+        // from running into the next function.
+        if(functionName=="__aster_cn_t_linux_sig_restorer"){
+            emit(0xd2801168u);                   // MOV X8,#139 (rt_sigreturn)
+            emit(0xd4000001u);                   // SVC #0
+            emit(0x14000000u);                   // B . (unreachable)
+            return code;
+        }
         // The prologue belongs to the declaration, not to the first statement.
         if(emitLineInfo&&f.line!=0)lineRows.push_back({0u,f.line});
         scopes.emplace_back();

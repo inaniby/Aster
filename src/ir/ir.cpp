@@ -4292,6 +4292,12 @@ static Ty cnExpressionType(const aster_cn::Expression& source,
                                     builtin + " expects no arguments"));
                 return Ty::I32;
             }
+            if (builtin == "__aster_cn_t_rt_sigreturn") {
+                if (actual != 0)
+                    throw Error(loc(source.line, source.column,
+                                    builtin + " expects no arguments"));
+                return Ty::I32;
+            }
             if (builtin == "clock_gettime") {
                 if (actual != 2)
                     throw Error(loc(source.line, source.column,
