@@ -380,4 +380,156 @@ PYEOF
     exit 1; }
 echo "PASS native ime served-view JNI path in native .so only (device56 regression)"
 
+
+# 回归 (device56 后续, 2026-12-21 原生滚动深修): 整帧全屏
+# 填充+整树重测约四遍+离屏组件全绘制+96 槽字形缓存抖动
+# 重光栅。修复: 保留帧平移只重绘露出带、测量双槽缓存、
+# 文本宽缓存、1024 槽字形哈希缓存、cmap 二分、视口剔除。
+# 源码针旧树必 FAIL; 平移帧与全量重绘像素差探针 (qemu)
+# 阈值 2000/2592000 (AA 边缘), 旧树无平移路径针先 FAIL。
+for needle in "方法 滚动平移" "保留帧有效" "测量缓存查询" \
+    "绘制视口有效" "宽缓存表"; do
+    grep -rq "$needle" stdlib-t-hui/ || {
+        echo "FAIL scroll perf missing $needle"; exit 1; }
+done
+grep -q "HUI字形位图\[1024\]" stdlib-t-hui/字形.t || {
+    echo "FAIL glyph cache not 1024-slot hash"; exit 1; }
+if grep -q "HUI字形位图\[96\]" stdlib-t-hui/字形.t; then
+    echo "FAIL glyph cache still 96-slot thrash"; exit 1
+fi
+cat >"$TMP/hui-blit-stub.t" <<'TEOF'
+包名 探针.平移桩
+
+@全局类
+类 HUI安卓测量
+	@静态
+	方法 测量宽度(文本内容 : 文本, 字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 HUI字形.测量宽度(文本内容, 字号, 粗体)
+	结束 方法
+	@静态
+	方法 测量高度(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 字号 * 1.2
+	结束 方法
+	@静态
+	方法 测量上升(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 -字号 * 0.94
+	结束 方法
+结束 类
+
+类 HUI窗口
+	变量 浮层 : 组件基类?
+	方法 请求刷新显示()
+	结束 方法
+	方法 显示浮层(组件 : 组件基类)
+		浮层 = 组件
+	结束 方法
+	方法 关闭浮层()
+		浮层 = 空
+	结束 方法
+	方法 取浮层() : 组件基类
+		返回 浮层
+	结束 方法
+	方法 设置焦点(组件 : 组件基类)
+	结束 方法
+结束 类
+TEOF
+cat >"$TMP/hui-blit.t" <<'TEOF'
+包名 探针.平移
+
+类 启动类
+	@静态
+	变量 根 : 纵向布局?
+	@静态
+	变量 滚 : 滚动容器?
+
+	@静态
+	方法 画一帧(画布 : HUI光栅画布)
+		画布.填充(主题.背景色)
+		根.测量(411.428, 914.285)
+		根.排布(0.0, 0.0, 411.428, 914.285)
+		根.绘制(画布)
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		根 = 创建 纵向布局
+		变量 顶 : 间隔 = 创建 间隔
+		顶.高度 = 56.0
+		滚 = 创建 滚动容器
+		滚.权重 = 1.0
+		变量 内容 : 纵向布局 = 创建 纵向布局
+		内容.间距 = 14.0
+		内容.内边距 = 20.0
+		变量 i : 整数 = 0
+		循环(i < 24)
+			变量 钮 : 按钮组件 = 创建 按钮组件
+			钮.文本 = [[设置条目]] + i.到文本()
+			钮.宽度 = -1.0
+			内容.添加组件(钮)
+			i = i + 1
+		结束 循环
+		滚.添加组件(内容)
+		变量 底 : 间隔 = 创建 间隔
+		底.高度 = 64.0
+		根.添加组件(顶)
+		根.添加组件(滚)
+		根.添加组件(底)
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(1080, 2400, 2.625, 0, 0)
+		变量 最大差异 : 整数 = 0
+		变量 轮 : 整数 = 0
+		循环(轮 < 3)
+			变量 起偏移 : 小数 = 100.0 + 轮 * 137.0
+			变量 止偏移 : 小数 = 起偏移 + 63.0
+			如果 轮 == 1 则
+				止偏移 = 起偏移 - 47.0
+			结束 如果
+			滚.滚动偏移 = 起偏移
+			根.标记绘制脏()
+			画一帧(画布)
+			滚.滚动偏移 = 止偏移
+			画一帧(画布)
+			变量 数据 : 整数[] = 画布.取像素()
+			变量 副本 : 整数[1080 * 2400]
+			i = 0
+			循环(i < 1080 * 2400)
+				副本[i] = 数据[i]
+				i = i + 1
+			结束 循环
+			根.标记绘制脏()
+			画一帧(画布)
+			变量 差异 : 整数 = 0
+			i = 0
+			循环(i < 1080 * 2400)
+				如果 数据[i] != 副本[i] 则
+					差异 = 差异 + 1
+				结束 如果
+				i = i + 1
+			结束 循环
+			控制台.输出行([[平移差异]] + 轮.到文本() + [[=]] + 差异.到文本())
+			如果 差异 > 最大差异 则
+				最大差异 = 差异
+			结束 如果
+			轮 = 轮 + 1
+		结束 循环
+		控制台.输出行([[平移差异最大值=]] + 最大差异.到文本())
+		如果 最大差异 > 2000 则
+			返回 1
+		结束 如果
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-blit-stub.t" \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/滚动.t stdlib-t-hui/按钮.t stdlib-t-hui/文本.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-blit.t" \
+    -o "$TMP/hui-blit" >"$TMP/hui-blit.build.log" 2>&1 || {
+    echo "FAIL blit probe build"; tail -5 "$TMP/hui-blit.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-blit" >"$TMP/hui-blit.out" 2>&1 || {
+    echo "FAIL blit probe pixel diff"; cat "$TMP/hui-blit.out"; exit 1; }
+grep -q "平移差异最大值=" "$TMP/hui-blit.out" || {
+    echo "FAIL blit probe no diff report"; cat "$TMP/hui-blit.out"; exit 1; }
+echo "PASS native scroll blit + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out")"
+
 echo "check-hui-p1 PASS"
