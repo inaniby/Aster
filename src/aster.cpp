@@ -32363,9 +32363,9 @@ static int runBuildTApk(int argc,char**argv){
     // inheriting an @原生表面 class (HUI窗口). Drives lowering
     // branch pruning, the carrier DEX take*(null) omission and
     // the dex-prune fingerprint below.
+    const bool huiEntry=tProgramNativeSurface(merged);
     const bool nativeSurface=
-        carrierKind==CarrierKind::NativeActivity&&
-        tProgramNativeSurface(merged);
+        carrierKind==CarrierKind::NativeActivity&&huiEntry;
     aster::TLoweringOptions lowerOptions;
     lowerOptions.nativeSurface=nativeSurface;
     if(nativeSurface)
@@ -33801,6 +33801,14 @@ static int runBuildTApk(int argc,char**argv){
     decl.carrierKind=carrierKind;decl.hasCode=true;decl.debuggable=debuggable;
     decl.extractNativeLibs=compress;
     aster::manifest::consumeRecords(decl,manifestRecords);
+    // HUI entry windows draw their own top bar; the carrier
+    // action bar overlays the first 56dp of the page (title
+    // bar height was not part of the page layout, occluding
+    // the HUI top bar on device, 2026-12-21 screenshots).
+    // Default HUI packages to a no-action-bar window theme;
+    // a user-declared @窗口主题/@全局主题 wins.
+    if(huiEntry&&decl.windowTheme.empty()&&decl.theme.empty())
+        decl.windowTheme="@android:style/Theme.Material.Light.NoActionBar";
     // --icon PNG: launcher icon override. Wins over a declared
     // appIcon; manifest points at drawable/ic_launcher and the
     // packager embeds these bytes instead of the built-in PNG.

@@ -164,4 +164,166 @@ PYEOF
     exit 1; }
 echo "PASS combo edit IME timing (device52/53 regression)"
 
+# 回归 (2026-12-21 真机截图三处):
+# 1) 载体标题栏遮挡 HUI 顶栏——标题栏高度不在页面布局
+#    内。HUI 入口默认无标题栏窗口主题（用户自定主题优先），
+#    双载体清单须含 NoActionBar；旧包无此主题 FAIL。
+# 2) 触摸点选获焦画矩形焦点环贴不住单选/开关/滑杆形状。
+#    焦点环只在键盘获焦显示（focus-visible），触摸抑制。
+# 3) 打开对话框按钮以下内容看不到——权重子项旧分配取
+#    自然高（滚动容器钳到整页高）再加剩余，底栏推出屏外、
+#    滚动视口超高、末尾内容滚不到。权重须紧分配剩余。
+for carrier in activity native; do
+    unzip -p "$TMP/settings-$carrier.apk" AndroidManifest.xml \
+        >"$TMP/manifest-$carrier.xml" 2>/dev/null || true
+    # AXML android:theme 是类型化引用，查平台 style id
+    # Theme.Material.Light.NoActionBar = 0x01030241 小端字节。
+    python3 - "$TMP/manifest-$carrier.xml" <<'PYEOF' || {
+import struct, sys
+data = open(sys.argv[1], 'rb').read()
+sys.exit(0 if struct.pack('<I', 0x01030241) in data else 1)
+PYEOF
+        echo "FAIL settings $carrier manifest lacks NoActionBar (title bar occlusion regression)"
+        exit 1; }
+done
+echo "PASS HUI no carrier title bar (2026-12-21 regression)"
+grep -q "显示焦点环" stdlib-t-hui/核心.t || {
+    echo "FAIL no focus-visible state (touch focus ring regression)"; exit 1; }
+grep -q "组件.显示焦点环 == 假" stdlib-t-hui/选择.t || {
+    echo "FAIL focus ring still drawn on touch focus"; exit 1; }
+grep -q "触摸获焦待定" stdlib-t-hui/平台桥.t || {
+    echo "FAIL touch focus modality not tracked"; exit 1; }
+echo "PASS touch focus ring suppressed (2026-12-21 regression)"
+grep -q "权重剩余 \* 子.权重 / 总权重" stdlib-t-hui/布局.t || {
+    echo "FAIL weight not tight-allocated (bottom content regression)"; exit 1; }
+if grep -q "子主轴 = 子主轴 + 剩余" stdlib-t-hui/布局.t; then
+    echo "FAIL weight still stacks on natural size"; exit 1
+fi
+echo "PASS weight tight allocation (2026-12-21 regression)"
+
+# 无头几何探针（同上三处）：顶栏56 + 权重滚动区 + 底栏64
+# 排布 411x914，滚动区须上=56 高=794、底栏上=850 高=64
+# （旧权重分配底栏上=970 屏外）；滚到底内容下沿=850 与
+# 底栏上沿齐平（末尾内容可达）；单选框触摸获焦不画环、
+# 键盘获焦画环（记录画布矩形数差 1）。
+cat >"$TMP/hui-geo-stub.t" <<'TEOF'
+包名 探针.几何桩
+
+@全局类
+类 几何记录
+	@静态
+	变量 矩形数 : 整数 = 0
+结束 类
+
+@全局类
+类 HUI安卓测量
+	@静态
+	方法 测量宽度(文本内容 : 文本, 字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 文本内容.长度 * 字号 * 0.6
+	结束 方法
+	@静态
+	方法 测量高度(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 字号 * 1.2
+	结束 方法
+	@静态
+	方法 测量上升(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 -字号 * 0.94
+	结束 方法
+结束 类
+
+类 HUI窗口
+	方法 请求刷新显示()
+	结束 方法
+结束 类
+
+类 记录画布 : HUI画布
+	方法 画矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 画笔 : HUI画笔)
+		几何记录.矩形数 = 几何记录.矩形数 + 1
+	结束 方法
+	方法 画圆角矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 横半径 : 小数, 纵半径 : 小数, 画笔 : HUI画笔)
+		几何记录.矩形数 = 几何记录.矩形数 + 1
+	结束 方法
+	方法 画圆(横 : 小数, 纵 : 小数, 半径 : 小数, 画笔 : HUI画笔)
+		几何记录.矩形数 = 几何记录.矩形数 + 1
+	结束 方法
+	方法 画线(起横 : 小数, 起纵 : 小数, 终横 : 小数, 终纵 : 小数, 画笔 : HUI画笔)
+		几何记录.矩形数 = 几何记录.矩形数 + 1
+	结束 方法
+	方法 画弧(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 起始角度 : 小数, 扫描角度 : 小数, 画笔 : HUI画笔)
+		几何记录.矩形数 = 几何记录.矩形数 + 1
+	结束 方法
+结束 类
+TEOF
+cat >"$TMP/hui-geo.t" <<'TEOF'
+包名 探针.几何
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 根 : 纵向布局 = 创建 纵向布局
+		变量 顶 : 间隔 = 创建 间隔
+		顶.高度 = 56.0
+		变量 滚 : 滚动容器 = 创建 滚动容器
+		滚.权重 = 1.0
+		变量 内容 : 间隔 = 创建 间隔
+		内容.高度 = 2000.0
+		滚.添加组件(内容)
+		变量 底 : 间隔 = 创建 间隔
+		底.高度 = 64.0
+		根.添加组件(顶)
+		根.添加组件(滚)
+		根.添加组件(底)
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+		打印整数([[顶上]], (顶.上 : 整数))
+		打印整数([[滚上]], (滚.上 : 整数))
+		打印整数([[滚高]], (滚.实际高度 : 整数))
+		打印整数([[底上]], (底.上 : 整数))
+		打印整数([[底高]], (底.实际高度 : 整数))
+		滚.滚动到底部()
+		根.排布(0.0, 0.0, 411.0, 914.0)
+		打印整数([[内容下]], ((内容.上 + 内容.实际高度) : 整数))
+		变量 单选 : 单选框组件 = 创建 单选框组件
+		单选.文本 = [[浅色]]
+		单选.测量(411.0, 100.0)
+		单选.排布(0.0, 0.0, 120.0, 40.0)
+		单选.获得焦点()
+		单选.设置焦点环可见(假)
+		变量 画布 : 记录画布 = 创建 记录画布
+		几何记录.矩形数 = 0
+		单选.绘制(画布)
+		打印整数([[触摸环矩形数]], 几何记录.矩形数)
+		单选.设置焦点环可见(真)
+		几何记录.矩形数 = 0
+		单选.绘制(画布)
+		打印整数([[键盘环矩形数]], 几何记录.矩形数)
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-geo-stub.t" \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-geo.t" \
+    -o "$TMP/hui-geo" >"$TMP/hui-geo.build.log" 2>&1 || {
+    echo "FAIL geometry probe build"; tail -5 "$TMP/hui-geo.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-geo" >"$TMP/hui-geo.out" 2>&1 || {
+    echo "FAIL geometry probe run"; cat "$TMP/hui-geo.out"; exit 1; }
+for want in "顶上=0" "滚上=56" "滚高=794" "底上=850" "底高=64" "内容下=850"; do
+    grep -q "^$want\$" "$TMP/hui-geo.out" || {
+        echo "FAIL geometry probe missing: $want"; cat "$TMP/hui-geo.out"; exit 1; }
+done
+python3 - "$TMP/hui-geo.out" <<'PYEOF' || {
+import re, sys
+vals = dict(re.findall(r'^(\S+)=(-?\d+)$', open(sys.argv[1]).read(), re.M))
+sys.exit(0 if int(vals['键盘环矩形数']) == int(vals['触摸环矩形数']) + 1 else 1)
+PYEOF
+    echo "FAIL focus ring count touch vs keyboard"; cat "$TMP/hui-geo.out"; exit 1; }
+echo "PASS geometry probe top/scroll/bottom + focus ring (2026-12-21 regression)"
+
 echo "check-hui-p1 PASS"
