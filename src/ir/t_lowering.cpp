@@ -11696,10 +11696,26 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
             symbol += ownerHex;
             symbol += "_event_";
             symbol += hexPart(member.eventBlock.eventName);
-            if (ctx.functionNames.count(symbol))
-                symbol += "_" +
-                          std::to_string(ctx.pendingEventBlocks[registryName]
-                                             .size());
+            // Same-event handlers in one class (按钮1:被单击 /
+            // 按钮2:被单击) must not share a symbol: registration
+            // runs before any handler body is lowered, so
+            // functionNames does not yet contain the first
+            // handler's symbol and the old check never fired --
+            // every handler registered the first body (HUI P0
+            // device: 减一/主题 buttons ran 加一). Count pending
+            // same-event blocks of this class instead; do not
+            // insert into functionNames here, tLowerEventBlock
+            // uses that insert as its already-lowered guard.
+            {
+                size_t sameEvent = 0;
+                for (const TEventBlock* pending :
+                     ctx.pendingEventBlocks[registryName])
+                    if (pending->eventName ==
+                        member.eventBlock.eventName)
+                        ++sameEvent;
+                if (sameEvent > 0 || ctx.functionNames.count(symbol))
+                    symbol += "_" + std::to_string(sameEvent);
+            }
             ctx.eventBlockSymbols[&member.eventBlock] = symbol;
             ctx.pendingEventBlocks[registryName].push_back(
                 &member.eventBlock);

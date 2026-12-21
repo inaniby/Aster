@@ -95,6 +95,25 @@ grep -q "变量 子组件表 : 集合" stdlib-t-hui/核心.t && {
     echo "FAIL child table uses 集合 proxy"
     exit 1; }
 echo "PASS child table is native array"
+# 2c4. 同类同名事件处理器符号必须互异（旧败: 注册期
+# functionNames 尚无首个处理器符号，撞名检查永不触发，
+# 三按钮 被单击 共用加一函数体，减一/主题点按也执行加一
+# 2026-12-21 真机）。计数器 dump 三条 被单击 处理器
+# 符号去重后必须仍为 3。
+CLICK_SYMS=$(grep "event-handler 启动窗口.被单击" "$TMP/dump.out" | \
+    sed 's/.*-> //' | sort -u | wc -l)
+[ "$CLICK_SYMS" -eq 3 ] || {
+    echo "FAIL same-event handlers share symbol (distinct=$CLICK_SYMS)"
+    grep "event-handler 启动窗口.被单击" "$TMP/dump.out"; exit 1; }
+echo "PASS same-event handler symbols distinct"
+# 2c5. 共享画笔必须判空懒创建（旧败: 静态初始化 dlopen 时
+# 跑、早于 JNI env 捕获，创建画笔 叶子 fail-closed 返回空
+# 永不重试，组件全不渲染只剩不用画笔的背景填充
+# 2026-12-21 真机双载体）。无头桩 创建画笔 首次返回空
+# 模拟此景，配置画笔 不重试则探针绘制断言失败。
+grep -q "共享画笔 == 空" stdlib-t-hui/核心.t || {
+    echo "FAIL shared paint has no lazy-create guard"; exit 1; }
+echo "PASS shared paint lazy-create guard present"
 
 # 2d. peer 懒绑按具体类分发（旧败: 基类属性/参数首触绑基类
 # peer，子类叶子 CallVoidMethodA 接收者类不兼容真机 SIGSEGV
@@ -247,7 +266,16 @@ cat >"$TMP/hui-stub.t" <<'TEOF'
 	变量 内部宽度 : 单精度小数 = 0.0
 
 	@静态
+	变量 创建次数 : 整数 = 0
+	@静态
 	方法 创建画笔() : 画笔对象
+		// 首次返回空模拟真机静态初始化早于 JNI env：
+		// 共享画笔 静态初值为空，配置画笔 必须判空重试，
+		// 否则后续属性写/绘制全落在空画笔上（旧败）。
+		创建次数 = 创建次数 + 1
+		如果 创建次数 == 1 则
+			返回 空
+		结束 如果
 		返回 创建 画笔对象
 	结束 方法
 
