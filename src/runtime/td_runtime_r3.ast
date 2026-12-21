@@ -501,6 +501,15 @@ fn td_jni_call_boolean_method0(env: ptr, obj: ptr, method: ptr) : u8 {
     return f(env, obj, method);
 }
 
+// (Object, int) -> boolean, e.g. InputMethodManager.showSoftInput
+// (View, int) / hideSoftInputFromWindow (IBinder, int) (HUI native
+// IME, td_runtime_r5.ast td_hui_native_ime).
+fn td_jni_call_boolean_method_ptr_int(env: ptr, obj: ptr, method: ptr, arg0: ptr, arg1: i32) : u8 {
+    let f: fn(ptr, ptr, ptr, ptr, i32) : u8 = td_jni_table_fn(env, TD_JNI_IDX_CALL_BOOLEAN_METHOD);
+    if (i64(f) == 0) { return 0; }
+    return f(env, obj, method, arg0, arg1);
+}
+
 fn td_jni_delete_local_ref(env: ptr, obj: ptr) : void {
     let f: fn(ptr, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_DELETE_LOCAL_REF);
     if (i64(f) != 0) { f(env, obj); }
@@ -596,6 +605,12 @@ fn td_jni_call_void_method0(env: ptr, obj: ptr, method: ptr) : void {
 fn td_jni_call_void_method1(env: ptr, obj: ptr, method: ptr, arg0: ptr) : void {
     let f: fn(ptr, ptr, ptr, ptr) : void = td_jni_table_fn(env, TD_JNI_IDX_CALL_VOID_METHOD);
     if (i64(f) != 0) { f(env, obj, method, arg0); }
+}
+
+// (boolean) -> void, e.g. View.setFocusable (HUI native IME).
+fn td_jni_call_void_method_bool(env: ptr, obj: ptr, method: ptr, arg: i32) : void {
+    let f: fn(ptr, ptr, ptr, i32) : void = td_jni_table_fn(env, TD_JNI_IDX_CALL_VOID_METHOD);
+    if (i64(f) != 0) { f(env, obj, method, arg); }
 }
 
 fn td_jni_call_void_method_int_object(env: ptr, obj: ptr, method: ptr, arg0: i32, arg1: ptr) : void {

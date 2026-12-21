@@ -104,6 +104,15 @@ extern fn td_jni_get_field_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
 extern fn td_jni_set_long_field(env: ptr, obj: ptr, field: ptr, value: i64) : void;
 extern fn td_jni_is_same_object(env: ptr, obj1: ptr, obj2: ptr) : i32;
 extern fn td_jni_call_object_method(env: ptr, obj: ptr, method: ptr) : ptr;
+extern fn td_jni_find_class(env: ptr, name: ptr) : ptr;
+extern fn td_jni_call_object_method1(env: ptr, obj: ptr, method: ptr, arg: ptr) : ptr;
+extern fn td_jni_call_object_method_int(env: ptr, obj: ptr, method: ptr, arg: i32) : ptr;
+extern fn td_jni_call_void_method1(env: ptr, obj: ptr, method: ptr, arg0: ptr) : void;
+extern fn td_jni_call_void_method_bool(env: ptr, obj: ptr, method: ptr, arg: i32) : void;
+extern fn td_jni_call_boolean_method0(env: ptr, obj: ptr, method: ptr) : u8;
+extern fn td_jni_call_boolean_method_ptr_int(env: ptr, obj: ptr, method: ptr, arg0: ptr, arg1: i32) : u8;
+extern fn td_jni_new_string_utf(env: ptr, s: ptr) : ptr;
+extern fn td_jni_clear_exception(env: ptr) : void;
 extern fn td_jni_call_static_object_method(env: ptr, clazz: ptr, method: ptr) : ptr;
 extern fn td_jni_call_int_method0(env: ptr, obj: ptr, method: ptr) : i32;
 extern fn td_jni_call_float_method(env: ptr, obj: ptr, method: ptr) : f32;
@@ -1439,17 +1448,97 @@ fn td_hui_native_dark() : bool {
     return night == 2;
 }
 
-// Soft keyboard show/hide via ANativeActivity (no Java text
-// editor on the native carrier: key events arrive through the
-// input pump). Flags per NDK native_activity.h:
-// ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT=1, _FORCED=2;
-// ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY=1,
-// _NOT_ALWAYS=2. The old code passed 0, which is neither
-// implicit nor forced: the IME never showed on device
-// (2026-12-21 user finger test). There is no editor view for
-// the system to infer focus from, so show must be FORCED.
-fn td_hui_native_ime(show: i32) : void {
-    if (g_td_activity == ptr(0)) { return; }
+// Soft keyboard show/hide on the native carrier (no Java text
+// editor: key events arrive through the input pump).
+//
+// ANativeActivity_showSoftInput(activity, FORCED) alone never
+// shows the keyboard here (device56 + user finger test,
+// 2026-12-21; flags=2 verified in the shipped .so by
+// disassembly, so the flag was not the remaining cause).
+// Why: libandroid forwards to NativeActivity.showIme(mode),
+// which calls InputMethodManager.showSoftInput(
+// mNativeContentView, mode) (AOSP NativeActivity.java).
+// mNativeContentView is a plain View: NativeActivity calls
+// requestFocus() on it but never setFocusable(true) /
+// setFocusableInTouchMode(true), so it never gains focus and
+// never becomes the IMM served view. IMM.showSoftInput
+// early-returns false ("Ignoring showSoftInput() as view is
+// not served", AOSP InputMethodManager.java
+// hasServedByInputMethodLocked check) regardless of flags.
+// This is the long-known NativeActivity IME dead end; the
+// established workaround is JNI to IMM with a view that can
+// actually be served.
+//
+// Fix (still no Java source, no DEX change, drawing/touch
+// stay off the Java channel; JNI from the .ast runtime like
+// the rest of the carrier): make a real view focusable,
+// request focus, restartInput, then showSoftInput(view,
+// SHOW_FORCED=2). First candidate is the content child
+// (mNativeContentView itself, android.R.id.content child 0);
+// if that returns false, retry with the decor view. Hide
+// goes through hideSoftInputFromWindow(decor token, 0).
+// Any JNI failure falls back to the ANativeActivity call.
+// Runs on the input-pump thread, which is the main looper
+// thread (queue attached in td_hui_attach_queue), so the
+// View/IMM calls are on the UI thread.
+fn td_hui_ime_show_on_view(env: ptr, imm: ptr, imm_cls: ptr,
+                           view: ptr) : i32 {
+    let view_cls: ptr = td_jni_find_class(env, "android/view/View");
+    if (view_cls == ptr(0)) {
+        td_jni_clear_exception(env);
+        return 0;
+    }
+    let set_focusable: ptr = td_jni_get_method_id(
+        env, view_cls, "setFocusable", "(Z)V");
+    let set_touch: ptr = td_jni_get_method_id(
+        env, view_cls, "setFocusableInTouchMode", "(Z)V");
+    let request_focus: ptr = td_jni_get_method_id(
+        env, view_cls, "requestFocus", "()Z");
+    if (set_focusable != ptr(0)) {
+        td_jni_call_void_method_bool(env, view, set_focusable, 1);
+    }
+    if (set_touch != ptr(0)) {
+        td_jni_call_void_method_bool(env, view, set_touch, 1);
+    }
+    let focused: i32 = 0;
+    if (request_focus != ptr(0)) {
+        if (td_jni_call_boolean_method0(env, view,
+                                        request_focus) != 0) {
+            focused = 1;
+        }
+    }
+    let restart: ptr = td_jni_get_method_id(
+        env, imm_cls, "restartInput", "(Landroid/view/View;)V");
+    if (restart != ptr(0)) {
+        td_jni_call_void_method1(env, imm, restart, view);
+    }
+    let show_mid: ptr = td_jni_get_method_id(
+        env, imm_cls, "showSoftInput", "(Landroid/view/View;I)Z");
+    let shown: i32 = 0;
+    if (show_mid != ptr(0)) {
+        // SHOW_FORCED = 2 (InputMethodManager).
+        if (td_jni_call_boolean_method_ptr_int(
+                env, imm, show_mid, view, 2) != 0) {
+            shown = 1;
+        }
+    }
+    if (td_jni_check_exception_logged(
+            env, "hui native ime showSoftInput") != 0) {
+        shown = 0;
+    }
+    let buf: u8[512] = 0;
+    let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos,
+                         "hui native ime: requestFocus=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, focused);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " showSoftInput=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, shown);
+    td_log_buf_flush(0, ptr(&buf[0]));
+    td_jni_delete_local_ref(env, view_cls);
+    return shown;
+}
+
+fn td_hui_native_ime_fallback(show: i32) : void {
     let idx: i32 = 23;
     let flags: i32 = 0;
     if (show != 0) { idx = 22; flags = 2; }
@@ -1460,6 +1549,178 @@ fn td_hui_native_ime(show: i32) : void {
     }
     let call: fn(ptr, i32) : void = f;
     call(g_td_activity, flags);
+}
+
+// Returns 1 when the JNI path ran (show result logged inside),
+// 0 when it could not be set up and the caller must fall back.
+fn td_hui_native_ime_jni(show: i32) : i32 {
+    let env: ptr = td_jni_env();
+    if (env == ptr(0)) { return 0; }
+    // ANativeActivity.clazz (+24) is the activity jobject
+    // (framework-owned global ref; never deleted here).
+    let act: ptr = load_ptr(ptr(i64(g_td_activity) + 24));
+    if (act == ptr(0)) { return 0; }
+    let act_cls: ptr = td_jni_get_object_class(env, act);
+    if (act_cls == ptr(0)) {
+        td_jni_clear_exception(env);
+        return 0;
+    }
+    let get_window: ptr = td_jni_get_method_id(
+        env, act_cls, "getWindow", "()Landroid/view/Window;");
+    let window: ptr = ptr(0);
+    if (get_window != ptr(0)) {
+        window = td_jni_call_object_method(env, act, get_window);
+    }
+    let decor: ptr = ptr(0);
+    if (window != ptr(0)) {
+        let win_cls: ptr = td_jni_get_object_class(env, window);
+        if (win_cls != ptr(0)) {
+            let get_decor: ptr = td_jni_get_method_id(
+                env, win_cls, "getDecorView",
+                "()Landroid/view/View;");
+            if (get_decor != ptr(0)) {
+                decor = td_jni_call_object_method(
+                    env, window, get_decor);
+            }
+            td_jni_delete_local_ref(env, win_cls);
+        }
+    }
+    // InputMethodManager via getSystemService("input_method")
+    // (Context.INPUT_METHOD_SERVICE value).
+    let svc_name: ptr = td_jni_new_string_utf(env, "input_method");
+    let imm: ptr = ptr(0);
+    if (svc_name != ptr(0)) {
+        let get_svc: ptr = td_jni_get_method_id(
+            env, act_cls, "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;");
+        if (get_svc != ptr(0)) {
+            imm = td_jni_call_object_method1(
+                env, act, get_svc, svc_name);
+        }
+    }
+    if (decor == ptr(0) || imm == ptr(0) ||
+        td_jni_check_exception_logged(
+            env, "hui native ime setup") != 0) {
+        if (svc_name != ptr(0)) {
+            td_jni_delete_local_ref(env, svc_name);
+        }
+        if (imm != ptr(0)) { td_jni_delete_local_ref(env, imm); }
+        if (decor != ptr(0)) {
+            td_jni_delete_local_ref(env, decor);
+        }
+        if (window != ptr(0)) {
+            td_jni_delete_local_ref(env, window);
+        }
+        td_jni_delete_local_ref(env, act_cls);
+        return 0;
+    }
+    let imm_cls: ptr = td_jni_get_object_class(env, imm);
+    if (imm_cls == ptr(0)) {
+        td_jni_clear_exception(env);
+        td_jni_delete_local_ref(env, svc_name);
+        td_jni_delete_local_ref(env, imm);
+        td_jni_delete_local_ref(env, decor);
+        td_jni_delete_local_ref(env, window);
+        td_jni_delete_local_ref(env, act_cls);
+        return 0;
+    }
+    if (show != 0) {
+        // Content child first (mNativeContentView): decor
+        // .findViewById(android.R.id.content=16908290)
+        // .getChildAt(0).
+        let shown: i32 = 0;
+        let decor_cls: ptr = td_jni_get_object_class(env, decor);
+        let content: ptr = ptr(0);
+        if (decor_cls != ptr(0)) {
+            let find_view: ptr = td_jni_get_method_id(
+                env, decor_cls, "findViewById",
+                "(I)Landroid/view/View;");
+            if (find_view != ptr(0)) {
+                content = td_jni_call_object_method_int(
+                    env, decor, find_view, 16908290);
+            }
+            td_jni_delete_local_ref(env, decor_cls);
+        }
+        if (content != ptr(0)) {
+            let content_cls: ptr =
+                td_jni_get_object_class(env, content);
+            let child: ptr = ptr(0);
+            if (content_cls != ptr(0)) {
+                let get_child: ptr = td_jni_get_method_id(
+                    env, content_cls, "getChildAt",
+                    "(I)Landroid/view/View;");
+                if (get_child != ptr(0)) {
+                    child = td_jni_call_object_method_int(
+                        env, content, get_child, 0);
+                }
+                td_jni_delete_local_ref(env, content_cls);
+            }
+            if (child != ptr(0)) {
+                shown = td_hui_ime_show_on_view(
+                    env, imm, imm_cls, child);
+                td_jni_delete_local_ref(env, child);
+            }
+            td_jni_delete_local_ref(env, content);
+        }
+        if (shown == 0) {
+            let shown_decor: i32 = td_hui_ime_show_on_view(
+                env, imm, imm_cls, decor);
+            if (shown_decor == 0) {
+                td_log(1, "hui native ime: showSoftInput false on content child and decor");
+            }
+        }
+    } else {
+        let view_cls: ptr =
+            td_jni_find_class(env, "android/view/View");
+        let token: ptr = ptr(0);
+        if (view_cls != ptr(0)) {
+            let get_token: ptr = td_jni_get_method_id(
+                env, view_cls, "getWindowToken",
+                "()Landroid/os/IBinder;");
+            if (get_token != ptr(0)) {
+                token = td_jni_call_object_method(
+                    env, decor, get_token);
+            }
+            td_jni_delete_local_ref(env, view_cls);
+        }
+        let hide_mid: ptr = td_jni_get_method_id(
+            env, imm_cls, "hideSoftInputFromWindow",
+            "(Landroid/os/IBinder;I)Z");
+        if (token != ptr(0) && hide_mid != ptr(0)) {
+            let hidden: u8 = td_jni_call_boolean_method_ptr_int(
+                env, imm, hide_mid, token, 0);
+            if (hidden == 0) {
+                td_log(0, "hui native ime: hideSoftInputFromWindow false");
+            }
+        }
+        if (token != ptr(0)) {
+            td_jni_delete_local_ref(env, token);
+        }
+        if (td_jni_check_exception_logged(
+                env, "hui native ime hide") != 0) {
+            td_jni_delete_local_ref(env, imm_cls);
+            td_jni_delete_local_ref(env, svc_name);
+            td_jni_delete_local_ref(env, imm);
+            td_jni_delete_local_ref(env, decor);
+            td_jni_delete_local_ref(env, window);
+            td_jni_delete_local_ref(env, act_cls);
+            return 0;
+        }
+    }
+    td_jni_delete_local_ref(env, imm_cls);
+    td_jni_delete_local_ref(env, svc_name);
+    td_jni_delete_local_ref(env, imm);
+    td_jni_delete_local_ref(env, decor);
+    td_jni_delete_local_ref(env, window);
+    td_jni_delete_local_ref(env, act_cls);
+    return 1;
+}
+
+fn td_hui_native_ime(show: i32) : void {
+    if (g_td_activity == ptr(0)) { return; }
+    if (td_hui_native_ime_jni(show) == 0) {
+        td_hui_native_ime_fallback(show);
+    }
 }
 
 // System-font file bytes for the pure-.t TrueType parser

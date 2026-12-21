@@ -349,4 +349,35 @@ grep -q "预裁剪" stdlib-t-hui/光栅.t || {
     echo "FAIL glyph blend not pre-clipped"; exit 1; }
 echo "PASS native ime forced + frame coalescing regression needles"
 
+# 回归 (device56, 2026-12-21): FORCED 后原生键盘仍不弹。
+# ANativeActivity_showSoftInput 转 NativeActivity.showIme ->
+# IMM.showSoftInput(mNativeContentView, mode); 该 View 是普通
+# View、从未 setFocusable, 永不获焦/永不成为 IMM served
+# view, IMM 直接 return false (AOSP InputMethodManager
+# hasServedByInputMethodLocked), 与 flags 无关。修复须经
+# JNI 把真 View (content child/decor) 设可聚焦+requestFocus
+# +restartInput 再 showSoftInput(FORCED)。独立检查: 原生
+# .so 须含这些 JNI 方法名串 (旧包 device56 .so 全无, 必
+# FAIL), 安卓窗口 .so 须被裁掉 (不含 getDecorView)。
+for needle in getDecorView setFocusableInTouchMode restartInput \
+    hideSoftInputFromWindow td_hui_ime_show_on_view; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL native ime served-view fix missing $needle"; exit 1; }
+done
+python3 - "$TMP/settings-native.apk" "$TMP/settings-activity.apk" <<'PYEOF' || {
+import sys, zipfile
+def so(apk):
+    z = zipfile.ZipFile(apk)
+    return z.read([n for n in z.namelist() if n.endswith('.so')][0])
+native, activity = so(sys.argv[1]), so(sys.argv[2])
+need = [b'getDecorView', b'setFocusableInTouchMode',
+        b'restartInput', b'hideSoftInputFromWindow']
+missing = [n for n in need if n not in native]
+print('native ime jni strings missing:', missing)
+sys.exit(1 if missing or b'getDecorView' in activity else 0)
+PYEOF
+    echo "FAIL native ime served-view strings (device56 regression)"
+    exit 1; }
+echo "PASS native ime served-view JNI path in native .so only (device56 regression)"
+
 echo "check-hui-p1 PASS"
