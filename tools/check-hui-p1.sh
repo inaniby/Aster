@@ -122,4 +122,21 @@ if grep -A2 "finishComposingText" stdlib-t-hui/平台桥.t | \
 fi
 echo "PASS ime composing bridge (device28/29 regression)"
 
+# 回归 (2026-12-21 真机截图): 输入框光标与文字错行——
+# 基本库 画文字 基线 = 上 + 文本高, 字形下移一个下降量;
+# 适配器须按行盒顶语义走画文字基线 (基线 = 上 - 上升)。
+# 下拉选择点按弹输入法——旧焦点逻辑按语义角色把下拉算
+# 需要输入; 须按组件 需要输入法() (下拉假/输入真/组合框
+# 按区域)。源码断言旧树必 FAIL, 新树 PASS。
+grep -q "画文字基线" stdlib-t-hui/平台桥.t || {
+    echo "FAIL android text not baseline-aligned (cursor row regression)"; exit 1; }
+grep -q "方法 需要输入法" stdlib-t-hui/核心.t || {
+    echo "FAIL component lacks 需要输入法 (dropdown IME regression)"; exit 1; }
+if grep -q "语义角色 == HUI语义.下拉" stdlib-t-hui/平台桥.t; then
+    echo "FAIL dropdown still counted as needing IME"; exit 1
+fi
+grep -q "内部需要输入法 = 假" stdlib-t-hui/输入.t || {
+    echo "FAIL combo dropdown button still raises IME"; exit 1; }
+echo "PASS cursor alignment + dropdown IME (2026-12-21 regression)"
+
 echo "check-hui-p1 PASS"
