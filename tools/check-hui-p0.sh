@@ -69,6 +69,18 @@ grep -q "event-handler 启动窗口.创建完毕" "$TMP/dump.out" || {
     exit 1; }
 echo "PASS root-layout entry handler synthesized"
 
+# 2b2. HUI 绳包内不得有未解析调用占位（旧败: 适配器.设置目标
+# TD-F-301 静默占位，目标画布恒空，device19 安卓窗口组件
+# 全不渲染只剩背景；主机套件当时全绿未拦住）
+if grep "note TD-F-301 unresolved call" "$TMP/dump.out" | \
+    grep -q "stdlib-t-hui"; then
+    echo "FAIL unresolved call placeholder inside HUI rope package"
+    grep "note TD-F-301 unresolved call" "$TMP/dump.out" | \
+        grep "stdlib-t-hui"
+    exit 1
+fi
+echo "PASS no unresolved call placeholder in HUI rope package"
+
 # 2c. 平台桥 @code 叶子必须静态（旧败: 实例叶子 peer 接收者
 # 为伪 jobject，CallVoidMethodA 双载体 SIGSEGV 2026-12-21）
 grep -q "#this.getResources" stdlib-t-hui/平台桥.t && {
