@@ -31038,15 +31038,22 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                            "    " + copyBackArgs + deleteArgs +
                            "return result;\n";
                 else if (std::string(ci.astType) == "ptr")
-                    // Note the jobject before it enters native
-                    // slots: a later Context-family pack or
-                    // conversion may only probe noted values
-                    // (round-3 known-ref registry). The object
-                    // ref itself transfers to the native slot and
-                    // is not deleted. Scalar returns
-                    // (i32/i64/f32/f64) are not refs.
+                    // Promote to a global ref before it enters
+                    // native slots: the result may be stored in
+                    // a field/static across native calls, where
+                    // a local ref dies with this call frame
+                    // (HUI P0 device 2026-12-21: lazily created
+                    // shared Paint stored in a static field was
+                    // a dead local ref 0xdead10c0 on the next
+                    // draw, SIGSEGV in the setter leaf).
+                    // p7_global_ref also notes the ref (round-3
+                    // known-ref registry); the local ref is
+                    // then released. Leaked global, matching
+                    // the arena/no-free model of slot
+                    // conversions. Scalar returns are not refs.
                     out += "    let result: ptr = "
-                           "p7_note_known_ref(got);\n"
+                           "p7_global_ref(env, got);\n"
+                           "    p7_delete_local(env, got);\n"
                            "    " + copyBackArgs + deleteArgs +
                            "return result;\n";
                 else
