@@ -43,7 +43,9 @@ if command -v strings >/dev/null 2>&1; then
     unzip -p "$TMP/settings-activity.apk" classes.dex >"$TMP/classes.dex" 2>/dev/null || true
     if [ -s "$TMP/classes.dex" ]; then
         for needle in HUIHostView onCreateInputConnection \
-            getAccessibilityNodeProvider commitText; do
+            getAccessibilityNodeProvider commitText \
+            finishComposingText performEditorAction \
+            onKeyMultiple restartInput; do
             grep -aq "$needle" "$TMP/classes.dex" || {
                 echo "FAIL ime/a11y bridge missing $needle"; exit 1; }
         done
@@ -98,5 +100,26 @@ PYEOF
     echo "FAIL __aster_init pair-fusion imm7 overflow (device23 regression)"
     exit 1; }
 echo "PASS __aster_init pair stores within imm7 range"
+
+# 回归 (device28/29, 2026-12-21): 中文组字上屏查证——
+# 旧包点输入框键盘不出（SHOW_IMPLICIT 单发被抑制，
+# mBoundToMethod=false）、finishComposingText 清组字丢
+# 文本、deleteSurroundingText 忽略 afterLength、同组件
+# 再点不重弹。源码断言旧树必 FAIL（无 静态结束组字/
+# restartInput/SHOW_FORCED），新树 PASS；真机旧败新过
+# 见 hui-p1 REPORT device28-31。
+for needle in 静态结束组字 处理结束组字 restartInput SHOW_FORCED; do
+    grep -q "$needle" stdlib-t-hui/平台桥.t || {
+        echo "FAIL ime bridge missing $needle (device28/29 regression)"
+        exit 1; }
+done
+grep -q "方法 结束组字" stdlib-t-hui/输入.t || {
+    echo "FAIL 输入框 missing 结束组字 (device28/29 regression)"; exit 1; }
+if grep -A2 "finishComposingText" stdlib-t-hui/平台桥.t | \
+        grep -q '静态上屏>("", true)'; then
+    echo "FAIL finishComposingText discards composing text"
+    exit 1
+fi
+echo "PASS ime composing bridge (device28/29 regression)"
 
 echo "check-hui-p1 PASS"

@@ -156,6 +156,14 @@
 			if (#mem<HUI安卓宿主.静态按键>(keyCode, e.getUnicodeChar())) return true;
 			return super.onKeyDown(keyCode, e);
 		}
+		@Override public boolean onKeyMultiple(int keyCode, int repeatCount, android.view.KeyEvent e) {
+			String chars = e.getCharacters();
+			if (chars != null && chars.length() > 0) {
+				#mem<HUI安卓宿主.静态上屏>(chars, false);
+				return true;
+			}
+			return super.onKeyMultiple(keyCode, repeatCount, e);
+		}
 		@Override public boolean onCheckIsTextEditor() { return true; }
 		@Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
 			outAttrs.inputType = android.text.InputType.TYPE_CLASS_TEXT;
@@ -170,12 +178,19 @@
 					return true;
 				}
 				@Override public boolean finishComposingText() {
-					#mem<HUI安卓宿主.静态上屏>("", true);
+					#mem<HUI安卓宿主.静态结束组字>();
 					return true;
 				}
 				@Override public boolean deleteSurroundingText(int beforeLength, int afterLength) {
 					for (int i = 0; i < beforeLength; i++)
 						#mem<HUI安卓宿主.静态按键>(67, 0);
+					for (int i = 0; i < afterLength; i++)
+						#mem<HUI安卓宿主.静态按键>(112, 0);
+					return true;
+				}
+				@Override public boolean performEditorAction(int actionCode) {
+					if (actionCode != android.view.inputmethod.EditorInfo.IME_ACTION_NONE)
+						#mem<HUI安卓宿主.静态按键>(66, 0);
 					return true;
 				}
 				@Override public boolean sendKeyEvent(android.view.KeyEvent e) {
@@ -278,17 +293,37 @@
 		@end
 	结束 方法
 
+	// 显示输入法：宿主 View 全屏常驻焦点，点输入组件是
+	// 内部焦点变化、安卓焦点不变，系统看不见「用户点了
+	// 编辑器」，单 SHOW_IMPLICIT 被抑制（2026-12-21
+	// device29：mServedView/连接都在、mBoundToMethod=
+	// false、键盘不出）。先 restartInput 逼输入法绑定
+	// 新编辑状态再隐式显示；350ms 后 ime inset 仍不可见
+	// 则 SHOW_FORCED（用户点输入框即明确意图）。
 	@静态
 	方法 显示输入法(显示 : 逻辑型)
 		@code
 		if (huiHostView == null) return;
-		android.view.inputmethod.InputMethodManager imm =
+		final android.view.inputmethod.InputMethodManager imm =
 			(android.view.inputmethod.InputMethodManager) huiHostView.getContext()
 				.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
 		if (imm == null) return;
 		if (#显示) {
 			huiHostView.requestFocus();
+			imm.restartInput(huiHostView);
 			imm.showSoftInput(huiHostView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+			huiHostView.postDelayed(new Runnable() {
+				@Override public void run() {
+					if (huiHostView == null) return;
+					boolean shown = false;
+					if (android.os.Build.VERSION.SDK_INT >= 30) {
+						android.view.WindowInsets insets = huiHostView.getRootWindowInsets();
+						shown = insets != null && insets.isVisible(android.view.WindowInsets.Type.ime());
+					}
+					if (!shown)
+						imm.showSoftInput(huiHostView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
+				}
+			}, 350);
 		} else {
 			imm.hideSoftInputFromWindow(huiHostView.getWindowToken(), 0);
 		}
@@ -444,6 +479,14 @@
 			宿主.所属窗口.处理输入文本(文本内容, 是否组字)
 		结束 如果
 	结束 方法
+
+	@静态
+	方法 静态结束组字()
+		变量 宿主 : HUI安卓宿主 = 当前宿主
+		如果 宿主 != 空 且 宿主.所属窗口 != 空 则
+			宿主.所属窗口.处理结束组字()
+		结束 如果
+	结束 方法
 结束 类
 
 // 焦点代理：组件基类.请求焦点 经此转交窗口（免核心
@@ -506,9 +549,19 @@
 
 	方法 设置焦点(组件 : 组件基类)
 		如果 焦点组件 == 组件 则
+			// 同组件再点：键盘被收起/首显失败后须能重弹，
+			// 旧实现直接返回、再点无反应（device29 kb2）。
+			如果 组件 != 空 且 (组件.语义角色 == HUI语义.输入框 或 组件.语义角色 == HUI语义.下拉) 则
+				如果 原生表面是否启用() 则
+					原生显示输入法(真)
+				否则
+					HUI安卓宿主.显示输入法(真)
+				结束 如果
+			结束 如果
 			返回()
 		结束 如果
 		如果 焦点组件 != 空 则
+			焦点组件.结束组字()
 			焦点组件.失去焦点()
 		结束 如果
 		焦点组件 = 组件
@@ -561,6 +614,13 @@
 	方法 处理输入文本(文本内容 : 文本, 是否组字 : 逻辑型)
 		如果 焦点组件 != 空 则
 			焦点组件.处理输入文本(文本内容, 是否组字)
+		结束 如果
+		请求刷新显示()
+	结束 方法
+
+	方法 处理结束组字()
+		如果 焦点组件 != 空 则
+			焦点组件.结束组字()
 		结束 如果
 		请求刷新显示()
 	结束 方法
