@@ -57,6 +57,17 @@ fi
 grep -q "不存在" "$TMP/bad.err" || { cat "$TMP/bad.err"; exit 1; }
 echo "PASS marked field unknown property rejected by name"
 
+# 2b. 根布局无 创建完毕 入口合成（旧败: 窗口对象不创建、
+# 布局语句不跑、真机画面空白；dex peer=0）
+STDLIB79=$(find stdlib-t -name '*.t' | sort)
+HUI=$(find stdlib-t-hui -name '*.t' | sort)
+"$BIN" lower-t --program --dump $STDLIB79 $HUI \
+    examples/hui-counter/main.t >"$TMP/dump.out" 2>/dev/null
+grep -q "event-handler 启动窗口.创建完毕" "$TMP/dump.out" || {
+    echo "FAIL root-layout window without 创建完毕 has no entry handler"
+    exit 1; }
+echo "PASS root-layout entry handler synthesized"
+
 # 3. 计数器双载体构建 + 独立校验
 STDLIB79=$(find stdlib-t -name '*.t' | sort)
 HUI=$(find stdlib-t-hui -name '*.t' | sort)
@@ -67,6 +78,9 @@ for carrier in activity native; do
         $STDLIB79 $HUI examples/hui-counter/main.t \
         -o "$TMP/counter-$carrier.apk" >"$TMP/$carrier.out" 2>&1 \
         || { cat "$TMP/$carrier.out"; exit 1; }
+    grep -Eq "peer=[1-9]" "$TMP/$carrier.out" || {
+        echo "FAIL counter $carrier dex peer=0 (entry window not rooted)"
+        cat "$TMP/$carrier.out"; exit 1; }
     "$BIN" verify-t-apk "$TMP/counter-$carrier.apk" >/dev/null 2>&1
     echo "PASS hui counter $carrier build+verify $(wc -c <"$TMP/counter-$carrier.apk") B"
 done

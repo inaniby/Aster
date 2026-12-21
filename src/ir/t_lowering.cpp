@@ -14860,6 +14860,54 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
             segNoteClass(ctx, owner);
         }
     }
+    // Entry synthesis (HUI P0 device failure 2026-12-21): a
+    // window class that declares a root layout but no
+    // 创建完毕 handler/method was never instantiated -- the
+    // carrier entry detection keys on 创建完毕, so the layout
+    // statements folded into the constructor never ran and
+    // the screen stayed the carrier default. Synthesize an
+    // empty 创建完毕 event handler for such a class so the
+    // entry detection, reach roots and bootstrap all see the
+    // window exactly as if the user wrote the empty block.
+    {
+        bool hasRootLayout = false;
+        for (const auto& record : ctx.result.layouts)
+            if (record.isRoot && record.ownerClass == owner)
+                hasRootLayout = true;
+        bool hasCreated = cls.methods.count("创建完毕") != 0;
+        for (const auto& handler : cls.eventHandlers)
+            if (handler.event == "创建完毕") hasCreated = true;
+        if (hasRootLayout && !hasCreated) {
+            std::string symbol = "__aster_cn_method_" +
+                                 hexPart(owner) + "_event_" +
+                                 hexPart("创建完毕");
+            if (ctx.functionNames.insert(symbol)) {
+                Function fn;
+                fn.name = symbol;
+                fn.sourceName = "事件 创建完毕";
+                fn.line = cls.decl->pos.line;
+                fn.col = cls.decl->pos.column;
+                fn.sourceFile =
+                    !ctx.currentFile.empty()
+                        ? ctx.currentFile
+                        : (ctx.program ? ctx.program->sourceFile
+                                       : "");
+                fn.retType = Ty::Void;
+                Ty receiver = cls.sid >= 0 ? Ty::ptrTo(cls.sid)
+                                           : Ty::Ptr;
+                addParam(fn, "__aster_cn_this", receiver);
+                fn.body.push_back(
+                    mkStmt(Stmt::Return, cls.decl->pos));
+                ctx.result.functions.push_back(std::move(fn));
+                ctx.classes[owner].eventHandlers.push_back(
+                    {"", "创建完毕", symbol});
+                ctx.result.eventHandlers.push_back(
+                    {owner, "创建完毕", symbol});
+                ctx.classes[owner].ctorNeeded = true;
+                segNoteClass(ctx, owner);
+            }
+        }
+    }
 }
 
 void ensureArena(TLoweringContext& ctx, const TNodePos& pos) {
