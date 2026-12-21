@@ -350,6 +350,17 @@ class Img:
                         if gk == kind and gs and off == go + gs:
                             return ('global-end', g)
                 return (name, off)
+        # The GOT/dynamic/TLSDESC-descriptor area between
+        # .data and .bss is not named in the mapping; its
+        # slots keep their order across plain/encoded (layout
+        # rotation moves globals, not GOT slots), so identity
+        # is the offset from .data's end. Absolute addresses
+        # shift by a page when .text growth crosses a page
+        # boundary in one mode only (exposed 2026-12-21 when
+        # the pair-fusion imm7 fix unfused >504 stores).
+        dv, dsz = s.sec['.data']
+        if dv + dsz <= addr < s.sec['.bss'][0]:
+            return ('post-data', addr - (dv + dsz))
         return ('abs', addr)
     def canon_fn(s, name):
         off0, sz = s.fns[name]

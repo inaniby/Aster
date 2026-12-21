@@ -5173,7 +5173,21 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                             const uint32_t lo=std::min(offA,offB);
                             if((offA>offB?offA-offB:offB-offA)!=scale)
                                 continue;
-                            if(lo>(form?2044u:4088u))continue;
+                            // STP imm7 is SIGNED and scaled
+                            // (ARM ARM: imm7 in -64..63, byte
+                            // offset imm7*scale): the X form
+                            // names lo<=504, the W form lo<=252.
+                            // The old 4088/2044 bound (imm12
+                            // thinking) fused e.g. the
+                            // __aster_init closure slot at
+                            // sp+512 into stp [sp,#-512], so the
+                            // pair landed below SP and the
+                            // following loads read uninitialized
+                            // stack -- settings activity died at
+                            // startup blr'ing 0 (device23,
+                            // 2026-12-21). Past the imm7 range
+                            // the two plain stores stay.
+                            if(lo>(form?252u:504u))continue;
                             const uint32_t rt1=offB>offA?(w&31u)
                                                         :(b&31u);
                             const uint32_t rt2=offB>offA?(b&31u)

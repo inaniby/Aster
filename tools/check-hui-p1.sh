@@ -60,4 +60,43 @@ if command -v strings >/dev/null 2>&1; then
         echo "PASS native dex free of Java draw/host channel"
     fi
 fi
+# 回归 (device23, 2026-12-21): linker pair-fusion 把
+# __aster_init 第 33 个闭包槽 sp+512 的相邻 str 融成
+# stp [sp,#-512]（STP imm7 有符号缩放，X 形上限 504），
+# 安卓窗口启动 blr 0 崩溃。独立解码（ARM imm7 语义）：
+# __aster_init 内 sp 基 pair 存取 imm7 不得为负（其帧槽
+# 全 >=0）；旧包 FAIL（33 个 pair、1 个 imm7=-64），
+# 新包 PASS。mapping 定位函数范围，不与发射器共用表。
+python3 - "$TMP/settings-activity.apk" \
+    "$TMP/settings-activity.apk.mapping" <<'PYEOF' || {
+import re, struct, sys, zipfile
+apk, mapping = sys.argv[1], sys.argv[2]
+text_vaddr = None; init = None
+for line in open(mapping, encoding='utf-8', errors='replace'):
+    m = re.match(r'section \.text vaddr=([0-9a-f]+)', line)
+    if m: text_vaddr = int(m.group(1), 16)
+    m = re.match(r'function __aster_init final=([0-9a-f]+) size=([0-9a-f]+)', line)
+    if m: init = (int(m.group(1), 16), int(m.group(2), 16))
+assert text_vaddr is not None and init, 'mapping lacks .text/__aster_init'
+z = zipfile.ZipFile(apk)
+so = [n for n in z.namelist() if n.endswith('.so')][0]
+data = z.read(so)
+start = text_vaddr + init[0]; end = start + init[1]
+pairs = 0; bad = []
+for off in range(start, end, 4):
+    w = struct.unpack_from('<I', data, off)[0]
+    if (w & 0xffc00000) in (0xa9000000, 0xa9400000, 0xa8000000, 0xa8400000,
+                            0x29000000, 0x29400000, 0x28000000, 0x28400000):
+        rn = (w >> 5) & 31; imm7 = (w >> 15) & 0x7f
+        if imm7 & 0x40: imm7 -= 0x80
+        if rn == 31:
+            pairs += 1
+            if imm7 < 0: bad.append((hex(off), hex(w), imm7))
+print('__aster_init sp pair ops', pairs, 'negative-imm7', bad)
+sys.exit(1 if bad or pairs == 0 else 0)
+PYEOF
+    echo "FAIL __aster_init pair-fusion imm7 overflow (device23 regression)"
+    exit 1; }
+echo "PASS __aster_init pair stores within imm7 range"
+
 echo "check-hui-p1 PASS"
