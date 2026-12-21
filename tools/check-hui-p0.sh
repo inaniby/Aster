@@ -98,8 +98,8 @@ grep -q "		置窗口布局" stdlib-t-hui/平台桥.t && {
     echo "FAIL platform bridge installs host canvas via 置窗口布局"
     exit 1; }
 grep -A1 "^	@静态" stdlib-t-hui/平台桥.t | \
-    grep -q "方法 安装宿主画板" || {
-    echo "FAIL 安装宿主画板 is not a static leaf"; exit 1; }
+    grep -q "方法 安装宿主视图" || {
+    echo "FAIL 安装宿主视图 is not a static leaf"; exit 1; }
 echo "PASS platform bridge host install is static"
 # 2c3. 子组件表不能用 集合<组件基类>（旧败: 集合是
 # ArrayList 指代代理，纯 .t 组件入表变 null，测量
@@ -471,10 +471,21 @@ PYEOF
 # 渲染双过点按双败）。独立查最终 APK .so 符号表+数据段:
 # 触摸动作 按下/移动/抬起/取消 全局初值必须 0/2/1/3
 # （.bss 零初值计 0；旧包四者全 .bss=0 必须失败）。
+# P1 宿主改自有 View 后计数器不再引用基本库触摸动作
+# （符号被裁），用探针显式引用四常量再查初值。
+cat >"$TMP/touch-const.t" <<'TEOF'
+包名 示例.探针
+类 启动窗口 : 窗口
+    事件 启动窗口:创建完毕()
+        变量 a : 整数 = 触摸动作.按下 + 触摸动作.移动 + 触摸动作.抬起 + 触摸动作.取消
+        显示问候(a.到文本())
+    结束 事件
+结束 类
+TEOF
 "$BIN" build-t-apk --carrier activity --placeholder-externals \
     --runtime-dir src/runtime --package com.example.hui_counter \
     --label HUI计数器 --so-name huicounter --no-strip \
-    $STDLIB79 $HUI examples/hui-counter/main.t \
+    $STDLIB79 $HUI "$TMP/touch-const.t" \
     -o "$TMP/counter-nostrip.apk" >"$TMP/nostrip.out" 2>&1 \
     || { cat "$TMP/nostrip.out"; exit 1; }
 python3 - "$TMP/counter-nostrip.apk" <<'PYEOF'

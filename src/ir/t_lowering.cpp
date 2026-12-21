@@ -933,6 +933,7 @@ void ensureLinuxTextLength(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxFindText(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxRFindText(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxTextByteAt(TLoweringContext& ctx, const TNodePos& pos);
+void ensureTextSlice(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxFormatText(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxFormatLong(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxFormatDouble(TLoweringContext& ctx,
@@ -5687,8 +5688,20 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                                  form);
                     symbols.push_back(m->symbol);
                 }
+                // Optional key hook 原生按键（整数）: 逻辑型
+                // (P1 focus/overlay/back handling in .t).
+                std::string keySymbol;
+                if (const TMethodInfo* km = findMethod(
+                        ctx, ctx.frame.className, "原生按键", 1)) {
+                    if (!km->isStatic &&
+                        km->returnTypeName == "逻辑型" &&
+                        km->paramTypeNames.size() == 1 &&
+                        km->paramTypeNames[0] == "整数")
+                        keySymbol = km->symbol;
+                }
                 ensureExternal(ctx, "td_hui_native_register",
-                               {Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr},
+                               {Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr,
+                                Ty::Ptr},
                                Ty::Void, name);
                 E call = mkCall("td_hui_native_register", e->pos);
                 call->sourceName = name;
@@ -5697,6 +5710,22 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                 for (const std::string& symbol : symbols)
                     call->args.push_back(mkCast(
                         mkVar(symbol, e->pos), Ty::Ptr, e->pos));
+                if (!keySymbol.empty())
+                    call->args.push_back(mkCast(
+                        mkVar(keySymbol, e->pos), Ty::Ptr, e->pos));
+                else
+                    call->args.push_back(mkNum(0, e->pos));
+                return call;
+            }
+            if (nativePrim("原生显示输入法", 1)) {
+                if (!ctx.options.nativeSurface)
+                    return mkNum(0, e->pos);
+                ensureExternal(ctx, "td_hui_native_ime",
+                               {Ty::Bool}, Ty::Void, name);
+                E call = mkCall("td_hui_native_ime", e->pos);
+                call->sourceName = name;
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[0].expr, "逻辑型"));
                 return call;
             }
             if (nativePrim("原生表面提交", 3)) {
@@ -5771,6 +5800,30 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                     tyPtrToElem(Ty::U8), e->pos));
                 call->args.push_back(
                     lowerExpr(ctx, e->args[1].expr, "整数"));
+                return call;
+            }
+            if (nativePrim("文本截取", 3)) {
+                // Byte-range slice of native-half UTF-8 text
+                // (HUI 输入框 editing without Java substring).
+                ensureTextSlice(ctx, e->pos);
+                E call = mkCall("__aster_cn_t_text_slice", e->pos);
+                call->sourceName = name;
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[0].expr, "文本"),
+                    tyPtrToElem(Ty::U8), e->pos));
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[1].expr, "整数"));
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[2].expr, "整数"));
+                return call;
+            }
+            if (nativePrim("码点到文本", 1)) {
+                ensureLinuxCharToText(ctx, e->pos);
+                E call = mkCall("__aster_cn_t_linux_char_to_text",
+                                e->pos);
+                call->sourceName = name;
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[0].expr, "整数"));
                 return call;
             }
         }
@@ -26098,6 +26151,110 @@ void ensureLinuxTextByteAt(TLoweringContext& ctx,
         lxByteAt("__aster_cn_t_lx_text",
                  lxVar("__aster_cn_t_lx_index", pos), pos),
         pos));
+    lxFinish(ctx, fn);
+}
+
+// 文本截取(文本, 起字节, 字节数) -> 文本: clamped byte-range
+// copy into an arena buffer (HUI P1 text editing). Null text
+// or empty range answers an empty string, never null.
+void ensureTextSlice(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_text_slice"))
+        return;
+    ensureArena(ctx, pos);
+    ensureStrLength(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_text_slice", "文本截取",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_slice_text", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_slice_start", Ty::I32);
+    addParam(fn, "__aster_cn_t_slice_len", Ty::I32);
+    auto var = [&](const char* n) { return lxVar(n, pos); };
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_slice_total", Ty::I32, lxNum(0, pos), pos));
+    {
+        StmtList body;
+        body.v.push_back(mkAssignStmt(
+            "__aster_cn_t_slice_total",
+            lxStrLenCall("__aster_cn_t_slice_text", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ne, var("__aster_cn_t_slice_text"),
+                  lxNum(0, pos), pos),
+            std::move(body), pos));
+    }
+    // clamp start into [0,total], len into [0,total-start]
+    {
+        StmtList body;
+        body.v.push_back(mkAssignStmt("__aster_cn_t_slice_start",
+                                      lxNum(0, pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Lt, var("__aster_cn_t_slice_start"),
+                  lxNum(0, pos), pos),
+            std::move(body), pos));
+    }
+    {
+        StmtList body;
+        body.v.push_back(mkAssignStmt(
+            "__aster_cn_t_slice_start",
+            var("__aster_cn_t_slice_total"), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Gt, var("__aster_cn_t_slice_start"),
+                  var("__aster_cn_t_slice_total"), pos),
+            std::move(body), pos));
+    }
+    {
+        StmtList body;
+        body.v.push_back(mkAssignStmt("__aster_cn_t_slice_len",
+                                      lxNum(0, pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Lt, var("__aster_cn_t_slice_len"),
+                  lxNum(0, pos), pos),
+            std::move(body), pos));
+    }
+    {
+        StmtList body;
+        body.v.push_back(mkAssignStmt(
+            "__aster_cn_t_slice_len",
+            lxBin(Expr::Sub, var("__aster_cn_t_slice_total"),
+                  var("__aster_cn_t_slice_start"), pos),
+            pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Gt,
+                  lxBin(Expr::Add, var("__aster_cn_t_slice_start"),
+                        var("__aster_cn_t_slice_len"), pos),
+                  var("__aster_cn_t_slice_total"), pos),
+            std::move(body), pos));
+    }
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_slice_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxBin(Expr::Add, var("__aster_cn_t_slice_len"),
+                      lxNum(1, pos), pos),
+                pos),
+        pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, var("__aster_cn_t_slice_buf"), lxNum(0, pos),
+              pos),
+        lxNum(0, pos), pos));
+    fn.body.push_back(mkLetStmt("__aster_cn_t_slice_i", Ty::I32,
+                                lxNum(0, pos), pos));
+    {
+        StmtList loop;
+        loop.v.push_back(lxByteStore(
+            "__aster_cn_t_slice_buf", var("__aster_cn_t_slice_i"),
+            lxByteAt("__aster_cn_t_slice_text",
+                     lxBin(Expr::Add, var("__aster_cn_t_slice_start"),
+                           var("__aster_cn_t_slice_i"), pos),
+                     pos),
+            pos));
+        loop.v.push_back(lxInc("__aster_cn_t_slice_i", pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Lt, var("__aster_cn_t_slice_i"),
+                  var("__aster_cn_t_slice_len"), pos),
+            std::move(loop), pos));
+    }
+    fn.body.push_back(lxByteStore("__aster_cn_t_slice_buf",
+                                  var("__aster_cn_t_slice_len"),
+                                  lxNum(0, pos), pos));
+    fn.body.push_back(
+        returnStmt(var("__aster_cn_t_slice_buf"), pos));
     lxFinish(ctx, fn);
 }
 

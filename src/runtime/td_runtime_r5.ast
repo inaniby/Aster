@@ -236,7 +236,7 @@ fn td_rt_sched_lock() : ptr { return ptr(&g_td_sched_lock[0]); }
 // ------------------------------------------------------------------
 let g_td_rt_android_state: i32 = 0;  // 0 unprobed, 1 probed
 let g_td_rt_android_handle: ptr = ptr(0);
-let g_td_rt_android_fns: i64[22] = 0;
+let g_td_rt_android_fns: i64[24] = 0;
 
 fn td_rt_android_probe() : void {
     if (g_td_rt_android_state != 0) { return; }
@@ -249,11 +249,11 @@ fn td_rt_android_probe() : void {
     // straight-line dlsym stores (~84 B of .text per slot). Order
     // is the slot order documented above; a missing name leaves
     // its slot null exactly as the straight-line form did.
-    let names: ptr = "ALooper_forThread|ALooper_prepare|AInputQueue_attachLooper|AInputQueue_detachLooper|AInputQueue_getEvent|AInputQueue_preDispatchEvent|AInputQueue_finishEvent|AInputEvent_getType|AKeyEvent_getAction|AKeyEvent_getKeyCode|AMotionEvent_getAction|AMotionEvent_getX|AMotionEvent_getY|ANativeActivity_finish|ANativeWindow_getWidth|ANativeWindow_getHeight|ANativeWindow_getFormat|ANativeWindow_setBuffersGeometry|ANativeWindow_lock|ANativeWindow_unlockAndPost|ANativeWindow_fromSurface|ANativeWindow_release";
+    let names: ptr = "ALooper_forThread|ALooper_prepare|AInputQueue_attachLooper|AInputQueue_detachLooper|AInputQueue_getEvent|AInputQueue_preDispatchEvent|AInputQueue_finishEvent|AInputEvent_getType|AKeyEvent_getAction|AKeyEvent_getKeyCode|AMotionEvent_getAction|AMotionEvent_getX|AMotionEvent_getY|ANativeActivity_finish|ANativeWindow_getWidth|ANativeWindow_getHeight|ANativeWindow_getFormat|ANativeWindow_setBuffersGeometry|ANativeWindow_lock|ANativeWindow_unlockAndPost|ANativeWindow_fromSurface|ANativeWindow_release|ANativeActivity_showSoftInput|ANativeActivity_hideSoftInput";
     let buf: u8[40] = 0;
     let pos: i64 = 0;
     let i: i32 = 0;
-    while (i < 22) {
+    while (i < 24) {
         let n: i64 = 0;
         while (load_u8(ptr(i64(names) + pos)) != 0 &&
                load_u8(ptr(i64(names) + pos)) != 124) {
@@ -832,6 +832,7 @@ let g_td_hui_self: ptr = ptr(0);
 let g_td_hui_surface_fn: ptr = ptr(0);
 let g_td_hui_touch_fn: ptr = ptr(0);
 let g_td_hui_config_fn: ptr = ptr(0);
+let g_td_hui_key_fn: ptr = ptr(0);
 let g_td_hui_content_left: i32 = 0;
 let g_td_hui_content_top: i32 = 0;
 let g_td_hui_content_right: i32 = 0;
@@ -993,7 +994,18 @@ fn td_hui_on_input(fd: i32, events: i32, data: ptr) : i32 {
         if (ev_type == 1) {  // AINPUT_EVENT_TYPE_KEY
             let action: i32 = key_action(ev);
             let code: i32 = key_code(ev);
-            if (code == 4 && action == 0) {  // AKEYCODE_BACK down
+            if (action == 0 && g_td_hui_key_fn != ptr(0) &&
+                g_td_hui_self != ptr(0)) {
+                // P1: .t key hook first (overlay/focus/back);
+                // consumed keys never reach window defaults.
+                let kcb: fn(ptr, i32) : i32 = g_td_hui_key_fn;
+                if (kcb(g_td_hui_self, code) != 0) {
+                    handled = 1;
+                }
+            }
+            if (handled != 0) {
+                // consumed by HUI key hook
+            } else if (code == 4 && action == 0) {  // AKEYCODE_BACK down
                 if (td_window_event(1, 0) != 0) {
                     handled = 1;
                 } else {
@@ -1078,11 +1090,12 @@ fn td_hui_cb_queue_destroyed(activity: ptr, queue: ptr) : void {
 }
 
 fn td_hui_native_register(self: ptr, surface_fn: ptr, touch_fn: ptr,
-                          config_fn: ptr) : void {
+                          config_fn: ptr, key_fn: ptr) : void {
     g_td_hui_self = self;
     g_td_hui_surface_fn = surface_fn;
     g_td_hui_touch_fn = touch_fn;
     g_td_hui_config_fn = config_fn;
+    g_td_hui_key_fn = key_fn;
     td_hui_rearm();
     td_log(0, "hui native surface registered (no Java Canvas/View drawing or touch)");
     if (g_td_activity == ptr(0)) {
@@ -1284,6 +1297,20 @@ fn td_hui_native_dark() : bool {
         return false;
     }
     return night == 2;
+}
+
+// Soft keyboard show/hide via ANativeActivity (no Java text
+// editor on the native carrier: key events arrive through the
+// input pump; composing text needs the Android-window IME
+// bridge, registered deviation).
+fn td_hui_native_ime(show: i32) : void {
+    if (g_td_activity == ptr(0)) { return; }
+    let idx: i32 = 23;
+    if (show != 0) { idx = 22; }
+    let f: ptr = td_rt_android_fn(idx);
+    if (f == ptr(0)) { return; }
+    let call: fn(ptr, i32) : void = f;
+    call(g_td_activity, 0);
 }
 
 // System-font file bytes for the pure-.t TrueType parser

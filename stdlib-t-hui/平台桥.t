@@ -98,25 +98,157 @@
 	方法 画文字(左 : 小数, 上 : 小数, 文本内容 : 文本, 画笔 : HUI画笔)
 		目标画布.画文字((左 : 单精度小数), (上 : 单精度小数), 文本内容, 同步画笔(画笔))
 	结束 方法
+
+	方法 画线(起横 : 小数, 起纵 : 小数, 终横 : 小数, 终纵 : 小数, 画笔 : HUI画笔)
+		目标画布.画线((起横 : 单精度小数), (起纵 : 单精度小数), (终横 : 单精度小数), (终纵 : 单精度小数), 同步画笔(画笔))
+	结束 方法
+
+	方法 画弧(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 起始角度 : 小数, 扫描角度 : 小数, 画笔 : HUI画笔)
+		目标画布.画圆弧((左 : 单精度小数), (上 : 单精度小数), (宽 : 单精度小数), (高 : 单精度小数), (起始角度 : 单精度小数), (扫描角度 : 单精度小数), 假, 同步画笔(画笔))
+	结束 方法
+
+	方法 保存状态()
+		目标画布.保存()
+	结束 方法
+
+	方法 裁剪矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数)
+		目标画布.矩形裁剪((左 : 单精度小数), (上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数))
+	结束 方法
+
+	方法 恢复状态()
+		目标画布.恢复()
+	结束 方法
 结束 类
 
-// 安卓窗口宿主：全屏画板 + 事件转发到 HUI窗口 共享的
-// 绘制/触摸分发。只被安卓窗口分支实例化。
+// 安卓窗口宿主（P1）：自有全屏 View（静态内部类，平台桥
+// 唯一 Java 面）接绘制/触摸/按键/输入法连接/无障碍虚拟
+// 节点，全部转发 .t 分发；组件本身纯 .t 自写，不借基本库
+// 输入框控件（HX-7）。只被安卓窗口分支实例化。
 类 HUI安卓宿主
+	@code
+	public static android.view.View huiHostView;
+	public static String[] huiSemLabels = new String[128];
+	public static int[] huiSemRoles = new int[128];
+	public static int[] huiSemBounds = new int[512];
+	public static int huiSemCount = 0;
+	public static class HUIHostView extends android.view.View {
+		public HUIHostView(android.content.Context c) {
+			super(c);
+			setFocusable(true);
+			setFocusableInTouchMode(true);
+			setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+		}
+		@Override protected void onDraw(android.graphics.Canvas canvas) {
+			super.onDraw(canvas);
+			#mem<HUI安卓宿主.静态绘制>(canvas);
+		}
+		@Override public boolean onTouchEvent(android.view.MotionEvent e) {
+			int a = e.getActionMasked();
+			int act = -1;
+			if (a == android.view.MotionEvent.ACTION_DOWN) act = 0;
+			else if (a == android.view.MotionEvent.ACTION_MOVE) act = 1;
+			else if (a == android.view.MotionEvent.ACTION_UP) act = 2;
+			else if (a == android.view.MotionEvent.ACTION_CANCEL) act = 3;
+			if (act >= 0) #mem<HUI安卓宿主.静态触摸>(act, e.getX(), e.getY());
+			return true;
+		}
+		@Override public boolean onKeyDown(int keyCode, android.view.KeyEvent e) {
+			if (#mem<HUI安卓宿主.静态按键>(keyCode, e.getUnicodeChar())) return true;
+			return super.onKeyDown(keyCode, e);
+		}
+		@Override public boolean onCheckIsTextEditor() { return true; }
+		@Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
+			outAttrs.inputType = android.text.InputType.TYPE_CLASS_TEXT;
+			outAttrs.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE;
+			return new android.view.inputmethod.BaseInputConnection(this, false) {
+				@Override public boolean commitText(CharSequence text, int newCursorPosition) {
+					#mem<HUI安卓宿主.静态上屏>(text.toString(), false);
+					return true;
+				}
+				@Override public boolean setComposingText(CharSequence text, int newCursorPosition) {
+					#mem<HUI安卓宿主.静态上屏>(text.toString(), true);
+					return true;
+				}
+				@Override public boolean finishComposingText() {
+					#mem<HUI安卓宿主.静态上屏>("", true);
+					return true;
+				}
+				@Override public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+					for (int i = 0; i < beforeLength; i++)
+						#mem<HUI安卓宿主.静态按键>(67, 0);
+					return true;
+				}
+				@Override public boolean sendKeyEvent(android.view.KeyEvent e) {
+					if (e.getAction() == android.view.KeyEvent.ACTION_DOWN)
+						return #mem<HUI安卓宿主.静态按键>(e.getKeyCode(), e.getUnicodeChar());
+					return true;
+				}
+			};
+		}
+		@Override public android.view.accessibility.AccessibilityNodeProvider getAccessibilityNodeProvider() {
+			return new android.view.accessibility.AccessibilityNodeProvider() {
+				@Override public android.view.accessibility.AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
+					if (virtualViewId == HOST_VIEW_ID) {
+						android.view.accessibility.AccessibilityNodeInfo info =
+							android.view.accessibility.AccessibilityNodeInfo.obtain(HUIHostView.this);
+						onInitializeAccessibilityNodeInfo(info);
+						for (int i = 0; i < huiSemCount; i++) info.addChild(HUIHostView.this, i);
+						return info;
+					}
+					if (virtualViewId < 0 || virtualViewId >= huiSemCount) return null;
+					android.view.accessibility.AccessibilityNodeInfo info =
+						android.view.accessibility.AccessibilityNodeInfo.obtain();
+					info.setParent(HUIHostView.this);
+					info.setContentDescription(huiSemLabels[virtualViewId]);
+					int role = huiSemRoles[virtualViewId];
+					info.setClassName(role == 3 ? "android.widget.EditText"
+						: role == 4 || role == 5 ? "android.widget.CheckBox"
+						: role == 6 ? "android.widget.Switch"
+						: role == 7 ? "android.widget.SeekBar"
+						: role == 8 ? "android.widget.ProgressBar"
+						: role == 10 ? "android.widget.ListView"
+						: "android.widget.Button");
+					info.setClickable(true);
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK);
+					int o = virtualViewId * 4;
+					info.setBoundsInParent(new android.graphics.Rect(
+						huiSemBounds[o], huiSemBounds[o + 1],
+						huiSemBounds[o + 2], huiSemBounds[o + 3]));
+					info.setVisibleToUser(true);
+					return info;
+				}
+				@Override public boolean performAction(int virtualViewId, int action, android.os.Bundle arguments) {
+					if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK
+						&& virtualViewId >= 0 && virtualViewId < huiSemCount) {
+						#mem<HUI安卓宿主.静态语义点击>(virtualViewId);
+						return true;
+					}
+					return false;
+				}
+			};
+		}
+	}
+	@end
+
 	@静态
 	变量 当前宿主 : HUI安卓宿主?
 
 	变量 所属窗口 : HUI窗口?
-	变量 宿主画板 : 画板?
 	变量 适配器 : HUI安卓画布?
 	变量 已安装 : 逻辑型 = 假
+	变量 语义组件表 : 组件基类[]
+	变量 语义数量 : 整数 = 0
 
 	@静态
 	方法 刷新当前()
-		变量 宿主 : HUI安卓宿主 = 当前宿主
-		如果 宿主 != 空 且 宿主.宿主画板 != 空 则
-			宿主.宿主画板.刷新显示()
-		结束 如果
+		HUI安卓宿主.静态刷新()
+	结束 方法
+
+	@静态
+	方法 静态刷新()
+		@code
+		if (huiHostView != null) huiHostView.postInvalidate();
+		@end
 	结束 方法
 
 	方法 安装(窗口 : HUI窗口)
@@ -125,38 +257,71 @@
 			返回()
 		结束 如果
 		适配器 = 创建 HUI安卓画布
-		宿主画板 = 创建 画板
-		// 事件处理器靠订阅注册：宿主画板是运行时创建的
-		// 字段、无 @组件配置 自动订阅，不订阅则 绘制操作/
-		// 被触摸 永不触发（P0 真机画面空白根因之一）。
-		订阅事件 宿主画板
-		宿主画板.支持触摸 = 真
-		宿主画板.填充系统界面 = 真
-		HUI安卓宿主.安装宿主画板(宿主画板)
 		当前宿主 = 本对象
 		已安装 = 真
+		变量 探针画板 : 画板 = 创建 画板
+		HUI安卓宿主.安装宿主视图(探针画板)
 		HUI安卓宿主.同步系统深色()
 	结束 方法
 
-	// 把宿主画板的 View 装到载体 Activity 上。不能走
-	// 置窗口布局：那是窗口实例叶子，入口窗口 native 半
-	// 懒绑的是脱离框架的窗口 peer，setContentView 落在
-	// 无 window 的 peer 上抛 NPE 被叶子吞掉，画面灰底
-	// （2026-12-21 真机）。画板 peer 的 view 以载体
-	// Activity 为 context 创建，经 view.getContext() 回
-	// 真载体。必须静态，同 同步系统深色 的接收者理由。
+	// 把自有宿主 View 装到载体 Activity：经画板 peer 的
+	// view.getContext() 回真载体（P0 实证路径），再换成
+	// 自有宿主 View 作 content view。必须静态。
 	@静态
-	方法 安装宿主画板(组件 : 可视化组件)
+	方法 安装宿主视图(组件 : 可视化组件)
 		@code
-		android.view.View 宿主视图 = #组件.getView();
-		((android.app.Activity) 宿主视图.getContext()).setContentView(宿主视图);
+		android.view.View v = #组件.getView();
+		android.app.Activity act = (android.app.Activity) v.getContext();
+		huiHostView = new HUIHostView(act);
+		act.setContentView(huiHostView);
+		huiHostView.requestFocus();
 		@end
 	结束 方法
 
-	// 读系统 uiMode 同步深色标记，供主题跟随系统解析。
-	// 必须静态：实例 @code 叶子要 peer 接收者，入口窗口
-	// native 半无 peer 绑定，降级胶水拿伪 jobject 调
-	// CallVoidMethodA 真机 SIGSEGV（2026-12-21 双载体）。
+	@静态
+	方法 显示输入法(显示 : 逻辑型)
+		@code
+		if (huiHostView == null) return;
+		android.view.inputmethod.InputMethodManager imm =
+			(android.view.inputmethod.InputMethodManager) huiHostView.getContext()
+				.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+		if (imm == null) return;
+		if (#显示) {
+			huiHostView.requestFocus();
+			imm.showSoftInput(huiHostView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+		} else {
+			imm.hideSoftInputFromWindow(huiHostView.getWindowToken(), 0);
+		}
+		@end
+	结束 方法
+
+	@静态
+	方法 设置语义数量(数量 : 整数)
+		@code
+		huiSemCount = #数量;
+		if (huiHostView != null)
+			huiHostView.sendAccessibilityEvent(
+				android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+		@end
+	结束 方法
+
+	@静态
+	方法 设置语义节点(索引 : 整数, 标签 : 文本, 角色 : 整数, 左 : 整数, 上 : 整数, 右 : 整数, 下 : 整数)
+		@code
+		if (#索引 >= 0 && #索引 < 128) {
+			huiSemLabels[#索引] = #标签;
+			huiSemRoles[#索引] = #角色;
+			int o = #索引 * 4;
+			huiSemBounds[o] = #左;
+			huiSemBounds[o + 1] = #上;
+			huiSemBounds[o + 2] = #右;
+			huiSemBounds[o + 3] = #下;
+		}
+		@end
+	结束 方法
+
+	// 读系统 uiMode 同步深色标记。必须静态（实例叶子
+	// peer 接收者伪 jobject 坑，2026-12-21）。
 	@静态
 	方法 同步系统深色()
 		@code
@@ -169,7 +334,15 @@
 		返回 像素操作.DP到PX(100) / 100.0
 	结束 方法
 
-	事件 宿主画板:绘制操作(画布 : 画布对象)
+	@静态
+	方法 静态绘制(画布 : 画布对象)
+		变量 宿主 : HUI安卓宿主 = 当前宿主
+		如果 宿主 != 空 则
+			宿主.绘制宿主(画布)
+		结束 如果
+	结束 方法
+
+	方法 绘制宿主(画布 : 画布对象)
 		变量 密度 : 小数 = 取密度()
 		画布.填充(主题.背景色)
 		如果 所属窗口 == 空 则
@@ -183,37 +356,115 @@
 		当前适配器.设置目标(画布)
 		所属窗口.绘制根布局(适配器, 宽, 高)
 		画布.恢复()
-	结束 事件
+		同步语义树(密度)
+	结束 方法
 
-	事件 宿主画板:被触摸(来源事件 : 触摸事件) : 逻辑型
+	// 语义树同步（P1 无障碍最小集）：遍历根+浮层收集
+	// 角色/标签非空组件，节点表交 Java 虚拟节点通道。
+	方法 同步语义树(密度 : 小数)
+		语义数量 = 0
 		如果 所属窗口 == 空 则
+			返回()
+		结束 如果
+		变量 根 : 组件基类 = 所属窗口.取根布局()
+		如果 根 != 空 则
+			收集语义(根, 密度)
+		结束 如果
+		变量 浮层 : 组件基类 = 所属窗口.取浮层()
+		如果 浮层 != 空 且 浮层.可见 则
+			收集语义(浮层, 密度)
+		结束 如果
+		HUI安卓宿主.设置语义数量(语义数量)
+	结束 方法
+
+	方法 收集语义(组件 : 组件基类, 密度 : 小数)
+		如果 组件.可见 == 假 或 语义数量 >= 128 则
+			返回()
+		结束 如果
+		变量 标签 : 文本 = 组件.取语义标签()
+		如果 组件.语义角色 != 0 或 HUI文本.是否为空(标签) == 假 则
+			如果 取数组长度(语义组件表) < 128 则
+				变量 新表 : 组件基类[128]
+				语义组件表 = 新表
+			结束 如果
+			变量 表 : 组件基类[] = 语义组件表
+			表[语义数量] = 组件
+			HUI安卓宿主.设置语义节点(语义数量, 标签, 组件.语义角色, (组件.左 * 密度 : 整数), (组件.上 * 密度 : 整数), ((组件.左 + 组件.实际宽度) * 密度 : 整数), ((组件.上 + 组件.实际高度) * 密度 : 整数))
+			语义数量 = 语义数量 + 1
+		结束 如果
+		变量 i : 整数 = 0
+		循环(i < 组件.取子组件数量())
+			收集语义(组件.取子组件(i), 密度)
+			i = i + 1
+		结束 循环
+	结束 方法
+
+	@静态
+	方法 静态语义点击(索引 : 整数)
+		变量 宿主 : HUI安卓宿主 = 当前宿主
+		如果 宿主 != 空 则
+			宿主.语义点击(索引)
+		结束 如果
+	结束 方法
+
+	方法 语义点击(索引 : 整数)
+		如果 索引 < 0 或 索引 >= 语义数量 或 所属窗口 == 空 则
+			返回()
+		结束 如果
+		变量 表 : 组件基类[] = 语义组件表
+		变量 组件 : 组件基类 = 表[索引]
+		变量 中横 : 小数 = 组件.左 + 组件.实际宽度 / 2.0
+		变量 中纵 : 小数 = 组件.上 + 组件.实际高度 / 2.0
+		所属窗口.处理触摸坐标(HUI触摸.按下, 中横, 中纵)
+		所属窗口.处理触摸坐标(HUI触摸.抬起, 中横, 中纵)
+	结束 方法
+
+	@静态
+	方法 静态触摸(动作 : 整数, 横px : 小数, 纵px : 小数)
+		变量 宿主 : HUI安卓宿主 = 当前宿主
+		如果 宿主 != 空 且 宿主.所属窗口 != 空 则
+			变量 密度 : 小数 = 宿主.取密度()
+			宿主.所属窗口.处理触摸坐标(动作, 横px / 密度, 纵px / 密度)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 静态按键(键码 : 整数, 码点 : 整数) : 逻辑型
+		变量 宿主 : HUI安卓宿主 = 当前宿主
+		如果 宿主 == 空 或 宿主.所属窗口 == 空 则
 			返回 假
 		结束 如果
-		变量 密度 : 小数 = 取密度()
-		变量 横 : 小数 = 来源事件.取横坐标() / 密度
-		变量 纵 : 小数 = 来源事件.取纵坐标() / 密度
-		变量 动作 : 整数 = -1
-		如果 来源事件.当前动作 == 触摸动作.按下 则
-			动作 = HUI触摸.按下
-		否则 来源事件.当前动作 == 触摸动作.移动
-			动作 = HUI触摸.移动
-		否则 来源事件.当前动作 == 触摸动作.抬起
-			动作 = HUI触摸.抬起
-		否则 来源事件.当前动作 == 触摸动作.取消
-			动作 = HUI触摸.取消
+		返回 宿主.所属窗口.处理按键坐标(键码, 码点)
+	结束 方法
+
+	@静态
+	方法 静态上屏(文本内容 : 文本, 是否组字 : 逻辑型)
+		变量 宿主 : HUI安卓宿主 = 当前宿主
+		如果 宿主 != 空 且 宿主.所属窗口 != 空 则
+			宿主.所属窗口.处理输入文本(文本内容, 是否组字)
 		结束 如果
-		如果 动作 == -1 则
-			返回 假
+	结束 方法
+结束 类
+
+// 焦点代理：组件基类.请求焦点 经此转交窗口（免核心
+// 跨文件引用 HUI窗口.设置焦点 未解析占位）。
+类 HUI焦点代理 : 组件基类
+	变量 所属窗口 : HUI窗口?
+	方法 转交设置焦点(组件 : 组件基类)
+		如果 所属窗口 != 空 则
+			所属窗口.设置焦点(组件)
 		结束 如果
-		所属窗口.处理触摸坐标(动作, 横, 纵)
-		返回 真
-	结束 事件
+	结束 方法
 结束 类
 
 @原生表面
 类 HUI窗口 : 窗口
 	变量 根组件 : 组件基类?
 	变量 触摸捕获 : 组件基类?
+	变量 焦点组件 : 组件基类?
+	变量 浮层组件 : 组件基类?
+	变量 内容宽dp缓存 : 小数 = 0.0
+	变量 内容高dp缓存 : 小数 = 0.0
 	变量 宿主已安装 : 逻辑型 = 假
 	变量 光栅 : HUI光栅画布?
 	变量 表面宽 : 整数 = 0
@@ -231,6 +482,9 @@
 	方法 设置根布局(根 : 组件基类)
 		根组件 = 根
 		组件基类.当前窗口 = 本对象
+		变量 代理 : HUI焦点代理 = 创建 HUI焦点代理
+		代理.所属窗口 = 本对象
+		组件基类.焦点代理 = 代理
 		如果 宿主已安装 == 假 则
 			如果 原生表面是否启用() 则
 				光栅 = 创建 HUI光栅画布
@@ -248,6 +502,67 @@
 
 	方法 取根布局() : 组件基类
 		返回 根组件
+	结束 方法
+
+	方法 设置焦点(组件 : 组件基类)
+		如果 焦点组件 == 组件 则
+			返回()
+		结束 如果
+		如果 焦点组件 != 空 则
+			焦点组件.失去焦点()
+		结束 如果
+		焦点组件 = 组件
+		如果 焦点组件 != 空 则
+			焦点组件.获得焦点()
+		结束 如果
+		变量 需要输入 : 逻辑型 = 焦点组件 != 空 且 (焦点组件.语义角色 == HUI语义.输入框 或 焦点组件.语义角色 == HUI语义.下拉)
+		如果 原生表面是否启用() 则
+			原生显示输入法(需要输入)
+		否则
+			HUI安卓宿主.显示输入法(需要输入)
+		结束 如果
+		请求刷新显示()
+	结束 方法
+
+	方法 取焦点组件() : 组件基类
+		返回 焦点组件
+	结束 方法
+
+	方法 显示浮层(浮层 : 组件基类)
+		浮层组件 = 浮层
+		请求刷新显示()
+	结束 方法
+
+	方法 关闭浮层()
+		浮层组件 = 空
+		请求刷新显示()
+	结束 方法
+
+	方法 取浮层() : 组件基类
+		返回 浮层组件
+	结束 方法
+
+	方法 处理按键坐标(键码 : 整数, 码点 : 整数) : 逻辑型
+		如果 键码 == 4 且 浮层组件 != 空 则
+			关闭浮层()
+			返回 真
+		结束 如果
+		如果 浮层组件 != 空 且 浮层组件.处理按键(键码, 码点) 则
+			请求刷新显示()
+			返回 真
+		结束 如果
+		如果 焦点组件 != 空 且 焦点组件.处理按键(键码, 码点) 则
+			请求刷新显示()
+			返回 真
+		结束 如果
+		返回 假
+	结束 方法
+
+	方法 处理输入文本(文本内容 : 文本, 是否组字 : 逻辑型)
+		如果 焦点组件 != 空 则
+			焦点组件.处理输入文本(文本内容, 是否组字)
+		结束 如果
+		请求刷新显示()
 	结束 方法
 
 	方法 请求刷新显示()
@@ -271,9 +586,16 @@
 		如果 根组件 == 空 则
 			返回()
 		结束 如果
+		内容宽dp缓存 = 宽
+		内容高dp缓存 = 高
 		根组件.测量(宽, 高)
 		根组件.排布(0.0, 0.0, 宽, 高)
 		根组件.绘制(画布)
+		如果 浮层组件 != 空 且 浮层组件.可见 则
+			浮层组件.测量(宽, 高)
+			浮层组件.排布(0.0, 0.0, 宽, 高)
+			浮层组件.绘制(画布)
+		结束 如果
 	结束 方法
 
 	// 双载体共享触摸分发：按下命中捕获，后续发给捕获者，
@@ -283,8 +605,17 @@
 			返回()
 		结束 如果
 		如果 动作 == HUI触摸.按下 则
-			触摸捕获 = 根组件.命中测试(横, 纵)
+			触摸捕获 = 空
+			如果 浮层组件 != 空 且 浮层组件.可见 则
+				触摸捕获 = 浮层组件.命中测试(横, 纵)
+			结束 如果
+			如果 触摸捕获 == 空 则
+				触摸捕获 = 根组件.命中测试(横, 纵)
+			结束 如果
 			如果 触摸捕获 != 空 则
+				如果 触摸捕获.可聚焦 则
+					设置焦点(触摸捕获)
+				结束 如果
 				触摸捕获.处理触摸(动作, 横, 纵)
 			结束 如果
 		否则
@@ -346,6 +677,18 @@
 			光栅.设置表面(宽, 高, 原生密度, 有效内容左(), 有效内容上())
 		结束 如果
 		绘制原生帧()
+	结束 方法
+
+	方法 原生按键(键码 : 整数) : 逻辑型
+		变量 码点 : 整数 = 0
+		如果 键码 >= 29 且 键码 <= 54 则
+			码点 = 97 + 键码 - 29
+		否则 键码 >= 7 且 键码 <= 16
+			码点 = 48 + 键码 - 7
+		否则 键码 == 62
+			码点 = 32
+		结束 如果
+		返回 处理按键坐标(键码, 码点)
 	结束 方法
 
 	方法 原生触摸(动作 : 整数, 横 : 小数, 纵 : 小数)
