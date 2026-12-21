@@ -6114,6 +6114,23 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
         if (const TMethodInfo* method = findMethod(
                 ctx, ctx.frame.className, name, e->args.size())) {
             TMethodInfo copy = *method;
+            // Bare instance call is 本对象.方法(): synthesize the
+            // This receiver so callMethod dispatches virtually
+            // through the vtable slot, exactly like the explicit
+            // 本对象 form. Passing nullptr here direct-called the
+            // statically resolved owner implementation, so a base
+            // class template method never reached subclass
+            // overrides (HUI P0 2026-12-21: 组件基类.测量 bare-
+            // called 测量内容宽度/高度, every component measured
+            // 0 high and nothing rendered on device, while
+            // 本对象.测量内容宽度 dispatched correctly). Static
+            // context keeps the null-receiver placeholder path.
+            if (!copy.isStatic && !ctx.frame.isStatic) {
+                TExprPtr self = makeTNode<TExpr>();
+                self->kind = TExprKind::This;
+                self->pos = e->pos;
+                return callMethod(ctx, copy, self, e->args, e->pos);
+            }
             return callMethod(ctx, copy, nullptr, e->args, e->pos);
         }
         if (const auto* gm = ctx.globalOwners(name))
