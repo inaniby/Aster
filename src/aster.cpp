@@ -29208,7 +29208,8 @@ static std::string p7PeerBootstrap(
         std::string* registerOut = nullptr,
         const std::set<std::string>* keptGlueFilter = nullptr,
         const std::vector<P7ProxyNew>* proxyNews = nullptr,
-        bool textListUsed = true) {
+        bool textListUsed = true,
+        const std::set<std::string>* keptCreateFilter = nullptr) {
     std::string out;
     std::string reg;
     // Generated glue for hundreds of peers: reserve once
@@ -29804,8 +29805,12 @@ fn p7_leaf_receiver(env: ptr, self: ptr, create_fn: ptr,
     let z: ptr = 0;
     let receiver: ptr = p7_ref_of_native(self);
     if (receiver == z && self != z) {
-        let create: fn(ptr, ptr) : ptr = create_fn;
-        receiver = create(env, self);
+        // Lazy-bind by the native half's concrete class, not
+        // by this leaf's defining owner: binding a base-class
+        // peer first (base attribute/parameter first touch)
+        // made a later subclass leaf call its method ID on a
+        // base instance (HUI counter SIGSEGV 2026-12-21).
+        receiver = p7_create_for_native(env, self, create_fn);
     }
     if (receiver == z) {
         p7_leaf_fail_log(fail_name,
@@ -30377,6 +30382,104 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                    "}\n";
     }
 
+    // Concrete-class lazy-bind dispatch (2026-12-21): the Java
+    // half of a native-created peer object must be an instance
+    // of the native half's concrete class, but the lazy-bind
+    // sites only know the leaf owner / parameter descriptor
+    // class. First touch through a base-class leaf or parameter
+    // bound a base peer, and a later subclass leaf then called
+    // its method ID on that base instance (CallVoidMethodA
+    // SIGSEGV, HUI counter). The table maps vptr (first field
+    // of every native class object, written by init_class to
+    // the concrete class vtable) to that class's p7_create_<i>;
+    // p7_create_for_native consults it and falls back to the
+    // caller's owner/descriptor create when no entry matches.
+    // Only peers with a peer ancestor need an entry: with no
+    // peer ancestor the owner fallback already names the
+    // concrete class. The table lives in the register TU and
+    // the main bootstrap references it weakly, so the joint
+    // fixpoint runs with today's reachability (table dead,
+    // fallback taken); after convergence the register TU is
+    // regenerated with entries only for kept p7_create_<i>
+    // (keptCreateFilter) and the relink roots the table, so a
+    // pruned peer is never resurrected by its entry.
+    {
+        std::unordered_map<std::string, size_t> peerByBinary;
+        for (size_t pi = 0; pi < peers.size(); ++pi)
+            peerByBinary.emplace(peers[pi].binaryName, pi);
+        auto hasPeerAncestor = [&](const P7Peer& peer) {
+            std::string cur = peer.superBinary;
+            for (size_t depth = 0; depth < peers.size() + 1;
+                 ++depth) {
+                auto it = peerByBinary.find(cur);
+                if (it == peerByBinary.end()) return false;
+                if (!peers[it->second].isHolder) return true;
+                cur = peers[it->second].superBinary;
+            }
+            return false;
+        };
+        std::string& tableOut = registerOut ? reg : out;
+        std::string fields = "count: i64";
+        std::string init;
+        size_t entryCount = 0;
+        for (size_t pi = 0; pi < peers.size(); ++pi) {
+            const P7Peer& peer = peers[pi];
+            if (peer.isHolder || peer.isAbstract ||
+                peer.newSymbol.empty() || !hasPeerAncestor(peer))
+                continue;
+            std::string idx = std::to_string(pi);
+            if (keptCreateFilter &&
+                !keptCreateFilter->count("p7_create_" + idx))
+                continue;
+            std::string vtable =
+                "__aster_cn_class_vtable_value_" +
+                aster::cnMangleSymbolPart(peer.tName);
+            // Array-typed extern: the bare name in a ptr field
+            // is the address constant (ptr(&global) is not a
+            // struct-initializer constant in .ast).
+            tableOut += "extern let " + vtable + ": u8[8];\n";
+            if (registerOut)
+                tableOut += "extern fn p7_create_" + idx +
+                            "(env: ptr, native_in: ptr) : ptr;\n";
+            fields += ", v" + std::to_string(entryCount) +
+                      ": ptr, c" + std::to_string(entryCount) +
+                      ": ptr";
+            init += ", " + vtable + ", p7_create_" + idx;
+            entryCount++;
+        }
+        tableOut += "struct P7DispatchTable { " + fields + " }\n";
+        tableOut += "let g_p7_dispatch_table: P7DispatchTable = "
+                    "P7DispatchTable { " +
+                    std::to_string(entryCount) + init + " };\n";
+        if (registerOut)
+            out += "extern let g_p7_dispatch_table: i64;\n";
+        out +=
+            "fn p7_create_for_native(env: ptr, native: ptr, "
+            "fallback: ptr) : ptr {\n"
+            "    let z: ptr = 0;\n"
+            "    if (native != z) {\n"
+            "        let table: ptr = "
+            "ptr(&g_p7_dispatch_table);\n"
+            "        if (table != z) {\n"
+            "            let vptr: ptr = load_ptr(native);\n"
+            "            let n: i64 = load_i64(table);\n"
+            "            let i: i64 = 0;\n"
+            "            while (i < n) {\n"
+            "                let e: ptr = table + 8 + "
+            "i32(i * 16);\n"
+            "                if (load_ptr(e) == vptr) {\n"
+            "                    let create: fn(ptr, ptr) : "
+            "ptr = load_ptr(e + 8);\n"
+            "                    return create(env, native);\n"
+            "                }\n"
+            "                i = i + 1;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    let create: fn(ptr, ptr) : ptr = fallback;\n"
+            "    return create(env, native);\n"
+            "}\n";
+    }
     // P7b leaf glue: native .t method -> JNI call into the degraded
     // DEX leaf body on the peer/holder class. Instance leaves need a
     // peer-backed receiver (slot reverse lookup); a native object
@@ -30693,9 +30796,14 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                "    if (" +
                                tmp + " == z && " + expr +
                                " != z) { " + tmp +
-                               " = p7_create_" +
-                               std::to_string(pj) + "(env, " +
-                               expr + "); }\n"
+                               // Concrete-class dispatch, as
+                               // in p7_leaf_receiver: a base
+                               // parameter descriptor must not
+                               // bind a base peer around a
+                               // subclass native half.
+                               " = p7_create_for_native(env, " +
+                               expr + ", ptr(p7_create_" +
+                               std::to_string(pj) + ")); }\n"
                                "    *(" +
                                at + ") = " + tmp + ";\n";
                     }
@@ -35572,6 +35680,10 @@ static int runBuildTApk(int argc,char**argv){
     // before DEX pruning, so a defined-but-pruned class still
     // keeps its handlers (conservative).
     std::vector<std::string> gcWeak;
+    // Concrete-class peer dispatch table (2026-12-21): weak so
+    // the joint fixpoint sees today's reachability; the
+    // register-filter relink roots the kept-entries table.
+    if(!peers.empty())gcWeak.push_back("g_p7_dispatch_table");
     bool receiverDefined=false;
     bool halSurfaceLive=false;
     if(useRuntime){
@@ -41578,10 +41690,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         if(jointGc&&!registerSource.empty()){
             std::string packageBinary=packageName;
             for(auto& c:packageBinary)if(c=='.')c='/';
+            // Dispatch entries only for creates the fixpoint
+            // kept: an entry roots its create+vtable in the
+            // relink below, so admitting a pruned create would
+            // resurrect its peer against the DEX decision.
+            std::set<std::string> keptCreates;
+            for(size_t i=0;i<peers.size();++i){
+                std::string n="p7_create_"+std::to_string(i);
+                if(gcReport.keptNames.count(n))
+                    keptCreates.insert(n);
+            }
             std::string filtered;
             p7PeerBootstrap(peers,degrade,packageBinary,
-                            &filtered,&keptGlue);
-            if(filtered!=registerSource){
+                            &filtered,&keptGlue,nullptr,true,
+                            &keptCreates);
+            if(filtered!=registerSource||
+               !gcReport.keptNames.count(
+                   "g_p7_dispatch_table")){
                 std::set<std::string> regBefore;
                 for(size_t i=0;i<peers.size();++i){
                     std::string n="p7_register_"+std::to_string(i);
@@ -41604,6 +41729,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     gcKeep.push_back(glue);
                 for(const std::string& init:keptStaticInits)
                     gcKeep.push_back(init);
+                // Root the filtered dispatch table: its only
+                // code reference is weak (fixpoint neutrality),
+                // so without this root it prunes and lazy-bind
+                // falls back to the owner class.
+                gcKeep.push_back("g_p7_dispatch_table");
                 std::vector<std::string> weakAll=gcWeak;
                 weakAll.insert(weakAll.end(),slotWeak.begin(),
                                slotWeak.end());
@@ -41642,6 +41772,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     throw Error("build-t-apk: register filter "
                                 "changed the kept peer set; "
                                 "refusing to package");
+                if(!gcReport.keptNames.count(
+                       "g_p7_dispatch_table"))
+                    throw Error("build-t-apk: peer dispatch "
+                                "table pruned after register "
+                                "filter; refusing to package");
                 std::cerr<<"aster build-t-apk: register table "
                             "filtered to "<<keptGlue.size()<<"/"
                          <<entriesTotal<<" kept-glue entries\n";

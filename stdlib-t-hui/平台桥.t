@@ -30,7 +30,7 @@
 			订阅事件 宿主画板
 			宿主画板.支持触摸 = 真
 			宿主画板.填充系统界面 = 真
-			置窗口布局(宿主画板)
+			HUI窗口.安装宿主画板(宿主画板)
 			组件基类.宿主画板 = 宿主画板
 			宿主已安装 = 真
 			HUI窗口.同步系统深色()
@@ -40,6 +40,22 @@
 
 	方法 取根布局() : 组件基类
 		返回 根组件
+	结束 方法
+
+	// 把宿主画板的 View 装到载体 Activity 上。不能走
+	// 置窗口布局：那是窗口实例叶子，入口窗口 native 半
+	// 懒绑的是脱离框架的窗口 peer，setContentView 落在
+	// 无 window 的 peer 上抛 NPE 被叶子吞掉，画面灰底
+	// （2026-12-21 真机：崩溃修复后仍无画面定位到此）。
+	// 画板 peer 的 view 以载体 Activity 为 context 创建，
+	// 经 view.getContext() 回到真载体。必须静态，同
+	// 同步系统深色 的接收者理由。
+	@静态
+	方法 安装宿主画板(组件 : 可视化组件)
+		@code
+		android.view.View 宿主视图 = #组件.getView();
+		((android.app.Activity) 宿主视图.getContext()).setContentView(宿主视图);
+		@end
 	结束 方法
 
 	// 读系统 uiMode 同步深色标记，供主题跟随系统解析。
