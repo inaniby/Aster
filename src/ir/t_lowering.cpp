@@ -5688,20 +5688,38 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                                  form);
                     symbols.push_back(m->symbol);
                 }
-                // Optional key hook 原生按键（整数）: 逻辑型
-                // (P1 focus/overlay/back handling in .t).
+                // Optional key hook 原生按键（整数，整数）: 逻辑型
+                // (keycode + IME unicode char; P1 focus/overlay/
+                // back handling in .t). The 1-arg form is still
+                // accepted: the runtime always passes both and
+                // AAPCS ignores the extra register.
                 std::string keySymbol;
-                if (const TMethodInfo* km = findMethod(
-                        ctx, ctx.frame.className, "原生按键", 1)) {
-                    if (!km->isStatic &&
+                for (size_t arity : {size_t{2}, size_t{1}}) {
+                    const TMethodInfo* km = findMethod(
+                        ctx, ctx.frame.className, "原生按键", arity);
+                    if (km && !km->isStatic &&
                         km->returnTypeName == "逻辑型" &&
-                        km->paramTypeNames.size() == 1 &&
-                        km->paramTypeNames[0] == "整数")
+                        km->paramTypeNames.size() == arity &&
+                        km->paramTypeNames[0] == "整数" &&
+                        (arity == 1 ||
+                         km->paramTypeNames[1] == "整数")) {
                         keySymbol = km->symbol;
+                        break;
+                    }
+                }
+                // Optional frame hook 原生帧(): vsync callback
+                // for coalesced redraws (AChoreographer).
+                std::string frameSymbol;
+                if (const TMethodInfo* fm = findMethod(
+                        ctx, ctx.frame.className, "原生帧", 0)) {
+                    if (!fm->isStatic &&
+                        fm->returnTypeName.empty() &&
+                        fm->paramTypeNames.empty())
+                        frameSymbol = fm->symbol;
                 }
                 ensureExternal(ctx, "td_hui_native_register",
                                {Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr,
-                                Ty::Ptr},
+                                Ty::Ptr, Ty::Ptr},
                                Ty::Void, name);
                 E call = mkCall("td_hui_native_register", e->pos);
                 call->sourceName = name;
@@ -5715,6 +5733,21 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                         mkVar(keySymbol, e->pos), Ty::Ptr, e->pos));
                 else
                     call->args.push_back(mkNum(0, e->pos));
+                if (!frameSymbol.empty())
+                    call->args.push_back(mkCast(
+                        mkVar(frameSymbol, e->pos), Ty::Ptr, e->pos));
+                else
+                    call->args.push_back(mkNum(0, e->pos));
+                return call;
+            }
+            if (nativePrim("原生请求帧", 0)) {
+                if (!ctx.options.nativeSurface)
+                    return mkNum(0, e->pos);
+                ensureExternal(ctx, "td_hui_native_request_frame",
+                               {}, Ty::Void, name);
+                E call = mkCall("td_hui_native_request_frame",
+                                e->pos);
+                call->sourceName = name;
                 return call;
             }
             if (nativePrim("原生显示输入法", 1)) {

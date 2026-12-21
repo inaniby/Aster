@@ -833,6 +833,8 @@ let g_td_hui_surface_fn: ptr = ptr(0);
 let g_td_hui_touch_fn: ptr = ptr(0);
 let g_td_hui_config_fn: ptr = ptr(0);
 let g_td_hui_key_fn: ptr = ptr(0);
+let g_td_hui_frame_fn: ptr = ptr(0);
+let g_td_hui_frame_pending: i32 = 0;
 let g_td_hui_content_left: i32 = 0;
 let g_td_hui_content_top: i32 = 0;
 let g_td_hui_content_right: i32 = 0;
@@ -970,6 +972,51 @@ fn td_hui_cb_configuration(activity: ptr) : void {
 // motion goes to the .t hook with f32 coordinates kept as f64
 // and cancel mapped (the stock pump drops cancel and truncates
 // coordinates to integer px for its event pack).
+// AKeyEvent_getUnicodeChar(event, metaState) via on-demand
+// dlsym (probe table not widened, same pattern as
+// td_hui_config_query). Returns 0 when unavailable.
+let g_td_hui_unicode_fn: ptr = ptr(0);
+let g_td_hui_meta_fn: ptr = ptr(0);
+let g_td_hui_unicode_tried: i32 = 0;
+fn td_hui_key_unicode(ev: ptr) : i32 {
+    if (g_td_hui_unicode_tried == 0) {
+        g_td_hui_unicode_tried = 1;
+        td_rt_android_probe();
+        let h: ptr = g_td_rt_android_handle;
+        if (h != ptr(0)) {
+            g_td_hui_unicode_fn = dlsym(h, "AKeyEvent_getUnicodeChar");
+            g_td_hui_meta_fn = dlsym(h, "AKeyEvent_getMetaState");
+        }
+    }
+    if (g_td_hui_unicode_fn == ptr(0)) { return 0; }
+    let meta: i32 = 0;
+    if (g_td_hui_meta_fn != ptr(0)) {
+        let get_meta: fn(ptr) : i32 = g_td_hui_meta_fn;
+        meta = get_meta(ev);
+    }
+    let get_unicode: fn(ptr, i32) : i32 = g_td_hui_unicode_fn;
+    return get_unicode(ev, meta);
+}
+
+// MOVE coalescing: a drag delivers MOVE at touch rate and
+// each dispatch used to synchronously redraw the whole
+// frame (fill+layout+draw+present), so input queued behind
+// stale frames -- severe native scroll lag (2026-12-21 user
+// video). Only the latest MOVE of a drain batch is
+// dispatched, before the next non-MOVE event or at batch
+// end; DOWN/UP/CANCEL/key order is preserved.
+let g_td_hui_pending_move: i32 = 0;
+let g_td_hui_pending_x: f64 = 0.0;
+let g_td_hui_pending_y: f64 = 0.0;
+fn td_hui_flush_move() : void {
+    if (g_td_hui_pending_move == 0) { return; }
+    g_td_hui_pending_move = 0;
+    let slot: ptr = g_td_hui_touch_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn(i32, f64, f64) : i32 = slot;
+    let ignored: i32 = f(1, g_td_hui_pending_x, g_td_hui_pending_y);
+}
+
 fn td_hui_on_input(fd: i32, events: i32, data: ptr) : i32 {
     let queue: ptr = g_td_input_queue;
     if (queue == ptr(0) || td_input_fns_available() == 0) { return 1; }
@@ -991,6 +1038,11 @@ fn td_hui_on_input(fd: i32, events: i32, data: ptr) : i32 {
         let ev_type: i32 = get_type(ev);
         if (pre_dispatch(queue, ev) != 0) { continue; }
         let handled: i32 = 0;
+        let is_move: i32 = 0;
+        if (ev_type == 2 && (motion_action(ev) & 255) == 2) {
+            is_move = 1;
+        }
+        if (is_move == 0) { td_hui_flush_move(); }
         if (ev_type == 1) {  // AINPUT_EVENT_TYPE_KEY
             let action: i32 = key_action(ev);
             let code: i32 = key_code(ev);
@@ -998,8 +1050,13 @@ fn td_hui_on_input(fd: i32, events: i32, data: ptr) : i32 {
                 g_td_hui_self != ptr(0)) {
                 // P1: .t key hook first (overlay/focus/back);
                 // consumed keys never reach window defaults.
-                let kcb: fn(ptr, i32) : i32 = g_td_hui_key_fn;
-                if (kcb(g_td_hui_self, code) != 0) {
+                // Unicode char (IME-committed text arrives as
+                // key events on the native carrier) resolved
+                // on demand; 0 when unavailable. Old 1-arg
+                // hooks ignore the extra register (AAPCS).
+                let unicode: i32 = td_hui_key_unicode(ev);
+                let kcb: fn(ptr, i32, i32) : i32 = g_td_hui_key_fn;
+                if (kcb(g_td_hui_self, code, unicode) != 0) {
                     handled = 1;
                 }
             }
@@ -1039,7 +1096,12 @@ fn td_hui_on_input(fd: i32, events: i32, data: ptr) : i32 {
             if (raw == 2) { action = 1; }  // MOVE -> 移动
             if (raw == 1) { action = 2; }  // UP -> 抬起
             if (raw == 3) { action = 3; }  // CANCEL -> 取消
-            if (action >= 0) {
+            if (action == 1) {
+                g_td_hui_pending_move = 1;
+                g_td_hui_pending_x = f64(motion_x(ev, 0));
+                g_td_hui_pending_y = f64(motion_y(ev, 0));
+                handled = 1;
+            } else if (action >= 0) {
                 let slot: ptr = g_td_hui_touch_slot;
                 if (slot != ptr(0)) {
                     let f: fn(i32, f64, f64) : i32 = slot;
@@ -1050,6 +1112,7 @@ fn td_hui_on_input(fd: i32, events: i32, data: ptr) : i32 {
         }
         finish_event(queue, ev, handled);
     }
+    td_hui_flush_move();
     return 1;
 }
 
@@ -1090,12 +1153,14 @@ fn td_hui_cb_queue_destroyed(activity: ptr, queue: ptr) : void {
 }
 
 fn td_hui_native_register(self: ptr, surface_fn: ptr, touch_fn: ptr,
-                          config_fn: ptr, key_fn: ptr) : void {
+                          config_fn: ptr, key_fn: ptr,
+                          frame_fn: ptr) : void {
     g_td_hui_self = self;
     g_td_hui_surface_fn = surface_fn;
     g_td_hui_touch_fn = touch_fn;
     g_td_hui_config_fn = config_fn;
     g_td_hui_key_fn = key_fn;
+    g_td_hui_frame_fn = frame_fn;
     td_hui_rearm();
     td_log(0, "hui native surface registered (no Java Canvas/View drawing or touch)");
     if (g_td_activity == ptr(0)) {
@@ -1137,6 +1202,46 @@ fn td_hui_native_register(self: ptr, surface_fn: ptr, touch_fn: ptr,
     if (g_td_native_window != ptr(0)) {
         td_hui_surface_dispatch(3, g_td_native_window);
     }
+}
+
+// Vsync frame scheduling (AChoreographer, API 24+; minSdk
+// 26): redraw requests coalesce into one frame callback
+// instead of synchronously redrawing per touch/property
+// change. Symbols dlsym'd on demand. If choreographer is
+// unavailable the frame runs immediately (old behaviour).
+fn td_hui_frame_cb(frame_time: i64, data: ptr) : void {
+    g_td_hui_frame_pending = 0;
+    if (g_td_hui_frame_fn == ptr(0) ||
+        g_td_hui_self == ptr(0)) { return; }
+    let cb: fn(ptr) : void = g_td_hui_frame_fn;
+    cb(g_td_hui_self);
+}
+fn td_hui_native_request_frame() : void {
+    if (g_td_hui_frame_fn == ptr(0) ||
+        g_td_hui_self == ptr(0)) { return; }
+    if (g_td_hui_frame_pending != 0) { return; }
+    td_rt_android_probe();
+    let h: ptr = g_td_rt_android_handle;
+    let get_p: ptr = ptr(0);
+    let post_p: ptr = ptr(0);
+    if (h != ptr(0)) {
+        get_p = dlsym(h, "AChoreographer_getInstance");
+        post_p = dlsym(h, "AChoreographer_postFrameCallback64");
+    }
+    if (get_p == ptr(0) || post_p == ptr(0)) {
+        td_hui_frame_cb(0, ptr(0));
+        return;
+    }
+    let get_instance: fn() : ptr = get_p;
+    let choreographer: ptr = get_instance();
+    if (choreographer == ptr(0)) {
+        td_hui_frame_cb(0, ptr(0));
+        return;
+    }
+    g_td_hui_frame_pending = 1;
+    let post: fn(ptr, ptr, ptr) : void = post_p;
+    let cb: fn(i64, ptr) : void = td_hui_frame_cb;
+    post(choreographer, ptr(i64(cb)), ptr(0));
 }
 
 // Present a .t 整数[] frame (ARGB pixels, element pointer with
@@ -1182,7 +1287,54 @@ fn td_hui_native_present(pixels: ptr, width: i32, height: i32) : bool {
     let copy_h: i32 = height;
     if (buf_height < copy_h) { copy_h = buf_height; }
     let drawn: i32 = 0;
-    if (copy_w > 0 && copy_h > 0 && buf_stride > 0) {
+    if (copy_w > 0 && copy_h > 0 && buf_stride > 0 &&
+        (buf_format == 1 || buf_format == 2)) {
+        // Fast path (the device format): one 32-bit store per
+        // pixel with R/B swapped by bit ops. The old loop did
+        // 4 byte stores + 4 shifts/masks per pixel over the
+        // full 1080x2400 frame every redraw.
+        let alpha_or: i64 = 0;
+        if (buf_format == 2) { alpha_or = 4278190080; }
+        let y: i32 = 0;
+        while (y < copy_h) {
+            let src_row: i64 = i64(pixels) +
+                i64(y) * i64(width) * 4;
+            let dst_row: i64 = i64(bits) +
+                i64(y) * i64(buf_stride) * 4;
+            // Two pixels per 64-bit load/store (no store_i32
+            // intrinsic in .ast; byte stores were the old cost).
+            let x: i32 = 0;
+            while (x + 1 < copy_w) {
+                let pair: i64 = load_i64(
+                    ptr(src_row + i64(x) * 4));
+                let lo: i64 = pair & 4294967295;
+                let hi: i64 = (pair >> 32) & 4294967295;
+                let slo: i64 = (lo & 4278255360) |
+                    ((lo & 16711680) >> 16) | ((lo & 255) << 16) |
+                    alpha_or;
+                let shi: i64 = (hi & 4278255360) |
+                    ((hi & 16711680) >> 16) | ((hi & 255) << 16) |
+                    alpha_or;
+                store_i64(ptr(dst_row + i64(x) * 4),
+                          slo | (shi << 32));
+                x = x + 2;
+            }
+            if (x < copy_w) {
+                let px: i64 = td_rt_load_i32(
+                    ptr(src_row + i64(x) * 4)) & 4294967295;
+                let swapped: i64 = (px & 4278255360) |
+                    ((px & 16711680) >> 16) | ((px & 255) << 16) |
+                    alpha_or;
+                let dst: ptr = ptr(dst_row + i64(x) * 4);
+                store_u8(dst, i32(swapped));
+                store_u8(ptr(i64(dst) + 1), i32(swapped >> 8));
+                store_u8(ptr(i64(dst) + 2), i32(swapped >> 16));
+                store_u8(ptr(i64(dst) + 3), i32(swapped >> 24));
+            }
+            y = y + 1;
+        }
+        drawn = 1;
+    } else if (copy_w > 0 && copy_h > 0 && buf_stride > 0) {
         let y: i32 = 0;
         while (y < copy_h) {
             let x: i32 = 0;
@@ -1194,19 +1346,7 @@ fn td_hui_native_present(pixels: ptr, width: i32, height: i32) : bool {
                 let r: i32 = i32((px >> 16) & 255);
                 let g: i32 = i32((px >> 8) & 255);
                 let b: i32 = i32(px & 255);
-                if (buf_format == 1 || buf_format == 2) {
-                    let dst: ptr = ptr(i64(bits) +
-                        (i64(y) * i64(buf_stride) + i64(x)) * 4);
-                    store_u8(dst, r);
-                    store_u8(ptr(i64(dst) + 1), g);
-                    store_u8(ptr(i64(dst) + 2), b);
-                    if (buf_format == 1) {
-                        store_u8(ptr(i64(dst) + 3), a);
-                    } else {
-                        store_u8(ptr(i64(dst) + 3), 255);
-                    }
-                    drawn = 1;
-                } else if (buf_format == 4) {
+                if (buf_format == 4) {
                     let v: i32 = ((r >> 3) << 11) |
                                  ((g >> 2) << 5) | (b >> 3);
                     let dst: ptr = ptr(i64(bits) +
@@ -1301,16 +1441,25 @@ fn td_hui_native_dark() : bool {
 
 // Soft keyboard show/hide via ANativeActivity (no Java text
 // editor on the native carrier: key events arrive through the
-// input pump; composing text needs the Android-window IME
-// bridge, registered deviation).
+// input pump). Flags per NDK native_activity.h:
+// ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT=1, _FORCED=2;
+// ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY=1,
+// _NOT_ALWAYS=2. The old code passed 0, which is neither
+// implicit nor forced: the IME never showed on device
+// (2026-12-21 user finger test). There is no editor view for
+// the system to infer focus from, so show must be FORCED.
 fn td_hui_native_ime(show: i32) : void {
     if (g_td_activity == ptr(0)) { return; }
     let idx: i32 = 23;
-    if (show != 0) { idx = 22; }
+    let flags: i32 = 0;
+    if (show != 0) { idx = 22; flags = 2; }
     let f: ptr = td_rt_android_fn(idx);
-    if (f == ptr(0)) { return; }
+    if (f == ptr(0)) {
+        td_log(1, "hui native ime: show/hideSoftInput symbol missing");
+        return;
+    }
     let call: fn(ptr, i32) : void = f;
-    call(g_td_activity, 0);
+    call(g_td_activity, flags);
 }
 
 // System-font file bytes for the pure-.t TrueType parser

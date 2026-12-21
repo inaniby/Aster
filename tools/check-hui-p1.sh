@@ -326,4 +326,27 @@ PYEOF
     echo "FAIL focus ring count touch vs keyboard"; cat "$TMP/hui-geo.out"; exit 1; }
 echo "PASS geometry probe top/scroll/bottom + focus ring (2026-12-21 regression)"
 
+# 回归 (2026-12-21 用户亲手测原生载体): 软键盘弹不出
+# (showSoftInput flags 传 0, 既非 IMPLICIT 也非 FORCED) +
+# 滚动严重卡顿 (每 MOVE 同步整帧重绘、present 逐字节、
+# 字形逐像素除法裁剪、惯性一帧走完)。源码断言旧树必
+# FAIL, 新树 PASS; 真机判定见 hui-p1 REPORT。
+grep -q "flags = 2" src/runtime/td_runtime_r5.ast || {
+    echo "FAIL native ime not FORCED (2026-12-21 regression)"; exit 1; }
+for needle in td_hui_flush_move AChoreographer_postFrameCallback64 \
+    AKeyEvent_getUnicodeChar td_hui_native_request_frame; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL native frame/input missing $needle"; exit 1; }
+done
+grep -q "方法 原生帧" stdlib-t-hui/平台桥.t || {
+    echo "FAIL HUI窗口 missing 原生帧 vsync hook"; exit 1; }
+grep -q "原生请求帧" stdlib-t-hui/平台桥.t || {
+    echo "FAIL HUI窗口 refresh not vsync-coalesced"; exit 1; }
+if grep -q "循环(内部惯性速度 != 0.0)" stdlib-t-hui/滚动.t; then
+    echo "FAIL native inertia still synchronous to rest"; exit 1
+fi
+grep -q "预裁剪" stdlib-t-hui/光栅.t || {
+    echo "FAIL glyph blend not pre-clipped"; exit 1; }
+echo "PASS native ime forced + frame coalescing regression needles"
+
 echo "check-hui-p1 PASS"
