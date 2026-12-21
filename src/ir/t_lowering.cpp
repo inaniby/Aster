@@ -48,6 +48,19 @@ thread_local std::string g_tLowerFile;
     diagNoteSpan(pos.line, pos.column, pos.endLine, pos.endColumn);
     throw Error(loc(pos.line, pos.column, msg));
 }
+// fail with a concrete fix suggestion for --diagnostics-json
+// (diagNoteSpan's suggestion channel); the suggestion text is
+// also appended to the message so the plain-text form carries
+// it. Used by the HUI P0 declarative-component checks.
+[[noreturn]] void failSugg(const TNodePos& pos, const std::string& msg,
+                           const std::string& suggestion) {
+    diagNoteFile(g_tLowerFile);
+    diagNoteSpan(pos.line, pos.column, pos.endLine, pos.endColumn,
+                 suggestion);
+    throw Error(loc(pos.line, pos.column,
+                    suggestion.empty() ? msg
+                                       : msg + "；" + suggestion));
+}
 
 // string_view name (2026-12-19 energy4): the const
 // std::string& form built a temporary string from every
@@ -128,6 +141,35 @@ std::string renderExprText(const TExprPtr& e) {
 std::string annArgText(const TAnnotation& a, size_t index = 0) {
     if (index >= a.args.size()) return "";
     return renderExprText(a.args[index].value);
+}
+
+// HUI P0 (HX-1~17): @HUI主题 family argument. Accepted forms
+// (both spellings, on the window class or on a field):
+//   @HUI主题(主题家族.MD亮)   @HUI主题([[MD亮]])
+// Family numbers are the rope-package contract with
+// 主题.设置家族(编号: 整数): MD亮=0 MD暗=1 HUI亮=2 HUI暗=3
+// 跟随系统=4. Anything else is a named error, never dropped.
+int huiThemeFamily(const TAnnotation& a, const std::string& where) {
+    static const char* kFamilies[] = {"MD亮", "MD暗", "HUI亮",
+                                      "HUI暗", "跟随系统"};
+    const std::string form =
+        "写法：@HUI主题(主题家族.MD亮) 或 @HUI主题([[MD亮]])，"
+        "家族可选 MD亮/MD暗/HUI亮/HUI暗/跟随系统";
+    if (!a.chain.empty() || a.args.size() != 1 ||
+        !a.args[0].name.empty() || !a.args[0].value)
+        failSugg(a.pos,
+                 "@HUI主题 on '" + where +
+                     "' takes exactly one family argument",
+                 form);
+    std::string text = annArgText(a);
+    const std::string prefix = "主题家族.";
+    if (text.rfind(prefix, 0) == 0) text = text.substr(prefix.size());
+    for (int i = 0; i < 5; ++i)
+        if (text == kFamilies[i]) return i;
+    failSugg(a.pos,
+             "@HUI主题 on '" + where + "' names unknown theme family '" +
+                 text + "'",
+             form);
 }
 // Constant text initializer of a field (`= "Blue"` / `= [[Blue]]`),
 // "" when absent or not a text literal. @主题配置 takes its theme
@@ -361,6 +403,7 @@ struct TPropInfo {
     std::string owner;
     std::string name;
     bool isRead = true;
+    bool isStatic = false;
     std::string symbol;
     std::string typeName;
     const TPropertyDecl* decl = nullptr;   // keyword form
@@ -706,6 +749,7 @@ struct TLoweringContext {
     std::vector<TEmbeddedMethod> embeddedMethods;
     bool excPrimitivesDeclared = false;
     bool eventRegistryDeclared = false;
+    bool eventFireDeclared = false; // 触发无参事件 primitive
     bool capturePackDeclared = false;
     bool embeddedExternalsDeclared = false;
     int nextSynthetic = 0;
@@ -733,6 +777,12 @@ struct TLoweringContext {
         bool async = false;
         bool inEventBody = false;  // P7e event-body code records
         std::string sourceFile;
+        // Self-variable override: layout initializer statements
+        // run inside __aster_cn_init_class_* whose receiver
+        // parameter is __aster_cn_init_object, not
+        // __aster_cn_this (HUI P0 task 5: a @组件配置 value
+        // naming a sibling field / 本对象 must bind to it).
+        std::string selfVar;
         std::string eventReceiverName;
         std::string eventReceiverType;
         TSmallStrMap<std::string> locals;
@@ -1048,6 +1098,7 @@ std::string ensureArrayLitFn(TLoweringContext& ctx, Ty elemTy,
                              uint32_t count, const TNodePos& pos);
 void ensureExcPrimitives(TLoweringContext& ctx, const TNodePos& pos);
 void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos);
+void ensureEventFireNoArg(TLoweringContext& ctx, const TNodePos& pos);
 void ensureCapturePack(TLoweringContext& ctx, const TNodePos& pos);
 void ensureEmbeddedExternals(TLoweringContext& ctx, const TNodePos& pos);
 void ensureSubmitExternal(TLoweringContext& ctx, int kind);
@@ -1092,6 +1143,7 @@ E lowerCallbackAddress(TLoweringContext& ctx, const TExprPtr& e);
 // handlers for a target variable receive it as
 // __aster_cn_event_target; everywhere else __aster_cn_this).
 inline std::string selfVarName(const TLoweringContext& ctx) {
+    if (!ctx.frame.selfVar.empty()) return ctx.frame.selfVar;
     return ctx.frame.inEventBody &&
                    !ctx.frame.eventReceiverName.empty()
                ? ctx.frame.eventReceiverName
@@ -1412,7 +1464,8 @@ void checkAnnotations(TLoweringContext& ctx,
                       const std::string& owner, const std::string& member,
                       const TEmbeddedInfo* embedded = nullptr,
                       const std::string& fieldInitText = "",
-                      bool classLevel = false);
+                      bool classLevel = false,
+                      bool fieldLevel = false);
 bool annSkipsDecl(const std::vector<TAnnotation>& anns);
 
 // --- annotation dispatch (T-ANNOTATION-TABLE.md) ---
@@ -1865,7 +1918,7 @@ void checkAnnotations(TLoweringContext& ctx,
                       const std::string& owner, const std::string& member,
                       const TEmbeddedInfo* embedded,
                       const std::string& fieldInitText,
-                      bool classLevel) {
+                      bool classLevel, bool fieldLevel) {
     // Flat view tables (energy4): the std::set/std::map
     // forms tree-probed with string compares per annotation.
     static const FlatStrMap<char> kDigested = [] {
@@ -1877,6 +1930,12 @@ void checkAnnotations(TLoweringContext& ctx,
         // @布局配置 is the webpage spelling of @组件配置 (long-text
         // table form); tLowerLayout consumes both (template-fix).
         "组件配置", "布局配置", "编译条件", "异步方法", "隐式操作",
+        // HUI P0: @声明式组件 marks the rope-package component
+        // base class (gates the declarative @组件配置 expansion
+        // for fields of marked subclasses); @HUI主题 expands in
+        // the class initializer to 主题.设置家族(n). Both are
+        // validated for placement/arguments below, then digested.
+        "声明式组件", "HUI主题",
              "全局类", "废弃使用", "调试"})
             m.insert(n);
         return m;
@@ -1952,6 +2011,41 @@ void checkAnnotations(TLoweringContext& ctx,
         return m;
     }();
     for (const auto& a : anns) {
+        if (a.name == "声明式组件") {
+            // HUI P0 marker: class-level only, no arguments. The
+            // gate itself is read off the class declaration in
+            // tLowerLayout (isDeclarativeComponentType).
+            if (!classLevel)
+                failSugg(a.pos,
+                         "@声明式组件 on '" + owner +
+                             (member.empty() ? std::string()
+                                             : "." + member) +
+                             "' is not a class declaration",
+                         "把 @声明式组件 写在绳包组件基类上；"
+                         "字段是否走声明式展开由字段类型决定");
+            if (!a.args.empty() || !a.chain.empty())
+                failSugg(a.pos,
+                         "@声明式组件 on '" + owner +
+                             "' takes no arguments",
+                         "写法：@声明式组件（无参数）");
+            continue;
+        }
+        if (a.name == "HUI主题") {
+            // HUI P0: window class or field; expansion in the
+            // class initializer (lowerConstructorInternal).
+            if (!classLevel && !fieldLevel)
+                failSugg(a.pos,
+                         "@HUI主题 on '" + owner +
+                             (member.empty() ? std::string()
+                                             : "." + member) +
+                             "' is neither a class nor a field",
+                         "把 @HUI主题 写在窗口类上（或字段上），如 "
+                         "@HUI主题(主题家族.MD亮)");
+            (void)huiThemeFamily(
+                a, owner + (member.empty() ? std::string()
+                                           : "." + member));
+            continue;
+        }
         if (kDigested.find(a.name)) continue;
         if (a.name == "外部结构体") {
             // @外部结构体 on a class declares the C struct
@@ -3608,6 +3702,50 @@ void ensureEventRegistry(TLoweringContext& ctx, const TNodePos& pos) {
     }
 }
 
+// HUI P0 触发无参事件([[被单击]]): fire a no-argument event on
+// 本对象 through the by-name registry — lookup fn/self for
+// (name, target=self) and indirectly call handler(self). No
+// registered handler is a no-op, matching the 定义事件 dispatch
+// shape in the carrier. Defined only when the builtin is used,
+// so programs without it keep their bytes.
+void ensureEventFireNoArg(TLoweringContext& ctx, const TNodePos& pos) {
+    if (ctx.eventFireDeclared) return;
+    ctx.eventFireDeclared = true;
+    ensureEventRegistry(ctx, pos);
+    Function fn = makePrimitive(
+        "__aster_cn_t_event_fire_noarg", Ty::Void,
+        {{"__aster_cn_t_name", Ty::Ptr},
+         {"__aster_cn_t_target", Ty::Ptr}},
+        pos);
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_handler_fn", Ty::Ptr,
+        mkCallArgs("__aster_cn_t_event_lookup_fn",
+                   {mkVar("__aster_cn_t_name", pos),
+                    mkVar("__aster_cn_t_target", pos)},
+                   pos),
+        pos));
+    StmtList fire;
+    fire.v.push_back(mkLetStmt(
+        "__aster_cn_t_handler_self", Ty::Ptr,
+        mkCallArgs("__aster_cn_t_event_lookup_self",
+                   {mkVar("__aster_cn_t_name", pos),
+                    mkVar("__aster_cn_t_target", pos)},
+                   pos),
+        pos));
+    // Indirect call through the ptr local: handler(self). The
+    // handler is a no-argument event block (void); the call
+    // value is discarded.
+    E call = mkCall("__aster_cn_t_handler_fn", pos);
+    call->args.push_back(mkVar("__aster_cn_t_handler_self", pos));
+    fire.v.push_back(mkExprStmt(std::move(call), pos));
+    fn.body.push_back(mkIfStmt(
+        mkBinary(Expr::Ne, mkVar("__aster_cn_t_handler_fn", pos),
+                 mkNum(0, pos), pos),
+        std::move(fire), {}, pos));
+    fn.body.push_back(mkStmt(Stmt::Return, pos));
+    finishPrimitive(ctx, std::move(fn));
+}
+
 void ensureCapturePack(TLoweringContext& ctx, const TNodePos& pos) {
     if (ctx.capturePackDeclared) return;
     ctx.capturePackDeclared = true;
@@ -4924,7 +5062,7 @@ E lowerNameExpr(TLoweringContext& ctx, const TExprPtr& e,
             findProp(ctx, ctx.frame.className, name, true)) {
         E call = mkCall(prop->symbol, e->pos);
         call->sourceName = name;
-        if (!ctx.frame.isStatic)
+        if (!prop->isStatic && !ctx.frame.isStatic)
             call->args.push_back(castReceiverToOwner(
                 ctx, prop->owner, ctx.frame.className,
                 mkVar(selfVarName(ctx), e->pos), e->pos));
@@ -5057,9 +5195,10 @@ E lowerFieldExpr(TLoweringContext& ctx, const TExprPtr& e,
     if (const TPropInfo* prop = findProp(ctx, objType, e->name, true)) {
         E call = mkCall(prop->symbol, e->pos);
         call->sourceName = e->name;
-        call->args.push_back(castReceiverToOwner(
-            ctx, prop->owner, objType, lowerExpr(ctx, e->object),
-            e->pos));
+        if (!prop->isStatic)
+            call->args.push_back(castReceiverToOwner(
+                ctx, prop->owner, objType, lowerExpr(ctx, e->object),
+                e->pos));
         return call;
     }
     if (baseTypeNameView(objType) == "任务") {
@@ -5407,6 +5546,49 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             TExprPtr call = makeTNode<TExpr>(*e);
             call->object = field;
             return lowerCallExpr(ctx, call, expectedType);
+        }
+        if (name == "触发无参事件" &&
+            !findMethod(ctx, ctx.frame.className, name, 1)) {
+            // HUI P0 builtin: 触发无参事件([[被单击]]) inside a
+            // component method fires the named no-argument event
+            // on 本对象 (registry lookup + handler(self)). A user
+            // method of the same name/arity shadows the builtin.
+            const std::string form =
+                "写法：触发无参事件([[被单击]])（在组件方法内，"
+                "目标为本对象）";
+            if (!expectedType.empty())
+                failSugg(e->pos,
+                         "触发无参事件 is a statement, not a value",
+                         form);
+            if (e->args.size() != 1 || e->args[0].isHole ||
+                !e->args[0].expr ||
+                e->args[0].expr->kind != TExprKind::Literal ||
+                (e->args[0].expr->literalKind !=
+                     TLiteralKind::String &&
+                 e->args[0].expr->literalKind !=
+                     TLiteralKind::LongString) ||
+                e->args[0].expr->literalValue.empty())
+                failSugg(e->pos,
+                         "触发无参事件 takes one event-name text "
+                         "literal",
+                         form);
+            if (ctx.frame.isStatic || ctx.frame.className.empty())
+                failSugg(e->pos,
+                         "触发无参事件 needs 本对象 as the event "
+                         "target; it cannot run in a @静态 context",
+                         form);
+            ensureEventFireNoArg(ctx, e->pos);
+            E call = mkCall("__aster_cn_t_event_fire_noarg", e->pos);
+            call->sourceName = name;
+            E eventName = mkExpr(Expr::String, e->pos);
+            eventName->name =
+                internString(ctx, e->args[0].expr->literalValue);
+            eventName->isStringValue = true;
+            call->args.push_back(
+                mkCast(std::move(eventName), Ty::Ptr, e->pos));
+            call->args.push_back(mkCast(
+                mkVar(selfVarName(ctx), e->pos), Ty::Ptr, e->pos));
+            return call;
         }
         {
             // Linux 基本库 (stdlib-t-linux) native primitives,
@@ -6973,7 +7155,7 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
             arg.pos = pos;
             E call = mkCall(prop->symbol, pos);
             call->sourceName = name;
-            if (!ctx.frame.isStatic)
+            if (!prop->isStatic && !ctx.frame.isStatic)
                 call->args.push_back(castReceiverToOwner(
                     ctx, prop->owner, ctx.frame.className,
                     mkVar(selfVarName(ctx), pos), pos));
@@ -7071,9 +7253,10 @@ std::vector<Stmt> lowerAssign(TLoweringContext& ctx, const TExprPtr& target,
                                              false)) {
             E call = mkCall(prop->symbol, pos);
             call->sourceName = target->name;
-            call->args.push_back(castReceiverToOwner(
-                ctx, prop->owner, objType,
-                lowerExpr(ctx, target->object), pos));
+            if (!prop->isStatic)
+                call->args.push_back(castReceiverToOwner(
+                    ctx, prop->owner, objType,
+                    lowerExpr(ctx, target->object), pos));
             std::string srcType = typeOfExpr(ctx, rhs);
             E value = lowerExpr(ctx, rhs, prop->typeName);
             call->args.push_back(convertValue(ctx, std::move(value), srcType,
@@ -11320,7 +11503,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
             if (annSkipsDecl(field.annotations)) continue;
             checkAnnotations(ctx, field.annotations, registryName,
                              field.name, nullptr,
-                             fieldInitTextOf(field));
+                             fieldInitTextOf(field), false, true);
             TFieldInfo fieldInfo;
             fieldInfo.decl = &field;
             fieldInfo.owner = registryName;
@@ -11364,6 +11547,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                 prop.owner = registryName;
                 prop.name = method.name;
                 prop.isRead = propRead;
+                prop.isStatic = hasAnn(method.annotations, "静态");
                 prop.symbol = "__aster_cn_method_";
                 prop.symbol += ownerHex;
                 prop.symbol += propRead ? "_get_" : "_set_";
@@ -11468,6 +11652,7 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
             prop.owner = registryName;
             prop.name = property.name;
             prop.isRead = property.kind == TPropertyKind::Read;
+            prop.isStatic = hasAnn(property.annotations, "静态");
             prop.symbol = "__aster_cn_method_";
             prop.symbol += ownerHex;
             prop.symbol += prop.isRead ? "_get_" : "_set_";
@@ -13105,7 +13290,7 @@ void lowerPropBody(TLoweringContext& ctx, const TClassInfo& cls,
             params.push_back({prop.methodDecl->params[0].name, prop.typeName});
     }
     if (!body) return;
-    Function fn = makeFunction(ctx, prop.symbol, prop.name, cls.name, false,
+    Function fn = makeFunction(ctx, prop.symbol, prop.name, cls.name, prop.isStatic,
                                params, prop.isRead ? prop.typeName : "",
                                pos);
     TLoweringContext::Frame saved = std::move(ctx.frame);
@@ -13114,6 +13299,7 @@ void lowerPropBody(TLoweringContext& ctx, const TClassInfo& cls,
     ctx.frame.className = cls.name;
     ctx.frame.methodName = prop.name;
     ctx.frame.returnTypeName = prop.isRead ? prop.typeName : "";
+    ctx.frame.isStatic = prop.isStatic;
     ctx.frame.locals["__aster_cn_this"] = cls.name;
     for (const auto& param : params) ctx.frame.locals[param.first] = param.second;
     ctx.inFrame = true;
@@ -13517,6 +13703,385 @@ std::vector<TTableEntry> parseLayoutTextTable(const std::string& text,
     return entries;
 }
 
+// ---------------------------------------------------------------------------
+// HUI P0 declarative components (HX-1~17): a field whose type is
+// a subclass of a @声明式组件-marked base class takes the new
+// @组件配置 path — strict validation, property writes first
+// (phase 1, in tLowerLayout), then phase 2 in declaration order:
+// 父布局.添加组件(字段) / 设置根布局(字段) / auto-subscribe the
+// field's event-handler blocks. Unmarked fields keep the old
+// lowering byte for byte.
+// ---------------------------------------------------------------------------
+
+bool isDeclarativeComponentType(TLoweringContext& ctx,
+                                const std::string& typeName) {
+    std::string_view cur = baseTypeNameView(typeName);
+    SeenSet seen;
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
+        auto it = ctx.classes.find(cur);
+        if (it == ctx.classes.end()) return false;
+        if (it->second.decl &&
+            hasAnn(it->second.decl->annotations, "声明式组件"))
+            return true;
+        cur = it->second.baseName;
+    }
+    return false;
+}
+
+// Nearest candidate by UTF-8 code-point edit distance (the
+// byte-wise nearestFrom cannot see a one-character Chinese
+// typo: 3 bytes > its threshold). "" when nothing is close.
+std::string huiNearestName(const std::string& want,
+                           const std::vector<std::string>& cands) {
+    auto points = [](const std::string& s) {
+        std::vector<std::string> out;
+        for (size_t i = 0; i < s.size();) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            size_t n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+            if (i + n > s.size()) n = 1;
+            out.push_back(s.substr(i, n));
+            i += n;
+        }
+        return out;
+    };
+    std::vector<std::string> w = points(want);
+    std::string best;
+    size_t bestD = 3;
+    for (const std::string& cand : cands) {
+        if (cand == want) continue;
+        std::vector<std::string> c = points(cand);
+        std::vector<size_t> prev(c.size() + 1), cur(c.size() + 1);
+        for (size_t j = 0; j <= c.size(); ++j) prev[j] = j;
+        for (size_t i = 1; i <= w.size(); ++i) {
+            cur[0] = i;
+            for (size_t j = 1; j <= c.size(); ++j) {
+                size_t sub = prev[j - 1] + (w[i - 1] == c[j - 1] ? 0 : 1);
+                cur[j] = std::min(sub, std::min(prev[j] + 1, cur[j - 1] + 1));
+            }
+            prev.swap(cur);
+        }
+        size_t d = prev[c.size()];
+        if (d <= 2 && d < bestD) {
+            bestD = d;
+            best = cand;
+        }
+    }
+    return best;
+}
+
+// Writable property + field names visible on a type (chain
+// walk), for unknown-property suggestions.
+std::vector<std::string> huiWritableNames(TLoweringContext& ctx,
+                                          const std::string& typeName) {
+    std::vector<std::string> out;
+    std::string_view cur = baseTypeNameView(typeName);
+    SeenSet seen;
+    while (!cur.empty() && !chainSeen(seen, cur)) {
+        seen.push_back(cur);
+        auto it = ctx.classes.find(cur);
+        if (it == ctx.classes.end()) break;
+        for (const auto& kv : it->second.props)
+            if (kv.first.size() > 2 &&
+                kv.first.compare(kv.first.size() - 2, 2, "/w") == 0)
+                out.push_back(kv.first.substr(0, kv.first.size() - 2));
+        for (const auto& kv : it->second.fields)
+            if (!kv.second.isStatic) out.push_back(kv.first);
+        cur = it->second.baseName;
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+struct HuiLayoutInfo {
+    const TFieldDecl* field = nullptr;
+    const TAnnotation* config = nullptr;
+    std::string fieldType;
+    std::string parent; // 父布局 field name, "" = none
+    bool isRoot = false;
+};
+
+// Parse + strictly validate one marked field's @组件配置 /
+// @布局配置 markers (named args and table markers). Property
+// entries themselves are validated in tLowerLayout phase 1.
+HuiLayoutInfo huiParseLayout(TLoweringContext& ctx,
+                             const std::string& owner,
+                             const TFieldDecl& field,
+                             const TAnnotation& config) {
+    (void)ctx;
+    HuiLayoutInfo info;
+    info.field = &field;
+    info.config = &config;
+    info.fieldType = field.hasType ? renderTypeName(field.type) : "";
+    const std::string where = owner + "." + field.name;
+    const std::string form =
+        "写法：@组件配置({属性=值, ...}, 父布局=父字段) 或 "
+        "@组件配置({属性=值, ...}, 根布局=真)";
+    if (!config.chain.empty())
+        failSugg(config.pos,
+                 "@" + config.name + " on '" + where +
+                     "' takes no chained suffix on a declarative "
+                     "component field",
+                 form);
+    bool seenTable = false, seenParent = false, seenRoot = false;
+    auto setParent = [&](const TExprPtr& value, const TNodePos& pos) {
+        if (!value || value->kind != TExprKind::Name ||
+            value->name.empty() ||
+            value->name.find('.') != std::string::npos)
+            failSugg(pos,
+                     "父布局 on '" + where +
+                         "' must name a field of " + owner +
+                         " directly",
+                     form);
+        if (seenParent && info.parent != value->name)
+            failSugg(pos,
+                     "父布局 on '" + where + "' is given twice ('" +
+                         info.parent + "' and '" + value->name + "')",
+                     "只保留一处父布局");
+        seenParent = true;
+        info.parent = value->name;
+    };
+    auto setRoot = [&](const TExprPtr& value, const TNodePos& pos) {
+        std::string v = renderExprText(value);
+        if (v != "真" && v != "假" && v != "true" && v != "false")
+            failSugg(pos,
+                     "根布局 on '" + where +
+                         "' must be 真 or 假, got '" + v + "'",
+                     form);
+        bool root = v == "真" || v == "true";
+        if (seenRoot && info.isRoot != root)
+            failSugg(pos,
+                     "根布局 on '" + where + "' is given twice with "
+                     "different values",
+                     "只保留一处根布局");
+        seenRoot = true;
+        info.isRoot = root;
+    };
+    std::vector<TTableEntry> entries;
+    for (const auto& arg : config.args) {
+        if (arg.name.empty()) {
+            if (seenTable)
+                failSugg(arg.pos,
+                         "@" + config.name + " on '" + where +
+                             "' has more than one property table",
+                         form);
+            seenTable = true;
+            if (!arg.value)
+                failSugg(arg.pos,
+                         "@" + config.name + " on '" + where +
+                             "' has an empty argument",
+                         form);
+            if (arg.value->kind == TExprKind::Table) {
+                entries = arg.value->tableEntries;
+            } else if (arg.value->kind == TExprKind::Literal &&
+                       (arg.value->literalKind ==
+                            TLiteralKind::String ||
+                        arg.value->literalKind ==
+                            TLiteralKind::LongString)) {
+                entries = parseLayoutTextTable(
+                    arg.value->literalValue, config.pos);
+            } else {
+                failSugg(arg.pos,
+                         "@" + config.name + " argument on '" + where +
+                             "' is neither a {..} property table "
+                             "nor a long-text [[key=value,...]] table",
+                         form);
+            }
+        } else if (arg.name == "父布局") {
+            setParent(arg.value, arg.pos);
+        } else if (arg.name == "根布局") {
+            setRoot(arg.value, arg.pos);
+        } else {
+            std::string near =
+                huiNearestName(arg.name, {"父布局", "根布局"});
+            failSugg(arg.pos,
+                     "unknown named argument '" + arg.name + "' in @" +
+                         config.name + " on '" + where + "'",
+                     near.empty()
+                         ? form
+                         : "是否想写 " + near + "？命名参数只有"
+                           "父布局/根布局");
+        }
+    }
+    for (const auto& entry : entries) {
+        if (entry.isParentLayoutProp) continue;
+        if (entry.name == "父布局") setParent(entry.value, entry.pos);
+        else if (entry.name == "根布局") setRoot(entry.value, entry.pos);
+    }
+    return info;
+}
+
+// Whole-class validation over the marked layout fields:
+// parent must be a declared field of the same class, no
+// self-parent, no cycle, at most one root, root and parent
+// never together.
+void huiValidateLayoutClass(TLoweringContext& ctx,
+                            const std::string& owner,
+                            const std::vector<HuiLayoutInfo>& fields) {
+    std::map<std::string, const HuiLayoutInfo*> byName;
+    for (const auto& info : fields) byName[info.field->name] = &info;
+    const HuiLayoutInfo* root = nullptr;
+    for (const auto& info : fields) {
+        const std::string where = owner + "." + info.field->name;
+        if (info.isRoot && !info.parent.empty())
+            failSugg(info.config->pos,
+                     "'" + where + "' is both 根布局=真 and has "
+                     "父布局=" +
+                         info.parent,
+                     "根组件不能再挂到父布局：删掉父布局，或把"
+                     "根布局改为假");
+        if (info.isRoot) {
+            if (root)
+                failSugg(info.config->pos,
+                         "'" + where + "' is a second 根布局=真 "
+                         "component in " +
+                             owner + " (first: '" + root->field->name +
+                             "')",
+                         "一个窗口只能有一个根布局；其余组件用"
+                         "父布局挂到根布局下");
+            root = &info;
+        }
+        if (info.parent.empty()) continue;
+        if (info.parent == info.field->name)
+            failSugg(info.config->pos,
+                     "'" + where + "' names itself as 父布局",
+                     "父布局应是同类的另一个组件字段");
+        const TFieldInfo* parent =
+            findField(ctx, owner, info.parent);
+        if (!parent) {
+            std::vector<std::string> names;
+            auto cls = ctx.classes.find(owner);
+            if (cls != ctx.classes.end())
+                for (const auto& kv : cls->second.fields)
+                    if (!kv.second.isStatic) names.push_back(kv.first);
+            std::string near = huiNearestName(info.parent, names);
+            failSugg(info.config->pos,
+                     "父布局 '" + info.parent + "' on '" + where +
+                         "' is not a declared field of " + owner,
+                     near.empty()
+                         ? "父布局必须是同类已声明的组件字段"
+                         : "是否想写 " + near + "？父布局必须是"
+                           "同类已声明的组件字段");
+        }
+        if (parent->isStatic)
+            failSugg(info.config->pos,
+                     "父布局 '" + info.parent + "' on '" + where +
+                         "' is a @静态 field",
+                     "父布局应是实例组件字段");
+        if (!findMethod(ctx, parent->typeName, "添加组件", 1))
+            failSugg(info.config->pos,
+                     "父布局 '" + info.parent + "' (type '" +
+                         parent->typeName + "') on '" + where +
+                         "' has no 添加组件(组件) method",
+                     "父布局字段的类型应是声明式组件（容器）类型，"
+                     "提供 方法 添加组件(子组件)");
+        // Cycle walk through marked fields' parent pointers.
+        std::set<std::string> seen{info.field->name};
+        std::string cur = info.parent;
+        while (true) {
+            if (!seen.insert(cur).second)
+                failSugg(info.config->pos,
+                         "父布局 cycle through '" + cur +
+                             "' starting at '" + where + "'",
+                         "组件父子关系不能成环；把环上某字段改挂到"
+                         "根布局或环外父布局");
+            auto it = byName.find(cur);
+            if (it == byName.end() || it->second->parent.empty())
+                break;
+            cur = it->second->parent;
+        }
+    }
+    if (root && !findMethod(ctx, owner, "设置根布局", 1))
+        failSugg(root->config->pos,
+                 "'" + owner + "." + root->field->name +
+                     "' is 根布局=真 but " + owner +
+                     " has no 设置根布局(组件) method",
+                 "窗口类应提供 方法 设置根布局(根组件)，或继承"
+                 "提供该方法的窗口基类");
+}
+
+// Phase 2 statements, declaration order: attach to parent /
+// set as root, then auto-subscribe this field's event-handler
+// blocks (事件 字段:事件名) exactly like 订阅事件 <字段>.
+std::vector<Stmt> huiPhase2Stmts(
+    TLoweringContext& ctx, const std::string& owner,
+    const std::vector<HuiLayoutInfo>& fields) {
+    std::vector<Stmt> out;
+    TLoweringContext::Frame saved = std::move(ctx.frame);
+    ctx.frame = TLoweringContext::Frame{};
+    ctx.frame.className = owner;
+    ctx.frame.methodName = "布局初始化";
+    ctx.frame.selfVar = "__aster_cn_init_object";
+    ctx.frame.locals["__aster_cn_this"] = owner;
+    ctx.frame.locals["__aster_cn_init_object"] = owner;
+    auto nameExpr = [](const std::string& name, const TNodePos& pos) {
+        TExprPtr e = makeTNode<TExpr>();
+        e->kind = TExprKind::Name;
+        e->name = name;
+        e->pos = pos;
+        return e;
+    };
+    for (const auto& info : fields) {
+        const TNodePos& pos = info.field->pos;
+        if (!info.parent.empty()) {
+            const TFieldInfo* parent =
+                findField(ctx, owner, info.parent);
+            const TMethodInfo* method = findMethod(
+                ctx, parent ? parent->typeName : "", "添加组件", 1);
+            // Validated in huiValidateLayoutClass.
+            TMethodInfo copy = *method;
+            TCallArg arg;
+            arg.expr = nameExpr(info.field->name, pos);
+            Stmt stmt = mkStmt(Stmt::Expr, pos);
+            stmt.expr = callMethod(ctx, copy,
+                                   nameExpr(info.parent, pos), {arg},
+                                   pos);
+            out.push_back(std::move(stmt));
+        } else if (info.isRoot) {
+            const TMethodInfo* method =
+                findMethod(ctx, owner, "设置根布局", 1);
+            TMethodInfo copy = *method;
+            TExprPtr self = makeTNode<TExpr>();
+            self->kind = TExprKind::This;
+            self->pos = pos;
+            TCallArg arg;
+            arg.expr = nameExpr(info.field->name, pos);
+            Stmt stmt = mkStmt(Stmt::Expr, pos);
+            stmt.expr = callMethod(ctx, copy, self, {arg}, pos);
+            out.push_back(std::move(stmt));
+        }
+        auto cls = ctx.classes.find(owner);
+        if (cls != ctx.classes.end()) {
+            for (const auto& handler : cls->second.eventHandlers) {
+                if (handler.target != info.field->name) continue;
+                ensureEventRegistry(ctx, pos);
+                Stmt reg = mkStmt(Stmt::Expr, pos);
+                E call = mkCall("__aster_cn_t_event_register", pos);
+                E name = mkExpr(Expr::String, pos);
+                name->name = internString(ctx, handler.event);
+                name->isStringValue = true;
+                call->args.push_back(
+                    mkCast(std::move(name), Ty::Ptr, pos));
+                E target = mkExpr(Expr::Field, pos);
+                target->a = mkVar("__aster_cn_init_object", pos);
+                target->name = info.field->name;
+                call->args.push_back(
+                    mkCast(std::move(target), Ty::Ptr, pos));
+                call->args.push_back(mkCast(
+                    mkVar("__aster_cn_init_object", pos), Ty::Ptr,
+                    pos));
+                call->args.push_back(mkCast(
+                    mkVar(handler.symbol, pos), Ty::Ptr, pos));
+                reg.expr = std::move(call);
+                out.push_back(std::move(reg));
+            }
+        }
+    }
+    ctx.frame = std::move(saved);
+    return out;
+}
+
 std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                                const TFieldDecl& field) {
     std::string owner = registryNameOf(ctx, cls);
@@ -13526,20 +14091,41 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
     if (!config) return out;
     std::string fieldType =
         field.hasType ? renderTypeName(field.type) : "";
+    // HUI P0 gate: marked component type -> strict parse +
+    // phase-2 attach/subscribe (huiPhase2Stmts); unmarked ->
+    // the original path below, byte for byte.
+    const bool marked = isDeclarativeComponentType(ctx, fieldType);
     std::string parentVariable;
     bool isRoot = false;
-    for (const auto& arg : config->args) {
-        if (arg.name == "父布局") parentVariable = renderExprText(arg.value);
-        if (arg.name == "根布局")
-            isRoot = renderExprText(arg.value) == "真" ||
-                     renderExprText(arg.value) == "true";
+    if (marked) {
+        HuiLayoutInfo info = huiParseLayout(ctx, owner, field, *config);
+        parentVariable = info.parent;
+        isRoot = info.isRoot;
+    } else {
+        for (const auto& arg : config->args) {
+            if (arg.name == "父布局")
+                parentVariable = renderExprText(arg.value);
+            if (arg.name == "根布局")
+                isRoot = renderExprText(arg.value) == "真" ||
+                         renderExprText(arg.value) == "true";
+        }
     }
     // Entries from the {..} table (@组件配置) or the long-text
     // table (@布局配置). 根布局/父布局 entries inside the table
     // are the root/parent markers, not property applications.
+    // Marked fields may put the table after the named args
+    // (huiParseLayout validated exactly one table); unmarked
+    // fields keep the args[0] reading.
     std::vector<TTableEntry> entries;
-    if (!config->args.empty() && config->args[0].value) {
-        const TExprPtr& first = config->args[0].value;
+    const TAnnotationArg* tableArg = nullptr;
+    if (marked) {
+        for (const auto& arg : config->args)
+            if (arg.name.empty()) tableArg = &arg;
+    } else if (!config->args.empty()) {
+        tableArg = &config->args[0];
+    }
+    if (tableArg && tableArg->value) {
+        const TExprPtr& first = tableArg->value;
         if (first->kind == TExprKind::Table) {
             entries = first->tableEntries;
         } else if (first->kind == TExprKind::Literal &&
@@ -13571,7 +14157,16 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
     ctx.frame = TLoweringContext::Frame{};
     ctx.frame.className = owner;
     ctx.frame.methodName = "布局初始化";
+    // HUI P0 task 5: these statements run in the class
+    // initializer, whose receiver is __aster_cn_init_object.
+    // Binding self there makes a property value naming a
+    // sibling field (文本=标题文本) or 本对象 resolve to the
+    // object being initialized instead of the undefined
+    // __aster_cn_this. Values that never reference self/fields
+    // lower exactly as before.
+    ctx.frame.selfVar = "__aster_cn_init_object";
     ctx.frame.locals["__aster_cn_this"] = owner;
+    ctx.frame.locals["__aster_cn_init_object"] = owner;
     // The component/parent are instance fields of the owner, not
     // locals; name resolution must reach the field branch below.
     auto fieldAccess = [&](const std::string& name) {
@@ -13638,6 +14233,33 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                     stmt.expr = callMethod(ctx, copy, parentExpr,
                                            {componentArg, valueArg},
                                            field.pos, true);
+                } else if (marked) {
+                    // HUI P0 strict: unknown $父布局属性 is a
+                    // hard error with the nearest layout-property
+                    // method name, never a placeholder.
+                    std::vector<std::string> names;
+                    std::string_view cur = baseTypeNameView(parentType);
+                    SeenSet seen;
+                    while (!cur.empty() && !chainSeen(seen, cur)) {
+                        seen.push_back(cur);
+                        auto it = ctx.classes.find(cur);
+                        if (it == ctx.classes.end()) break;
+                        for (const auto& kv : it->second.methods)
+                            for (const auto& m : kv.second)
+                                if (m.paramTypeNames.size() == 2)
+                                    names.push_back(kv.first);
+                        cur = it->second.baseName;
+                    }
+                    std::string near = huiNearestName(entry.name, names);
+                    failSugg(entry.pos.line ? entry.pos : field.pos,
+                             "unknown parent-layout property '$" +
+                                 entry.name + "' on '" + parentType +
+                                 "' for declarative component '" +
+                                 owner + "." + field.name + "'",
+                             near.empty()
+                                 ? "$属性必须是父布局类型上的"
+                                   "@布局属性 方法（组件, 值）"
+                                 : "是否想写 $" + near + "？");
                 } else {
                     ctx.unresolved(field.pos, "layout property '" +
                                                   entry.name + "' on '" +
@@ -13682,6 +14304,29 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                 assign.expr = lowerExpr(ctx, entry.value, target->typeName);
                 out.push_back(std::move(assign));
                 continue;
+            } else if (marked) {
+                // HUI P0 strict: unknown property on a marked
+                // component is a hard error with the nearest
+                // writable property/field name.
+                std::string near = huiNearestName(
+                    entry.name, huiWritableNames(ctx, fieldType));
+                bool readOnly =
+                    findProp(ctx, fieldType, entry.name, true) !=
+                    nullptr;
+                failSugg(entry.pos.line ? entry.pos : field.pos,
+                         "unknown property '" + entry.name +
+                             "' on declarative component type '" +
+                             fieldType + "' (field '" + owner + "." +
+                             field.name + "')" +
+                             (readOnly ? " (a read-only property of "
+                                         "this name exists)"
+                                       : ""),
+                         readOnly
+                             ? "属性 " + entry.name +
+                                   " 只读，不能在 @组件配置 里赋值"
+                             : near.empty()
+                                   ? "属性名必须是组件的可写属性或字段"
+                                   : "是否想写 " + near + "？");
             } else {
                 ctx.unresolved(field.pos, "layout property '" + entry.name +
                                               "' on '" + fieldType + "'");
@@ -13705,13 +14350,18 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
     if (isRoot) {
         // U-06-2: root marker is a registration call in the class
         // initializer (P5 layout runtime supplies the primitive).
-        ensureExternal(ctx, "__aster_cn_t_layout_set_root", {Ty::Ptr},
-                       Ty::Void, "根布局");
-        Stmt stmt = mkStmt(Stmt::Expr, field.pos);
-        E call = mkCall("__aster_cn_t_layout_set_root", field.pos);
-        call->args.push_back(fieldAccess(field.name));
-        stmt.expr = std::move(call);
-        out.push_back(std::move(stmt));
+        // Marked fields instead call the owner class's
+        // 设置根布局(字段) in phase 2 (huiPhase2Stmts); the
+        // layout record below is kept either way.
+        if (!marked) {
+            ensureExternal(ctx, "__aster_cn_t_layout_set_root",
+                           {Ty::Ptr}, Ty::Void, "根布局");
+            Stmt stmt = mkStmt(Stmt::Expr, field.pos);
+            E call = mkCall("__aster_cn_t_layout_set_root", field.pos);
+            call->args.push_back(fieldAccess(field.name));
+            stmt.expr = std::move(call);
+            out.push_back(std::move(stmt));
+        }
         TLayoutRecord record;
         record.ownerClass = owner;
         record.variable = field.name;
@@ -14167,6 +14817,27 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
     // Layout fields (@组件配置 / @布局配置): initializer
     // statements are folded into the class initializer by the
     // constructor lowering.
+    // HUI P0: marked component fields are collected and
+    // validated as a whole class first (parent/cycle/root
+    // rules), lowered for properties (phase 1), then attached
+    // and subscribed in declaration order (phase 2).
+    std::vector<HuiLayoutInfo> huiFields;
+    for (const auto& member : cls.decl->members) {
+        if (member.kind != TMemberKind::Field) continue;
+        const TAnnotation* config =
+            findAnn(member.field.annotations, "组件配置");
+        if (!config)
+            config = findAnn(member.field.annotations, "布局配置");
+        if (!config) continue;
+        std::string fieldType = member.field.hasType
+                                    ? renderTypeName(member.field.type)
+                                    : "";
+        if (isDeclarativeComponentType(ctx, fieldType))
+            huiFields.push_back(
+                huiParseLayout(ctx, owner, member.field, *config));
+    }
+    if (!huiFields.empty())
+        huiValidateLayoutClass(ctx, owner, huiFields);
     for (const auto& member : cls.decl->members) {
         if (member.kind != TMemberKind::Field) continue;
         if (!hasAnn(member.field.annotations, "组件配置") &&
@@ -14178,6 +14849,16 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
         for (auto& stmt : stmts) slot.push_back(std::move(stmt));
         ctx.classes[owner].ctorNeeded = true;
         segNoteClass(ctx, owner);
+    }
+    if (!huiFields.empty()) {
+        auto stmts = huiPhase2Stmts(ctx, owner, huiFields);
+        if (!stmts.empty()) {
+            segNoteLayout(ctx, owner, stmts);
+            auto& slot = ctx.layoutStmts[owner];
+            for (auto& stmt : stmts) slot.push_back(std::move(stmt));
+            ctx.classes[owner].ctorNeeded = true;
+            segNoteClass(ctx, owner);
+        }
     }
 }
 
@@ -27362,6 +28043,45 @@ void lowerConstructorInternal(TLoweringContext& ctx,
         setVptr.expr = std::move(addr);
         init.body.push_back(std::move(setVptr));
     }
+    // HUI P0 @HUI主题: expand to 主题.设置家族(n) at the head
+    // of the initializer — before component fields are created,
+    // so their construction already sees the family. Class-level
+    // first, then field-level in declaration order (a field
+    // annotation therefore wins when both are present). The
+    // 主题 class is the rope package's (@静态 设置家族(编号:
+    // 整数)); a missing/non-static target is a named error.
+    if (cls.decl) {
+        std::vector<std::pair<const TAnnotation*, std::string>> themes;
+        for (const auto& ann : cls.decl->annotations)
+            if (ann.name == "HUI主题") themes.push_back({&ann, owner});
+        for (const auto& member : cls.decl->members) {
+            if (member.kind != TMemberKind::Field) continue;
+            for (const auto& ann : member.field.annotations)
+                if (ann.name == "HUI主题")
+                    themes.push_back(
+                        {&ann, owner + "." + member.field.name});
+        }
+        for (const auto& theme : themes) {
+            int family = huiThemeFamily(*theme.first, theme.second);
+            const TMethodInfo* method =
+                findMethod(ctx, "主题", "设置家族", 1);
+            if (!method || !method->isStatic)
+                failSugg(theme.first->pos,
+                         "@HUI主题 on '" + theme.second +
+                             "' needs the rope-package class 主题 "
+                             "with @静态 方法 设置家族(编号: 整数), "
+                             "which is not in this program",
+                         "引入 HUI 绳包（主题类）后再使用 @HUI主题");
+            Stmt stmt = mkStmt(Stmt::Expr, theme.first->pos);
+            E call = mkCall(method->symbol, theme.first->pos);
+            call->sourceName = "设置家族";
+            call->args.push_back(
+                mkNum(static_cast<uint64_t>(family),
+                      theme.first->pos));
+            stmt.expr = std::move(call);
+            init.body.push_back(std::move(stmt));
+        }
+    }
     for (const auto& entry : cls.fields) {
         const TFieldInfo& field = entry.second;
         if (field.isStatic) continue;
@@ -27796,12 +28516,13 @@ std::vector<char> segFlagsOf(const TLoweringContext& ctx) {
             static_cast<char>(ctx.excPrimitivesDeclared),
             static_cast<char>(ctx.eventRegistryDeclared),
             static_cast<char>(ctx.capturePackDeclared),
-            static_cast<char>(ctx.embeddedExternalsDeclared)};
+            static_cast<char>(ctx.embeddedExternalsDeclared),
+            static_cast<char>(ctx.eventFireDeclared)};
 }
 
 void segApplyFlags(TLoweringContext& ctx,
                    const std::vector<char>& flags) {
-    if (flags.size() != 12) segFail("segment flags size");
+    if (flags.size() != 13) segFail("segment flags size");
     ctx.allocDeclared = flags[0];
     ctx.concatDeclared = flags[1];
     ctx.orderDeclared = flags[2];
@@ -27814,6 +28535,7 @@ void segApplyFlags(TLoweringContext& ctx,
     ctx.eventRegistryDeclared = flags[9];
     ctx.capturePackDeclared = flags[10];
     ctx.embeddedExternalsDeclared = flags[11];
+    ctx.eventFireDeclared = flags[12];
 }
 
 struct SegMark {
