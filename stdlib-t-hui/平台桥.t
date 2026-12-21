@@ -143,6 +143,7 @@
 	public static int huiSemCount = 0;
 	public static String huiEditorText = "";
 	public static int huiEditorCursor = 0;
+	public static int huiImeGeneration = 0;
 	public static class HUIHostView extends android.view.View {
 		public HUIHostView(android.content.Context c) {
 			super(c);
@@ -331,8 +332,12 @@
 	// 编辑器」，单 SHOW_IMPLICIT 被抑制（2026-12-21
 	// device29：mServedView/连接都在、mBoundToMethod=
 	// false、键盘不出）。先 restartInput 逼输入法绑定
-	// 新编辑状态再隐式显示；350ms 后 ime inset 仍不可见
-	// 则 SHOW_FORCED（用户点输入框即明确意图）。
+	// 新编辑状态再隐式显示；350ms 后无条件 SHOW_FORCED
+	// （用户点输入框即明确意图）。不得以 ime inset 可见
+	// 跳过强制显示：旧进程/旧窗口键盘 inset 可残留可见，
+	// 随后被系统收掉，组合框编辑区两轮一出一不出
+	// （device52/53）。每次显隐递增代次，延迟任务只认
+	// 最新代次，点下拉按钮隐藏后旧任务不得复活键盘。
 	// 焦点切换时把 .t 文本/光标同步给 Java 编辑器镜像，
 	// restartInput 后 onCreateInputConnection 据此初始化
 	// Editable 与 initialSel。IME 发起的变更不回同步
@@ -353,20 +358,15 @@
 			(android.view.inputmethod.InputMethodManager) huiHostView.getContext()
 				.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
 		if (imm == null) return;
+		final int generation = ++huiImeGeneration;
 		if (#显示) {
 			huiHostView.requestFocus();
 			imm.restartInput(huiHostView);
 			imm.showSoftInput(huiHostView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
 			huiHostView.postDelayed(new Runnable() {
 				@Override public void run() {
-					if (huiHostView == null) return;
-					boolean shown = false;
-					if (android.os.Build.VERSION.SDK_INT >= 30) {
-						android.view.WindowInsets insets = huiHostView.getRootWindowInsets();
-						shown = insets != null && insets.isVisible(android.view.WindowInsets.Type.ime());
-					}
-					if (!shown)
-						imm.showSoftInput(huiHostView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
+					if (huiHostView == null || generation != huiImeGeneration) return;
+					imm.showSoftInput(huiHostView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
 				}
 			}, 350);
 		} else {
@@ -724,10 +724,16 @@
 				触摸捕获 = 根组件.命中测试(横, 纵)
 			结束 如果
 			如果 触摸捕获 != 空 则
-				如果 触摸捕获.可聚焦 则
+				// 先让组件处理按下：组合框据点按区域定
+				// 需要输入法 并请求焦点。旧序窗口先按
+				// 上一区域的旧标记显隐、组件再翻转重发，
+				// 一次点按两次 restartInput/显隐翻转，
+				// 键盘时序不稳（device52/53）。组件未
+				// 请求焦点时窗口再补设（选择族等）。
+				触摸捕获.处理触摸(动作, 横, 纵)
+				如果 触摸捕获.可聚焦 且 焦点组件 != 触摸捕获 则
 					设置焦点(触摸捕获)
 				结束 如果
-				触摸捕获.处理触摸(动作, 横, 纵)
 			结束 如果
 		否则
 			如果 触摸捕获 != 空 则

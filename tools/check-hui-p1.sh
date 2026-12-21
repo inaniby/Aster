@@ -139,4 +139,29 @@ grep -q "内部需要输入法 = 假" stdlib-t-hui/输入.t || {
     echo "FAIL combo dropdown button still raises IME"; exit 1; }
 echo "PASS cursor alignment + dropdown IME (2026-12-21 regression)"
 
+# 回归 (device52/53, 2026-12-21): 组合框编辑区弹键盘
+# 两轮不一致。旧序窗口先按组合框上一区域旧标记设置
+# 焦点显隐、组件处理触摸再翻转标记重发，一次点按两次
+# restartInput/显隐翻转；延迟 SHOW_FORCED 又以 ime
+# inset 可见跳过，旧窗口 inset 残留时误判已显示、随后
+# 键盘被系统收掉。须组件先处理按下再补设焦点，延迟
+# 强制显示无条件且只认最新显隐代次。源码断言旧树必
+# FAIL（无 huiImeGeneration、inset 跳过、窗口先设焦点）。
+grep -q "huiImeGeneration" stdlib-t-hui/平台桥.t || {
+    echo "FAIL ime show generation guard missing (device52/53 regression)"; exit 1; }
+if grep -q "WindowInsets.Type.ime" stdlib-t-hui/平台桥.t; then
+    echo "FAIL ime forced show still skipped on stale inset"; exit 1
+fi
+python3 - <<'PYEOF' || {
+import pathlib, sys
+s = pathlib.Path('stdlib-t-hui/平台桥.t').read_text()
+body = s[s.index('方法 处理触摸坐标'):]
+touch = body.index('触摸捕获.处理触摸(动作, 横, 纵)')
+focus = body.index('设置焦点(触摸捕获)')
+sys.exit(0 if touch < focus else 1)
+PYEOF
+    echo "FAIL touch dispatch sets focus before component region (device52/53 regression)"
+    exit 1; }
+echo "PASS combo edit IME timing (device52/53 regression)"
+
 echo "check-hui-p1 PASS"
