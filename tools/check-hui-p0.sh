@@ -890,6 +890,20 @@ if strings "$ordinary_so" | grep -qx "td_hui_native_register"; then
     exit 1
 fi
 echo "PASS activity/ordinary .so prunes native-surface register"
+# 系统字体（原生文字拉伸锯齿修复）：原生 .so 必须带字体
+# 文件原语 + 系统字体路径（.t 解析 glyf 轮廓光栅化），
+# 安卓窗口 .so 不得带（Paint 通道，逐字节不回归）。
+for want in td_hui_font_open td_hui_font_byte; do
+    strings "$native_so" | grep -qx "$want" || {
+        echo "FAIL native counter .so lacks $want"; exit 1; }
+done
+strings "$native_so" | grep -q "/system/fonts/HYZhengYuan-Regular.ttf" || {
+    echo "FAIL native counter .so lacks system font path"; exit 1; }
+if strings "$activity_so" | grep -qx "td_hui_font_open"; then
+    echo "FAIL activity counter .so carries td_hui_font_open"
+    exit 1
+fi
+echo "PASS native system-font channel present, activity pruned"
 # 同缓存交替构建不串包
 for round in 1 2; do
     "$BIN" build-t-apk --carrier native --placeholder-externals \

@@ -130,6 +130,11 @@ extern fn memset(dst: ptr, c: i32, n: i64) : ptr;
 extern fn free(p: ptr) : void;
 extern fn pthread_mutex_lock(mutex: ptr) : i32;
 extern fn pthread_mutex_unlock(mutex: ptr) : i32;
+extern fn malloc(size: i64) : ptr;
+extern fn open(path: ptr, flags: i32) : i32;
+extern fn read(fd: i32, buf: ptr, count: i64) : i64;
+extern fn lseek(fd: i32, offset: i64, whence: i32) : i64;
+extern fn close(fd: i32) : i32;
 
 extern let g_td_java_vm: ptr;
 extern let g_td_carrier_natives_registered: i32;
@@ -1279,6 +1284,74 @@ fn td_hui_native_dark() : bool {
         return false;
     }
     return night == 2;
+}
+
+// System-font file bytes for the pure-.t TrueType parser
+// (stdlib-t-hui/字形.t HUI系统字体). The runtime only reads
+// the font file into memory (no Java, no font library); all
+// parsing/rasterising is .t. Two slots: 0 regular, 1 bold.
+// Open returns the byte length (0 = unreadable/too large);
+// byte reads are bounds-checked and answer -1 outside.
+let g_td_hui_font_data0: ptr = ptr(0);
+let g_td_hui_font_len0: i64 = 0;
+let g_td_hui_font_data1: ptr = ptr(0);
+let g_td_hui_font_len1: i64 = 0;
+
+fn td_hui_font_open(slot: i32, path: ptr) : i32 {
+    if (path == ptr(0) || (slot != 0 && slot != 1)) { return 0; }
+    let fd: i32 = open(path, 0);  // O_RDONLY
+    if (fd < 0) { return 0; }
+    let size: i64 = lseek(fd, 0, 2);  // SEEK_END
+    if (size <= 0 || size > 67108864) {
+        let ignored: i32 = close(fd);
+        return 0;
+    }
+    let back: i64 = lseek(fd, 0, 0);  // SEEK_SET
+    if (back != 0) {
+        let ignored2: i32 = close(fd);
+        return 0;
+    }
+    let data: ptr = malloc(size);
+    if (data == ptr(0)) {
+        let ignored3: i32 = close(fd);
+        return 0;
+    }
+    let done: i64 = 0;
+    while (done < size) {
+        let got: i64 = read(fd, ptr(i64(data) + done), size - done);
+        if (got <= 0) {
+            free(data);
+            let ignored4: i32 = close(fd);
+            return 0;
+        }
+        done = done + got;
+    }
+    let ignored5: i32 = close(fd);
+    if (slot == 0) {
+        if (g_td_hui_font_data0 != ptr(0)) { free(g_td_hui_font_data0); }
+        g_td_hui_font_data0 = data;
+        g_td_hui_font_len0 = size;
+    } else {
+        if (g_td_hui_font_data1 != ptr(0)) { free(g_td_hui_font_data1); }
+        g_td_hui_font_data1 = data;
+        g_td_hui_font_len1 = size;
+    }
+    return i32(size);
+}
+
+fn td_hui_font_byte(slot: i32, index: i32) : i32 {
+    let data: ptr = g_td_hui_font_data0;
+    let font_len: i64 = g_td_hui_font_len0;
+    if (slot == 1) {
+        data = g_td_hui_font_data1;
+        font_len = g_td_hui_font_len1;
+    } else if (slot != 0) {
+        return -1;
+    }
+    if (data == ptr(0) || index < 0 || i64(index) >= font_len) {
+        return -1;
+    }
+    return load_u8(ptr(i64(data) + i64(index)));
 }
 
 // ------------------------------------------------------------------

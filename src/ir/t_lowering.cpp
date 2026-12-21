@@ -5728,6 +5728,36 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                 call->sourceName = name;
                 return call;
             }
+            if (nativePrim("系统字体打开", 2)) {
+                if (!ctx.options.nativeSurface)
+                    return mkNum(0, e->pos);
+                // Font-file bytes for the pure-.t TrueType parser
+                // (HUI系统字体): runtime reads the file, .t does
+                // all parsing/rasterising. Native branch only.
+                ensureExternal(ctx, "td_hui_font_open",
+                               {Ty::I32, Ty::Ptr}, Ty::I32, name);
+                E call = mkCall("td_hui_font_open", e->pos);
+                call->sourceName = name;
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[0].expr, "整数"));
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[1].expr, "文本"),
+                    Ty::Ptr, e->pos));
+                return call;
+            }
+            if (nativePrim("系统字体取字节", 2)) {
+                if (!ctx.options.nativeSurface)
+                    return mkNum(-1, e->pos);
+                ensureExternal(ctx, "td_hui_font_byte",
+                               {Ty::I32, Ty::I32}, Ty::I32, name);
+                E call = mkCall("td_hui_font_byte", e->pos);
+                call->sourceName = name;
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[0].expr, "整数"));
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[1].expr, "整数"));
+                return call;
+            }
             if (nativePrim("文本取字节", 2)) {
                 // Neutral spelling of the UTF-8 byte primitive
                 // (native-half 文本 is NUL-terminated UTF-8);
