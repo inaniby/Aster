@@ -1198,8 +1198,9 @@ pass "weak gc: address-taken pruned+null-patched, control rooted, call keeps"
     || { cat "$WORK/greeting-rtgc.out"; fail "greeting rtgc build"; }
 # 17 handlers + slim4 slots (6 register groups, JS, 6 HAL ops,
 # 5 completion impls) + R5 slots (touch/activity-result/
-# task-event impls, receiver-unregister, JS-release) = 40.
-grep -q "weak-pruned 40 optional carrier handler" \
+# task-event impls, receiver-unregister, JS-release) + HUI
+# native-surface impls (surface/touch/config) = 43.
+grep -q "weak-pruned 43 optional carrier handler" \
     "$WORK/greeting-rtgc.out" \
     || { grep weak "$WORK/greeting-rtgc.out"; fail "carrier weak line missing"; }
 for h in td_on_debug_log td_on_page_finished td_on_tts_init \

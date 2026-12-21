@@ -35,6 +35,13 @@ struct CarrierOptions {
     // buildCarrierClasses refuses the combination. Default
     // false keeps every formal package byte-identical.
     bool devHotpatch = false;
+    // Native-surface channel (HUI 原生无 Java 通道): on the
+    // 安卓原生窗口 carrier, omit takeSurface(null) /
+    // takeInputQueue(null) so the framework delivers the
+    // ANativeWindow + AInputQueue to the runtime callbacks.
+    // Default false keeps every ordinary native package's DEX
+    // byte-identical; ignored on the 安卓窗口 carrier.
+    bool nativeSurface = false;
 };
 
 // Build the carrier class set for one APK. Always contains

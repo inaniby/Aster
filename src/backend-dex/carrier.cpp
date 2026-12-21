@@ -436,17 +436,29 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
         // takeInputQueue(null) -> loadLibrary -> native, so the
         // framework does not create its own surface/input queue for
         // the native window. v0 window, v1 scratch, v2 this, v3 bundle.
+        // Native-surface channel (options.nativeSurface, HUI):
+        // both take*(null) calls are omitted, so NativeActivity
+        // delivers onNativeWindowCreated / onInputQueueCreated
+        // to the runtime callbacks and drawing/touch never enter
+        // the Java View/Canvas channel. The DEX carrier class
+        // itself stays (lifecycle/permission dispatch).
         Body b;
         b.invoke(kInvokeSuper, superDesc, "onCreate",
                  "(Landroid/os/Bundle;)V", {2, 3});
-        b.invoke(kInvokeVirtual, "Landroid/app/Activity;", "getWindow",
-                 "()Landroid/view/Window;", {2});
-        b.moveResultObject(0);
-        b.constZero(1);
-        b.invoke(kInvokeVirtual, "Landroid/view/Window;", "takeSurface",
-                 "(Landroid/view/SurfaceHolder$Callback2;)V", {0, 1});
-        b.invoke(kInvokeVirtual, "Landroid/view/Window;", "takeInputQueue",
-                 "(Landroid/view/InputQueue$Callback;)V", {0, 1});
+        if (!options.nativeSurface) {
+            b.invoke(kInvokeVirtual, "Landroid/app/Activity;",
+                     "getWindow", "()Landroid/view/Window;", {2});
+            b.moveResultObject(0);
+            b.constZero(1);
+            b.invoke(kInvokeVirtual, "Landroid/view/Window;",
+                     "takeSurface",
+                     "(Landroid/view/SurfaceHolder$Callback2;)V",
+                     {0, 1});
+            b.invoke(kInvokeVirtual, "Landroid/view/Window;",
+                     "takeInputQueue",
+                     "(Landroid/view/InputQueue$Callback;)V",
+                     {0, 1});
+        }
         b.constStringJumbo(1, options.soName);
         b.invoke(kInvokeStatic, "Ljava/lang/System;", "loadLibrary",
                  "(Ljava/lang/String;)V", {1});

@@ -19553,6 +19553,7 @@ static void cacheSer(CacheWriter& w,
                      const aster::TRegisterSnapshot& v) {
     w.boolean(v.valid);
     w.boolean(v.strictUnresolved);
+    w.boolean(v.nativeSurface);
     cacheSer(w, v.classes);
     cacheSer(w, v.classOrderAdds);
     cacheSer(w, v.instantiationQueueAdds);
@@ -19618,6 +19619,7 @@ static void cacheDeser(CacheReader& r,
                        aster::TRegisterSnapshot& v) {
     v.valid = r.boolean();
     v.strictUnresolved = r.boolean();
+    v.nativeSurface = r.boolean();
     cacheDeser(r, v.classes);
     cacheDeser(r, v.classOrderAdds);
     cacheDeser(r, v.instantiationQueueAdds);
@@ -21030,10 +21032,61 @@ static void p7SerAnnFull(
         }
     }
 }
+// Native-surface opt-in detection (HUI 原生无 Java 通道): the
+// entry window inherits an @原生表面 class (HUI窗口). Entry
+// shape mirrors the bootstrap: a 创建完毕 event block / method,
+// or a @组件配置 根布局 field (lowering synthesizes the entry
+// handler for the root-layout form). The annotated base class
+// alone (rope package included but unused) does not opt in, so
+// ordinary native packages keep takeSurface(null) and their
+// exact bytes. Only consulted on the native carrier.
+static bool tProgramNativeSurface(const aster::TProgram& program) {
+    std::map<std::string, const aster::TClassDecl*> byName;
+    for (const auto& cls : program.classes) byName[cls.name] = &cls;
+    auto hasAnn = [](const aster::TClassDecl& cls, const char* name) {
+        for (const auto& ann : cls.annotations)
+            if (ann.name == name) return true;
+        return false;
+    };
+    for (const auto& cls : program.classes) {
+        // Ancestry must reach an @原生表面 class above cls
+        // itself (cls is the user entry window, the annotated
+        // class is its HUI窗口 base).
+        bool inherits = false;
+        std::set<std::string> seen;
+        const aster::TClassDecl* cur = &cls;
+        while (cur && cur->hasBase && seen.insert(cur->name).second) {
+            auto it = byName.find(cur->base.name);
+            if (it == byName.end()) break;
+            cur = it->second;
+            if (hasAnn(*cur, "原生表面")) { inherits = true; break; }
+        }
+        if (!inherits) continue;
+        for (const auto& member : cls.members) {
+            if (member.kind == aster::TMemberKind::EventBlock &&
+                member.eventBlock.eventName == "创建完毕")
+                return true;
+            if (member.kind == aster::TMemberKind::Method &&
+                member.method.name == "创建完毕")
+                return true;
+            if (member.kind == aster::TMemberKind::Field)
+                for (const auto& ann : member.field.annotations)
+                    if (ann.name == "组件配置")
+                        for (const auto& arg : ann.args)
+                            if (arg.name == "根布局") return true;
+        }
+    }
+    return false;
+}
 static std::string lowerSignatureFingerprint(
-        const aster::TProgram& program) {
+        const aster::TProgram& program, bool nativeSurface) {
     CacheWriter w;
     w.startHash();
+    // Carrier channel is a lowering input （原生表面是否启用
+    // branch pruning): the same source built for 安卓窗口 and
+    // 安卓原生窗口 must never share lower segments/register
+    // snapshots. Cache-key material only, no package byte.
+    w.boolean(nativeSurface);
     w.str(p7ProgramSignatureFingerprint(program));
     for (const auto& cls : program.classes) {
         w.str(cls.sourceFile);
@@ -32172,6 +32225,11 @@ static int runBuildTApk(int argc,char**argv){
     auto lowerFilesKey=[&]{
         CacheWriter kw;
         kw.startHash();
+        // Carrier channel changes lowering （原生表面 branch
+        // pruning); keep the file-list manifest index per
+        // carrier so dual-carrier builds do not evict each
+        // other's prefetch entry.
+        kw.str(carrier);
         for(const auto& file:files)kw.str(file);
         return tapkCache.keyFor("lower-manifest-files",
                                 kw.finishHash());
@@ -32301,6 +32359,19 @@ static int runBuildTApk(int argc,char**argv){
         merged=mergeTProgramFiles(files,"build-t-apk");
     }
     tapkTimer.mark("parse-t");
+    // Native-surface channel: native carrier + entry window
+    // inheriting an @原生表面 class (HUI窗口). Drives lowering
+    // branch pruning, the carrier DEX take*(null) omission and
+    // the dex-prune fingerprint below.
+    const bool nativeSurface=
+        carrierKind==CarrierKind::NativeActivity&&
+        tProgramNativeSurface(merged);
+    aster::TLoweringOptions lowerOptions;
+    lowerOptions.nativeSurface=nativeSurface;
+    if(nativeSurface)
+        std::cerr<<"aster build-t-apk: native surface channel "
+                 <<"(entry window inherits @原生表面; no Java "
+                 <<"Canvas/View drawing or touch)\n";
     startPlatformPrefetch();
     // Incremental lower (2026-12-16): a body-only edit
     // re-lowers only the changed classes' steps
@@ -32344,7 +32415,7 @@ static int runBuildTApk(int argc,char**argv){
         bool lowered=false;
         if(segGate){
             std::string signatureFp=
-                lowerSignatureFingerprint(merged);
+                lowerSignatureFingerprint(merged,nativeSurface);
             std::string registerFp=
                 lowerRegisterFingerprint(merged,signatureFp);
             std::map<std::string,std::string> classFileHashes;
@@ -32628,7 +32699,7 @@ static int runBuildTApk(int argc,char**argv){
                         aster::TLowerSegmentSet segmentsOut;
                         aster::TLowerIncrementalStats stats;
                         if(aster::tLowerProgramIncremental(
-                               merged,{},signatureFp,registerFp,
+                               merged,lowerOptions,signatureFp,registerFp,
                                changed,std::move(previous),result,
                                segmentsOut,stats)){
                             lowered=true;
@@ -32735,7 +32806,7 @@ static int runBuildTApk(int argc,char**argv){
             if(!lowered&&hashesOk){
                 aster::TLowerSegmentSet segmentsOut;
                 result=aster::tLowerProgramRecording(
-                    merged,{},signatureFp,registerFp,segmentsOut);
+                    merged,lowerOptions,signatureFp,registerFp,segmentsOut);
                 lowered=true;
                 lowerSegActive=true;
                 std::vector<std::string> keys;
@@ -32786,7 +32857,7 @@ static int runBuildTApk(int argc,char**argv){
                     <<"\n";
             }
         }
-        if(!lowered)result=aster::tLowerProgram(merged);
+        if(!lowered)result=aster::tLowerProgram(merged,lowerOptions);
     }
     tapkTimer.mark("lower-t");
     // Notes + placeholder-trap log, batched into one write:
@@ -34032,6 +34103,7 @@ static int runBuildTApk(int argc,char**argv){
     carrierOptions.packageName=packageName;carrierOptions.soName=soName;
     carrierOptions.carrierKind=carrierKind;carrierOptions.includeReceiver=includeReceiver;
     carrierOptions.devHotpatch=devHotpatch;
+    carrierOptions.nativeSurface=nativeSurface;
     std::vector<aster::dex::DexClass> dexClasses=
         aster::dex::buildCarrierClasses(carrierOptions);
     tapkTimer.mark("manifest-resources");
@@ -35011,6 +35083,10 @@ static int runBuildTApk(int argc,char**argv){
         // pruned DEX would cross-serve a formal build sharing
         // the cache (caught by check-t-hotpatch daemon leg).
         fw.boolean(devHotpatch);
+        // Native-surface carrier bodies omit takeSurface/
+        // takeInputQueue; without this a native-surface DEX
+        // would cross-serve an ordinary native build.
+        fw.boolean(nativeSurface);
         fw.str(deriveCacheKey);
         fw.str(extraJavaKey);
         fw.str(d8CacheKey);
@@ -35937,6 +36013,16 @@ static int runBuildTApk(int argc,char**argv){
         // and key (BACK) handlers are not weakened: their entry
         // semantics stay exactly as before.
         gcWeak.push_back("td_on_touch_event_impl");
+        // HUI native-surface impls behind weak slots (r5): the
+        // only strong edge is td_hui_native_register re-arming
+        // them, and that entry is referenced only by the
+        // 原生表面登记 primitive in the native branch. Ordinary
+        // packages prune the whole surface/touch/config impl
+        // subgraph; the post-link assertion below fails closed
+        // if a kept register surface lost an impl.
+        gcWeak.push_back("td_hui_native_surface_impl");
+        gcWeak.push_back("td_hui_native_touch_impl");
+        gcWeak.push_back("td_hui_native_config_impl");
         gcWeak.push_back("td_on_activity_result_impl");
         gcWeak.push_back("td_on_task_event_impl");
         // Destroy-time cleanup behind the same weak-slot shape:
@@ -41995,7 +42081,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 {{"td_register_receiver"},
                  "td_unregister_receiver_impl"},
                 {{"td_js_interface_hold"},
-                 "td_js_interface_release_all_impl"}};
+                 "td_js_interface_release_all_impl"},
+                {{"td_hui_native_register"},
+                 "td_hui_native_surface_impl"},
+                {{"td_hui_native_register"},
+                 "td_hui_native_touch_impl"},
+                {{"td_hui_native_register"},
+                 "td_hui_native_config_impl"}};
             for(const auto& entry:kCarrier){
                 std::string creator;
                 for(const auto& n:entry.first)

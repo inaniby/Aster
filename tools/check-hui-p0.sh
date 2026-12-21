@@ -1,6 +1,7 @@
 #!/bin/sh
 # HUI 纯 .t 绳包 P0: @声明式组件 门控展开 / @HUI主题 /
-# 触发无参事件 / 静态属性读 / 计数器双载体构建+校验。
+# 触发无参事件 / 静态属性读 / 计数器双载体构建+校验 /
+# 原生无 Java 通道（@原生表面 + 纯 .t 光栅/字形）。
 # Usage: sh tools/check-hui-p0.sh [aster-binary]
 set -eu
 BIN="${1:-build/aster}"
@@ -106,11 +107,11 @@ CLICK_SYMS=$(grep "event-handler 启动窗口.被单击" "$TMP/dump.out" | \
     echo "FAIL same-event handlers share symbol (distinct=$CLICK_SYMS)"
     grep "event-handler 启动窗口.被单击" "$TMP/dump.out"; exit 1; }
 echo "PASS same-event handler symbols distinct"
-# 2c5. 共享画笔必须判空懒创建（旧败: 静态初始化 dlopen 时
-# 跑、早于 JNI env 捕获，创建画笔 叶子 fail-closed 返回空
-# 永不重试，组件全不渲染只剩不用画笔的背景填充
-# 2026-12-21 真机双载体）。无头桩 创建画笔 首次返回空
-# 模拟此景，配置画笔 不重试则探针绘制断言失败。
+# 2c5. 共享画笔必须判空懒创建（旧败: 共享 Paint 静态初值
+# 在 dlopen 时创建、早于 JNI env 捕获，叶子 fail-closed
+# 返回空永不重试，组件全不渲染只剩背景填充 2026-12-21
+# 真机双载体；现共享画笔为纯 .t HUI画笔，判空懒创建
+# 保留同一防线）。
 grep -q "共享画笔 == 空" stdlib-t-hui/核心.t || {
     echo "FAIL shared paint has no lazy-create guard"; exit 1; }
 echo "PASS shared paint lazy-create guard present"
@@ -231,7 +232,10 @@ fi
 cat >"$TMP/hui-stub.t" <<'TEOF'
 包名 探针.桩
 
-// 无头探针桩：记录绘制命令，替代安卓画板/画布/画笔/颜色操作。
+// 无头探针桩：记录绘制命令的 HUI画布 子类 + 安卓测量桩
+// （度量与旧 Paint 桩一致：宽=字节长*字号*0.6、高=字号*1.2，
+// 布局期望值不变）+ 刷新钩子窗口桩。核心测量走安卓分支
+// （Linux 构建原生表面未启用），光栅/字形文件一并编入。
 @全局类
 类 绘制记录
 	@静态
@@ -248,68 +252,25 @@ cat >"$TMP/hui-stub.t" <<'TEOF'
 	变量 最大下 : 小数 = 0.0
 结束 类
 
-类 画板
-	方法 刷新显示()
+@全局类
+类 HUI安卓测量
+	@静态
+	方法 测量宽度(文本内容 : 文本, 字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 文本内容.长度 * 字号 * 0.6
+	结束 方法
+	@静态
+	方法 测量高度(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 字号 * 1.2
 	结束 方法
 结束 类
 
-类 画笔对象
-	@静态
-	常量 画笔类型_填充 : 整数 = 1
-	@静态
-	常量 画笔类型_描边 : 整数 = 2
-
-	变量 内部颜色 : 整数 = 0
-	变量 内部字号 : 单精度小数 = 0.0
-	变量 内部粗体 : 逻辑型 = 假
-	变量 内部类型 : 整数 = 0
-	变量 内部宽度 : 单精度小数 = 0.0
-
-	@静态
-	变量 创建次数 : 整数 = 0
-	@静态
-	方法 创建画笔() : 画笔对象
-		// 首次返回空模拟真机静态初始化早于 JNI env：
-		// 共享画笔 静态初值为空，配置画笔 必须判空重试，
-		// 否则后续属性写/绘制全落在空画笔上（旧败）。
-		创建次数 = 创建次数 + 1
-		如果 创建次数 == 1 则
-			返回 空
-		结束 如果
-		返回 创建 画笔对象
-	结束 方法
-
-	属性读 颜色值() : 整数
-		返回 内部颜色
-	结束 属性
-	属性写 颜色值(值 : 整数)
-		内部颜色 = 值
-	结束 属性
-	属性读 文字大小() : 单精度小数
-		返回 内部字号
-	结束 属性
-	属性写 文字大小(值 : 单精度小数)
-		内部字号 = 值
-	结束 属性
-	属性写 粗体文本(值 : 逻辑型)
-		内部粗体 = 值
-	结束 属性
-	属性写 类型(值 : 整数)
-		内部类型 = 值
-	结束 属性
-	属性写 宽度(值 : 单精度小数)
-		内部宽度 = 值
-	结束 属性
-	属性读 文字高度() : 单精度小数
-		返回 内部字号 * 1.2
-	结束 属性
-	方法 测量文字宽度(文字 : 文本) : 单精度小数
-		返回 文字.长度 * 内部字号 * 0.6
+类 HUI窗口
+	方法 请求刷新显示()
 	结束 方法
 结束 类
 
-类 画布对象
-	方法 记录矩形(左 : 单精度小数, 上 : 单精度小数, 宽 : 单精度小数, 高 : 单精度小数)
+类 记录画布 : HUI画布
+	方法 记录矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数)
 		绘制记录.矩形数 = 绘制记录.矩形数 + 1
 		如果 左 + 宽 > 绘制记录.最大右 则
 			绘制记录.最大右 = 左 + 宽
@@ -318,33 +279,21 @@ cat >"$TMP/hui-stub.t" <<'TEOF'
 			绘制记录.最大下 = 上 + 高
 		结束 如果
 	结束 方法
-	方法 画矩形(左 : 单精度小数, 上 : 单精度小数, 宽 : 单精度小数, 高 : 单精度小数, 画笔 : 画笔对象)
+	方法 画矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 画笔 : HUI画笔)
 		记录矩形(左, 上, 宽, 高)
 	结束 方法
-	方法 画圆角矩形(左 : 单精度小数, 上 : 单精度小数, 宽 : 单精度小数, 高 : 单精度小数, 横半径 : 单精度小数, 纵半径 : 单精度小数, 画笔 : 画笔对象)
+	方法 画圆角矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 横半径 : 小数, 纵半径 : 小数, 画笔 : HUI画笔)
 		记录矩形(左, 上, 宽, 高)
 	结束 方法
-	方法 画圆(横 : 单精度小数, 纵 : 单精度小数, 半径 : 单精度小数, 画笔 : 画笔对象)
+	方法 画圆(横 : 小数, 纵 : 小数, 半径 : 小数, 画笔 : HUI画笔)
 		记录矩形(横 - 半径, 纵 - 半径, 半径 * 2.0, 半径 * 2.0)
 	结束 方法
-	方法 画文字(左 : 单精度小数, 上 : 单精度小数, 文字 : 文本, 画笔 : 画笔对象)
+	方法 画文字(左 : 小数, 上 : 小数, 文字 : 文本, 画笔 : HUI画笔)
 		如果 绘制记录.文字数 == 0 则
 			绘制记录.首文字左 = 左
 			绘制记录.首文字上 = 上
 		结束 如果
 		绘制记录.文字数 = 绘制记录.文字数 + 1
-	结束 方法
-结束 类
-
-@全局类
-类 颜色操作
-	@静态
-	方法 修改颜色透明度(颜色 : 整数, 透明度 : 整数) : 整数
-		返回 颜色
-	结束 方法
-	@静态
-	方法 文本到颜色值(颜色 : 文本) : 整数
-		返回 0
 	结束 方法
 结束 类
 TEOF
@@ -405,7 +354,7 @@ cat >"$TMP/hui-headless.t" <<'TEOF'
 			控制台.输出行([[子]] + i.到文本() + [[ 左=]] + (子.左 : 整数).到文本() + [[ 上=]] + (子.上 : 整数).到文本() + [[ 宽=]] + (子.实际宽度 : 整数).到文本() + [[ 高=]] + (子.实际高度 : 整数).到文本())
 			i = i + 1
 		结束 循环
-		变量 画布 : 画布对象 = 创建 画布对象
+		变量 画布 : 记录画布 = 创建 记录画布
 		根.绘制(画布)
 		打印整数([[矩形数]], 绘制记录.矩形数)
 		打印整数([[文字数]], 绘制记录.文字数)
@@ -438,7 +387,8 @@ hui_headless() {
     # $1=binary $2=out-prefix; returns qemu exit code, output in $2.out
     "$1" build-t --linux-static "$TMP/hui-stub.t" \
         stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
-        stdlib-t-hui/文本.t stdlib-t-hui/按钮.t "$TMP/hui-headless.t" \
+        stdlib-t-hui/文本.t stdlib-t-hui/按钮.t \
+        stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-headless.t" \
         -o "$2" >"$2.build.log" 2>&1 || { cat "$2.build.log"; return 1; }
     qemu-aarch64 "$2" >"$2.out" 2>&1
 }
@@ -674,20 +624,304 @@ for carrier in activity native; do
     echo "PASS counter $carrier dex peer-ref closure"
 done
 if [ -n "${ASTER_OLD:-}" ]; then
-    "$ASTER_OLD" build-t-apk --carrier activity \
+    if "$ASTER_OLD" build-t-apk --carrier activity \
         --placeholder-externals --runtime-dir src/runtime \
         --package com.example.hui_counter --label HUI计数器 \
         --so-name huicounter $STDLIB79 $HUI \
         examples/hui-counter/main.t \
-        -o "$TMP/counter-old.apk" >"$TMP/counter-old.out" 2>&1 \
-        || { cat "$TMP/counter-old.out"; exit 1; }
-    if python3 "$TMP/dex-peer-closure.py" \
-            "$TMP/counter-old.apk" >"$TMP/counter-old.closure"; then
-        echo "FAIL old binary counter dex already closed (old-fail shape gone)"
+        -o "$TMP/counter-old.apk" >"$TMP/counter-old.out" 2>&1; then
+        if python3 "$TMP/dex-peer-closure.py" \
+                "$TMP/counter-old.apk" >"$TMP/counter-old.closure"; then
+            echo "FAIL old binary counter dex already closed (old-fail shape gone)"
+            exit 1
+        fi
+        grep -q "单击" "$TMP/counter-old.closure" || {
+            cat "$TMP/counter-old.closure"; exit 1; }
+        echo "PASS old binary counter dex peer refs undefined (old-fail leg)"
+    elif grep -q "unknown annotation @原生表面" "$TMP/counter-old.out"; then
+        # 原生通道轮次的旧二进制不识 @原生表面，当前绳包
+        # 本就编不过；peer 闭包旧败形由上一轮旧包证据覆盖，
+        # 本轮旧败腿在原生通道段（旧包 takeSurface/构建失败）。
+        echo "PASS old binary predates @原生表面 (peer-closure old leg n/a)"
+    else
+        cat "$TMP/counter-old.out"; exit 1
+    fi
+fi
+# 4. 原生光栅像素普查（纯 .t 光栅/字形，Linux 无头 qemu）：
+# 矩形/圆角填充+描边/圆/alpha 混合/计数器字符串/集外占位/
+# 缺字计数/颜色解析逐项断言，探针自检返回码 + 打印计数。
+# 旧二进制无 文本取字节 原语，构建必须失败（旧败腿）。
+cat >"$TMP/hui-raster.t" <<'TEOF'
+包名 探针.光栅
+
+类 启动类
+	@静态
+	变量 失败数 : 整数 = 0
+
+	@静态
+	方法 断言(条件 : 逻辑型, 名 : 文本)
+		如果 条件 == 假 则
+			失败数 = 失败数 + 1
+			控制台.输出行([[FAIL ]] + 名)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 像素(数据 : 整数[], 宽 : 整数, 横 : 整数, 纵 : 整数) : 整数
+		返回 数据[纵 * 宽 + 横]
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		// 期望色先落 整数 变量：0XFF...... 字面量是长整数，
+		// 直接与整数像素比较不相等（符号扩展口径不同）。
+		变量 白色 : 整数 = 0XFFFFFFFF
+		变量 红色 : 整数 = 0XFFFF0000
+		变量 蓝色 : 整数 = 0XFF0000FF
+		变量 绿色 : 整数 = 0XFF00AA00
+		变量 紫色 : 整数 = 0XFFAA00AA
+		变量 灰色 : 整数 = 0XFFE0E0E0
+		变量 解析六位色 : 整数 = 0XFF6750A4
+		变量 解析八位色 : 整数 = 0X80FF0000
+		变量 裁剪色 : 整数 = 0XFF123456
+		// 颜色辅助纯 .t 语义
+		断言(HUI颜色.修改透明度(0XFF112233, 31) == 0X1F112233, [[修改透明度]])
+		断言(HUI颜色.解析([[#6750A4]]) == 解析六位色, [[解析六位]])
+		断言(HUI颜色.解析([[#80FF0000]]) == 解析八位色, [[解析八位]])
+		断言(HUI颜色.解析([[#F00]]) == 红色, [[解析三位]])
+		断言(HUI颜色.解析([[不是颜色]]) == 0, [[解析非法]])
+		// 字形度量：HUI(3*0.55*28=46.2)+空格(9.8)+计数器(84)=140
+		变量 标题宽 : 小数 = HUI字形.测量宽度([[HUI 计数器]], 28.0, 假)
+		断言(标题宽 > 139.0 且 标题宽 < 141.0, [[标题度量]])
+		断言(HUI字形.测量高度(28.0) > 33.0 且 HUI字形.测量高度(28.0) < 34.0, [[行高度量]])
+		变量 按钮宽 : 小数 = HUI字形.测量宽度([[切换主题：MD亮]], 14.0, 真)
+		断言(按钮宽 > 100.0 且 按钮宽 < 130.0, [[按钮度量]])
+
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(240, 160, 1.0, 0, 0)
+		画布.填充(0XFFFFFFFF)
+		变量 数据 : 整数[] = 画布.取像素()
+		断言(像素(数据, 240, 0, 0) == 白色, [[背景填充]])
+		// 矩形
+		画布.画矩形(10.0, 10.0, 40.0, 20.0, HUI绘制工具.配置画笔(0XFFFF0000, 14.0, 假))
+		断言(像素(数据, 240, 30, 20) == 红色, [[矩形内部]])
+		断言(像素(数据, 240, 9, 20) == 白色, [[矩形外]])
+		// alpha 混合：alpha=31 黑叠白 = 224 灰
+		画布.画矩形(60.0, 10.0, 20.0, 20.0, HUI绘制工具.配置画笔(0X1F000000, 14.0, 假))
+		断言(像素(数据, 240, 70, 20) == 灰色, [[alpha混合]])
+		// 圆角填充：角外背景、中心填充
+		画布.画圆角矩形(10.0, 40.0, 80.0, 40.0, 20.0, 20.0, HUI绘制工具.配置画笔(0XFF0000FF, 14.0, 假))
+		断言(像素(数据, 240, 50, 60) == 蓝色, [[圆角中心]])
+		断言(像素(数据, 240, 11, 41) == 白色, [[圆角角外]])
+		// 圆角描边：边上描边色、内部背景
+		变量 描边笔 : HUI画笔 = HUI绘制工具.配置画笔(0XFF00AA00, 14.0, 假)
+		描边笔.类型 = HUI画笔.类型_描边
+		描边笔.宽度 = 1.0
+		画布.画圆角矩形(110.0, 40.0, 80.0, 40.0, 20.0, 20.0, 描边笔)
+		断言(像素(数据, 240, 150, 40) == 绿色, [[描边顶边]])
+		断言(像素(数据, 240, 150, 60) == 白色, [[描边内部]])
+		// 圆
+		画布.画圆(220.0, 60.0, 15.0, HUI绘制工具.配置画笔(0XFFAA00AA, 14.0, 假))
+		断言(像素(数据, 240, 220, 60) == 紫色, [[圆心]])
+		断言(像素(数据, 240, 206, 46) == 白色, [[圆外]])
+		// 计数器字符串：深色像素普查
+		画布.画文字(10.0, 90.0, [[HUI 计数器]], HUI绘制工具.配置画笔(0XFF000000, 28.0, 真))
+		画布.画文字(10.0, 125.0, [[切换主题：MD暗 12]], HUI绘制工具.配置画笔(0XFF000000, 14.0, 真))
+		变量 深色数 : 整数 = 0
+		变量 纵 : 整数 = 90
+		循环(纵 < 160)
+			变量 横 : 整数 = 0
+			循环(横 < 240)
+				如果 像素(数据, 240, 横, 纵) != 白色 则
+					深色数 = 深色数 + 1
+				结束 如果
+				横 = 横 + 1
+			结束 循环
+			纵 = 纵 + 1
+		结束 循环
+		控制台.输出行([[文字像素=]] + 深色数.到文本())
+		断言(深色数 > 800, [[文字像素普查]])
+		断言(HUI字形.缺字数 == 0, [[计数器无缺字]])
+		// 集外字方框占位 + 缺字计数
+		画布.画文字(200.0, 90.0, [[龘]], HUI绘制工具.配置画笔(0XFF000000, 28.0, 假))
+		断言(HUI字形.缺字数 == 1, [[缺字计数]])
+		断言(像素(数据, 240, 205, 92) != 白色 或 像素(数据, 240, 201, 100) != 白色, [[缺字方框]])
+		// 负坐标裁剪不崩、不写界外
+		画布.画矩形(-20.0, -20.0, 40.0, 40.0, HUI绘制工具.配置画笔(0XFF123456, 14.0, 假))
+		断言(像素(数据, 240, 0, 0) == 裁剪色, [[负坐标裁剪]])
+		控制台.输出行([[光栅失败数=]] + 失败数.到文本())
+		返回 失败数
+	结束 方法
+结束 类
+TEOF
+hui_raster() {
+    "$1" build-t --linux-static "$TMP/hui-stub.t" \
+        stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+        stdlib-t-hui/文本.t stdlib-t-hui/按钮.t \
+        stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-raster.t" \
+        -o "$2" >"$2.build.log" 2>&1 || { cat "$2.build.log"; return 1; }
+    qemu-aarch64 "$2" >"$2.out" 2>&1
+}
+hui_raster "$BIN" "$TMP/raster" || { cat "$TMP/raster.out"; exit 1; }
+grep -q "光栅失败数=0" "$TMP/raster.out" || {
+    echo "FAIL raster census"; cat "$TMP/raster.out"; exit 1; }
+echo "PASS native raster pixel census $(grep 文字像素 "$TMP/raster.out")"
+if [ -n "${ASTER_OLD:-}" ]; then
+    if hui_raster "$ASTER_OLD" "$TMP/raster-old" && \
+       grep -q "光栅失败数=0" "$TMP/raster-old.out"; then
+        echo "FAIL old binary raster probe already passes (old-fail shape gone)"
         exit 1
     fi
-    grep -q "单击" "$TMP/counter-old.closure" || {
-        cat "$TMP/counter-old.closure"; exit 1; }
-    echo "PASS old binary counter dex peer refs undefined (old-fail leg)"
+    echo "PASS old binary raster probe does not pass (old-fail leg)"
 fi
+
+# 5. 原生无 Java 通道独立字节检查（解析最终 APK 的 DEX
+# 方法引用 + .so 符号，不信编译器自报）：
+# - HUI 原生计数器 DEX 无 takeSurface/takeInputQueue，
+#   无 Canvas drawText/drawRoundRect/drawCircle（继承的
+#   窗口 peer setLayout 叶子仍在 DEX、原生路径从不调用，
+#   登记偏差）；
+#   .so 有 td_hui_native_* 原语与三 impl。
+# - 安卓窗口计数器正对照：DEX 有 drawText/setContentView，
+#   .so 无 td_hui_native_register（原生分支已裁剪）。
+# - 普通原生包（无 HUI 入口）DEX 仍有 takeSurface/
+#   takeInputQueue，.so 无 td_hui_native_register。
+# - 同缓存目录交替构建原生 HUI / 普通原生 / 原生 HUI，
+#   两次 HUI 包逐字节一致（dex 指纹含 nativeSurface，
+#   不串包）。
+cat >"$TMP/dex-methods.py" <<'PYEOF'
+import struct, sys, zipfile
+def methods(data):
+    u32 = lambda o: struct.unpack_from('<I', data, o)[0]
+    u16 = lambda o: struct.unpack_from('<H', data, o)[0]
+    s_cnt, s_off = u32(56), u32(60)
+    m_cnt, m_off = u32(88), u32(92)
+    def mutf8(o):
+        while data[o] & 0x80:
+            o += 1
+        o += 1
+        end = data.index(b'\0', o)
+        return data[o:end].decode('utf-8', 'surrogatepass')
+    strings = [mutf8(u32(s_off + 4 * i)) for i in range(s_cnt)]
+    return set(strings[u32(m_off + 8 * i + 4)] for i in range(m_cnt))
+for path in sys.argv[1:]:
+    z = zipfile.ZipFile(path)
+    names = set()
+    for entry in z.namelist():
+        if entry.endswith('.dex'):
+            names |= methods(z.read(entry))
+    print(path, ' '.join(sorted(names)))
+PYEOF
+"$BIN" build-t-apk --carrier native --placeholder-externals \
+    --runtime-dir src/runtime --package com.example.hui_counter \
+    --label HUI计数器 --so-name huicounter --no-strip \
+    $STDLIB79 $HUI examples/hui-counter/main.t \
+    -o "$TMP/counter-native-nostrip.apk" >"$TMP/native-nostrip.out" 2>&1 \
+    || { cat "$TMP/native-nostrip.out"; exit 1; }
+grep -q "native surface channel" "$TMP/native-nostrip.out" || {
+    echo "FAIL native counter did not enable native surface channel"
+    cat "$TMP/native-nostrip.out"; exit 1; }
+"$BIN" build-t-apk --carrier native --placeholder-externals \
+    --runtime-dir src/runtime --package com.example.hui_probe \
+    --label probe --so-name probe --no-strip \
+    $STDLIB79 "$TMP/static-prop.t" \
+    -o "$TMP/ordinary-native.apk" >"$TMP/ordinary-native.out" 2>&1 \
+    || { cat "$TMP/ordinary-native.out"; exit 1; }
+python3 "$TMP/dex-methods.py" "$TMP/counter-native.apk" \
+    >"$TMP/native-methods.txt"
+python3 "$TMP/dex-methods.py" "$TMP/counter-activity.apk" \
+    >"$TMP/activity-methods.txt"
+python3 "$TMP/dex-methods.py" "$TMP/ordinary-native.apk" \
+    >"$TMP/ordinary-methods.txt"
+for banned in takeSurface takeInputQueue drawText drawRoundRect \
+              drawCircle; do
+    if grep -qw "$banned" "$TMP/native-methods.txt"; then
+        echo "FAIL native counter dex still references $banned"
+        exit 1
+    fi
+done
+echo "PASS native counter dex has no Java surface/canvas/touch channel"
+for want in drawText drawRoundRect; do
+    grep -qw "$want" "$TMP/activity-methods.txt" || {
+        echo "FAIL activity counter dex lacks $want (positive control)"
+        exit 1; }
+done
+echo "PASS activity counter dex keeps Canvas channel (positive control)"
+for want in takeSurface takeInputQueue; do
+    grep -qw "$want" "$TMP/ordinary-methods.txt" || {
+        echo "FAIL ordinary native dex lost $want"
+        exit 1; }
+done
+echo "PASS ordinary native dex keeps takeSurface/takeInputQueue"
+mkdir -p "$TMP/native-nostrip-unzip" "$TMP/activity-nostrip-unzip" \
+    "$TMP/ordinary-unzip"
+unzip -o -q "$TMP/counter-native-nostrip.apk" -d "$TMP/native-nostrip-unzip"
+unzip -o -q "$TMP/counter-nostrip.apk" -d "$TMP/activity-nostrip-unzip"
+unzip -o -q "$TMP/ordinary-native.apk" -d "$TMP/ordinary-unzip"
+native_so=$(find "$TMP/native-nostrip-unzip" -name '*.so' | head -1)
+activity_so=$(find "$TMP/activity-nostrip-unzip" -name '*.so' | head -1)
+ordinary_so=$(find "$TMP/ordinary-unzip" -name '*.so' | head -1)
+for want in td_hui_native_register td_hui_native_present \
+            td_hui_native_density td_hui_native_dark \
+            td_hui_native_surface_impl td_hui_native_touch_impl \
+            td_hui_native_config_impl; do
+    strings "$native_so" | grep -qx "$want" || {
+        echo "FAIL native counter .so lacks $want"; exit 1; }
+done
+echo "PASS native counter .so carries native-surface primitives+impls"
+if strings "$activity_so" | grep -qx "td_hui_native_register"; then
+    echo "FAIL activity counter .so carries td_hui_native_register"
+    exit 1
+fi
+if strings "$ordinary_so" | grep -qx "td_hui_native_register"; then
+    echo "FAIL ordinary native .so carries td_hui_native_register"
+    exit 1
+fi
+echo "PASS activity/ordinary .so prunes native-surface register"
+# 同缓存交替构建不串包
+for round in 1 2; do
+    "$BIN" build-t-apk --carrier native --placeholder-externals \
+        --runtime-dir src/runtime --package com.example.hui_counter \
+        --label HUI计数器 --so-name huicounter \
+        --cache-dir "$TMP/shared-cache" \
+        $STDLIB79 $HUI examples/hui-counter/main.t \
+        -o "$TMP/cache-hui-$round.apk" >"$TMP/cache-hui-$round.out" 2>&1 \
+        || { cat "$TMP/cache-hui-$round.out"; exit 1; }
+    if [ "$round" -eq 1 ]; then
+        "$BIN" build-t-apk --carrier native --placeholder-externals \
+            --runtime-dir src/runtime --package com.example.hui_probe \
+            --label probe --so-name probe \
+            --cache-dir "$TMP/shared-cache" \
+            $STDLIB79 "$TMP/static-prop.t" \
+            -o "$TMP/cache-ordinary.apk" >"$TMP/cache-ordinary.out" 2>&1 \
+            || { cat "$TMP/cache-ordinary.out"; exit 1; }
+    fi
+done
+cmp "$TMP/cache-hui-1.apk" "$TMP/cache-hui-2.apk" || {
+    echo "FAIL shared-cache native HUI builds differ"; exit 1; }
+python3 "$TMP/dex-methods.py" "$TMP/cache-ordinary.apk" \
+    >"$TMP/cache-ordinary-methods.txt"
+grep -qw takeSurface "$TMP/cache-ordinary-methods.txt" || {
+    echo "FAIL shared-cache ordinary native dex lost takeSurface"
+    exit 1; }
+echo "PASS shared-cache dual native builds do not cross-serve"
+if [ -n "${ASTER_OLD:-}" ]; then
+    # 旧二进制同源码原生计数器：DEX 必含 takeSurface
+    # （旧包走 Java 桥），或构建直接失败（无 @原生表面）。
+    if "$ASTER_OLD" build-t-apk --carrier native \
+        --placeholder-externals --runtime-dir src/runtime \
+        --package com.example.hui_counter --label HUI计数器 \
+        --so-name huicounter $STDLIB79 $HUI \
+        examples/hui-counter/main.t \
+        -o "$TMP/counter-native-old.apk" \
+        >"$TMP/counter-native-old.out" 2>&1; then
+        python3 "$TMP/dex-methods.py" "$TMP/counter-native-old.apk" \
+            >"$TMP/native-old-methods.txt"
+        grep -qw takeSurface "$TMP/native-old-methods.txt" || {
+            echo "FAIL old native counter dex already lacks takeSurface"
+            exit 1; }
+    fi
+    echo "PASS old native counter still on Java bridge (old-fail leg)"
+fi
+
 echo "ALL PASS: check-hui-p0"

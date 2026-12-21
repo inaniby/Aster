@@ -1935,7 +1935,7 @@ void checkAnnotations(TLoweringContext& ctx,
         // for fields of marked subclasses); @HUI主题 expands in
         // the class initializer to 主题.设置家族(n). Both are
         // validated for placement/arguments below, then digested.
-        "声明式组件", "HUI主题",
+        "声明式组件", "HUI主题", "原生表面",
              "全局类", "废弃使用", "调试"})
             m.insert(n);
         return m;
@@ -2028,6 +2028,27 @@ void checkAnnotations(TLoweringContext& ctx,
                          "@声明式组件 on '" + owner +
                              "' takes no arguments",
                          "写法：@声明式组件（无参数）");
+            continue;
+        }
+        if (a.name == "原生表面") {
+            // HUI native-surface opt-in: class-level only, no
+            // arguments. build-t-apk reads it off the entry
+            // window's ancestry before lowering (native carrier
+            // only); lowering just validates + digests it, so
+            // the 安卓窗口 build of the same source is unchanged.
+            if (!classLevel)
+                failSugg(a.pos,
+                         "@原生表面 on '" + owner +
+                             (member.empty() ? std::string()
+                                             : "." + member) +
+                             "' is not a class declaration",
+                         "把 @原生表面 写在窗口基类上（如 HUI窗口）；"
+                         "入口窗口继承它才启用原生表面通道");
+            if (!a.args.empty() || !a.chain.empty())
+                failSugg(a.pos,
+                         "@原生表面 on '" + owner +
+                             "' takes no arguments",
+                         "写法：@原生表面（无参数）");
             continue;
         }
         if (a.name == "HUI主题") {
@@ -4027,6 +4048,18 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
         if (e->object && e->object->kind == TExprKind::Name) {
             const std::string& callee = e->object->name;
             if (callee == "取数组长度") return "整数";
+            if ((callee == "原生表面是否启用" ||
+                 callee == "原生表面提交" || callee == "原生表面深色") &&
+                e->args.size() == (callee == "原生表面提交" ? 3u : 0u) &&
+                !findMethod(ctx, ctx.frame.className, callee,
+                            e->args.size()))
+                return "逻辑型";
+            if (callee == "原生表面密度" && e->args.empty() &&
+                !findMethod(ctx, ctx.frame.className, callee, 0))
+                return "小数";
+            if (callee == "文本取字节" && e->args.size() == 2 &&
+                !findMethod(ctx, ctx.frame.className, callee, 2))
+                return "整数";
             // Linux 基本库 container primitives: 取成员/取值 answer
             // the enclosing method's element type (their only
             // library use is the template method return), 长度
@@ -5589,6 +5622,127 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
             call->args.push_back(mkCast(
                 mkVar(selfVarName(ctx), e->pos), Ty::Ptr, e->pos));
             return call;
+        }
+        {
+            // HUI 原生表面 primitives (原生无 Java 通道). A user
+            // method of the same name/arity shadows each builtin.
+            // 原生表面是否启用() is the compile-time carrier
+            // constant; lowerStmt prunes an If on it to the taken
+            // branch only. The rest lower to runtime externals
+            // (td_runtime_r5.ast) and are only reachable from the
+            // native branch, so 安卓窗口 / ordinary native
+            // packages never reference them.
+            auto nativePrim = [&](const char* primName, size_t arity) {
+                return name == primName && e->args.size() == arity &&
+                       !findMethod(ctx, ctx.frame.className, name,
+                                   arity);
+            };
+            if (nativePrim("原生表面是否启用", 0)) {
+                E value = mkBoolLit(ctx.options.nativeSurface, e->pos);
+                value->sourceName = name;
+                return value;
+            }
+            if (nativePrim("原生表面登记", 0)) {
+                const std::string form =
+                    "写法：在窗口方法内调用 原生表面登记()，且本类须有 "
+                    "原生表面变化(整数,整数,整数,整数,整数,整数)、"
+                    "原生触摸(整数,小数,小数)、原生配置变化() 三个方法";
+                if (!expectedType.empty())
+                    failSugg(e->pos,
+                             "原生表面登记 is a statement, not a value",
+                             form);
+                if (ctx.frame.isStatic || ctx.frame.className.empty())
+                    failSugg(e->pos,
+                             "原生表面登记 needs 本对象 as the window; "
+                             "it cannot run in a @静态 context",
+                             form);
+                struct Hook {
+                    const char* name;
+                    size_t arity;
+                    std::vector<const char*> params;
+                };
+                static const Hook kHooks[] = {
+                    {"原生表面变化", 6,
+                     {"整数", "整数", "整数", "整数", "整数", "整数"}},
+                    {"原生触摸", 3, {"整数", "小数", "小数"}},
+                    {"原生配置变化", 0, {}},
+                };
+                std::vector<std::string> symbols;
+                for (const Hook& hook : kHooks) {
+                    const TMethodInfo* m = findMethod(
+                        ctx, ctx.frame.className, hook.name, hook.arity);
+                    bool shape = m && !m->isStatic &&
+                                 m->returnTypeName.empty() &&
+                                 m->paramTypeNames.size() == hook.arity;
+                    if (shape)
+                        for (size_t i = 0; i < hook.arity; ++i)
+                            if (m->paramTypeNames[i] != hook.params[i])
+                                shape = false;
+                    if (!shape)
+                        failSugg(e->pos,
+                                 std::string("原生表面登记: class '") +
+                                     ctx.frame.className +
+                                     "' has no suitable " + hook.name +
+                                     " method",
+                                 form);
+                    symbols.push_back(m->symbol);
+                }
+                ensureExternal(ctx, "td_hui_native_register",
+                               {Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr},
+                               Ty::Void, name);
+                E call = mkCall("td_hui_native_register", e->pos);
+                call->sourceName = name;
+                call->args.push_back(mkCast(
+                    mkVar(selfVarName(ctx), e->pos), Ty::Ptr, e->pos));
+                for (const std::string& symbol : symbols)
+                    call->args.push_back(mkCast(
+                        mkVar(symbol, e->pos), Ty::Ptr, e->pos));
+                return call;
+            }
+            if (nativePrim("原生表面提交", 3)) {
+                ensureExternal(ctx, "td_hui_native_present",
+                               {Ty::Ptr, Ty::I32, Ty::I32}, Ty::Bool,
+                               name);
+                E call = mkCall("td_hui_native_present", e->pos);
+                call->sourceName = name;
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[0].expr, "整数[]"), Ty::Ptr,
+                    e->pos));
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[1].expr, "整数"));
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[2].expr, "整数"));
+                return call;
+            }
+            if (nativePrim("原生表面密度", 0)) {
+                ensureExternal(ctx, "td_hui_native_density", {},
+                               Ty::F64, name);
+                E call = mkCall("td_hui_native_density", e->pos);
+                call->sourceName = name;
+                return call;
+            }
+            if (nativePrim("原生表面深色", 0)) {
+                ensureExternal(ctx, "td_hui_native_dark", {},
+                               Ty::Bool, name);
+                E call = mkCall("td_hui_native_dark", e->pos);
+                call->sourceName = name;
+                return call;
+            }
+            if (nativePrim("文本取字节", 2)) {
+                // Neutral spelling of the UTF-8 byte primitive
+                // (native-half 文本 is NUL-terminated UTF-8);
+                // HUI 光栅 decodes UTF-8 itself instead of the
+                // Java String length/charAt channel.
+                ensureLinuxTextByteAt(ctx, e->pos);
+                E call = mkCall("__aster_cn_t_linux_text_byte", e->pos);
+                call->sourceName = name;
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[0].expr, "文本"),
+                    tyPtrToElem(Ty::U8), e->pos));
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[1].expr, "整数"));
+                return call;
+            }
         }
         {
             // Linux 基本库 (stdlib-t-linux) native primitives,
@@ -7842,6 +7996,19 @@ std::vector<Stmt> lowerCodeStmt(TLoweringContext& ctx, const TStmt& stmt) {
     return out;
 }
 
+// 原生表面是否启用() as an If condition is a compile-time
+// carrier constant: only the taken branch lowers, so the other
+// carrier's bridge (Java 画板/Canvas on native, native-surface
+// primitives on 安卓窗口) never reaches reach-front/codegen.
+// A user method of the same name/arity shadows the builtin and
+// disables pruning, exactly as in lowerCallExpr.
+bool isNativeSurfaceCond(TLoweringContext& ctx, const TExprPtr& e) {
+    return e && e->kind == TExprKind::Call && e->object &&
+           e->object->kind == TExprKind::Name &&
+           e->object->name == "原生表面是否启用" && e->args.empty() &&
+           !findMethod(ctx, ctx.frame.className, "原生表面是否启用", 0);
+}
+
 std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
     const TStmt& stmt = *stmtPtr;
     std::vector<Stmt> out;
@@ -7967,6 +8134,24 @@ std::vector<Stmt> lowerStmt(TLoweringContext& ctx, const TStmtPtr& stmtPtr) {
         return out;
     }
     case TStmtKind::If: {
+        if (isNativeSurfaceCond(ctx, stmt.cond)) {
+            if (ctx.options.nativeSurface)
+                return lowerStmts(ctx, stmt.thenStmts);
+            if (!stmt.elseIfs.empty()) {
+                TStmtPtr rest = makeTNode<TStmt>();
+                rest->kind = TStmtKind::If;
+                rest->pos = stmt.elseIfs[0].pos;
+                rest->cond = stmt.elseIfs[0].cond;
+                rest->thenStmts = stmt.elseIfs[0].stmts;
+                rest->elseIfs.assign(stmt.elseIfs.begin() + 1,
+                                     stmt.elseIfs.end());
+                rest->hasElse = stmt.hasElse;
+                rest->elseStmts = stmt.elseStmts;
+                return lowerStmt(ctx, rest);
+            }
+            if (stmt.hasElse) return lowerStmts(ctx, stmt.elseStmts);
+            return out;
+        }
         Stmt ifStmt = mkStmt(Stmt::If, stmt.pos);
         ifStmt.expr = lowerExpr(ctx, stmt.cond, "逻辑型");
         ifStmt.thenBody = lowerStmts(ctx, stmt.thenStmts);
@@ -28994,6 +29179,7 @@ TRegisterSnapshot regCapture(TLoweringContext& ctx,
     snap.strictUnresolved = ctx.options.strictUnresolved;
     snap.linuxTaskRuntime = ctx.options.linuxTaskRuntime;
     snap.linuxDlImport = ctx.options.linuxDlImport;
+    snap.nativeSurface = ctx.options.nativeSurface;
     for (size_t i = mark.classOrderSize; i < ctx.classOrder.size();
          ++i)
         snap.classOrderAdds.push_back(ctx.classOrder[i]);
@@ -29134,7 +29320,8 @@ void regApply(TLoweringContext& ctx, TRegisterSnapshot&& snap,
     if (!snap.valid) segFail("register snapshot invalid");
     if (snap.strictUnresolved != ctx.options.strictUnresolved ||
         snap.linuxTaskRuntime != ctx.options.linuxTaskRuntime ||
-        snap.linuxDlImport != ctx.options.linuxDlImport)
+        snap.linuxDlImport != ctx.options.linuxDlImport ||
+        snap.nativeSurface != ctx.options.nativeSurface)
         segFail("register snapshot options mismatch");
     if (!ctx.program) segFail("register snapshot without program");
     for (auto& rc : snap.classes) {

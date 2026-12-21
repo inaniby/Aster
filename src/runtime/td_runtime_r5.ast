@@ -800,6 +800,488 @@ fn td_on_input(fd: i32, events: i32, data: ptr) : i32 {
 }
 
 // ------------------------------------------------------------------
+// HUI native-surface channel （原生无 Java 通道, 2026-12-21).
+// Only reachable when the .t program calls 原生表面登记()
+// (lowering primitive -> td_hui_native_register) from the native
+// branch; 安卓窗口 / ordinary native packages never reference
+// these entries, and the three impls sit behind weak slots
+// (gcWeak in build-t-apk, re-armed by register) exactly like
+// td_on_touch_event_impl, so the whole subgraph prunes there.
+// Existing carrier handlers/pump are NOT modified (ordinary
+// native bytes stay identical): register rewrites the
+// ANativeActivityCallbacks slots to the wrappers below --
+// created +56, resized +64, redraw +72, destroyed +80,
+// queue created +88, queue destroyed +96, content rect +104,
+// configuration +112 (NDK native_activity.h slot order) --
+// and re-attaches an already-created input queue to the HUI
+// pump. Drawing/touch then never enter the Java View/Canvas
+// channel; the DEX carrier class remains for lifecycle /
+// permission dispatch only.
+// .t callback shapes (self first, checked at lowering):
+//   原生表面变化（宽，高，内容左，内容上，内容右，内容下） px,
+//     宽/高 0 = surface destroyed
+//   原生触摸（动作 0按下/1移动/2抬起/3取消，横 px，纵 px)
+//   原生配置变化（） -- .t re-queries density/dark and redraws
+// ------------------------------------------------------------------
+let g_td_hui_self: ptr = ptr(0);
+let g_td_hui_surface_fn: ptr = ptr(0);
+let g_td_hui_touch_fn: ptr = ptr(0);
+let g_td_hui_config_fn: ptr = ptr(0);
+let g_td_hui_content_left: i32 = 0;
+let g_td_hui_content_top: i32 = 0;
+let g_td_hui_content_right: i32 = 0;
+let g_td_hui_content_bottom: i32 = 0;
+let g_td_hui_queue_attached: ptr = ptr(0);
+
+fn td_hui_notify_surface(width: i32, height: i32) : void {
+    let f: ptr = g_td_hui_surface_fn;
+    if (f == ptr(0) || g_td_hui_self == ptr(0)) { return; }
+    let cb: fn(ptr, i32, i32, i32, i32, i32, i32) : void = f;
+    cb(g_td_hui_self, width, height, g_td_hui_content_left,
+       g_td_hui_content_top, g_td_hui_content_right,
+       g_td_hui_content_bottom);
+}
+
+fn td_hui_window_size(window: ptr, width_out: ptr, height_out: ptr) : void {
+    store_i64(width_out, 0);
+    store_i64(height_out, 0);
+    if (window == ptr(0)) { return; }
+    let gw: ptr = td_rt_android_fn(14);
+    let gh: ptr = td_rt_android_fn(15);
+    if (gw == ptr(0) || gh == ptr(0)) { return; }
+    let get_width: fn(ptr) : i32 = gw;
+    let get_height: fn(ptr) : i32 = gh;
+    store_i64(width_out, i64(get_width(window)));
+    store_i64(height_out, i64(get_height(window)));
+}
+
+// kind: 1 created, 2 resized, 3 redraw, 4 destroyed, 5 content.
+fn td_hui_native_surface_impl(kind: i32, window: ptr) : void {
+    if (kind == 4) {
+        // Notify before clearing: .t marks the surface invalid
+        // and stops presenting; the window pointer must not be
+        // touched after this callback returns.
+        td_hui_notify_surface(0, 0);
+        if (g_td_native_window == window) {
+            g_td_native_window = ptr(0);
+        }
+        return;
+    }
+    if (window != ptr(0)) { g_td_native_window = window; }
+    if (kind == 1 && window != ptr(0)) {
+        // RGBA_8888 geometry like td_on_native_window_created,
+        // but no opaque-black first frame: the .t notify below
+        // presents the component tree over the surface.
+        let set_geom: ptr = td_rt_android_fn(17);
+        if (set_geom != ptr(0)) {
+            let f: fn(ptr, i32, i32, i32) : i32 = set_geom;
+            let rc: i32 = f(window, 0, 0, 1);
+            if (rc != 0) {
+                td_log(1, "hui native surface: setBuffersGeometry RGBA_8888 failed");
+            }
+        }
+    }
+    let width: i64 = 0;
+    let height: i64 = 0;
+    td_hui_window_size(g_td_native_window, ptr(&width), ptr(&height));
+    td_hui_notify_surface(i32(width), i32(height));
+}
+
+fn td_hui_native_touch_impl(action: i32, x: f64, y: f64) : i32 {
+    let f: ptr = g_td_hui_touch_fn;
+    if (f == ptr(0) || g_td_hui_self == ptr(0)) { return 0; }
+    let cb: fn(ptr, i32, f64, f64) : void = f;
+    cb(g_td_hui_self, action, x, y);
+    return 1;
+}
+
+fn td_hui_native_config_impl() : void {
+    let f: ptr = g_td_hui_config_fn;
+    if (f == ptr(0) || g_td_hui_self == ptr(0)) { return; }
+    let cb: fn(ptr) : void = f;
+    cb(g_td_hui_self);
+}
+
+let g_td_hui_surface_slot: ptr = td_hui_native_surface_impl;
+let g_td_hui_touch_slot: ptr = td_hui_native_touch_impl;
+let g_td_hui_config_slot: ptr = td_hui_native_config_impl;
+let g_td_hui_never: i32 = 0;
+fn td_hui_rearm() : void {
+    // Never-taken direct calls are the strong edges that keep
+    // the weak impls whenever register is kept (build-t-apk
+    // asserts register-kept implies impl-kept, fail-closed).
+    if (g_td_hui_never != 0) {
+        td_hui_native_surface_impl(0, ptr(0));
+        let ignored: i32 = td_hui_native_touch_impl(0, 0.0, 0.0);
+        td_hui_native_config_impl();
+    }
+    g_td_hui_surface_slot = td_hui_native_surface_impl;
+    g_td_hui_touch_slot = td_hui_native_touch_impl;
+    g_td_hui_config_slot = td_hui_native_config_impl;
+}
+
+fn td_hui_surface_dispatch(kind: i32, window: ptr) : void {
+    let slot: ptr = g_td_hui_surface_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn(i32, ptr) : void = slot;
+    f(kind, window);
+}
+
+fn td_hui_cb_window_created(activity: ptr, window: ptr) : void {
+    td_hui_surface_dispatch(1, window);
+}
+fn td_hui_cb_window_resized(activity: ptr, window: ptr) : void {
+    td_hui_surface_dispatch(2, window);
+}
+fn td_hui_cb_window_redraw(activity: ptr, window: ptr) : void {
+    td_hui_surface_dispatch(3, window);
+}
+fn td_hui_cb_window_destroyed(activity: ptr, window: ptr) : void {
+    td_hui_surface_dispatch(4, window);
+}
+fn td_hui_cb_content_rect(activity: ptr, rect: ptr) : void {
+    if (rect != ptr(0)) {
+        // ARect: left/top/right/bottom i32 (NDK rect.h).
+        g_td_hui_content_left = i32(td_rt_load_i32(rect));
+        g_td_hui_content_top =
+            i32(td_rt_load_i32(ptr(i64(rect) + 4)));
+        g_td_hui_content_right =
+            i32(td_rt_load_i32(ptr(i64(rect) + 8)));
+        g_td_hui_content_bottom =
+            i32(td_rt_load_i32(ptr(i64(rect) + 12)));
+    }
+    td_hui_surface_dispatch(5, g_td_native_window);
+}
+fn td_hui_cb_configuration(activity: ptr) : void {
+    let slot: ptr = g_td_hui_config_slot;
+    if (slot == ptr(0)) { return; }
+    let f: fn() : void = slot;
+    f();
+}
+
+// HUI input pump: td_on_input key/BACK semantics verbatim
+// (返回键 hook first, finish-once guard, key event numbers),
+// motion goes to the .t hook with f32 coordinates kept as f64
+// and cancel mapped (the stock pump drops cancel and truncates
+// coordinates to integer px for its event pack).
+fn td_hui_on_input(fd: i32, events: i32, data: ptr) : i32 {
+    let queue: ptr = g_td_input_queue;
+    if (queue == ptr(0) || td_input_fns_available() == 0) { return 1; }
+    let get_event: fn(ptr, ptr) : i32 = td_rt_android_fn(4);
+    let pre_dispatch: fn(ptr, ptr) : i32 = td_rt_android_fn(5);
+    let finish_event: fn(ptr, ptr, i32) : void = td_rt_android_fn(6);
+    let get_type: fn(ptr) : i32 = td_rt_android_fn(7);
+    let key_action: fn(ptr) : i32 = td_rt_android_fn(8);
+    let key_code: fn(ptr) : i32 = td_rt_android_fn(9);
+    let motion_action: fn(ptr) : i32 = td_rt_android_fn(10);
+    let motion_x: fn(ptr, i64) : f32 = td_rt_android_fn(11);
+    let motion_y: fn(ptr, i64) : f32 = td_rt_android_fn(12);
+    let ev: ptr = ptr(0);
+    while (get_event(queue, ptr(&ev)) >= 0) {
+        if (ev == ptr(0)) {
+            td_log(1, "hui input pump: getEvent returned NULL event, stop draining");
+            break;
+        }
+        let ev_type: i32 = get_type(ev);
+        if (pre_dispatch(queue, ev) != 0) { continue; }
+        let handled: i32 = 0;
+        if (ev_type == 1) {  // AINPUT_EVENT_TYPE_KEY
+            let action: i32 = key_action(ev);
+            let code: i32 = key_code(ev);
+            if (code == 4 && action == 0) {  // AKEYCODE_BACK down
+                if (td_window_event(1, 0) != 0) {
+                    handled = 1;
+                } else {
+                    if (g_td_finished == 0) {
+                        g_td_finished = 1;
+                        if (g_td_activity != ptr(0)) {
+                            let finish: fn(ptr) : void =
+                                td_rt_android_fn(13);
+                            finish(g_td_activity);
+                        }
+                    }
+                    handled = 1;
+                }
+            } else if (action == 0 &&
+                       td_window_event(2, i64(code)) != 0) {
+                handled = 1;
+            } else if (action == 0 || action == 1) {
+                let event_no: i32 = 6;
+                if (action == 0) { event_no = 5; }
+                let pack: ptr = td_make_pack(1);
+                store_i64(ptr(i64(pack) + 16), i64(code));
+                let subscribed: i32 =
+                    td_event_has_handler(g_td_activity_handle, event_no);
+                td_event_fire(g_td_activity_handle, event_no, pack);
+                if (subscribed != 0) { handled = 1; }
+            }
+        } else if (ev_type == 2) {  // AINPUT_EVENT_TYPE_MOTION
+            let raw: i32 = motion_action(ev) & 255;
+            let action: i32 = -1;
+            if (raw == 0) { action = 0; }  // DOWN -> 按下
+            if (raw == 2) { action = 1; }  // MOVE -> 移动
+            if (raw == 1) { action = 2; }  // UP -> 抬起
+            if (raw == 3) { action = 3; }  // CANCEL -> 取消
+            if (action >= 0) {
+                let slot: ptr = g_td_hui_touch_slot;
+                if (slot != ptr(0)) {
+                    let f: fn(i32, f64, f64) : i32 = slot;
+                    handled = f(action, f64(motion_x(ev, 0)),
+                                f64(motion_y(ev, 0)));
+                }
+            }
+        }
+        finish_event(queue, ev, handled);
+    }
+    return 1;
+}
+
+fn td_hui_attach_queue(queue: ptr) : void {
+    if (queue == ptr(0) || td_input_fns_available() == 0) { return; }
+    if (g_td_hui_queue_attached == queue) { return; }
+    let for_thread: fn() : ptr = td_rt_android_fn(0);
+    let prepare: fn(i32) : ptr = td_rt_android_fn(1);
+    let attach: fn(ptr, ptr, i32, ptr, ptr) : void =
+        td_rt_android_fn(2);
+    let looper: ptr = g_td_looper;
+    if (looper == ptr(0)) { looper = for_thread(); }
+    if (looper == ptr(0)) { looper = prepare(1); }
+    if (looper == ptr(0)) { return; }
+    g_td_looper = looper;
+    let pump: fn(i32, i32, ptr) : i32 = td_hui_on_input;
+    attach(queue, looper, 1, ptr(i64(pump)), ptr(0));
+    g_td_hui_queue_attached = queue;
+    td_task_ui_attach_looper(looper);
+}
+
+fn td_hui_cb_queue_created(activity: ptr, queue: ptr) : void {
+    if (queue == ptr(0)) { return; }
+    g_td_input_queue = queue;
+    td_hui_attach_queue(queue);
+}
+
+fn td_hui_cb_queue_destroyed(activity: ptr, queue: ptr) : void {
+    if (queue == ptr(0)) { return; }
+    if (g_td_input_queue == queue) { g_td_input_queue = ptr(0); }
+    if (g_td_hui_queue_attached == queue) {
+        g_td_hui_queue_attached = ptr(0);
+    }
+    g_td_looper = ptr(0);
+    if (td_input_fns_available() == 0) { return; }
+    let detach: fn(ptr) : void = td_rt_android_fn(3);
+    detach(queue);
+}
+
+fn td_hui_native_register(self: ptr, surface_fn: ptr, touch_fn: ptr,
+                          config_fn: ptr) : void {
+    g_td_hui_self = self;
+    g_td_hui_surface_fn = surface_fn;
+    g_td_hui_touch_fn = touch_fn;
+    g_td_hui_config_fn = config_fn;
+    td_hui_rearm();
+    td_log(0, "hui native surface registered (no Java Canvas/View drawing or touch)");
+    if (g_td_activity == ptr(0)) {
+        td_log(1, "hui native surface: no ANativeActivity yet, callbacks not wired");
+        return;
+    }
+    let callbacks: ptr = load_ptr(g_td_activity);
+    if (callbacks == ptr(0)) { return; }
+    let cb_created: fn(ptr, ptr) : void = td_hui_cb_window_created;
+    let cb_resized: fn(ptr, ptr) : void = td_hui_cb_window_resized;
+    let cb_redraw: fn(ptr, ptr) : void = td_hui_cb_window_redraw;
+    let cb_destroyed: fn(ptr, ptr) : void =
+        td_hui_cb_window_destroyed;
+    let cb_queue_created: fn(ptr, ptr) : void =
+        td_hui_cb_queue_created;
+    let cb_queue_destroyed: fn(ptr, ptr) : void =
+        td_hui_cb_queue_destroyed;
+    let cb_content: fn(ptr, ptr) : void = td_hui_cb_content_rect;
+    let cb_config: fn(ptr) : void = td_hui_cb_configuration;
+    store_i64(ptr(i64(callbacks) + 56), i64(cb_created));
+    store_i64(ptr(i64(callbacks) + 64), i64(cb_resized));
+    store_i64(ptr(i64(callbacks) + 72), i64(cb_redraw));
+    store_i64(ptr(i64(callbacks) + 80), i64(cb_destroyed));
+    store_i64(ptr(i64(callbacks) + 88), i64(cb_queue_created));
+    store_i64(ptr(i64(callbacks) + 96), i64(cb_queue_destroyed));
+    store_i64(ptr(i64(callbacks) + 104), i64(cb_content));
+    store_i64(ptr(i64(callbacks) + 112), i64(cb_config));
+    // Late registration (surface/queue already delivered to the
+    // stock handlers): replay the surface and move the queue to
+    // the HUI pump. Normal onCreate order registers first.
+    if (g_td_input_queue != ptr(0) &&
+        g_td_hui_queue_attached != g_td_input_queue) {
+        if (td_input_fns_available() != 0) {
+            let detach: fn(ptr) : void = td_rt_android_fn(3);
+            detach(g_td_input_queue);
+        }
+        td_hui_attach_queue(g_td_input_queue);
+    }
+    if (g_td_native_window != ptr(0)) {
+        td_hui_surface_dispatch(3, g_td_native_window);
+    }
+}
+
+// Present a .t 整数[] frame (ARGB pixels, element pointer with
+// the 16-byte ASTRARR1 header before it) into the locked
+// ANativeWindow buffer. R/B swap for RGBA/RGBX memory order;
+// RGB_565 / RGB_888 converted; unknown format fails closed.
+// Returns false when there is no surface yet -- the caller
+// redraws on the next surface notify, never counts it shown.
+fn td_hui_native_present(pixels: ptr, width: i32, height: i32) : bool {
+    if (pixels == ptr(0) || width <= 0 || height <= 0) {
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 16)) != 4707198747792265777) {
+        td_log(1, "hui native present: pixel array header magic mismatch");
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 8)) < i64(width) * i64(height)) {
+        td_log(1, "hui native present: pixel array shorter than width*height");
+        return false;
+    }
+    let window: ptr = g_td_native_window;
+    if (window == ptr(0) || td_native_window_fns_available() == 0) {
+        return false;
+    }
+    let lock_fn: fn(ptr, ptr, ptr) : i32 = td_rt_android_fn(18);
+    let unlock_fn: fn(ptr) : void = td_rt_android_fn(19);
+    let wbuf: u8[48] = 0;
+    let rc: i32 = lock_fn(window, ptr(&wbuf[0]), ptr(0));
+    let bits: ptr = load_ptr(ptr(i64(ptr(&wbuf[0])) + 16));
+    if (rc != 0 || bits == ptr(0)) {
+        td_log(1, "hui native present: ANativeWindow_lock failed");
+        return false;
+    }
+    let buf_width: i32 = i32(td_rt_load_i32(ptr(&wbuf[0])));
+    let buf_height: i32 =
+        i32(td_rt_load_i32(ptr(i64(ptr(&wbuf[0])) + 4)));
+    let buf_stride: i32 =
+        i32(td_rt_load_i32(ptr(i64(ptr(&wbuf[0])) + 8)));
+    let buf_format: i32 =
+        i32(td_rt_load_i32(ptr(i64(ptr(&wbuf[0])) + 12)));
+    let copy_w: i32 = width;
+    if (buf_width < copy_w) { copy_w = buf_width; }
+    let copy_h: i32 = height;
+    if (buf_height < copy_h) { copy_h = buf_height; }
+    let drawn: i32 = 0;
+    if (copy_w > 0 && copy_h > 0 && buf_stride > 0) {
+        let y: i32 = 0;
+        while (y < copy_h) {
+            let x: i32 = 0;
+            while (x < copy_w) {
+                let px: i64 = td_rt_load_i32(
+                    ptr(i64(pixels) +
+                        (i64(y) * i64(width) + i64(x)) * 4));
+                let a: i32 = i32((px >> 24) & 255);
+                let r: i32 = i32((px >> 16) & 255);
+                let g: i32 = i32((px >> 8) & 255);
+                let b: i32 = i32(px & 255);
+                if (buf_format == 1 || buf_format == 2) {
+                    let dst: ptr = ptr(i64(bits) +
+                        (i64(y) * i64(buf_stride) + i64(x)) * 4);
+                    store_u8(dst, r);
+                    store_u8(ptr(i64(dst) + 1), g);
+                    store_u8(ptr(i64(dst) + 2), b);
+                    if (buf_format == 1) {
+                        store_u8(ptr(i64(dst) + 3), a);
+                    } else {
+                        store_u8(ptr(i64(dst) + 3), 255);
+                    }
+                    drawn = 1;
+                } else if (buf_format == 4) {
+                    let v: i32 = ((r >> 3) << 11) |
+                                 ((g >> 2) << 5) | (b >> 3);
+                    let dst: ptr = ptr(i64(bits) +
+                        (i64(y) * i64(buf_stride) + i64(x)) * 2);
+                    store_u8(dst, v & 255);
+                    store_u8(ptr(i64(dst) + 1), (v >> 8) & 255);
+                    drawn = 1;
+                } else if (buf_format == 3) {
+                    let dst: ptr = ptr(i64(bits) +
+                        (i64(y) * i64(buf_stride) + i64(x)) * 3);
+                    store_u8(dst, r);
+                    store_u8(ptr(i64(dst) + 1), g);
+                    store_u8(ptr(i64(dst) + 2), b);
+                    drawn = 1;
+                }
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+    }
+    unlock_fn(window);
+    if (drawn == 0) {
+        td_log(1, "hui native present: unsupported window format or empty buffer");
+        return false;
+    }
+    return true;
+}
+
+// Density/dark without Java: AConfiguration from the
+// ANativeActivity assetManager (+64, NDK native_activity.h),
+// symbols resolved on demand from the already-probed
+// libandroid handle (the 22-slot probe table is not widened:
+// it sits on the ordinary-package path). kind 0 = density dpi,
+// 1 = night (ACONFIGURATION_UI_MODE_NIGHT_YES = 2). Any
+// failure falls back (160dpi / not dark) and logs once per call.
+fn td_hui_config_query(kind: i32) : i32 {
+    td_rt_android_probe();
+    let h: ptr = g_td_rt_android_handle;
+    if (h == ptr(0) || g_td_activity == ptr(0)) { return -1; }
+    let asset_manager: ptr =
+        load_ptr(ptr(i64(g_td_activity) + 64));
+    if (asset_manager == ptr(0)) { return -1; }
+    let new_p: ptr = dlsym(h, "AConfiguration_new");
+    let from_p: ptr = dlsym(h, "AConfiguration_fromAssetManager");
+    let delete_p: ptr = dlsym(h, "AConfiguration_delete");
+    if (new_p == ptr(0) || from_p == ptr(0) ||
+        delete_p == ptr(0)) {
+        return -1;
+    }
+    let config_new: fn() : ptr = new_p;
+    let config_from: fn(ptr, ptr) : void = from_p;
+    let config_delete: fn(ptr) : void = delete_p;
+    let config: ptr = config_new();
+    if (config == ptr(0)) { return -1; }
+    config_from(config, asset_manager);
+    let value: i32 = -1;
+    if (kind == 0) {
+        let get_p: ptr = dlsym(h, "AConfiguration_getDensity");
+        if (get_p != ptr(0)) {
+            let get_density: fn(ptr) : i32 = get_p;
+            value = get_density(config);
+        }
+    } else {
+        let get_p: ptr = dlsym(h, "AConfiguration_getUiModeNight");
+        if (get_p != ptr(0)) {
+            let get_night: fn(ptr) : i32 = get_p;
+            value = get_night(config);
+        }
+    }
+    config_delete(config);
+    return value;
+}
+
+fn td_hui_native_density() : f64 {
+    let dpi: i32 = td_hui_config_query(0);
+    // ACONFIGURATION_DENSITY_DEFAULT=0, ANY=0xfffe, NONE=0xffff.
+    if (dpi <= 0 || dpi >= 65534) {
+        td_log(1, "hui native density: AConfiguration unavailable, fallback 1.0");
+        return 1.0;
+    }
+    return f64(dpi) / 160.0;
+}
+
+fn td_hui_native_dark() : bool {
+    let night: i32 = td_hui_config_query(1);
+    if (night < 0) {
+        td_log(1, "hui native dark: AConfiguration unavailable, fallback light");
+        return false;
+    }
+    return night == 2;
+}
+
+// ------------------------------------------------------------------
 // Activity handle (stage-2 2.3): global + best-effort mNativeHandle.
 // ------------------------------------------------------------------
 fn td_set_activity_handle(handle: ptr) : void {
