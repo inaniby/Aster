@@ -45,7 +45,7 @@ if command -v strings >/dev/null 2>&1; then
         for needle in HUIHostView onCreateInputConnection \
             getAccessibilityNodeProvider commitText \
             finishComposingText performEditorAction \
-            onKeyMultiple restartInput; do
+            onKeyMultiple restartInput getEditable initialSelStart; do
             grep -aq "$needle" "$TMP/classes.dex" || {
                 echo "FAIL ime/a11y bridge missing $needle"; exit 1; }
         done

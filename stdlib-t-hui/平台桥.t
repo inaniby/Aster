@@ -131,6 +131,8 @@
 	public static int[] huiSemRoles = new int[128];
 	public static int[] huiSemBounds = new int[512];
 	public static int huiSemCount = 0;
+	public static String huiEditorText = "";
+	public static int huiEditorCursor = 0;
 	public static class HUIHostView extends android.view.View {
 		public HUIHostView(android.content.Context c) {
 			super(c);
@@ -167,21 +169,35 @@
 		@Override public boolean onCheckIsTextEditor() { return true; }
 		@Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
 			outAttrs.inputType = android.text.InputType.TYPE_CLASS_TEXT;
-			outAttrs.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE;
-			return new android.view.inputmethod.BaseInputConnection(this, false) {
+			outAttrs.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+				| android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+			outAttrs.initialSelStart = Math.max(0, Math.min(huiEditorCursor, huiEditorText.length()));
+			outAttrs.initialSelEnd = outAttrs.initialSelStart;
+			// Full editor (not dummy): IME queries surrounding
+			// text/selection/extracted text to decide composing
+			// vs direct commit; dummy connection made Baidu IME
+			// commit letters directly with no candidates
+			// (device34-37). Editable mirrors .t text, synced
+			// on focus change; super.* keeps it updated.
+			android.view.inputmethod.BaseInputConnection conn =
+				new android.view.inputmethod.BaseInputConnection(this, true) {
 				@Override public boolean commitText(CharSequence text, int newCursorPosition) {
+					super.commitText(text, newCursorPosition);
 					#mem<HUI安卓宿主.静态上屏>(text.toString(), false);
 					return true;
 				}
 				@Override public boolean setComposingText(CharSequence text, int newCursorPosition) {
+					super.setComposingText(text, newCursorPosition);
 					#mem<HUI安卓宿主.静态上屏>(text.toString(), true);
 					return true;
 				}
 				@Override public boolean finishComposingText() {
+					super.finishComposingText();
 					#mem<HUI安卓宿主.静态结束组字>();
 					return true;
 				}
 				@Override public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+					super.deleteSurroundingText(beforeLength, afterLength);
 					for (int i = 0; i < beforeLength; i++)
 						#mem<HUI安卓宿主.静态按键>(67, 0);
 					for (int i = 0; i < afterLength; i++)
@@ -199,6 +215,13 @@
 					return true;
 				}
 			};
+			android.text.Editable editable = conn.getEditable();
+			if (editable != null) {
+				editable.replace(0, editable.length(), huiEditorText);
+				int cursor = Math.max(0, Math.min(huiEditorCursor, editable.length()));
+				android.text.Selection.setSelection(editable, cursor);
+			}
+			return conn;
 		}
 		@Override public android.view.accessibility.AccessibilityNodeProvider getAccessibilityNodeProvider() {
 			return new android.view.accessibility.AccessibilityNodeProvider() {
@@ -300,6 +323,18 @@
 	// false、键盘不出）。先 restartInput 逼输入法绑定
 	// 新编辑状态再隐式显示；350ms 后 ime inset 仍不可见
 	// 则 SHOW_FORCED（用户点输入框即明确意图）。
+	// 焦点切换时把 .t 文本/光标同步给 Java 编辑器镜像，
+	// restartInput 后 onCreateInputConnection 据此初始化
+	// Editable 与 initialSel。IME 发起的变更不回同步
+	// （会清组字区），镜像靠 super.* 跟随。
+	@静态
+	方法 同步编辑器(文本内容 : 文本, 光标 : 整数)
+		@code
+		huiEditorText = #文本内容 == null ? "" : #文本内容;
+		huiEditorCursor = #光标;
+		@end
+	结束 方法
+
 	@静态
 	方法 显示输入法(显示 : 逻辑型)
 		@code
@@ -569,6 +604,9 @@
 			焦点组件.获得焦点()
 		结束 如果
 		变量 需要输入 : 逻辑型 = 焦点组件 != 空 且 (焦点组件.语义角色 == HUI语义.输入框 或 焦点组件.语义角色 == HUI语义.下拉)
+		如果 需要输入 且 原生表面是否启用() == 假 则
+			HUI安卓宿主.同步编辑器(焦点组件.取编辑文本(), 焦点组件.取编辑光标())
+		结束 如果
 		如果 原生表面是否启用() 则
 			原生显示输入法(需要输入)
 		否则
