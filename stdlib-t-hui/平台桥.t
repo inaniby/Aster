@@ -33,7 +33,7 @@
 			置窗口布局(宿主画板)
 			组件基类.宿主画板 = 宿主画板
 			宿主已安装 = 真
-			同步系统深色()
+			HUI窗口.同步系统深色()
 		结束 如果
 		组件基类.请求刷新()
 	结束 方法
@@ -44,9 +44,14 @@
 
 	// 读系统 uiMode 同步深色标记，供主题跟随系统解析。
 	// 基本库无深色通道，此处是平台桥唯一 @code 叶子。
+	// 必须静态：实例 @code 叶子要 peer 接收者，入口窗口
+	// native 半无 peer 绑定，降级胶水拿伪 jobject 调
+	// CallVoidMethodA 真机 SIGSEGV（2026-12-21 双载体）。
+	// 经 安卓应用.取安卓应用() 读资源，与像素操作同路。
+	@静态
 	方法 同步系统深色()
 		@code
-		int 模式 = #this.getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+		int 模式 = #mem<安卓应用.取安卓应用>().getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
 		#mem<主题.设置系统深色>(模式 == android.content.res.Configuration.UI_MODE_NIGHT_YES);
 		@end
 	结束 方法

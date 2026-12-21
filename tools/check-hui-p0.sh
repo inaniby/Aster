@@ -68,6 +68,16 @@ grep -q "event-handler 启动窗口.创建完毕" "$TMP/dump.out" || {
     exit 1; }
 echo "PASS root-layout entry handler synthesized"
 
+# 2c. 平台桥 @code 叶子必须静态（旧败: 实例叶子 peer 接收者
+# 为伪 jobject，CallVoidMethodA 双载体 SIGSEGV 2026-12-21）
+grep -q "#this.getResources" stdlib-t-hui/平台桥.t && {
+    echo "FAIL platform bridge @code leaf uses #this receiver"
+    exit 1; }
+grep -A1 "^	@静态" stdlib-t-hui/平台桥.t | \
+    grep -q "方法 同步系统深色" || {
+    echo "FAIL 同步系统深色 is not a static leaf"; exit 1; }
+echo "PASS platform bridge dark-mode leaf is static"
+
 # 3. 计数器双载体构建 + 独立校验
 STDLIB79=$(find stdlib-t -name '*.t' | sort)
 HUI=$(find stdlib-t-hui -name '*.t' | sort)
