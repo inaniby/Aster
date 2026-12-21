@@ -25342,6 +25342,129 @@ static std::vector<P7Peer> p7DerivePeers(
     for (size_t i = 0; i < degrade.leaves.size(); i++)
         if (degrade.results[i].ok)
             leavesByOwner[degrade.leaves[i].owner].push_back(i);
+    // Strong-reference closure (2026-12-21 HUI counter tap
+    // crash): a degraded leaf/member body that ships with a
+    // selected peer can fixup-reference another .t class's peer
+    // binary without that class ever being selected -- e.g.
+    // #mem<触摸手势.单击> sget on a constants-only class with no
+    // leaf and no injected member, or #mem<主题.设置系统深色>
+    // invoke-static on a pure-.t class. The peer DexClass then
+    // does not exist at all (not a dex-gc prune: absent even
+    // with --no-dex-gc) and the first execution dies with
+    // NoClassDefFoundError. Close the selection over the strong
+    // fixup references (Field/Method owner, Type descriptor,
+    // plus the class types inside those descriptors) of every
+    // body that ships with a selected peer, to a fixpoint: a
+    // newly selected class's own leaves/member bodies ship too
+    // and are scanned in turn. Referenced members are recorded
+    // in forcedMembers so reachMember below generates them even
+    // when the reach-front never saw the reference (otherwise
+    // the crash would only move to NoSuchField/MethodError).
+    // Reverse mapping: a non-proxy class's peer binary is its
+    // tClassBinary; a @指代类 proxy's tClassBinary is the Java
+    // class itself (never select for that -- the Java class
+    // needs no peer) and only its holderBinary names a peer.
+    // New selections append after the pre-existing selection
+    // (base pull-in included) so existing peer order, and with
+    // it glue naming, is unchanged for programs that never hit
+    // this; joint dex-gc still prunes whatever the referencing
+    // body does not keep alive.
+    std::map<std::string, std::set<std::string>> forcedMembers;
+    {
+        std::map<std::string, std::string> peerBinaryToName;
+        for (const auto& cls : program.classes) {
+            std::string binary;
+            if (degrade.proxyTarget.count(cls.name)) {
+                auto hit = degrade.holderBinary.find(cls.name);
+                if (hit != degrade.holderBinary.end())
+                    binary = hit->second;
+            } else {
+                auto bit = degrade.tClassBinary.find(cls.name);
+                if (bit != degrade.tClassBinary.end())
+                    binary = bit->second;
+            }
+            if (!binary.empty())
+                peerBinaryToName.emplace(binary, cls.name);
+        }
+        auto selectBinary = [&](const std::string& binary,
+                                const std::string* member) {
+            auto it = peerBinaryToName.find(binary);
+            if (it == peerBinaryToName.end()) return;
+            select(it->second);
+            if (member && !member->empty())
+                forcedMembers[it->second].insert(*member);
+        };
+        auto selectDescTypes = [&](const std::string& desc) {
+            for (size_t at = desc.find('L');
+                 at != std::string::npos;
+                 at = desc.find('L', at + 1)) {
+                size_t semi = desc.find(';', at + 1);
+                if (semi == std::string::npos) break;
+                selectBinary(
+                    desc.substr(at + 1, semi - at - 1), nullptr);
+            }
+        };
+        std::function<void(const aster::dex::DexMethod&)>
+            scanMethod = [&](const aster::dex::DexMethod& method) {
+            for (const auto& fix : method.fixups) {
+                using Kind = aster::dex::DexRefFixup::Kind;
+                if (fix.kind == Kind::Field ||
+                    fix.kind == Kind::Method) {
+                    // Owner is a class descriptor L<binary>;
+                    // (array owners [L<binary>; strip the dims).
+                    std::string owner = fix.owner;
+                    size_t dims = owner.find_first_not_of('[');
+                    if (dims != std::string::npos && dims > 0)
+                        owner = owner.substr(dims);
+                    if (owner.size() >= 3 && owner.front() == 'L' &&
+                        owner.back() == ';')
+                        owner = owner.substr(1, owner.size() - 2);
+                    selectBinary(owner, &fix.name);
+                    selectDescTypes(fix.descriptor);
+                } else if (fix.kind == Kind::Type) {
+                    selectDescTypes(fix.descriptor);
+                }
+            }
+        };
+        auto scanClass = [&](const aster::dex::DexClass& cls) {
+            // Structural strong refs: the generated class cannot
+            // load without its superclass/interfaces, and a
+            // field's type is resolved with the field.
+            if (!cls.superName.empty())
+                selectBinary(cls.superName, nullptr);
+            for (const auto& iface : cls.interfaces)
+                selectBinary(iface, nullptr);
+            for (const auto& field : cls.fields)
+                selectDescTypes(field.type);
+            for (const auto& method : cls.methods)
+                scanMethod(method);
+        };
+        std::set<std::string> scanned;
+        for (size_t i = 0; i < selected.size(); i++) {
+            const std::string tName = selected[i];
+            if (!scanned.insert(tName).second) continue;
+            // .t base of a newly selected class (the pre-pass
+            // above covered the initial selection).
+            const aster::TClassDecl* decl = byName[tName];
+            if (decl->hasBase && byName.count(decl->base.name) &&
+                !degrade.proxyTarget.count(decl->base.name))
+                select(decl->base.name);
+            for (size_t leafIdx : leavesByOwner[tName]) {
+                scanMethod(degrade.results[leafIdx].method);
+                for (const auto& generated :
+                     degrade.results[leafIdx].generatedClasses)
+                    scanClass(generated);
+            }
+            auto memberIt = degrade.memberResults.find(tName);
+            if (memberIt != degrade.memberResults.end()) {
+                for (const auto& method : memberIt->second.methods)
+                    scanMethod(method);
+                for (const auto& generated :
+                     memberIt->second.generatedClasses)
+                    scanClass(generated);
+            }
+        }
+    }
     int glueIndex = 0;
     static const std::map<std::string, std::string> emptyNested;
     for (const std::string& tName : selected) {
@@ -25442,9 +25565,25 @@ static std::vector<P7Peer> p7DerivePeers(
         // supertype/interface method always forwards (the
         // framework may dispatch it), as do virtual/event/
         // default-event roots (already live in the reach set).
+        // A member strong-referenced by a shipping degraded
+        // body (forcedMembers, collected above) always
+        // generates: the reach-front does not see #mem-style
+        // DEX references, and skipping it would ship a sget /
+        // invoke against a missing member. The fixup names the
+        // DEX name, so also match the @输出名 form and the
+        // nativeGet/nativeSet accessor names a plain .t field
+        // is reached through.
+        auto forcedIt = forcedMembers.find(tName);
         auto reachMember = [&](const std::string& memberName) {
-            return !reach || !reach->active || isExplicit ||
-                   reach->memberLive(tName, memberName);
+            if (!reach || !reach->active || isExplicit ||
+                reach->memberLive(tName, memberName))
+                return true;
+            if (forcedIt == forcedMembers.end()) return false;
+            const std::set<std::string>& forced = forcedIt->second;
+            return forced.count(memberName) > 0 ||
+                   forced.count(outputNameFor(memberName)) > 0 ||
+                   forced.count("nativeGet" + memberName) > 0 ||
+                   forced.count("nativeSet" + memberName) > 0;
         };
         auto isJavaOverride = [&](const std::string& dexName,
                                   const std::string& descriptor) {

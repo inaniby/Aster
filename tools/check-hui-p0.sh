@@ -215,4 +215,129 @@ for carrier in activity native; do
     "$BIN" verify-t-apk "$TMP/counter-$carrier.apk" >/dev/null 2>&1
     echo "PASS hui counter $carrier build+verify $(wc -c <"$TMP/counter-$carrier.apk") B"
 done
+
+# 3b. peer 强引用闭包（旧败: 点按即崩 NoClassDefFoundError
+# P0ff6661，2026-12-21 真机双载体）。支持触摸 @code 叶子
+# #mem<触摸手势.单击> sget 常量类 peer，但触摸手势无叶子/
+# 无注入成员从未被选 peer，类定义根本不在 DEX（--no-dex-gc
+# 亦无）；同族 #mem<主题.设置系统深色> invoke-static 纯 .t
+# 类方法同样指向未定义 peer。独立解析 DEX 字节（不信编译器
+# 自报）: 所有指向 /p/ peer 类的 field/method 引用 owner
+# 必须有 class_def，且 单击 字段 / 设置系统深色 方法必须
+# 真在 owner 的 class_data 里（防只补类不补成员的
+# NoSuchField/MethodError）。ASTER_OLD 给定时旧包同检查
+# 必须失败（旧败腿）。
+cat >"$TMP/dex-peer-closure.py" <<'PYEOF'
+import struct, sys, zipfile
+def parse(data):
+    u32 = lambda o: struct.unpack_from('<I', data, o)[0]
+    u16 = lambda o: struct.unpack_from('<H', data, o)[0]
+    assert data[:4] == b'dex\n', 'not a dex'
+    s_cnt, s_off = u32(56), u32(60)
+    t_cnt, t_off = u32(64), u32(68)
+    f_cnt, f_off = u32(80), u32(84)
+    m_cnt, m_off = u32(88), u32(92)
+    c_cnt, c_off = u32(96), u32(100)
+    def mutf8(o):
+        while data[o] & 0x80:
+            o += 1
+        o += 1
+        end = data.index(b'\0', o)
+        return data[o:end].decode('utf-8', 'surrogatepass')
+    strings = [mutf8(u32(s_off + 4 * i)) for i in range(s_cnt)]
+    types = [strings[u32(t_off + 4 * i)] for i in range(t_cnt)]
+    fields = []
+    for i in range(f_cnt):
+        o = f_off + 8 * i
+        fields.append((types[u16(o)], types[u16(o + 2)],
+                       strings[u32(o + 4)]))
+    methods = []
+    for i in range(m_cnt):
+        o = m_off + 8 * i
+        methods.append((types[u16(o)], strings[u32(o + 4)]))
+    def uleb(o):
+        v = 0; s = 0
+        while True:
+            b = data[o]; o += 1
+            v |= (b & 0x7f) << s; s += 7
+            if not b & 0x80:
+                return v, o
+    defined = {}
+    for i in range(c_cnt):
+        o = c_off + 32 * i
+        name = types[u32(o)]
+        data_off = u32(o + 24)
+        flds = set(); mths = set()
+        if data_off:
+            p = data_off
+            sf, p = uleb(p); inf, p = uleb(p)
+            dm, p = uleb(p); vm, p = uleb(p)
+            idx = 0
+            for _ in range(sf + inf):
+                if _ == sf:
+                    idx = 0
+                d, p = uleb(p); idx += d
+                acc, p = uleb(p)
+                flds.add(fields[idx][2])
+            idx = 0
+            for _ in range(dm + vm):
+                if _ == dm:
+                    idx = 0
+                d, p = uleb(p); idx += d
+                acc, p = uleb(p); co, p = uleb(p)
+                mths.add(methods[idx][1])
+        defined[name] = (flds, mths)
+    return fields, methods, defined
+bad = []
+for path in sys.argv[1:]:
+    z = zipfile.ZipFile(path)
+    for entry in z.namelist():
+        if not entry.endswith('.dex'):
+            continue
+        fields, methods, defined = parse(z.read(entry))
+        for owner, typ, name in fields:
+            if '/p/' in owner and owner not in defined:
+                bad.append('%s field %s.%s:%s owner undefined'
+                           % (path, owner, name, typ))
+        for owner, name in methods:
+            if '/p/' in owner and owner not in defined:
+                bad.append('%s method %s.%s owner undefined'
+                           % (path, owner, name))
+        for owner, typ, name in fields:
+            if name == '单击' and owner in defined and \
+                    '单击' not in defined[owner][0]:
+                bad.append('%s 单击 not in %s class_data'
+                           % (path, owner))
+        for owner, name in methods:
+            if name == '设置系统深色' and owner in defined and \
+                    '设置系统深色' not in defined[owner][1]:
+                bad.append('%s 设置系统深色 not in %s class_data'
+                           % (path, owner))
+for line in bad:
+    print('UNDEF', line)
+sys.exit(1 if bad else 0)
+PYEOF
+for carrier in activity native; do
+    python3 "$TMP/dex-peer-closure.py" "$TMP/counter-$carrier.apk" || {
+        echo "FAIL counter $carrier dex has peer refs to undefined classes"
+        exit 1; }
+    echo "PASS counter $carrier dex peer-ref closure"
+done
+if [ -n "${ASTER_OLD:-}" ]; then
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --placeholder-externals --runtime-dir src/runtime \
+        --package com.example.hui_counter --label HUI计数器 \
+        --so-name huicounter $STDLIB79 $HUI \
+        examples/hui-counter/main.t \
+        -o "$TMP/counter-old.apk" >"$TMP/counter-old.out" 2>&1 \
+        || { cat "$TMP/counter-old.out"; exit 1; }
+    if python3 "$TMP/dex-peer-closure.py" \
+            "$TMP/counter-old.apk" >"$TMP/counter-old.closure"; then
+        echo "FAIL old binary counter dex already closed (old-fail shape gone)"
+        exit 1
+    fi
+    grep -q "单击" "$TMP/counter-old.closure" || {
+        cat "$TMP/counter-old.closure"; exit 1; }
+    echo "PASS old binary counter dex peer refs undefined (old-fail leg)"
+fi
 echo "ALL PASS: check-hui-p0"
