@@ -477,6 +477,32 @@ for carrier in activity native; do
     echo "PASS hui counter $carrier build+verify $(wc -c <"$TMP/counter-$carrier.apk") B"
 done
 
+# 3a. 链接器 store-pair 融合不得吞 FP store（旧败:
+# isStrSp 掩码漏 V 位，str x0,[sp]; str d0,[sp,#8] 被融合为
+# stp x0,x0,[sp]，首个小数参数槽被 self 指针覆盖，HUI 组件
+# 矩形写坏 (0,0,0,48) 真机无像素 2026-12-21 device15；
+# 旧包 .so 内 stnp x0,x0,[sp] 61 处）。独立查最终 APK 字节:
+# stp/stnp x0,x0,[sp] 必须 0 处（合法代码不会把同一寄存器
+# 存两遍相邻槽）。
+python3 - "$TMP/counter-activity.apk" "$TMP/counter-native.apk" <<'PYEOF'
+import struct, sys, zipfile
+bad = 0
+for path in sys.argv[1:]:
+    z = zipfile.ZipFile(path)
+    for entry in z.namelist():
+        if not entry.endswith('.so'):
+            continue
+        so = z.read(entry)
+        for pat in (0xa90003e0, 0xa80003e0):
+            n = so.count(struct.pack('<I', pat))
+            if n:
+                print(f"FAIL {path} {entry}: stp/stnp x0,x0,[sp] x{n}")
+                bad += n
+if bad:
+    sys.exit(1)
+print("PASS no FP store swallowed by pair fusion (stp x0,x0 absent)")
+PYEOF
+
 # 3b. peer 强引用闭包（旧败: 点按即崩 NoClassDefFoundError
 # P0ff6661，2026-12-21 真机双载体）。支持触摸 @code 叶子
 # #mem<触摸手势.单击> sget 常量类 peer，但触摸手势无叶子/
