@@ -23,34 +23,27 @@
 @常量类型(整数)
 @需求值类型(整数)
 类 触摸动作
+	// 值照 android.view.MotionEvent（android.jar 核对）。
+	// 必须字面初值：@code 静态块只赋 Java peer 字段，
+	// .t 侧读的是 native 全局，无初值恒 0（2026-12-21
+	// HUI 真机点按不生效：抬起 1 与全 0 常量永不相等）。
 	@静态
-	常量 按下 : 触摸动作?
+	常量 按下 : 触摸动作 = 0
 
 	@静态
-	常量 移动 : 触摸动作?
+	常量 移动 : 触摸动作 = 2
 
 	@静态
-	常量 抬起 : 触摸动作?
+	常量 抬起 : 触摸动作 = 1
 
 	@静态
-	常量 多点按下 : 触摸动作?
+	常量 多点按下 : 触摸动作 = 5
 
 	@静态
-	常量 多点抬起 : 触摸动作?
+	常量 多点抬起 : 触摸动作 = 6
 
 	@静态
-	常量 取消 : 触摸动作?
-
-	@code
-	static {
-		#按下 = android.view.MotionEvent.ACTION_DOWN;
-		#移动 = android.view.MotionEvent.ACTION_MOVE;
-		#抬起 = android.view.MotionEvent.ACTION_UP;
-		#多点按下 = android.view.MotionEvent.ACTION_POINTER_DOWN;
-		#多点抬起 = android.view.MotionEvent.ACTION_POINTER_UP;
-		#取消 = android.view.MotionEvent.ACTION_CANCEL;
-	}
-	@end
+	常量 取消 : 触摸动作 = 3
 结束 类
 
 @指代类("android.view.MotionEvent")
@@ -112,22 +105,15 @@
 @常量类型(整数)
 @需求值类型(整数)
 类 拖放动作
+	// 值照 android.view.DragEvent，字面初值理由同 触摸动作。
 	@静态
-	常量 开始拖放 : 拖放动作?
+	常量 开始拖放 : 拖放动作 = 1
 
 	@静态
-	常量 结束拖放 : 拖放动作?
+	常量 结束拖放 : 拖放动作 = 4
 
 	@静态
-	常量 放下 : 拖放动作?
-
-	@code
-	static {
-		#开始拖放 = android.view.DragEvent.ACTION_DRAG_STARTED;
-		#结束拖放 = android.view.DragEvent.ACTION_DRAG_ENDED;
-		#放下 = android.view.DragEvent.ACTION_DROP;
-	}
-	@end
+	常量 放下 : 拖放动作 = 3
 结束 类
 
 @指代类("android.view.DragEvent")
@@ -158,22 +144,15 @@
 @常量类型(整数)
 @需求值类型(整数)
 类 按键动作
+	// 值照 android.view.KeyEvent，字面初值理由同 触摸动作。
 	@静态
-	常量 按下 : 按键动作?
+	常量 按下 : 按键动作 = 0
 
 	@静态
-	常量 放开 : 按键动作?
+	常量 放开 : 按键动作 = 1
 
 	@静态
-	常量 同时按下多个 : 按键动作?
-
-	@code
-	static {
-		#按下 = android.view.KeyEvent.ACTION_DOWN;
-		#放开 = android.view.KeyEvent.ACTION_UP;
-		#同时按下多个 = android.view.KeyEvent.ACTION_MULTIPLE;
-	}
-	@end
+	常量 同时按下多个 : 按键动作 = 2
 结束 类
 
 

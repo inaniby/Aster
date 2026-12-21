@@ -5,7 +5,7 @@
 set -eu
 BIN="${1:-build/aster}"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-TMP=$(mktemp -d /tmp/check-hui-p0.XXXXXX)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/check-hui-p0.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 cd "$ROOT"
 BIN=$(CDPATH= cd -- "$(dirname -- "$BIN")" && pwd)/$(basename -- "$BIN")
@@ -501,6 +501,69 @@ for path in sys.argv[1:]:
 if bad:
     sys.exit(1)
 print("PASS no FP store swallowed by pair fusion (stp x0,x0 absent)")
+PYEOF
+
+# 3a2. 触摸动作常量初值（旧败: 常量无字面初值、靠 @code
+# 静态块赋 Java peer 字段，.t 侧读 native 全局恒 0，
+# 抬起=1 永不相等，HUI 按钮点按不触发 2026-12-21 device17
+# 渲染双过点按双败）。独立查最终 APK .so 符号表+数据段:
+# 触摸动作 按下/移动/抬起/取消 全局初值必须 0/2/1/3
+# （.bss 零初值计 0；旧包四者全 .bss=0 必须失败）。
+"$BIN" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir src/runtime --package com.example.hui_counter \
+    --label HUI计数器 --so-name huicounter --no-strip \
+    $STDLIB79 $HUI examples/hui-counter/main.t \
+    -o "$TMP/counter-nostrip.apk" >"$TMP/nostrip.out" 2>&1 \
+    || { cat "$TMP/nostrip.out"; exit 1; }
+python3 - "$TMP/counter-nostrip.apk" <<'PYEOF'
+import struct, sys, zipfile
+owner = 'e8a7a6e691b8e58aa8e4bd9c'  # 触摸动作 utf8 hex
+expect = {'e68c89e4b88b': 0, 'e7a7bbe58aa8': 2,
+          'e68aace8b5b7': 1, 'e58f96e6b688': 3}
+z = zipfile.ZipFile(sys.argv[1])
+so = [z.read(n) for n in z.namelist() if n.endswith('.so')][0]
+shoff = struct.unpack_from('<Q', so, 0x28)[0]
+shentsize, shnum, shstrndx = struct.unpack_from('<HHH', so, 0x3a)
+secs = []
+for i in range(shnum):
+    name, typ, flags, addr, off, size, link, info, al, ent = \
+        struct.unpack_from('<IIQQQQIIQQ', so, shoff + i * shentsize)
+    secs.append((name, typ, addr, off, size, link, ent))
+shstr = secs[shstrndx][3]
+def secname(n):
+    return so[shstr + n:so.index(b'\0', shstr + n)].decode()
+syms = {}
+for name, typ, addr, off, size, link, ent in secs:
+    if secname(name) != '.symtab':
+        continue
+    stroff = secs[link][3]
+    for j in range(size // ent):
+        noff, inf, oth, shndx, value, sz = struct.unpack_from(
+            '<IBBHQQ', so, off + j * ent)
+        if noff:
+            syms[so[stroff + noff:so.index(b'\0', stroff + noff)]
+                 .decode()] = (value, shndx)
+bad = 0
+for field, want in expect.items():
+    sym = '__aster_cn_static_field_%s_%s' % (owner, field)
+    if sym not in syms:
+        print('FAIL touch-action constant symbol missing', sym)
+        bad += 1
+        continue
+    value, shndx = syms[sym]
+    sec = secs[shndx]
+    if sec[1] == 8:  # SHT_NOBITS: zero-initialized
+        got = 0
+    else:
+        got = struct.unpack_from(
+            '<i', so, sec[3] + (value - sec[2]))[0]
+    if got != want:
+        print('FAIL touch-action constant', field, 'got', got,
+              'want', want)
+        bad += 1
+if bad:
+    sys.exit(1)
+print('PASS touch-action constants initialized 0/2/1/3 in .so')
 PYEOF
 
 # 3b. peer 强引用闭包（旧败: 点按即崩 NoClassDefFoundError
