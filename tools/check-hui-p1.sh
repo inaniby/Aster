@@ -442,8 +442,8 @@ for needle in "原生填充矩形" "记录呈现帧" "保留帧复合"; do
     grep -q "$needle" stdlib-t-hui/光栅.t || {
         echo "FAIL raster deep-fix missing $needle"; exit 1; }
 done
-grep -q "保留帧代次 == 组件基类.全绘代次" stdlib-t-hui/光栅.t || {
-    echo "FAIL retained frame not generation-gated (device62 ghost rollback)"; exit 1; }
+grep -q "保留帧已禁用 : 逻辑型 = 真" stdlib-t-hui/光栅.t || {
+    echo "FAIL retained frame not disabled (device63 ghost still present)"; exit 1; }
 if grep -R -q "方法 对账脏矩形\|方法 登记脏矩形\|脏矩形数\|脏矩形表\|脏区可局部" stdlib-t-hui/; then
     echo "FAIL dirty-rect partial repaint still present (device62 ghost rollback)"
     grep -R -n "方法 对账脏矩形\|方法 登记脏矩形\|脏矩形数\|脏矩形表\|脏区可局部" stdlib-t-hui/
@@ -589,21 +589,30 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 		如果 最大差异 > 2000 则
 			返回 1
 		结束 如果
-		// 浮层底帧快照: 保存后遮罩、恢复、再遮罩,
-		// 角像素恒定 (重复遮罩变黑回归)。
+		// 保留帧已禁用 (device63 亲测残影仍在): 底图
+		// 保存/恢复/滚动平移全拒绝, 每帧整屏填充+整树
+		// 重绘; 旧树三者皆可用, 本探针必 FAIL。遮罩后
+		// 重新填充角像素回背景色 (alpha 不逐帧叠加)。
 		根.标记绘制脏()
 		画一帧(画布)
-		如果 画布.保存底图() == 假 则
-			控制台.输出行([[底图保存失败]])
+		如果 画布.保存底图() 则
+			控制台.输出行([[保留帧未禁用=底图保存可用]])
 			返回 1
 		结束 如果
+		如果 画布.恢复底图() 则
+			控制台.输出行([[保留帧未禁用=底图恢复可用]])
+			返回 1
+		结束 如果
+		如果 画布.滚动平移(0.0, 56.0, 403.0, 794.0, 40.0) 则
+			控制台.输出行([[保留帧未禁用=滚动平移可用]])
+			返回 1
+		结束 如果
+		控制台.输出行([[保留帧禁用=通过]])
 		变量 遮罩笔 : HUI画笔 = HUI绘制工具.配置画笔(HUI颜色.修改透明度(0XFF000000, 128), 16.0, 假)
 		画布.画矩形(0.0, 0.0, 411.428, 914.285, 遮罩笔)
 		变量 数据二 : 整数[] = 画布.取像素()
 		变量 角一 : 整数 = 数据二[1000]
-		如果 画布.恢复底图() == 假 则
-			返回 1
-		结束 如果
+		画布.填充(主题.背景色)
 		画布.画矩形(0.0, 0.0, 411.428, 914.285, 遮罩笔)
 		变量 角二 : 整数 = 数据二[1000]
 		控制台.输出行([[遮罩角=]] + 角一.到文本() + [[/]] + 角二.到文本())
@@ -641,8 +650,8 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 		根.标记绘制脏()
 		画一帧(画布)
 		画布.记录呈现帧(假)
-		如果 画布.保留帧可用() == 假 则
-			控制台.输出行([[保留帧基线不可用]])
+		如果 画布.保留帧可用() 则
+			控制台.输出行([[保留帧未禁用=呈现后仍可用]])
 			返回 1
 		结束 如果
 		变量 内容二 : 组件基类 = 滚.取子组件(0)
@@ -689,7 +698,7 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 			控制台.输出行([[矩形填充像素失败]])
 			返回 1
 		结束 如果
-		控制台.输出行([[浮层快照探针=通过]])
+		控制台.输出行([[保留帧禁用探针=通过]])
 		返回 0
 	结束 方法
 结束 类
@@ -706,8 +715,8 @@ grep -q "平移差异最大值=" "$TMP/hui-blit.out" || {
     echo "FAIL blit probe no diff report"; cat "$TMP/hui-blit.out"; exit 1; }
 grep -q "全量差异=" "$TMP/hui-blit.out" || {
     echo "FAIL dirty-rect rollback probe"; cat "$TMP/hui-blit.out"; exit 1; }
-grep -q "浮层快照探针=通过" "$TMP/hui-blit.out" || {
-    echo "FAIL overlay snapshot/dirty routing probe"; cat "$TMP/hui-blit.out"; exit 1; }
-echo "PASS native scroll blit + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 全量差异 "$TMP/hui-blit.out")"
+grep -q "保留帧禁用探针=通过" "$TMP/hui-blit.out" || {
+    echo "FAIL retained-frame disabled/dirty routing probe"; cat "$TMP/hui-blit.out"; exit 1; }
+echo "PASS retained-frame disabled + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 全量差异 "$TMP/hui-blit.out")"
 
 echo "check-hui-p1 PASS"
