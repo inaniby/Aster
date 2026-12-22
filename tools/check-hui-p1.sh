@@ -101,6 +101,20 @@ if grep -qE "^[[:space:]]*跳过循环" stdlib-t-hui/输入.t; then
 fi
 echo "PASS B2 select-word break needle (device79 ANR)"
 
+# B3 选项探针: 选项数组含竖线/禁用项/长列表浮层滚动/
+# 底部锚点翻转双载体。旧树无 examples/hui-options 且
+# 文本数组元素赋值编译拒绝 (expected ptr, got string),
+# 旧 FAIL; 新树 PASS。
+build_verify optionsprobe examples/hui-options/main.t
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/optionsprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/options.so" 2>/dev/null || true
+    for needle in "甲|乙" "红|蓝" 禁用城市 条目20; do
+        grep -aq "$needle" "$TMP/options.so" || {
+            echo "FAIL B3 native so missing $needle"; exit 1; }
+    done
+    echo "PASS B3 options array/disabled needles"
+fi
+
 # 输入法/无障碍桥在安卓窗口包内（DEX 字符串独立检查）
 if command -v strings >/dev/null 2>&1; then
     unzip -p "$TMP/settings-activity.apk" classes.dex >"$TMP/classes.dex" 2>/dev/null || true
@@ -1448,6 +1462,163 @@ print(f"semantic probe nodes={len(snap['nodes'])} snapshot={snap_bytes}B diff1={
 PYEOF
     echo "FAIL semantic probe assertions"; cat "$TMP/hui-sem.out"; exit 1; }
 echo "PASS semantic frame snapshot/diff/actions probe (S0/S1)"
+# B3 选项形态行为探针 (Linux+qemu): 模型拆拼/复制隔离/
+# 禁用清理/顺序无关、浮层翻转几何/滚动钳制/语义子项。
+# 旧树: 文本数组元素赋值 type mismatch 编译失败即旧
+# FAIL (2026-12-22 探针 a/b/c 三形态同错), 新树 PASS。
+cat >"$TMP/hui-options.t" <<'TEOF'
+包名 探针.选项
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		// 禁用项先于选项数组设置 (顺序无关), 重复去重
+		变量 下拉 : 下拉选择 = 创建 下拉选择
+		下拉.禁用项 = {1, 1, 99}
+		变量 表 : 文本[] = {[[甲|乙]], [[丙]], [[丁]]}
+		下拉.选项数组 = 表
+		表[0] = [[被改]]
+		下拉.选中索引 = 0
+		控制台.输出行([[选中文本=]] + 下拉.选中文本)
+		控制台.输出行([[旧读回=]] + 下拉.选项)
+		变量 读回 : 文本[] = 下拉.选项数组
+		读回[1] = [[被改]]
+		控制台.输出行([[复制隔离=]] + 下拉.选项数组[1])
+		打印整数([[禁用数]], 取数组长度(下拉.禁用项))
+		下拉.选中索引 = 1
+		打印整数([[禁用选中]], 下拉.选中索引)
+		打印逻辑([[语义选禁用]], 下拉.处理语义动作(HUI语义动作.选定, [[1]]))
+		打印逻辑([[语义选可用]], 下拉.处理语义动作(HUI语义动作.选定, [[2]]))
+		下拉.处理按键(21, 0)
+		打印整数([[左键跳禁用]], 下拉.选中索引)
+		下拉.处理按键(22, 0)
+		打印整数([[右键跳禁用]], 下拉.选中索引)
+		// 旧文本形态仍可写, 空数组零长
+		下拉.选项 = [[一|二]]
+		控制台.输出行([[旧形态=]] + 下拉.选项数组[1])
+		下拉.选项数组 = {}
+		下拉.禁用项 = {}
+		打印整数([[空选项长]], 取数组长度(下拉.选项数组))
+		打印整数([[空禁用长]], 取数组长度(下拉.禁用项))
+		// 组合框: 含竖线文本命中可用项, 禁用文本不报选中
+		变量 组合 : 组合框 = 创建 组合框
+		组合.选项数组 = {[[红|蓝]], [[禁用色]], [[绿色]]}
+		组合.禁用项 = {1}
+		组合.文本 = [[红|蓝]]
+		打印整数([[组合选中]], 组合.选中索引)
+		组合.文本 = [[禁用色]]
+		打印整数([[组合禁用选中]], 组合.选中索引)
+		打印逻辑([[组合语义选禁用]], 组合.处理语义动作(HUI语义动作.选定, [[1]]))
+		// 浮层: 24 项底部锚点向上翻转 + 限高滚动
+		变量 长表 : 文本[24]
+		变量 i : 整数 = 0
+		循环(i < 24)
+			长表[i] = [[项]] + (100 + i).到文本()
+			i = i + 1
+		结束 循环
+		变量 模型 : HUI选项模型 = 创建 HUI选项模型
+		模型.设置选项数组(长表)
+		模型.设置禁用项({0, 23})
+		变量 浮层 : HUI选项浮层 = 创建 HUI选项浮层
+		浮层.选项模型 = 模型
+		浮层.当前索引 = 18
+		浮层.高亮索引 = 18
+		浮层.锚左 = 20.0
+		浮层.锚上 = 800.0
+		浮层.锚宽 = 371.0
+		浮层.锚高 = 56.0
+		浮层.排布(0.0, 0.0, 411.0, 914.0)
+		打印逻辑([[底部向上]], 浮层.是否向上展开)
+		打印整数([[底部列表上]], (浮层.列表上() : 整数))
+		打印整数([[底部列表高]], (浮层.列表高() : 整数))
+		打印整数([[最大滚动]], (浮层.最大滚动偏移() : 整数))
+		浮层.设置滚动偏移(99999.0)
+		打印整数([[钳制偏移]], (浮层.滚动偏移 : 整数))
+		打印整数([[首可见]], 浮层.取语义子项首可见())
+		打印整数([[可见数]], 浮层.取语义子项可见数量())
+		打印整数([[子项总数]], 浮层.取语义子项总数())
+		打印逻辑([[禁用子项可用]], 浮层.取语义子项可用(23))
+		打印逻辑([[浮层语义选禁用]], 浮层.处理语义动作(HUI语义动作.选定, [[23]]))
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(浮层, 空, 1.0, 411.0, 914.0, 1000)
+		控制台.输出行([[OPTSNAP=]] + HUI语义桥.快照JSON(帧))
+		// 顶部锚点向下展开, 高度限到下方可用
+		变量 顶浮层 : HUI选项浮层 = 创建 HUI选项浮层
+		顶浮层.选项模型 = 模型
+		顶浮层.当前索引 = 2
+		顶浮层.高亮索引 = 2
+		顶浮层.锚左 = 20.0
+		顶浮层.锚上 = 100.0
+		顶浮层.锚宽 = 371.0
+		顶浮层.锚高 = 56.0
+		顶浮层.排布(0.0, 0.0, 411.0, 914.0)
+		打印逻辑([[顶部向上]], 顶浮层.是否向上展开)
+		打印整数([[顶部列表高]], (顶浮层.列表高() : 整数))
+		控制台.输出行([[选项探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-options.t" \
+    -o "$TMP/hui-options" >"$TMP/hui-options.build.log" 2>&1 || {
+    echo "FAIL B3 options probe build"; tail -5 "$TMP/hui-options.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-options" >"$TMP/hui-options.out" 2>&1 || {
+    echo "FAIL B3 options probe run"; cat "$TMP/hui-options.out"; exit 1; }
+python3 - "$TMP/hui-options.out" <<'PYEOF2' || {
+import json, sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+kv = {}; snap = None
+for line in lines:
+    if line.startswith('OPTSNAP='): snap = json.loads(line[8:])
+    elif '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+assert kv['选中文本'] == '甲|乙', kv
+assert kv['旧读回'] == '甲|乙|丙|丁', kv
+assert kv['复制隔离'] == '丙', kv
+assert kv['禁用数'] == '2', kv
+assert kv['禁用选中'] == '-1' and kv['语义选禁用'] == '0', kv
+assert kv['语义选可用'] == '1', kv
+assert kv['左键跳禁用'] == '0' and kv['右键跳禁用'] == '2', kv
+assert kv['旧形态'] == '二', kv
+assert kv['空选项长'] == '0' and kv['空禁用长'] == '0', kv
+assert kv['组合选中'] == '0' and kv['组合禁用选中'] == '-1', kv
+assert kv['组合语义选禁用'] == '0', kv
+assert kv['底部向上'] == '1', kv
+assert int(kv['底部列表上']) + int(kv['底部列表高']) <= 800, kv
+assert int(kv['最大滚动']) > 0 and kv['钳制偏移'] == kv['最大滚动'], kv
+assert int(kv['首可见']) > 0 and 0 < int(kv['可见数']) < 24, kv
+assert kv['子项总数'] == '24', kv
+assert kv['禁用子项可用'] == '0' and kv['浮层语义选禁用'] == '0', kv
+assert kv['顶部向上'] == '0' and int(kv['顶部列表高']) == 746, kv
+assert kv.get('选项探针') == '通过', kv
+assert snap, 'missing overlay snapshot'
+labels = [n['label'] for n in snap['nodes']]
+assert '项123' in labels and '项100' not in labels, labels
+disabled = [n for n in snap['nodes'] if n['label'] == '项123'][0]
+assert 'enabled' not in disabled['state'], disabled
+assert not disabled['actions'], disabled
+print(f"B3 options probe first={kv['首可见']} visible={kv['可见数']} maxscroll={kv['最大滚动']}")
+PYEOF2
+    echo "FAIL B3 options probe assertions"; cat "$TMP/hui-options.out"; exit 1; }
+echo "PASS B3 options array/disabled/overlay probe"
+
 # 标识编译期校验: 重复/非法标识具名报错 (旧编译器无此
 # 校验、构建成功必 FAIL 本针)
 cat >"$TMP/hui-sem-dup.t" <<'TEOF'

@@ -268,9 +268,25 @@ inline bool tyIsPtrToStruct(Ty t) { return t.k == Ty::Ptr && t.sid >= 0; }
 
 inline bool tyIsPtrToElem(Ty t) { return t.k == Ty::Ptr && t.ew >= 0; }
 
-inline Ty ptrElemType(Ty t) { Ty e(t.ekind); e.sid = t.esid; return e; }
+// A string element (文本[]) rides as ekind=Ptr with esid=-2: the
+// element's isString bit has no slot of its own in the (ekind, esid)
+// pair, and -2 is distinct from both a bare ptr element (esid=-1)
+// and every struct index. Without it a 文本[] element typed as a
+// bare ptr and storing a string into it was refused (B3 probe
+// 2026-12-22). The cache/registry serialisations already carry
+// esid verbatim, so no format change rides along.
+inline Ty ptrElemType(Ty t) {
+    if (t.ekind == Ty::Ptr && t.esid == -2) return Ty::string();
+    Ty e(t.ekind); e.sid = t.esid; return e;
+}
 
-inline Ty tyPtrToElem(Ty e) { Ty t(Ty::Ptr); t.ekind = e.k; t.esid = e.sid; t.ew = (int)tySize(e); return t; }
+inline Ty tyPtrToElem(Ty e) {
+    Ty t(Ty::Ptr);
+    t.ekind = e.k;
+    t.esid = e.isString ? -2 : e.sid;
+    t.ew = (int)tySize(e);
+    return t;
+}
 
 inline Ty ptrStrideType(Ty t) {
     if (tyIsPtrToElem(t)) return ptrElemType(t);
