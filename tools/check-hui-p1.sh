@@ -864,6 +864,17 @@ grep -q "display.getRealMetrics(metrics)" stdlib-t-hui/平台桥.t || {
     echo "FAIL density not from real display metrics (device72)"; exit 1; }
 grep -q "applyComponentProp" src/manifest/manifest.cpp || {
     echo "FAIL configChanges union merge missing (device72)"; exit 1; }
+# device73 回归: ':' 转换优先级 10 高于 '*' 9,
+# (节点.左 * 密度 : 整数) 先把密度 2.625 截成 2 再乘,
+# bounds 行距恒 108px。乘积须先括号再转换; 旧树无
+# ((节点.左 * 密度) : 整数) 必 FAIL, 新树 PASS。
+grep -q "((节点.左 \* 密度) : 整数)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL bounds cast truncates density first (device73)"; exit 1; }
+grep -q "((组件基类.滚动视口左 \* 密度) : 整数)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL scroll region cast truncates density first (device73)"; exit 1; }
+if grep -rqE '\* 密度 : 整数' stdlib-t-hui/; then
+    echo "FAIL unparenthesised density cast remains (device73)"; exit 1
+fi
 grep -q 'supports-screens android:anyDensity="true"' \
     stdlib-t-hui/平台桥.t || {
     echo "FAIL manifest lacks supports-screens anyDensity (device71)"; exit 1; }
