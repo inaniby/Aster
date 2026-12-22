@@ -13882,7 +13882,13 @@ static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
         for(auto& ann:program.packageAnnotations)
             merged.packageAnnotations.push_back(std::move(ann));
         for(auto& cls:program.classes)merged.classes.push_back(std::move(cls));
+        for(auto& w:program.warnings)
+            merged.warnings.push_back(std::move(w));
     }
+    // Parse warnings (TD-W-101 cast precedence) ride the
+    // notes channel: text warnings by default, structured
+    // warning entries under --diagnostics-json.
+    diagEmitNotes(merged.warnings,"aster: warning: ");
     tDefinesAppend(merged);
     return merged;
 }

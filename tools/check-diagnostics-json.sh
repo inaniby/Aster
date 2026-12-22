@@ -138,6 +138,48 @@ print("warning ok:", warns[0])
 PYEOF
 echo "PASS warning JSON (TD-F-301, success=true)"
 
+# --- cast-precedence warning TD-W-101 (2026-12-22 device73
+# bounds): `a * b : 整数` converts only b (cast binds
+# tighter than *), `(a * b) : 整数` and `a * (b : 整数)`
+# stay silent. Old binary: no TD-W-101 anywhere (old FAIL).
+cat >"$TMP/cast.t" <<'EOF'
+类 启动类
+    方法 启动方法()
+        变量 密度 : 小数 = 2.625
+        变量 左 : 整数 = 411
+        变量 坏 : 整数 = 左 * 密度 : 整数
+        变量 好一 : 整数 = (左 * 密度) : 整数
+        变量 好二 : 整数 = 左 * (密度 : 整数)
+        控制台.输出行(坏 + 好一 + 好二)
+    结束 方法
+结束 类
+EOF
+"$BIN" diagnose-t "$TMP/cast.t" >"$TMP/cast.diag" 2>&1
+[ "$(grep -c 'TD-W-101' "$TMP/cast.diag")" = 1 ] || {
+    echo "FAIL cast diagnose-t warning count"; cat "$TMP/cast.diag"; exit 1; }
+grep -q "cast.t:5:" "$TMP/cast.diag" || {
+    echo "FAIL cast warning line"; cat "$TMP/cast.diag"; exit 1; }
+"$BIN" build-t --linux --diagnostics-json "$TMP/cast.t" \
+    -o "$TMP/cast.out" >"$TMP/cast.stdout" 2>"$TMP/cast.stderr"
+json_of "$TMP/cast.stderr" >"$TMP/cast.json"
+python3 - "$TMP/cast.json" "$TMP/cast.t" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+assert doc["success"] is True, doc
+warns = [d for d in doc["diagnostics"]
+         if d["severity"] == "warning" and d["code"] == "TD-W-101"]
+assert len(warns) == 1, doc
+assert warns[0]["file"] == sys.argv[2], warns
+assert warns[0]["line"] == 5 and warns[0]["column"] > 0, warns
+print("cast warning ok:", warns[0])
+PYEOF
+# text form without the flag carries the same warning
+"$BIN" build-t --linux "$TMP/cast.t" -o "$TMP/cast2.out" \
+    >"$TMP/cast2.stdout" 2>"$TMP/cast2.stderr"
+grep -q "aster: warning: TD-W-101" "$TMP/cast2.stderr" || {
+    echo "FAIL cast text warning"; cat "$TMP/cast2.stderr"; exit 1; }
+echo "PASS cast-precedence warning (TD-W-101, parens silent)"
+
 # --- clean success: empty diagnostics, artifact byte-identical ---
 # (empty entry, no library: a --linux build always carries the
 # library's own TD-F-301 变体型 warnings, asserted below.)

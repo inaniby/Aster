@@ -489,6 +489,11 @@ struct TExpr {
     TTypeRef type;
     // Create: whether `()` was written (`创建 类型()` vs `创建 类型`).
     bool hasParens = false;
+    // True when the node was written parenthesised `(expr)`
+    // (the node itself is kept, pos widened over the parens).
+    // The TD-W-101 cast-precedence warning reads it: an
+    // explicitly parenthesised cast operand stays silent.
+    bool parenthesised = false;
     // Code: the parsed Java expression (value position).
     TJExprPtr javaExpr;
     // Code: raw Java source text of the `code ...` span (diagnostics).
@@ -745,6 +750,11 @@ struct TProgram {
     // Empty when the file has no 包名 declaration.
     std::string packageName;
     std::vector<TClassDecl> classes;
+    // Non-fatal parse warnings, note-shaped strings
+    // ("TD-W-101 ... at <file>:<line>:<col> (...)") so the
+    // build's notes channel surfaces them as text warnings
+    // and --diagnostics-json warnings with code/file/line.
+    std::vector<std::string> warnings;
     TNodePos pos;
 };
 
