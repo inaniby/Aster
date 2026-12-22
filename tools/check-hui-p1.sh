@@ -37,6 +37,17 @@ build_verify() {
 # 设置页全目录 + 计数器不回归
 build_verify settings examples/hui-settings/main.t
 build_verify counter examples/hui-counter/main.t
+# B1 文本补洞探针: 换行/省略/字距/字体缩放双载体
+build_verify textprobe examples/hui-text/main.t
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/textprobe-activity.apk" classes.dex >"$TMP/text.dex" 2>/dev/null || true
+    grep -aq "fontScale" "$TMP/text.dex" || {
+        echo "FAIL B1 activity dex missing fontScale sync"; exit 1; }
+    unzip -p "$TMP/textprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/text.so" 2>/dev/null || true
+    grep -aq "…" "$TMP/text.so" || {
+        echo "FAIL B1 native so missing ellipsis"; exit 1; }
+    echo "PASS B1 text ellipsis + fontScale sync needles"
+fi
 
 # 输入法/无障碍桥在安卓窗口包内（DEX 字符串独立检查）
 if command -v strings >/dev/null 2>&1; then

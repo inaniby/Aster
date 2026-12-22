@@ -511,6 +511,8 @@
 		@code
 		int 模式 = #mem<安卓应用.取安卓应用>().getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
 		#mem<主题.设置系统深色>(模式 == android.content.res.Configuration.UI_MODE_NIGHT_YES);
+		float 字体缩放 = #mem<安卓应用.取安卓应用>().getResources().getConfiguration().fontScale;
+		#mem<主题.设置字体缩放千分>((int) (字体缩放 * 1000.0f));
 		@end
 	结束 方法
 
@@ -769,6 +771,7 @@
 				原生表面登记()
 				HUI原生输入法宿主.预安装()
 				主题.设置系统深色(原生表面深色())
+				主题.设置字体缩放千分(HUI原生输入法宿主.取字体缩放千分())
 			否则
 				变量 宿主 : HUI安卓宿主 = 创建 HUI安卓宿主
 				宿主已安装 = 真
@@ -1310,6 +1313,20 @@
 		decor.addView(imeView, params);
 		huiNativeImeView = imeView;
 		android.util.Log.i("HUI", "native ime view installed attached=" + imeView.isAttachedToWindow());
+		@end
+	结束 方法
+
+	// 系统字体缩放千分（B1）：AConfiguration 无 fontScale
+	// 字段，借已登记的最小 IME View 上下文读 Configuration
+	// （只读配置，不扩绘制/触摸 Java 面）。未装回 1000。
+	@静态
+	方法 取字体缩放千分() : 整数
+		@code
+		if (huiNativeImeView == null) return 1000;
+		float 字体缩放 = huiNativeImeView.getContext().getResources()
+			.getConfiguration().fontScale;
+		android.util.Log.i("HUI", "hui fontScale=" + 字体缩放);
+		return (int) (字体缩放 * 1000.0f);
 		@end
 	结束 方法
 
