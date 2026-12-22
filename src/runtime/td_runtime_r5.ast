@@ -1860,6 +1860,38 @@ fn td_hui_native_alpha_span(pixels: ptr, width: i32, y: i32,
 }
 
 
+// Alpha rectangle blend: one .t call for a whole state
+// layer / mask rect instead of one alpha-span call per row
+// (rounded-rect interiors and rect state layers are hundreds
+// of rows; per-row .t calls dominated full-redraw frames).
+// Caller clips; bit-identical to per-row alpha spans.
+fn td_hui_native_alpha_rect(pixels: ptr, width: i32,
+                            left: i32, top: i32,
+                            right: i32, bottom: i32,
+                            color: i32) : bool {
+    if (pixels == ptr(0) || width <= 0 || left < 0 ||
+        top < 0 || right > width || right <= left ||
+        bottom <= top) {
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 16)) != 4707198747792265777) {
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 8)) <
+        i64(bottom - 1) * i64(width) + i64(right)) {
+        return false;
+    }
+    let y: i32 = top;
+    while (y < bottom) {
+        if (!td_hui_native_alpha_span(pixels, width, y,
+                                      left, right, color)) {
+            return false;
+        }
+        y = y + 1;
+    }
+    return true;
+}
+
 // System-font glyph alpha bitmap blend (scroll exposed
 // band text): .t loop pays ~5 SDIV + bounds checks per
 // covered pixel. Bit-identical to the .t formula

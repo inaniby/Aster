@@ -470,6 +470,25 @@ if grep -q "vote(window, f32(120.0), 0)" src/runtime/td_runtime_r5.ast; then
 fi
 echo "PASS frame pacing 60 vote + uniform cadence + stats (device64 ghost)"
 
+# 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
+# 帧成本大头是逐行 .t 调用——圆角矩形逐行跨度、alpha
+# 状态层逐行跨度、弧固定 72 步盖圆。修复: 圆角内区/
+# 描边侧带整块批量矩形、原生alpha矩形原语整块混合、
+# 弧步数按弧长钳 8..72。旧树无批量针必 FAIL; 像素
+# 等价靠批量回退逐行跨度同公式 + 真机帧图判定。
+for needle in "方法 批量矩形" "原生alpha矩形" "内区行"; do
+    grep -q "$needle" stdlib-t-hui/光栅.t || {
+        echo "FAIL batch rect missing $needle (60fps)"; exit 1; }
+done
+grep -q "td_hui_native_alpha_rect" src/runtime/td_runtime_r5.ast || {
+    echo "FAIL alpha rect runtime missing (60fps)"; exit 1; }
+grep -q "td_hui_native_alpha_rect" src/ir/t_lowering.cpp || {
+    echo "FAIL alpha rect primitive not lowered (60fps)"; exit 1; }
+if grep -q "变量 步数 : 整数 = 72" stdlib-t-hui/光栅.t; then
+    echo "FAIL arc still fixed 72 steps (60fps)"; exit 1
+fi
+echo "PASS batch rect + alpha rect + arc steps (60fps)"
+
 
 # 回归 (device56 后续, 2026-12-21 原生滚动深修): 整帧全屏
 # 填充+整树重测约四遍+离屏组件全绘制+96 槽字形缓存抖动
