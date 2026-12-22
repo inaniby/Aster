@@ -962,13 +962,20 @@ fn td_hui_native_surface_impl(kind: i32, window: ptr) : void {
             }
         }
         // Frame-rate vote (API 30+, dlsym probe, failure is
-        // non-fatal): without a vote SurfaceFlinger picks the
-        // refresh rate from touch boost / history and the
-        // panel drifted between 60 and 120Hz during fling
-        // inertia -- 60Hz segments double the step size and
-        // read as ghosting (user video 2026-12-22, ghost
-        // audit defect 1). HWUI votes; the native surface
-        // must too. Compatibility 0 = DEFAULT.
+        // non-fatal): vote 60, not 120. Full-redraw frames
+        // cost ~25-35ms on device (retained frame disabled
+        // device64, ghosting persisted -- retained pixels
+        // were not the source; video frames are clean, the
+        // ghost is presentation cadence). A 120 vote puts
+        // choreographer callbacks on an 8.3ms grid, so a
+        // 25ms draw lands the next callback at +25.0 or
+        // +33.3ms with jitter and display durations
+        // alternate -- judder/double-image. At 60 the
+        // callback grid is 16.7ms and the pacing grid in
+        // td_hui_frame_cb quantizes production to a uniform
+        // 33.3ms cadence (2 refreshes/frame). Compatibility
+        // 0 = DEFAULT; touch boost/other layers may still
+        // hold the panel at 120, pacing works either way.
         if (g_td_hui_set_frame_rate_tried == 0) {
             g_td_hui_set_frame_rate_tried = 1;
             td_rt_android_probe();
@@ -981,11 +988,11 @@ fn td_hui_native_surface_impl(kind: i32, window: ptr) : void {
         if (g_td_hui_set_frame_rate_fn != ptr(0)) {
             let vote: fn(ptr, f32, i32) : i32 =
                 g_td_hui_set_frame_rate_fn;
-            let rc: i32 = vote(window, f32(120.0), 0);
+            let rc: i32 = vote(window, f32(60.0), 0);
             if (rc != 0) {
-                td_log(1, "hui native surface: ANativeWindow_setFrameRate 120 vote failed");
+                td_log(1, "hui native surface: ANativeWindow_setFrameRate 60 vote failed");
             } else {
-                td_log(0, "hui native surface: frame rate vote 120Hz, RGBX_8888 opaque");
+                td_log(0, "hui native surface: frame rate vote 60Hz, RGBX_8888 opaque, paced cadence");
             }
         } else {
             td_log(1, "hui native surface: ANativeWindow_setFrameRate unavailable, no vote");
@@ -1333,29 +1340,41 @@ fn td_hui_native_register(self: ptr, surface_fn: ptr, touch_fn: ptr,
 // instead of synchronously redrawing per touch/property
 // change. Symbols dlsym'd on demand. If choreographer is
 // unavailable the frame runs immediately (old behaviour).
-fn td_hui_frame_cb(frame_time: i64, data: ptr) : void {
-    g_td_hui_frame_pending = 0;
-    // Real execution delta, not the nominal vsync timestamp
-    // in frame_time (see g_td_hui_frame_exec_ns). Rounded to
-    // nearest ms; .t clamps to 4..50 for physics.
+//
+// Frame pacing (device64: retained frame fully disabled,
+// every frame full fill + whole-tree redraw, ghosting
+// persisted; user video frames are clean pixels, scroll
+// production ~20-36fps): the ghost is cadence, not stale
+// pixels. Draw+present costs ~25-35ms, so on an 8.3/16.7ms
+// callback grid the next callback lands +25.0 or +33.3ms
+// with jitter and SurfaceFlinger display durations
+// alternate -- sample-and-hold double image. Pace
+// production onto a uniform grid: period 16.7ms when the
+// last draw fit a 60Hz slot, else 33.3ms; a callback that
+// arrives before its slot reposts instead of drawing.
+// Isolated frames (slot in the past) draw immediately, no
+// added tap latency; a draw that overruns its period
+// never waits an extra period (next slot is one period
+// after this frame_time, already past). Physics dt then
+// sees the uniform cadence. Frame stats log every 120
+// drawn frames so the next round reads draw/present cost
+// from logcat instead of guessing.
+let g_td_hui_next_slot_ns: i64 = 0;
+let g_td_hui_last_draw_ns: i64 = 0;
+let g_td_hui_stat_frames: i32 = 0;
+let g_td_hui_stat_draw_ns: i64 = 0;
+let g_td_hui_stat_draw_max_ns: i64 = 0;
+let g_td_hui_stat_present_ns: i64 = 0;
+let g_td_hui_stat_present_max_ns: i64 = 0;
+let g_td_hui_stat_presents: i32 = 0;
+let g_td_hui_stat_paced_skips: i32 = 0;
+fn td_hui_now_ns() : i64 {
     let sec: i64 = 0;
     let nsec: i64 = 0;
-    if (td_now_monotonic(ptr(&sec), ptr(&nsec)) == 0) {
-        let now_ns: i64 = sec * 1000000000 + nsec;
-        if (g_td_hui_frame_exec_ns > 0) {
-            let delta: i64 =
-                (now_ns - g_td_hui_frame_exec_ns + 500000) /
-                1000000;
-            if (delta > 0 && delta < 1000) {
-                g_td_hui_frame_interval_ms = i32(delta);
-            }
-        }
-        g_td_hui_frame_exec_ns = now_ns;
+    if (td_now_monotonic(ptr(&sec), ptr(&nsec)) != 0) {
+        return 0;
     }
-    if (g_td_hui_frame_fn == ptr(0) ||
-        g_td_hui_self == ptr(0)) { return; }
-    let cb: fn(ptr) : void = g_td_hui_frame_fn;
-    cb(g_td_hui_self);
+    return sec * 1000000000 + nsec;
 }
 // Choreographer symbols + instance cached after first use
 // (the old path dlsym'd two symbols and re-fetched the
@@ -1363,10 +1382,7 @@ fn td_hui_frame_cb(frame_time: i64, data: ptr) : void {
 let g_td_hui_choreographer: ptr = ptr(0);
 let g_td_hui_choreographer_post: ptr = ptr(0);
 let g_td_hui_choreographer_tried: i32 = 0;
-fn td_hui_native_request_frame() : void {
-    if (g_td_hui_frame_fn == ptr(0) ||
-        g_td_hui_self == ptr(0)) { return; }
-    if (g_td_hui_frame_pending != 0) { return; }
+fn td_hui_post_frame_cb() : bool {
     if (g_td_hui_choreographer_tried == 0) {
         g_td_hui_choreographer_tried = 1;
         td_rt_android_probe();
@@ -1384,14 +1400,113 @@ fn td_hui_native_request_frame() : void {
     }
     if (g_td_hui_choreographer == ptr(0) ||
         g_td_hui_choreographer_post == ptr(0)) {
-        td_hui_frame_cb(0, ptr(0));
-        return;
+        return false;
     }
-    g_td_hui_frame_pending = 1;
     let post: fn(ptr, ptr, ptr) : void =
         g_td_hui_choreographer_post;
     let cb: fn(i64, ptr) : void = td_hui_frame_cb;
     post(g_td_hui_choreographer, ptr(i64(cb)), ptr(0));
+    return true;
+}
+fn td_hui_frame_stats_log() : void {
+    if (g_td_hui_stat_frames < 120) { return; }
+    let buf: u8[512] = 0;
+    let pos: i32 = 0;
+    pos = td_log_buf_str(ptr(&buf[0]), pos,
+        "hui frame stats frames=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos,
+        g_td_hui_stat_frames);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " draw_avg_us=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos, i32(
+        g_td_hui_stat_draw_ns / i64(g_td_hui_stat_frames) /
+        1000));
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " draw_max_us=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos,
+        i32(g_td_hui_stat_draw_max_ns / 1000));
+    pos = td_log_buf_str(ptr(&buf[0]), pos,
+        " present_avg_us=");
+    let present_avg: i64 = 0;
+    if (g_td_hui_stat_presents > 0) {
+        present_avg = g_td_hui_stat_present_ns /
+            i64(g_td_hui_stat_presents) / 1000;
+    }
+    pos = td_log_buf_int(ptr(&buf[0]), pos,
+        i32(present_avg));
+    pos = td_log_buf_str(ptr(&buf[0]), pos,
+        " present_max_us=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos,
+        i32(g_td_hui_stat_present_max_ns / 1000));
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " paced_skips=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos,
+        g_td_hui_stat_paced_skips);
+    td_log_buf_flush(0, ptr(&buf[0]));
+    g_td_hui_stat_frames = 0;
+    g_td_hui_stat_draw_ns = 0;
+    g_td_hui_stat_draw_max_ns = 0;
+    g_td_hui_stat_present_ns = 0;
+    g_td_hui_stat_present_max_ns = 0;
+    g_td_hui_stat_presents = 0;
+    g_td_hui_stat_paced_skips = 0;
+}
+fn td_hui_frame_cb(frame_time: i64, data: ptr) : void {
+    // Pacing gate: callback before its slot reposts (frame
+    // stays pending, latest touch state wins at the slot).
+    // 2ms tolerance absorbs vsync timestamp rounding.
+    if (frame_time > 0 && g_td_hui_next_slot_ns > 0 &&
+        g_td_hui_last_draw_ns > 16666667 &&
+        frame_time < g_td_hui_next_slot_ns - 2000000) {
+        g_td_hui_stat_paced_skips =
+            g_td_hui_stat_paced_skips + 1;
+        if (td_hui_post_frame_cb()) { return; }
+    }
+    g_td_hui_frame_pending = 0;
+    let now_ns: i64 = td_hui_now_ns();
+    // Real execution delta, not the nominal vsync timestamp
+    // in frame_time (see g_td_hui_frame_exec_ns). Rounded to
+    // nearest ms; .t clamps to 4..50 for physics.
+    if (now_ns > 0) {
+        if (g_td_hui_frame_exec_ns > 0) {
+            let delta: i64 =
+                (now_ns - g_td_hui_frame_exec_ns + 500000) /
+                1000000;
+            if (delta > 0 && delta < 1000) {
+                g_td_hui_frame_interval_ms = i32(delta);
+            }
+        }
+        g_td_hui_frame_exec_ns = now_ns;
+    }
+    if (frame_time > 0) {
+        let period: i64 = 16666667;
+        if (g_td_hui_last_draw_ns > 16666667) {
+            period = 33333333;
+        }
+        g_td_hui_next_slot_ns = frame_time + period;
+    }
+    if (g_td_hui_frame_fn == ptr(0) ||
+        g_td_hui_self == ptr(0)) { return; }
+    let cb: fn(ptr) : void = g_td_hui_frame_fn;
+    cb(g_td_hui_self);
+    let end_ns: i64 = td_hui_now_ns();
+    if (now_ns > 0 && end_ns > now_ns) {
+        let draw_ns: i64 = end_ns - now_ns;
+        g_td_hui_last_draw_ns = draw_ns;
+        g_td_hui_stat_frames = g_td_hui_stat_frames + 1;
+        g_td_hui_stat_draw_ns =
+            g_td_hui_stat_draw_ns + draw_ns;
+        if (draw_ns > g_td_hui_stat_draw_max_ns) {
+            g_td_hui_stat_draw_max_ns = draw_ns;
+        }
+        td_hui_frame_stats_log();
+    }
+}
+fn td_hui_native_request_frame() : void {
+    if (g_td_hui_frame_fn == ptr(0) ||
+        g_td_hui_self == ptr(0)) { return; }
+    if (g_td_hui_frame_pending != 0) { return; }
+    g_td_hui_frame_pending = 1;
+    if (td_hui_post_frame_cb() == false) {
+        td_hui_frame_cb(0, ptr(0));
+    }
 }
 
 // Present a .t frame (RGBA byte-order pixels, element pointer with
@@ -1418,6 +1533,7 @@ fn td_hui_native_present(pixels: ptr, width: i32, height: i32) : bool {
     }
     let lock_fn: fn(ptr, ptr, ptr) : i32 = td_rt_android_fn(18);
     let unlock_fn: fn(ptr) : void = td_rt_android_fn(19);
+    let present_start_ns: i64 = td_hui_now_ns();
     let wbuf: u8[48] = 0;
     let rc: i32 = lock_fn(window, ptr(&wbuf[0]), ptr(0));
     let bits: ptr = load_ptr(ptr(i64(ptr(&wbuf[0])) + 16));
@@ -1497,6 +1613,18 @@ fn td_hui_native_present(pixels: ptr, width: i32, height: i32) : bool {
     if (drawn == 0) {
         td_log(1, "hui native present: unsupported window format or empty buffer");
         return false;
+    }
+    let present_end_ns: i64 = td_hui_now_ns();
+    if (present_start_ns > 0 &&
+        present_end_ns > present_start_ns) {
+        let present_ns: i64 =
+            present_end_ns - present_start_ns;
+        g_td_hui_stat_presents = g_td_hui_stat_presents + 1;
+        g_td_hui_stat_present_ns =
+            g_td_hui_stat_present_ns + present_ns;
+        if (present_ns > g_td_hui_stat_present_max_ns) {
+            g_td_hui_stat_present_max_ns = present_ns;
+        }
     }
     return true;
 }

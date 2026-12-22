@@ -452,6 +452,23 @@ fi
 grep -q "td_hui_native_fill_rect" src/ir/t_lowering.cpp || {
     echo "FAIL fill rect primitive not lowered"; exit 1; }
 echo "PASS ghost deep-fix needles (frame vote/RGBX/fill/dt, dirty-rect rolled back)"
+# 回归 (device64 亲测): 保留帧全禁用+每帧全量重绘残影
+# 仍在, 视频帧像素干净、滚动生产约 20-36fps, 定性呈现
+# 节拍不匀: 120 投票 8.3ms 回调网格 + 25-35ms 帧成本,
+# 显示时长 25/33ms 交替。修复: 投票改 60 + pacing 网格
+# (帧成本超 16.7ms 时 33.3ms 均匀节拍, 早到回调重投)
+# + 帧耗时统计日志。旧树含 120 投票、无 pacing 针必 FAIL。
+for needle in g_td_hui_next_slot_ns td_hui_post_frame_cb \
+    "hui frame stats" g_td_hui_stat_paced_skips; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL frame pacing missing $needle (device64 ghost)"; exit 1; }
+done
+grep -q "vote(window, f32(60.0), 0)" src/runtime/td_runtime_r5.ast || {
+    echo "FAIL frame rate vote not 60 (device64 ghost)"; exit 1; }
+if grep -q "vote(window, f32(120.0), 0)" src/runtime/td_runtime_r5.ast; then
+    echo "FAIL frame rate vote still 120 (device64 ghost)"; exit 1
+fi
+echo "PASS frame pacing 60 vote + uniform cadence + stats (device64 ghost)"
 
 
 # 回归 (device56 后续, 2026-12-21 原生滚动深修): 整帧全屏
