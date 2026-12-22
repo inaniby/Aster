@@ -425,9 +425,12 @@ grep -q "浮层代次" stdlib-t-hui/核心.t || {
 grep -q "底图代次对齐" stdlib-t-hui/平台桥.t || {
     echo "FAIL overlay snapshot frame routing missing"; exit 1; }
 echo "PASS alpha/glyph batch + overlay snapshot needles"
-# 回归 (2026-12-22 重影审计深修): 帧率投票+RGBX 不透明、
-# 脏矩形对账治快照打穿、原生不透明填充、物理 dt 真实
-# 执行时刻差。源码针旧树必 FAIL; 对账像素等价探针在下。
+# 回归 (2026-12-22 重影审计深修 + device62 亲测回退):
+# 帧率投票+RGBX 不透明、原生不透明填充、物理 dt 真实
+# 执行时刻差保留; 局部脏区重绘致严重残影, 已整路回退
+# (登记/对账/根小脏区帧全删, 保留帧恢复代次全等)。
+# 源码针: 50b6016 旧树含脏区登记/对账必 FAIL, 新树
+# PASS; 行为探针在下 (标脏后保留帧必须不可用)。
 for needle in ANativeWindow_setFrameRate td_hui_native_fill_rect \
     td_now_monotonic g_td_hui_frame_exec_ns; do
     grep -q "$needle" src/runtime/td_runtime_r5.ast || {
@@ -435,17 +438,20 @@ for needle in ANativeWindow_setFrameRate td_hui_native_fill_rect \
 done
 grep -q "f(window, 0, 0, 2)" src/runtime/td_runtime_r5.ast || {
     echo "FAIL surface geometry not RGBX_8888"; exit 1; }
-for needle in "原生填充矩形" "对账脏矩形" "记录呈现帧" "保留帧复合"; do
+for needle in "原生填充矩形" "记录呈现帧" "保留帧复合"; do
     grep -q "$needle" stdlib-t-hui/光栅.t || {
         echo "FAIL raster deep-fix missing $needle"; exit 1; }
 done
-for needle in "登记脏矩形" "脏矩形可对账"; do
-    grep -q "$needle" stdlib-t-hui/核心.t || {
-        echo "FAIL dirty rect registry missing $needle"; exit 1; }
-done
+grep -q "保留帧代次 == 组件基类.全绘代次" stdlib-t-hui/光栅.t || {
+    echo "FAIL retained frame not generation-gated (device62 ghost rollback)"; exit 1; }
+if grep -R -q "方法 对账脏矩形\|方法 登记脏矩形\|脏矩形数\|脏矩形表\|脏区可局部" stdlib-t-hui/; then
+    echo "FAIL dirty-rect partial repaint still present (device62 ghost rollback)"
+    grep -R -n "方法 对账脏矩形\|方法 登记脏矩形\|脏矩形数\|脏矩形表\|脏区可局部" stdlib-t-hui/
+    exit 1
+fi
 grep -q "td_hui_native_fill_rect" src/ir/t_lowering.cpp || {
     echo "FAIL fill rect primitive not lowered"; exit 1; }
-echo "PASS ghost deep-fix needles (frame vote/RGBX/fill/dirty-rect/dt)"
+echo "PASS ghost deep-fix needles (frame vote/RGBX/fill/dt, dirty-rect rolled back)"
 
 
 # 回归 (device56 后续, 2026-12-21 原生滚动深修): 整帧全屏
@@ -627,39 +633,29 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 			控制台.输出行([[根脏归属失败]])
 			返回 1
 		结束 如果
-		// 脏矩形对账 (审计缺陷 2/3): 按钮抬起标脏+文本
-		// 变化后保留帧仍可用, 对账像素与全量重绘一致。
-		// 旧树无 对账脏矩形/记录呈现帧/清除脏矩形 必 FAIL。
+		// 脏区回退 (device62 亲测严重残影): 根树标脏后
+		// 保留帧必须不可用, 下一帧全量重绘; 50b6016
+		// 旧路标脏后保留帧仍可用走局部对账, 本探针必
+		// FAIL。呈现登记不得追认代次吞掉标脏。
 		组件基类.浮层根组件 = 空
-		组件基类.清除脏矩形()
 		根.标记绘制脏()
-		组件基类.清除脏矩形()
 		画一帧(画布)
 		画布.记录呈现帧(假)
+		如果 画布.保留帧可用() == 假 则
+			控制台.输出行([[保留帧基线不可用]])
+			返回 1
+		结束 如果
 		变量 内容二 : 组件基类 = 滚.取子组件(0)
 		变量 钮一 : 按钮组件 = 内容二.取子组件(0)
 		变量 钮二 : 按钮组件 = 内容二.取子组件(1)
-		钮一.文本 = [[对账条目]]
+		钮一.文本 = [[全量条目]]
 		钮二.标记绘制脏()
-		如果 组件基类.脏矩形数 != 2 则
-			控制台.输出行([[脏矩形登记失败=]] + 组件基类.脏矩形数.到文本())
+		如果 画布.保留帧可用() 则
+			控制台.输出行([[脏区残影回归=标脏后保留帧仍可用]])
 			返回 1
 		结束 如果
-		如果 画布.保留帧可用() == 假 则
-			控制台.输出行([[保留帧被标脏打穿]])
-			返回 1
-		结束 如果
-		根.测量(411.428, 914.285)
-		根.排布(0.0, 0.0, 411.428, 914.285)
-		变量 对账前 : 整数 = 画布.对账次数
-		如果 画布.对账脏矩形(根, 主题.背景色) == 假 则
-			控制台.输出行([[脏矩形对账失败]])
-			返回 1
-		结束 如果
-		如果 画布.对账次数 != 对账前 + 1 则
-			控制台.输出行([[对账计数失败]])
-			返回 1
-		结束 如果
+		画一帧(画布)
+		画布.记录呈现帧(假)
 		变量 数据三 : 整数[] = 画布.取像素()
 		变量 副本二 : 整数[1080 * 2400]
 		i = 0
@@ -668,18 +664,17 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 			i = i + 1
 		结束 循环
 		根.标记绘制脏()
-		组件基类.清除脏矩形()
 		画一帧(画布)
-		变量 对账差异 : 整数 = 0
+		变量 全量差异 : 整数 = 0
 		i = 0
 		循环(i < 1080 * 2400)
 			如果 数据三[i] != 副本二[i] 则
-				对账差异 = 对账差异 + 1
+				全量差异 = 全量差异 + 1
 			结束 如果
 			i = i + 1
 		结束 循环
-		控制台.输出行([[对账差异=]] + 对账差异.到文本())
-		如果 对账差异 > 10 则
+		控制台.输出行([[全量差异=]] + 全量差异.到文本())
+		如果 全量差异 > 10 则
 			返回 1
 		结束 如果
 		// 不透明填充像素 (原生原语/主机回退同值)。
@@ -709,10 +704,10 @@ qemu-aarch64 "$TMP/hui-blit" >"$TMP/hui-blit.out" 2>&1 || {
     echo "FAIL blit probe pixel diff"; cat "$TMP/hui-blit.out"; exit 1; }
 grep -q "平移差异最大值=" "$TMP/hui-blit.out" || {
     echo "FAIL blit probe no diff report"; cat "$TMP/hui-blit.out"; exit 1; }
-grep -q "对账差异=" "$TMP/hui-blit.out" || {
-    echo "FAIL dirty rect reconcile probe"; cat "$TMP/hui-blit.out"; exit 1; }
+grep -q "全量差异=" "$TMP/hui-blit.out" || {
+    echo "FAIL dirty-rect rollback probe"; cat "$TMP/hui-blit.out"; exit 1; }
 grep -q "浮层快照探针=通过" "$TMP/hui-blit.out" || {
     echo "FAIL overlay snapshot/dirty routing probe"; cat "$TMP/hui-blit.out"; exit 1; }
-echo "PASS native scroll blit + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 对账差异 "$TMP/hui-blit.out")"
+echo "PASS native scroll blit + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 全量差异 "$TMP/hui-blit.out")"
 
 echo "check-hui-p1 PASS"
