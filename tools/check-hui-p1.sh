@@ -844,6 +844,13 @@ grep -q "HUI语义桥.生成帧" stdlib-t-hui/平台桥.t || {
 if grep -q "方法 收集语义" stdlib-t-hui/平台桥.t; then
     echo "FAIL old a11y traversal still present (S1)"; exit 1
 fi
+grep -q "huiHostView.getResources().getDisplayMetrics().density" \
+    stdlib-t-hui/平台桥.t || {
+    echo "FAIL a11y density not from host view (device70)"; exit 1; }
+grep -q "setVisibleToUser(visible)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL a11y visibleToUser not from clipped bounds (device70)"; exit 1; }
+grep -q "方法 取语义提示" stdlib-t-hui/核心.t || {
+    echo "FAIL semantic hint/selection surface missing (device70)"; exit 1; }
 grep -q "duplicate semantic identifier" src/ir/t_lowering.cpp || {
     echo "FAIL compiler identifier uniqueness missing (S0)"; exit 1; }
 grep -q "语义字段路径" src/ir/t_lowering.cpp || {
@@ -852,8 +859,13 @@ if command -v strings >/dev/null 2>&1 && [ -s "$TMP/classes.dex" ]; then
     # device69 回归: 虚拟节点无 source 身份, dump 中
     # checkable/checked/password/scrollable 全 0; 旧包 DEX
     # 无 setSource/setBoundsInScreen 必 FAIL, 新包 PASS。
+    # device70 回归: bounds 恒 visible+全矩形、密度取
+    # Application (主屏口径)、editable 无 hint/selection
+    # 标准面; 旧包 DEX 无 setHintText/setTextSelection/
+    # huiSemVisibleBounds 必 FAIL, 新包 PASS。
     for needle in huiSemValues setCheckable setPassword setEditable \
-        setSource setBoundsInScreen; do
+        setSource setBoundsInScreen setHintText setTextSelection \
+        huiSemVisibleBounds huiSemHints; do
         grep -aq "$needle" "$TMP/classes.dex" || {
             echo "FAIL a11y frame node fields missing $needle"; exit 1; }
     done
@@ -1157,6 +1169,25 @@ assert n2['settings.theme']['value'] == 'HUI亮'
 assert n2['settings.items']['value'] == '条目三'
 for k in ('按钮事件', '姓名事件', '滑杆事件', '下拉事件', '列表事件'):
     assert int(kv[k]) == 1, (k, kv.get(k))
+# device70 bounds/editable: 行序与间距 (boundsDp 绝对
+# 排布坐标), 可见矩形祖先裁剪, hint/selection 标准面
+tops = {k: nodes[k]['boundsDp'][1] for k in
+        ('settings.name','settings.password','settings.theme','settings.dark')}
+assert tops['settings.name'] < tops['settings.password'] < tops['settings.theme'] < tops['settings.dark'], tops
+assert tops['settings.dark'] - tops['settings.name'] > 100, tops
+dv = dark['visibleBoundsDp']; db = dark['boundsDp']
+assert abs(dv[0]-db[0]) < 0.01 and abs(dv[1]-db[1]) < 0.01, (dv, db)
+assert abs(dv[2]-(db[0]+db[2])) < 0.01 and abs(dv[3]-(db[1]+db[3])) < 0.01, (dv, db)
+clipped = [n for n in snap['nodes']
+           if n['visibleBoundsDp'][2] <= n['visibleBoundsDp'][0]
+           or n['visibleBoundsDp'][3] <= n['visibleBoundsDp'][1]
+           or n['visibleBoundsDp'][3] < n['boundsDp'][1] + n['boundsDp'][3] - 0.01]
+assert clipped, 'no ancestor-clipped node (scroll viewport)'
+name = nodes['settings.name']
+assert name.get('hint') == '请输入姓名', name
+assert 'editable' in name['state'] and 'settext' in name['actions'], name
+sel = name.get('selection'); assert sel and sel[0] == sel[1] and 0 <= sel[0] <= 2, name
+assert pw.get('hint') == '请输入密码' and 'selection' not in pw, pw
 assert kv.get('静默判定') == '通过'
 assert int(kv['大帧节点数']) == 165, kv['大帧节点数']
 # 无障碍过滤视图与帧一致

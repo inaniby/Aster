@@ -143,6 +143,9 @@
 	public static int[] huiSemStates = new int[512];
 	public static int[] huiSemActions = new int[512];
 	public static int[] huiSemBounds = new int[2048];
+	public static int[] huiSemVisibleBounds = new int[2048];
+	public static String[] huiSemHints = new String[512];
+	public static int[] huiSemSelection = new int[1024];
 	public static int huiSemCount = 0;
 	public static String huiEditorText = "";
 	public static int huiEditorCursor = 0;
@@ -292,8 +295,22 @@
 					info.setSelected((state & 8) != 0);
 					info.setScrollable((state & 32) != 0);
 					info.setPassword((state & 64) != 0);
-					info.setEditable((state & 128) != 0);
-					boolean clickable = (actions & 1) != 0 || (actions & 256) != 0;
+					// 标准编辑节点面 (device70 editable 在
+					// uiautomator dump 无此属性、未实证):
+					// setEditable + hint + textSelection +
+					// ACTION_SET_TEXT + clickable, 与真
+					// EditText 节点对齐, TalkBack 可读。
+					boolean editable = (state & 128) != 0;
+					info.setEditable(editable);
+					if (editable && huiSemHints[virtualViewId] != null
+							&& huiSemHints[virtualViewId].length() > 0)
+						info.setHintText(huiSemHints[virtualViewId]);
+					if (editable && huiSemSelection[virtualViewId * 2] >= 0)
+						info.setTextSelection(
+							huiSemSelection[virtualViewId * 2],
+							huiSemSelection[virtualViewId * 2 + 1]);
+					boolean clickable = (actions & 1) != 0 || (actions & 256) != 0
+						|| editable;
 					info.setClickable(clickable);
 					if (clickable)
 						info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK);
@@ -303,16 +320,24 @@
 					}
 					if ((actions & 4) != 0)
 						info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT);
+					// boundsInParent = 宿主内全矩形 (父即宿主);
+					// boundsInScreen = 可见矩形 (祖先链/滚动
+					// 视口裁剪后) + 宿主屏位, visibleToUser
+					// 按可见交集非空 (device70: 旧实现全节点
+					// 恒 visible 且报全矩形, dump bounds 中心
+					// 可落在不可见区/与触摸命中不一致)。
 					int o = virtualViewId * 4;
 					info.setBoundsInParent(new android.graphics.Rect(
 						huiSemBounds[o], huiSemBounds[o + 1],
 						huiSemBounds[o + 2], huiSemBounds[o + 3]));
 					int[] loc = new int[2];
 					HUIHostView.this.getLocationOnScreen(loc);
+					boolean visible = huiSemVisibleBounds[o + 2] > huiSemVisibleBounds[o]
+						&& huiSemVisibleBounds[o + 3] > huiSemVisibleBounds[o + 1];
 					info.setBoundsInScreen(new android.graphics.Rect(
-						loc[0] + huiSemBounds[o], loc[1] + huiSemBounds[o + 1],
-						loc[0] + huiSemBounds[o + 2], loc[1] + huiSemBounds[o + 3]));
-					info.setVisibleToUser(true);
+						loc[0] + huiSemVisibleBounds[o], loc[1] + huiSemVisibleBounds[o + 1],
+						loc[0] + huiSemVisibleBounds[o + 2], loc[1] + huiSemVisibleBounds[o + 3]));
+					info.setVisibleToUser(visible);
 					return info;
 				}
 				@Override public boolean performAction(int virtualViewId, int action, android.os.Bundle arguments) {
@@ -454,7 +479,7 @@
 	结束 方法
 
 	@静态
-	方法 设置语义节点(索引 : 整数, 标签 : 文本, 值 : 文本, 角色 : 整数, 状态 : 整数, 动作掩码 : 整数, 左 : 整数, 上 : 整数, 右 : 整数, 下 : 整数)
+	方法 设置语义节点(索引 : 整数, 标签 : 文本, 值 : 文本, 角色 : 整数, 状态 : 整数, 动作掩码 : 整数, 左 : 整数, 上 : 整数, 右 : 整数, 下 : 整数, 提示 : 文本, 选区起 : 整数, 选区止 : 整数, 可见左 : 整数, 可见上 : 整数, 可见右 : 整数, 可见下 : 整数)
 		@code
 		if (#索引 >= 0 && #索引 < 512) {
 			huiSemLabels[#索引] = #标签;
@@ -467,6 +492,13 @@
 			huiSemBounds[o + 1] = #上;
 			huiSemBounds[o + 2] = #右;
 			huiSemBounds[o + 3] = #下;
+			huiSemVisibleBounds[o] = #可见左;
+			huiSemVisibleBounds[o + 1] = #可见上;
+			huiSemVisibleBounds[o + 2] = #可见右;
+			huiSemVisibleBounds[o + 3] = #可见下;
+			huiSemHints[#索引] = #提示;
+			huiSemSelection[#索引 * 2] = #选区起;
+			huiSemSelection[#索引 * 2 + 1] = #选区止;
 		}
 		@end
 	结束 方法
@@ -481,8 +513,26 @@
 		@end
 	结束 方法
 
+	// 密度取宿主视图 (Activity) 资源, 不取 Application
+	// 资源 (像素操作.DP到PX): 虚拟屏/副屏上 Activity
+	// 密度随所在屏 (如判定虚拟屏 420dpi=2.625),
+	// Application 密度是主屏口径, bounds px/排布 dp/
+	// 触摸换算须与所在屏一致 (device70 bounds 与触摸
+	// 不一致排查项)。宿主未装时回退 Application 口径。
 	方法 取密度() : 小数
+		变量 宿主密度 : 小数 = HUI安卓宿主.取宿主密度()
+		如果 宿主密度 > 0.0 则
+			返回 宿主密度
+		结束 如果
 		返回 像素操作.DP到PX(100) / 100.0
+	结束 方法
+
+	@静态
+	方法 取宿主密度() : 小数
+		@code
+		if (huiHostView == null) return 0.0;
+		return huiHostView.getResources().getDisplayMetrics().density;
+		@end
 	结束 方法
 
 	@静态
@@ -542,7 +592,7 @@
 			如果 进树 则
 				表[语义数量] = 节点.组件
 				节点表[语义数量] = 节点
-				HUI安卓宿主.设置语义节点(语义数量, 节点.标签, 节点.值, 节点.角色, 节点.状态, 节点.动作掩码, (节点.左 * 密度 : 整数), (节点.上 * 密度 : 整数), ((节点.左 + 节点.宽) * 密度 : 整数), ((节点.上 + 节点.高) * 密度 : 整数))
+				HUI安卓宿主.设置语义节点(语义数量, 节点.标签, 节点.值, 节点.角色, 节点.状态, 节点.动作掩码, (节点.左 * 密度 : 整数), (节点.上 * 密度 : 整数), ((节点.左 + 节点.宽) * 密度 : 整数), ((节点.上 + 节点.高) * 密度 : 整数), 节点.提示, 节点.选区起, 节点.选区止, (节点.可见左 * 密度 : 整数), (节点.可见上 * 密度 : 整数), (节点.可见右 * 密度 : 整数), (节点.可见下 * 密度 : 整数))
 				语义数量 = 语义数量 + 1
 			结束 如果
 			i = i + 1
