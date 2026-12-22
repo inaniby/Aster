@@ -415,6 +415,11 @@
 		@code
 		android.view.View v = #组件.getView();
 		android.app.Activity act = (android.app.Activity) v.getContext();
+		// 键盘避让（B2）：adjustResize 使宿主高度随键盘
+		// 收缩，布局高即避让后内容高，双载体同口径；
+		// 焦点输入框滚入视口由窗口排布后处理。
+		act.getWindow().setSoftInputMode(
+			android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 		huiHostView = new HUIHostView(act);
 		act.setContentView(huiHostView);
 		huiHostView.requestFocus();
@@ -441,6 +446,65 @@
 		@code
 		huiEditorText = #文本内容 == null ? "" : #文本内容;
 		huiEditorCursor = #光标;
+		@end
+	结束 方法
+
+	// 剪贴板（B2）：系统 ClipboardManager 纯文本。
+	@静态
+	方法 写剪贴板(文本内容 : 文本)
+		@code
+		if (huiHostView == null) return;
+		android.content.ClipboardManager cm =
+			(android.content.ClipboardManager) huiHostView.getContext()
+				.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+		if (cm == null) return;
+		cm.setPrimaryClip(android.content.ClipData.newPlainText(
+			"hui", #文本内容 == null ? "" : #文本内容));
+		@end
+	结束 方法
+
+	@静态
+	方法 读剪贴板() : 文本
+		@code
+		if (huiHostView == null) return "";
+		android.content.ClipboardManager cm =
+			(android.content.ClipboardManager) huiHostView.getContext()
+				.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+		if (cm == null || !cm.hasPrimaryClip()) return "";
+		android.content.ClipData clip = cm.getPrimaryClip();
+		if (clip == null || clip.getItemCount() == 0) return "";
+		CharSequence text = clip.getItemAt(0).coerceToText(huiHostView.getContext());
+		return text == null ? "" : text.toString();
+		@end
+	结束 方法
+
+	// 光标闪烁节拍（B2）：延迟回调窗口翻转相位，
+	// 不逐帧重绘。代次防旧任务复活（同输入法显隐）。
+	@静态
+	方法 延迟闪烁(代次 : 整数, 毫秒 : 整数)
+		@code
+		if (huiHostView == null) return;
+		final int generation = #代次;
+		huiHostView.postDelayed(new Runnable() {
+			@Override public void run() {
+				#mem<HUI窗口.静态闪烁到时>(generation);
+			}
+		}, #毫秒);
+		@end
+	结束 方法
+
+	// 长按选词节拍（B2）：按下后 500ms 回调输入框
+	// 静态检查（仍按下且未移动才选词）。
+	@静态
+	方法 延迟长按(代次 : 整数)
+		@code
+		if (huiHostView == null) return;
+		final int generation = #代次;
+		huiHostView.postDelayed(new Runnable() {
+			@Override public void run() {
+				#mem<HUI窗口.静态长按到时>(generation);
+			}
+		}, 500);
 		@end
 	结束 方法
 
@@ -751,6 +815,16 @@
 	变量 内容下 : 整数 = 0
 	变量 表面有效 : 逻辑型 = 假
 	变量 原生密度 : 小数 = 1.0
+	// 光标闪烁（B2）：相位全局一份（同时只有一个
+	// 焦点输入框），延迟回调翻转+重绘，不逐帧。
+	@静态
+	变量 光标闪烁可见 : 逻辑型 = 真
+	变量 闪烁代次 : 整数 = 0
+	// 键盘避让（B2）：焦点切到输入框或内容高收缩
+	// （键盘弹出）后排布完把焦点滚入视口；其余排布
+	// 不干预用户滚动。
+	变量 焦点待滚入 : 逻辑型 = 假
+	变量 上次内容高 : 小数 = 0.0
 
 	// 设置根布局：编译器展开 @组件配置 根布局=真 的 HUI 字段
 	// 时调用（在用户 创建完毕 之前），也可手动调用换根。
@@ -795,6 +869,12 @@
 			结束 如果
 			// 同组件再点：键盘被收起/首显失败后须能重弹，
 			// 旧实现直接返回、再点无反应（device29 kb2）。
+			闪烁代次 = 闪烁代次 + 1
+			HUI窗口.光标闪烁可见 = 真
+			焦点待滚入 = 组件 != 空 且 组件.需要输入法()
+			如果 焦点待滚入 则
+				排闪烁()
+			结束 如果
 			如果 组件 != 空 则
 				如果 组件.需要输入法() 则
 					如果 原生表面是否启用() 则
@@ -833,7 +913,46 @@
 		否则
 			HUI安卓宿主.显示输入法(需要输入)
 		结束 如果
+		// 光标闪烁链：焦点为输入组件才排节拍，
+		// 切走递增代次停链。焦点待滚入供键盘避让。
+		闪烁代次 = 闪烁代次 + 1
+		HUI窗口.光标闪烁可见 = 真
+		焦点待滚入 = 需要输入
+		如果 需要输入 则
+			排闪烁()
+		结束 如果
 		请求刷新显示()
+	结束 方法
+
+	方法 排闪烁()
+		如果 原生表面是否启用() 则
+			HUI原生输入法宿主.延迟闪烁(闪烁代次, 530)
+		否则
+			HUI安卓宿主.延迟闪烁(闪烁代次, 530)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 静态闪烁到时(代次 : 整数)
+		变量 窗口 : HUI窗口 = 组件基类.当前窗口
+		如果 窗口 == 空 或 代次 != 窗口.闪烁代次 则
+			返回()
+		结束 如果
+		变量 焦点 : 组件基类? = 窗口.焦点组件
+		如果 焦点 == 空 或 焦点.需要输入法() == 假 则
+			返回()
+		结束 如果
+		HUI窗口.光标闪烁可见 = HUI窗口.光标闪烁可见 == 假
+		窗口.排闪烁()
+		窗口.请求刷新显示()
+	结束 方法
+
+	// 长按选词转发（B2）：@code 回调只认窗口，
+	// 直接 #mem 回指输入框与宿主成环、编译器内部
+	// 错误（vptr），经窗口 .t 层转发。
+	@静态
+	方法 静态长按到时(代次 : 整数)
+		输入框.静态长按到时(代次)
 	结束 方法
 
 	方法 取焦点组件() : 组件基类
@@ -954,6 +1073,26 @@
 		组件基类.滚动容器登记 = 空
 		根组件.测量(宽, 高)
 		根组件.排布(0.0, 0.0, 宽, 高)
+		// 键盘避让（B2）：内容高收缩（键盘弹出）或
+		// 焦点刚切到输入框时，把焦点沿祖先链滚入各
+		// 滚动容器视口，改了偏移重排布一次。
+		变量 键盘弹出 : 逻辑型 = 上次内容高 > 0.0 且 高 < 上次内容高 - 1.0
+		上次内容高 = 高
+		如果 (键盘弹出 或 焦点待滚入) 且 焦点组件 != 空 且 焦点组件.需要输入法() 则
+			焦点待滚入 = 假
+			变量 已滚动 : 逻辑型 = 假
+			变量 祖先 : 组件基类 = 焦点组件.父组件
+			循环(祖先 != 空)
+				如果 祖先.确保子组件可见(焦点组件) 则
+					已滚动 = 真
+				结束 如果
+				祖先 = 祖先.父组件
+			结束 循环
+			如果 已滚动 则
+				根组件.测量(宽, 高)
+				根组件.排布(0.0, 0.0, 宽, 高)
+			结束 如果
+		结束 如果
 	结束 方法
 
 	方法 绘制已排布根(画布 : HUI画布)
@@ -1307,6 +1446,10 @@
 			return;
 		}
 		android.app.Activity act = (android.app.Activity) v.getContext();
+		// 键盘避让（B2）：同安卓窗口 adjustResize，
+		// content rect 随键盘收缩。
+		act.getWindow().setSoftInputMode(
+			android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 		HUIImeView imeView = new HUIImeView(act);
 		android.view.ViewGroup decor = (android.view.ViewGroup) act.getWindow().getDecorView();
 		android.widget.FrameLayout.LayoutParams params =
@@ -1348,6 +1491,69 @@
 		android.util.Log.i("HUI", "hui fontScale=" + 字体缩放
 			+ " source=" + 来源);
 		return (int) (字体缩放 * 1000.0f);
+		@end
+	结束 方法
+
+	// 剪贴板（B2）：上下文同 fontScale 两路
+	// （IME View 已装用其上下文，未装 Application
+	// 兜底），不扩绘制/触摸 Java 面。
+	@静态
+	方法 写剪贴板(文本内容 : 文本)
+		@code
+		android.content.Context 上下文 = huiNativeImeView != null
+			? huiNativeImeView.getContext()
+			: #mem<安卓应用.取安卓应用>();
+		if (上下文 == null) return;
+		android.content.ClipboardManager cm =
+			(android.content.ClipboardManager) 上下文
+				.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+		if (cm == null) return;
+		cm.setPrimaryClip(android.content.ClipData.newPlainText(
+			"hui", #文本内容 == null ? "" : #文本内容));
+		@end
+	结束 方法
+
+	@静态
+	方法 读剪贴板() : 文本
+		@code
+		android.content.Context 上下文 = huiNativeImeView != null
+			? huiNativeImeView.getContext()
+			: #mem<安卓应用.取安卓应用>();
+		if (上下文 == null) return "";
+		android.content.ClipboardManager cm =
+			(android.content.ClipboardManager) 上下文
+				.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+		if (cm == null || !cm.hasPrimaryClip()) return "";
+		android.content.ClipData clip = cm.getPrimaryClip();
+		if (clip == null || clip.getItemCount() == 0) return "";
+		CharSequence text = clip.getItemAt(0).coerceToText(上下文);
+		return text == null ? "" : text.toString();
+		@end
+	结束 方法
+
+	@静态
+	方法 延迟闪烁(代次 : 整数, 毫秒 : 整数)
+		@code
+		if (huiNativeImeView == null) return;
+		final int generation = #代次;
+		huiNativeImeView.postDelayed(new Runnable() {
+			@Override public void run() {
+				#mem<HUI窗口.静态闪烁到时>(generation);
+			}
+		}, #毫秒);
+		@end
+	结束 方法
+
+	@静态
+	方法 延迟长按(代次 : 整数)
+		@code
+		if (huiNativeImeView == null) return;
+		final int generation = #代次;
+		huiNativeImeView.postDelayed(new Runnable() {
+			@Override public void run() {
+				#mem<HUI窗口.静态长按到时>(generation);
+			}
+		}, 500);
 		@end
 	结束 方法
 

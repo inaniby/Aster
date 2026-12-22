@@ -58,6 +58,25 @@ if command -v strings >/dev/null 2>&1; then
     echo "PASS B1 text ellipsis + fontScale sync needles"
 fi
 
+# B2 输入补洞探针: 选区/剪贴板/闪烁/多行纵滚/校验
+build_verify inputprobe examples/hui-input/main.t
+if command -v strings >/dev/null 2>&1; then
+    for carrier in activity native; do
+        unzip -p "$TMP/inputprobe-$carrier.apk" classes.dex >"$TMP/input-$carrier.dex" 2>/dev/null || true
+        for needle in ClipboardManager setPrimaryClip getPrimaryClip \
+            SOFT_INPUT_ADJUST_RESIZE; do
+            grep -aq "$needle" "$TMP/input-$carrier.dex" || {
+                echo "FAIL B2 $carrier dex missing $needle"; exit 1; }
+        done
+    done
+    unzip -p "$TMP/inputprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/input.so" 2>/dev/null || true
+    for needle in 复制 剪切 粘贴 全选 邮箱格式不正确; do
+        grep -aq "$needle" "$TMP/input.so" || {
+            echo "FAIL B2 native so missing $needle"; exit 1; }
+    done
+    echo "PASS B2 clipboard/adjustResize/selection-menu needles"
+fi
+
 # 输入法/无障碍桥在安卓窗口包内（DEX 字符串独立检查）
 if command -v strings >/dev/null 2>&1; then
     unzip -p "$TMP/settings-activity.apk" classes.dex >"$TMP/classes.dex" 2>/dev/null || true
@@ -594,6 +613,8 @@ cat >"$TMP/hui-blit-stub.t" <<'TEOF'
 结束 类
 
 类 HUI窗口
+	@静态
+	变量 光标闪烁可见 : 逻辑型 = 真
 	变量 浮层 : 组件基类?
 	方法 请求刷新显示()
 	结束 方法
@@ -609,6 +630,41 @@ cat >"$TMP/hui-blit-stub.t" <<'TEOF'
 	方法 设置焦点(组件 : 组件基类)
 	结束 方法
 结束 类
+
+// B2 输入.t 平台引用桩（Linux 语义探针无平台桥）：
+// 剪贴板内存实现，长按/时间空转。
+@全局类
+类 HUI安卓宿主
+	@静态
+	变量 剪贴板内容 : 文本 = [[]]
+	@静态
+	方法 写剪贴板(文本内容 : 文本)
+		剪贴板内容 = 文本内容
+	结束 方法
+	@静态
+	方法 读剪贴板() : 文本
+		返回 剪贴板内容
+	结束 方法
+	@静态
+	方法 延迟长按(代次 : 整数)
+	结束 方法
+结束 类
+
+@全局类
+类 HUI原生输入法宿主
+	@静态
+	方法 写剪贴板(文本内容 : 文本)
+		HUI安卓宿主.写剪贴板(文本内容)
+	结束 方法
+	@静态
+	方法 读剪贴板() : 文本
+		返回 HUI安卓宿主.读剪贴板()
+	结束 方法
+	@静态
+	方法 延迟长按(代次 : 整数)
+	结束 方法
+结束 类
+
 TEOF
 cat >"$TMP/hui-blit.t" <<'TEOF'
 包名 探针.平移
@@ -1006,6 +1062,8 @@ cat >"$TMP/hui-sem-stub.t" <<'TEOF'
 结束 类
 
 类 HUI窗口
+	@静态
+	变量 光标闪烁可见 : 逻辑型 = 真
 	变量 根布局 : 组件基类?
 	变量 浮层 : 组件基类?
 	方法 请求刷新显示()
@@ -1030,6 +1088,39 @@ cat >"$TMP/hui-sem-stub.t" <<'TEOF'
 		返回 浮层
 	结束 方法
 	方法 设置焦点(组件 : 组件基类)
+	结束 方法
+结束 类
+
+// B2 输入.t 平台引用桩（Linux 语义探针无平台桥）。
+@全局类
+类 HUI安卓宿主
+	@静态
+	变量 剪贴板内容 : 文本 = [[]]
+	@静态
+	方法 写剪贴板(文本内容 : 文本)
+		剪贴板内容 = 文本内容
+	结束 方法
+	@静态
+	方法 读剪贴板() : 文本
+		返回 剪贴板内容
+	结束 方法
+	@静态
+	方法 延迟长按(代次 : 整数)
+	结束 方法
+结束 类
+
+@全局类
+类 HUI原生输入法宿主
+	@静态
+	方法 写剪贴板(文本内容 : 文本)
+		HUI安卓宿主.写剪贴板(文本内容)
+	结束 方法
+	@静态
+	方法 读剪贴板() : 文本
+		返回 HUI安卓宿主.读剪贴板()
+	结束 方法
+	@静态
+	方法 延迟长按(代次 : 整数)
 	结束 方法
 结束 类
 TEOF
