@@ -844,9 +844,30 @@ grep -q "HUI语义桥.生成帧" stdlib-t-hui/平台桥.t || {
 if grep -q "方法 收集语义" stdlib-t-hui/平台桥.t; then
     echo "FAIL old a11y traversal still present (S1)"; exit 1
 fi
-grep -q "huiHostView.getResources().getDisplayMetrics().density" \
+# device71 回归: 420dpi 虚拟屏上宿主 Resources 仍报
+# 320dpi (density=2.0), bounds 行距 108px 按 2.625 仅
+# 41.1dp、bounds 中心点按命中上方行。密度须取宿主所在
+# Display metrics, 清单须声明 supports-screens
+# anyDensity 关兼容缩放; 旧树/旧包无 getDisplay/
+# supports-screens 必 FAIL, 新包 PASS。
+grep -q "huiHostView.getDisplay()" stdlib-t-hui/平台桥.t || {
+    echo "FAIL density not from host display (device71)"; exit 1; }
+grep -q "display.getMetrics(metrics)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL density not from display metrics (device71)"; exit 1; }
+grep -q 'supports-screens android:anyDensity="true"' \
     stdlib-t-hui/平台桥.t || {
-    echo "FAIL a11y density not from host view (device70)"; exit 1; }
+    echo "FAIL manifest lacks supports-screens anyDensity (device71)"; exit 1; }
+for carrier in activity native; do
+    unzip -p "$TMP/settings-$carrier.apk" AndroidManifest.xml \
+        >"$TMP/manifest-$carrier.xml" 2>/dev/null || true
+    grep -aq "supports-screens" "$TMP/manifest-$carrier.xml" || {
+        echo "FAIL settings $carrier manifest lacks supports-screens (device71)"
+        exit 1; }
+    grep -aq "anyDensity" "$TMP/manifest-$carrier.xml" || {
+        echo "FAIL settings $carrier manifest lacks anyDensity (device71)"
+        exit 1; }
+done
+echo "PASS density from host display + anyDensity (device71 regression)"
 grep -q "setVisibleToUser(visible)" stdlib-t-hui/平台桥.t || {
     echo "FAIL a11y visibleToUser not from clipped bounds (device70)"; exit 1; }
 grep -q "方法 取语义提示" stdlib-t-hui/核心.t || {
@@ -863,9 +884,13 @@ if command -v strings >/dev/null 2>&1 && [ -s "$TMP/classes.dex" ]; then
     # Application (主屏口径)、editable 无 hint/selection
     # 标准面; 旧包 DEX 无 setHintText/setTextSelection/
     # huiSemVisibleBounds 必 FAIL, 新包 PASS。
+    # device71 回归: 密度取 Resources 报 320dpi 而非
+    # 虚拟屏 420dpi; 旧包 DEX 无 getMetrics 必 FAIL
+    # (getDisplay 是 getDisplayMetrics 子串, 不作针),
+    # 新包 PASS。
     for needle in huiSemValues setCheckable setPassword setEditable \
         setSource setBoundsInScreen setHintText setTextSelection \
-        huiSemVisibleBounds huiSemHints; do
+        huiSemVisibleBounds huiSemHints getMetrics; do
         grep -aq "$needle" "$TMP/classes.dex" || {
             echo "FAIL a11y frame node fields missing $needle"; exit 1; }
     done

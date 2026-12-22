@@ -513,12 +513,15 @@
 		@end
 	结束 方法
 
-	// 密度取宿主视图 (Activity) 资源, 不取 Application
-	// 资源 (像素操作.DP到PX): 虚拟屏/副屏上 Activity
-	// 密度随所在屏 (如判定虚拟屏 420dpi=2.625),
-	// Application 密度是主屏口径, bounds px/排布 dp/
-	// 触摸换算须与所在屏一致 (device70 bounds 与触摸
-	// 不一致排查项)。宿主未装时回退 Application 口径。
+	// 密度取宿主视图所在 Display, 不取 Resources/
+	// Application 口径: device71 虚拟屏 420dpi 上宿主
+	// Resources 仍报 320dpi (density=2.0, 行距 108px=
+	// 54dp), bounds 中心 raw px 点按命中上方行; 所在
+	// Display 的 metrics 才是屏物理密度 (2.625), 排布
+	// dp/绘制缩放/触摸换算/bounds px 须同源。清单另
+	// 声明 supports-screens anyDensity (见 HUI窗口),
+	// 关兼容缩放使窗口像素与屏像素一致。宿主未装时
+	// 回退 Application 口径。
 	方法 取密度() : 小数
 		变量 宿主密度 : 小数 = HUI安卓宿主.取宿主密度()
 		如果 宿主密度 > 0.0 则
@@ -531,6 +534,13 @@
 	方法 取宿主密度() : 小数
 		@code
 		if (huiHostView == null) return 0.0;
+		android.view.Display display = huiHostView.getDisplay();
+		if (display != null) {
+			android.util.DisplayMetrics metrics =
+				new android.util.DisplayMetrics();
+			display.getMetrics(metrics);
+			if (metrics.density > 0.0f) return metrics.density;
+		}
 		return huiHostView.getResources().getDisplayMetrics().density;
 		@end
 	结束 方法
@@ -679,6 +689,11 @@
 	结束 方法
 结束 类
 
+// supports-screens: HUI 自绘按 dp 排布、任意密度自适应,
+// 声明 anyDensity 关系统兼容缩放 (device71: 无此声明时
+// 420dpi 虚拟屏上 Resources 报 320dpi、窗口被兼容缩放,
+// 无障碍 bounds px 与屏触摸 px 不一致)。
+@附加清单([[<supports-screens android:anyDensity="true" android:smallScreens="true" android:normalScreens="true" android:largeScreens="true" android:xlargeScreens="true"/>]], 节点="manifest")
 @原生表面
 类 HUI窗口 : 窗口
 	变量 根组件 : 组件基类?
