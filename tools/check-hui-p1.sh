@@ -268,6 +268,7 @@ cat >"$TMP/hui-geo.t" <<'TEOF'
 		变量 根 : 纵向布局 = 创建 纵向布局
 		变量 顶 : 间隔 = 创建 间隔
 		顶.高度 = 56.0
+		顶.背景色 = HUI颜色.修改透明度(0XFF336699, 128)
 		变量 滚 : 滚动容器 = 创建 滚动容器
 		滚.权重 = 1.0
 		变量 内容 : 间隔 = 创建 间隔
@@ -442,8 +443,15 @@ for needle in "原生填充矩形" "记录呈现帧" "保留帧复合"; do
     grep -q "$needle" stdlib-t-hui/光栅.t || {
         echo "FAIL raster deep-fix missing $needle"; exit 1; }
 done
-grep -q "保留帧已禁用 : 逻辑型 = 真" stdlib-t-hui/光栅.t || {
-    echo "FAIL retained frame not disabled (device63 ghost still present)"; exit 1; }
+grep -q "保留帧已禁用 : 逻辑型 = 假" stdlib-t-hui/光栅.t || {
+    echo "FAIL retained frame not re-enabled (compositing fix)"; exit 1; }
+for needle in "滚动容器登记" "滚动视口宽" "绘制已排布根" "排布根主体"; do
+    grep -rq "$needle" stdlib-t-hui/ || {
+        echo "FAIL scroll-frame compositing missing $needle"; exit 1; }
+done
+if grep -q "保留帧填充色 == 颜色 则" stdlib-t-hui/光栅.t; then
+    echo "FAIL fill skip still present (alpha accumulation ghost)"; exit 1
+fi
 if grep -R -q "方法 对账脏矩形\|方法 登记脏矩形\|脏矩形数\|脏矩形表\|脏区可局部" stdlib-t-hui/; then
     echo "FAIL dirty-rect partial repaint still present (device62 ghost rollback)"
     grep -R -n "方法 对账脏矩形\|方法 登记脏矩形\|脏矩形数\|脏矩形表\|脏区可局部" stdlib-t-hui/
@@ -596,8 +604,16 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 			滚.滚动偏移 = 起偏移
 			根.标记绘制脏()
 			画一帧(画布)
+			画布.记录呈现帧(假)
 			滚.滚动偏移 = 止偏移
-			画一帧(画布)
+			根.测量(411.428, 914.285)
+			组件基类.滚动容器数 = 0
+			根.排布(0.0, 0.0, 411.428, 914.285)
+			画布.保存状态()
+			画布.裁剪矩形(组件基类.滚动视口左, 组件基类.滚动视口上, 组件基类.滚动视口宽, 组件基类.滚动视口高)
+			组件基类.滚动容器登记.绘制(画布)
+			画布.恢复状态()
+			画布.记录呈现帧(假)
 			变量 数据 : 整数[] = 画布.取像素()
 			变量 副本 : 整数[1080 * 2400]
 			i = 0
@@ -625,22 +641,59 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 		如果 最大差异 > 2000 则
 			返回 1
 		结束 如果
-		// 保留帧已禁用 (device63 亲测残影仍在): 底图
-		// 保存/恢复/滚动平移全拒绝, 每帧整屏填充+整树
-		// 重绘; 旧树三者皆可用, 本探针必 FAIL。遮罩后
-		// 重新填充角像素回背景色 (alpha 不逐帧叠加)。
+		// 合成修复: 保留帧恢复, 滚动帧只绘滚动容器子树
+		// (裁剪视口平移+露出带), 视口外 alpha 顶栏多帧
+		// 不叠加; 滚动帧与全量重绘像素等价 (AA 阈值)。
+		// 旧树保留帧禁用/填充跳过整树重绘必 FAIL。
+		滚.滚动偏移 = 200.0
 		根.标记绘制脏()
 		画一帧(画布)
-		如果 画布.保存底图() 则
-			控制台.输出行([[保留帧未禁用=底图保存可用]])
+		画布.记录呈现帧(假)
+		如果 画布.保留帧可用() == 假 则
+			控制台.输出行([[保留帧未恢复=呈现后不可用]])
 			返回 1
 		结束 如果
-		如果 画布.恢复底图() 则
-			控制台.输出行([[保留帧未禁用=底图恢复可用]])
+		如果 画布.保存底图() == 假 或 画布.恢复底图() == 假 则
+			控制台.输出行([[保留帧未恢复=底图不可用]])
 			返回 1
 		结束 如果
-		如果 画布.滚动平移(0.0, 56.0, 403.0, 794.0, 40.0) 则
-			控制台.输出行([[保留帧未禁用=滚动平移可用]])
+		变量 数据顶 : 整数[] = 画布.取像素()
+		变量 顶像素 : 整数 = 数据顶[20 * 1080 + 100]
+		变量 滚动差异 : 整数 = 0
+		变量 帧 : 整数 = 0
+		循环(帧 < 5)
+			滚.滚动偏移 = 200.0 + (帧 + 1) * 37.0
+			根.测量(411.428, 914.285)
+			组件基类.滚动容器数 = 0
+			根.排布(0.0, 0.0, 411.428, 914.285)
+			画布.保存状态()
+			画布.裁剪矩形(组件基类.滚动视口左, 组件基类.滚动视口上, 组件基类.滚动视口宽, 组件基类.滚动视口高)
+			组件基类.滚动容器登记.绘制(画布)
+			画布.恢复状态()
+			画布.记录呈现帧(假)
+			帧 = 帧 + 1
+		结束 循环
+		如果 数据顶[20 * 1080 + 100] != 顶像素 则
+			控制台.输出行([[顶栏alpha叠加=]] + 顶像素.到文本() + [[/]] + 数据顶[20 * 1080 + 100].到文本())
+			返回 1
+		结束 如果
+		变量 副本滚 : 整数[1080 * 2400]
+		i = 0
+		循环(i < 1080 * 2400)
+			副本滚[i] = 数据顶[i]
+			i = i + 1
+		结束 循环
+		根.标记绘制脏()
+		画一帧(画布)
+		i = 0
+		循环(i < 1080 * 2400)
+			如果 数据顶[i] != 副本滚[i] 则
+				滚动差异 = 滚动差异 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		控制台.输出行([[滚动帧差异=]] + 滚动差异.到文本())
+		如果 滚动差异 > 2000 则
 			返回 1
 		结束 如果
 		控制台.输出行([[保留帧禁用=通过]])
@@ -686,8 +739,8 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 		根.标记绘制脏()
 		画一帧(画布)
 		画布.记录呈现帧(假)
-		如果 画布.保留帧可用() 则
-			控制台.输出行([[保留帧未禁用=呈现后仍可用]])
+		如果 画布.保留帧可用() == 假 则
+			控制台.输出行([[保留帧未恢复=全量帧后不可用]])
 			返回 1
 		结束 如果
 		变量 内容二 : 组件基类 = 滚.取子组件(0)
@@ -753,6 +806,6 @@ grep -q "全量差异=" "$TMP/hui-blit.out" || {
     echo "FAIL dirty-rect rollback probe"; cat "$TMP/hui-blit.out"; exit 1; }
 grep -q "保留帧禁用探针=通过" "$TMP/hui-blit.out" || {
     echo "FAIL retained-frame disabled/dirty routing probe"; cat "$TMP/hui-blit.out"; exit 1; }
-echo "PASS retained-frame disabled + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 全量差异 "$TMP/hui-blit.out")"
+echo "PASS scroll-frame compositing + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 滚动帧差异 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 全量差异 "$TMP/hui-blit.out")"
 
 echo "check-hui-p1 PASS"
