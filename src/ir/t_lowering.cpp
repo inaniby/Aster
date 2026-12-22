@@ -4051,9 +4051,16 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
             if (callee == "取数组长度") return "整数";
             if ((callee == "原生表面是否启用" ||
                  callee == "原生表面提交" || callee == "原生表面深色" ||
-                 callee == "原生像素平移") &&
-                e->args.size() == (callee == "原生表面提交" ? 3u
-                                   : callee == "原生像素平移" ? 7u : 0u) &&
+                 callee == "原生像素平移" || callee == "原生alpha跨度" ||
+                 callee == "原生像素拷贝" ||
+                 callee == "原生字形混合") &&
+                e->args.size() == (callee == "原生表面提交" ||
+                                           callee == "原生像素拷贝"
+                                       ? 3u
+                                       : callee == "原生像素平移" ? 7u
+                                       : callee == "原生alpha跨度" ? 6u
+                                       : callee == "原生字形混合" ? 11u
+                                                                    : 0u) &&
                 !findMethod(ctx, ctx.frame.className, callee,
                             e->args.size()))
                 return "逻辑型";
@@ -5752,6 +5759,18 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                 call->sourceName = name;
                 return call;
             }
+            if (nativePrim("原生帧间隔", 0) ||
+                nativePrim("原生触摸时间", 0)) {
+                if (!ctx.options.nativeSurface)
+                    return mkNum(0, e->pos);
+                const char* fn = name == "原生帧间隔"
+                                     ? "td_hui_native_frame_interval"
+                                     : "td_hui_native_touch_time";
+                ensureExternal(ctx, fn, {}, Ty::I32, name);
+                E call = mkCall(fn, e->pos);
+                call->sourceName = name;
+                return call;
+            }
             if (nativePrim("原生显示输入法", 1)) {
                 if (!ctx.options.nativeSurface)
                     return mkNum(0, e->pos);
@@ -5794,6 +5813,73 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                     lowerExpr(ctx, e->args[0].expr, "整数[]"), Ty::Ptr,
                     e->pos));
                 for (size_t i = 1; i < 7; ++i)
+                    call->args.push_back(
+                        lowerExpr(ctx, e->args[i].expr, "整数"));
+                return call;
+            }
+            if (nativePrim("原生alpha跨度", 6)) {
+                if (!ctx.options.nativeSurface)
+                    return mkBoolLit(false, e->pos);
+                // Alpha span blend in the runtime (dialog mask:
+                // .t per-pixel path pays ~9 SDIV/px full-screen);
+                // .t loop is the host-probe fallback on false.
+                ensureExternal(ctx, "td_hui_native_alpha_span",
+                               {Ty::Ptr, Ty::I32, Ty::I32, Ty::I32,
+                                Ty::I32, Ty::I32},
+                               Ty::Bool, name);
+                E call = mkCall("td_hui_native_alpha_span", e->pos);
+                call->sourceName = name;
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[0].expr, "整数[]"), Ty::Ptr,
+                    e->pos));
+                for (size_t i = 1; i < 6; ++i)
+                    call->args.push_back(
+                        lowerExpr(ctx, e->args[i].expr, "整数"));
+                return call;
+            }
+            if (nativePrim("原生像素拷贝", 3)) {
+                if (!ctx.options.nativeSurface)
+                    return mkBoolLit(false, e->pos);
+                // Overlay underlay snapshot copy (memcpy);
+                // .t loop is the host-probe fallback on false.
+                ensureExternal(ctx, "td_hui_native_copy",
+                               {Ty::Ptr, Ty::Ptr, Ty::I32}, Ty::Bool,
+                               name);
+                E call = mkCall("td_hui_native_copy", e->pos);
+                call->sourceName = name;
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[0].expr, "整数[]"), Ty::Ptr,
+                    e->pos));
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[1].expr, "整数[]"), Ty::Ptr,
+                    e->pos));
+                call->args.push_back(
+                    lowerExpr(ctx, e->args[2].expr, "整数"));
+                return call;
+            }
+            if (nativePrim("原生字形混合", 11)) {
+                if (!ctx.options.nativeSurface)
+                    return mkBoolLit(false, e->pos);
+                // Glyph alpha bitmap blend in the runtime
+                // (scroll exposed-band text); .t loop is the
+                // host-probe fallback on false.
+                ensureExternal(ctx, "td_hui_native_glyph",
+                               {Ty::Ptr, Ty::I32, Ty::I32, Ty::I32,
+                                Ty::Ptr, Ty::I32, Ty::I32, Ty::I32,
+                                Ty::I32, Ty::I32, Ty::I32},
+                               Ty::Bool, name);
+                E call = mkCall("td_hui_native_glyph", e->pos);
+                call->sourceName = name;
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[0].expr, "整数[]"), Ty::Ptr,
+                    e->pos));
+                for (size_t i = 1; i < 4; ++i)
+                    call->args.push_back(
+                        lowerExpr(ctx, e->args[i].expr, "整数"));
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[4].expr, "整数[]"), Ty::Ptr,
+                    e->pos));
+                for (size_t i = 5; i < 11; ++i)
                     call->args.push_back(
                         lowerExpr(ctx, e->args[i].expr, "整数"));
                 return call;

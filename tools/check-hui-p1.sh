@@ -407,6 +407,24 @@ grep -q "方法 交换红蓝" stdlib-t-hui/光栅.t || {
 grep -q "原生像素平移" stdlib-t-hui/光栅.t || {
     echo "FAIL scroll blit not runtime memmove"; exit 1; }
 echo "PASS present memcpy + blit memmove + ime focus needles"
+# 回归 (device60 后, 2026-12-22 滚动重影+对话框卡顿):
+# alpha 跨度/字形混合逐像素 SDIV、浮层整帧重绘。修复:
+# 运行时 alpha/字形批量混合 + 浮层底帧快照 + 脏归属
+# 拆分。源码针旧树必 FAIL。
+for needle in td_hui_native_alpha_span td_hui_native_glyph \
+    td_hui_native_copy; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL alpha/glyph/copy primitive missing $needle"; exit 1; }
+done
+for needle in "原生alpha跨度" "原生字形混合" "保存底图" "恢复底图"; do
+    grep -q "$needle" stdlib-t-hui/光栅.t || {
+        echo "FAIL raster fast path missing $needle"; exit 1; }
+done
+grep -q "浮层代次" stdlib-t-hui/核心.t || {
+    echo "FAIL overlay dirty routing missing"; exit 1; }
+grep -q "底图代次对齐" stdlib-t-hui/平台桥.t || {
+    echo "FAIL overlay snapshot frame routing missing"; exit 1; }
+echo "PASS alpha/glyph batch + overlay snapshot needles"
 
 
 # 回归 (device56 后续, 2026-12-21 原生滚动深修): 整帧全屏
@@ -544,6 +562,51 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 		如果 最大差异 > 2000 则
 			返回 1
 		结束 如果
+		// 浮层底帧快照: 保存后遮罩、恢复、再遮罩,
+		// 角像素恒定 (重复遮罩变黑回归)。
+		根.标记绘制脏()
+		画一帧(画布)
+		如果 画布.保存底图() == 假 则
+			控制台.输出行([[底图保存失败]])
+			返回 1
+		结束 如果
+		变量 遮罩笔 : HUI画笔 = HUI绘制工具.配置画笔(HUI颜色.修改透明度(0XFF000000, 128), 16.0, 假)
+		画布.画矩形(0.0, 0.0, 411.428, 914.285, 遮罩笔)
+		变量 数据二 : 整数[] = 画布.取像素()
+		变量 角一 : 整数 = 数据二[1000]
+		如果 画布.恢复底图() == 假 则
+			返回 1
+		结束 如果
+		画布.画矩形(0.0, 0.0, 411.428, 914.285, 遮罩笔)
+		变量 角二 : 整数 = 数据二[1000]
+		控制台.输出行([[遮罩角=]] + 角一.到文本() + [[/]] + 角二.到文本())
+		如果 角一 != 角二 则
+			返回 1
+		结束 如果
+		// 脏归属: 根树标脏增全绘、浮层树只增浮层、
+		// 游离不增全绘。
+		组件基类.根组件登记 = 根
+		变量 浮层钮 : 按钮组件 = 创建 按钮组件
+		组件基类.浮层根组件 = 浮层钮
+		变量 全绘前 : 整数 = 组件基类.全绘代次
+		变量 浮层前 : 整数 = 组件基类.浮层代次
+		浮层钮.标记绘制脏()
+		如果 组件基类.全绘代次 != 全绘前 或 组件基类.浮层代次 != 浮层前 + 1 则
+			控制台.输出行([[浮层脏归属失败]])
+			返回 1
+		结束 如果
+		变量 游离钮 : 按钮组件 = 创建 按钮组件
+		游离钮.标记绘制脏()
+		如果 组件基类.全绘代次 != 全绘前 则
+			控制台.输出行([[游离脏归属失败]])
+			返回 1
+		结束 如果
+		根.标记绘制脏()
+		如果 组件基类.全绘代次 != 全绘前 + 1 则
+			控制台.输出行([[根脏归属失败]])
+			返回 1
+		结束 如果
+		控制台.输出行([[浮层快照探针=通过]])
 		返回 0
 	结束 方法
 结束 类
@@ -558,6 +621,8 @@ qemu-aarch64 "$TMP/hui-blit" >"$TMP/hui-blit.out" 2>&1 || {
     echo "FAIL blit probe pixel diff"; cat "$TMP/hui-blit.out"; exit 1; }
 grep -q "平移差异最大值=" "$TMP/hui-blit.out" || {
     echo "FAIL blit probe no diff report"; cat "$TMP/hui-blit.out"; exit 1; }
-echo "PASS native scroll blit + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out")"
+grep -q "浮层快照探针=通过" "$TMP/hui-blit.out" || {
+    echo "FAIL overlay snapshot/dirty routing probe"; cat "$TMP/hui-blit.out"; exit 1; }
+echo "PASS native scroll blit + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out")"
 
 echo "check-hui-p1 PASS"

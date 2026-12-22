@@ -846,6 +846,36 @@ let g_td_hui_config_fn: ptr = ptr(0);
 let g_td_hui_key_fn: ptr = ptr(0);
 let g_td_hui_frame_fn: ptr = ptr(0);
 let g_td_hui_frame_pending: i32 = 0;
+// Frame/touch timestamps for time-based scroll physics:
+// per-frame inertia steps made step size jitter with frame
+// rate (judder/ghosting at 25fps). Frame interval from the
+// choreographer callback, touch time from
+// AInputEvent_getEventTime (dlsym on demand).
+let g_td_hui_frame_time_ns: i64 = 0;
+let g_td_hui_frame_interval_ms: i32 = 16;
+let g_td_hui_touch_time_ms: i32 = 0;
+let g_td_hui_event_time_fn: ptr = ptr(0);
+let g_td_hui_event_time_tried: i32 = 0;
+fn td_hui_note_touch_time(ev: ptr) : void {
+    if (g_td_hui_event_time_tried == 0) {
+        g_td_hui_event_time_tried = 1;
+        td_rt_android_probe();
+        let h: ptr = g_td_rt_android_handle;
+        if (h != ptr(0)) {
+            g_td_hui_event_time_fn =
+                dlsym(h, "AInputEvent_getEventTime");
+        }
+    }
+    if (g_td_hui_event_time_fn == ptr(0)) { return; }
+    let get_time: fn(ptr) : i64 = g_td_hui_event_time_fn;
+    g_td_hui_touch_time_ms = i32(get_time(ev) / 1000000);
+}
+fn td_hui_native_frame_interval() : i32 {
+    return g_td_hui_frame_interval_ms;
+}
+fn td_hui_native_touch_time() : i32 {
+    return g_td_hui_touch_time_ms;
+}
 let g_td_hui_content_left: i32 = 0;
 let g_td_hui_content_top: i32 = 0;
 let g_td_hui_content_right: i32 = 0;
@@ -1130,11 +1160,13 @@ fn td_hui_on_input(fd: i32, events: i32, data: ptr) : i32 {
             if (raw == 1) { action = 2; }  // UP -> 抬起
             if (raw == 3) { action = 3; }  // CANCEL -> 取消
             if (action == 1) {
+                td_hui_note_touch_time(ev);
                 g_td_hui_pending_move = 1;
                 g_td_hui_pending_x = f64(motion_x(ev, 0));
                 g_td_hui_pending_y = f64(motion_y(ev, 0));
                 handled = 1;
             } else if (action >= 0) {
+                td_hui_note_touch_time(ev);
                 let slot: ptr = g_td_hui_touch_slot;
                 if (slot != ptr(0)) {
                     let f: fn(i32, f64, f64) : i32 = slot;
@@ -1252,6 +1284,16 @@ fn td_hui_native_register(self: ptr, surface_fn: ptr, touch_fn: ptr,
 // unavailable the frame runs immediately (old behaviour).
 fn td_hui_frame_cb(frame_time: i64, data: ptr) : void {
     g_td_hui_frame_pending = 0;
+    if (frame_time > 0) {
+        if (g_td_hui_frame_time_ns > 0) {
+            let delta: i64 =
+                (frame_time - g_td_hui_frame_time_ns) / 1000000;
+            if (delta > 0 && delta < 1000) {
+                g_td_hui_frame_interval_ms = i32(delta);
+            }
+        }
+        g_td_hui_frame_time_ns = frame_time;
+    }
     if (g_td_hui_frame_fn == ptr(0) ||
         g_td_hui_self == ptr(0)) { return; }
     let cb: fn(ptr) : void = g_td_hui_frame_fn;
@@ -1435,6 +1477,189 @@ fn td_hui_native_blit(pixels: ptr, width: i32, left: i32,
             row_bytes);
         i = i + 1;
     }
+    return true;
+}
+
+
+// Alpha span blend for the retained raster (dialog/option
+// mask, pressed/disabled state layers): the .t per-pixel
+// path pays ~9 SDIV per pixel (no constant-division
+// strength reduction in the aarch64 backend, .t has no
+// shifts), so a full-screen dialog mask was tens of ms.
+// Source colour is ARGB, framebuffer stores ABGR (RGBA
+// byte order); result is bit-identical to the .t formula
+// (div255 via ((v+1)*257)>>16, exact for v<=65025).
+// Caller clips the span; false on shape mismatch.
+fn td_hui_div255(v: i32) : i32 {
+    return ((v + 1) * 257) >> 16;
+}
+fn td_hui_native_alpha_span(pixels: ptr, width: i32, y: i32,
+                            left: i32, right: i32,
+                            color: i32) : bool {
+    if (pixels == ptr(0) || width <= 0 || y < 0 ||
+        left < 0 || right > width || right <= left) {
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 16)) != 4707198747792265777) {
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 8)) <
+        i64(y) * i64(width) + i64(right)) {
+        return false;
+    }
+    let src_a: i32 = i32((i64(color) >> 24) & 255);
+    if (src_a <= 0) { return true; }
+    let src_r: i32 = (color >> 16) & 255;
+    let src_g: i32 = (color >> 8) & 255;
+    let src_b: i32 = color & 255;
+    let rem: i32 = 255 - src_a;
+    let pre_r: i32 = src_r * src_a;
+    let pre_g: i32 = src_g * src_a;
+    let pre_b: i32 = src_b * src_a;
+    let base: i64 = (i64(y) * i64(width) + i64(left)) * 4;
+    let count: i32 = right - left;
+    let i: i32 = 0;
+    while (i + 1 < count) {
+        let dst: ptr = ptr(i64(pixels) + base + i64(i) * 4);
+        let pair: i64 = load_i64(dst);
+        let out_pair: i64 = 0;
+        let k: i32 = 0;
+        while (k < 2) {
+            let px: i64 = (pair >> (k * 32)) & 4294967295;
+            let dst_r: i32 = i32(px & 255);
+            let dst_g: i32 = i32((px >> 8) & 255);
+            let dst_b: i32 = i32((px >> 16) & 255);
+            let dst_a: i32 = i32((px >> 24) & 255);
+            let r: i32 = td_hui_div255(pre_r + dst_r * rem);
+            let g: i32 = td_hui_div255(pre_g + dst_g * rem);
+            let b: i32 = td_hui_div255(pre_b + dst_b * rem);
+            let a: i32 = src_a + td_hui_div255(dst_a * rem);
+            let out_px: i64 = i64(r) | (i64(g) << 8) |
+                              (i64(b) << 16) | (i64(a) << 24);
+            out_pair = out_pair | (out_px << (k * 32));
+            k = k + 1;
+        }
+        store_i64(dst, out_pair);
+        i = i + 2;
+    }
+    if (i < count) {
+        let dst: ptr = ptr(i64(pixels) + base + i64(i) * 4);
+        let px: i64 = td_rt_load_i32(dst) & 4294967295;
+        let r: i32 = td_hui_div255(pre_r + i32(px & 255) * rem);
+        let g: i32 = td_hui_div255(
+            pre_g + i32((px >> 8) & 255) * rem);
+        let b: i32 = td_hui_div255(
+            pre_b + i32((px >> 16) & 255) * rem);
+        let a: i32 = src_a + td_hui_div255(
+            i32((px >> 24) & 255) * rem);
+        store_u8(dst, r);
+        store_u8(ptr(i64(dst) + 1), g);
+        store_u8(ptr(i64(dst) + 2), b);
+        store_u8(ptr(i64(dst) + 3), a);
+    }
+    return true;
+}
+
+
+// System-font glyph alpha bitmap blend (scroll exposed
+// band text): .t loop pays ~5 SDIV + bounds checks per
+// covered pixel. Bit-identical to the .t formula
+// (src_a = alpha*coverage/255, then src-over /255).
+// Caller pre-clips rows/cols to surface+clip rect.
+fn td_hui_native_glyph(pixels: ptr, width: i32, top: i32,
+                       left_edge: i32, bitmap: ptr,
+                       bitmap_width: i32, row0: i32,
+                       row1: i32, col0: i32, col1: i32,
+                       color: i32) : bool {
+    if (pixels == ptr(0) || bitmap == ptr(0) || width <= 0 ||
+        bitmap_width <= 0 || row1 <= row0 || col1 <= col0 ||
+        row0 < 0 || col0 < 0 || col1 > bitmap_width) {
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 16)) != 4707198747792265777 ||
+        load_i64(ptr(i64(bitmap) - 16)) != 4707198747792265777) {
+        return false;
+    }
+    if (load_i64(ptr(i64(bitmap) - 8)) <
+        i64(row1 - 1) * i64(bitmap_width) + i64(col1)) {
+        return false;
+    }
+    let alpha: i32 = i32((i64(color) >> 24) & 255);
+    if (alpha <= 0) { return true; }
+    let src_r: i32 = (color >> 16) & 255;
+    let src_g: i32 = (color >> 8) & 255;
+    let src_b: i32 = color & 255;
+    let stored: i64 = i64(src_r) | (i64(src_g) << 8) |
+                      (i64(src_b) << 16) | (i64(alpha) << 24);
+    let row: i32 = row0;
+    while (row < row1) {
+        let dst_y: i32 = top + row;
+        if (dst_y >= 0) {
+            let col: i32 = col0;
+            while (col < col1) {
+                let coverage: i32 = i32(td_rt_load_i32(
+                    ptr(i64(bitmap) +
+                        (i64(row) * i64(bitmap_width) +
+                         i64(col)) * 4)));
+                if (coverage > 0) {
+                    let dst: ptr = ptr(i64(pixels) +
+                        (i64(dst_y) * i64(width) +
+                         i64(left_edge + col)) * 4);
+                    let src_a: i32 =
+                        td_hui_div255(alpha * coverage);
+                    if (src_a >= 255) {
+                        store_u8(dst, src_r);
+                        store_u8(ptr(i64(dst) + 1), src_g);
+                        store_u8(ptr(i64(dst) + 2), src_b);
+                        store_u8(ptr(i64(dst) + 3), alpha);
+                    } else if (src_a > 0) {
+                        let px: i64 =
+                            td_rt_load_i32(dst) & 4294967295;
+                        let rem: i32 = 255 - src_a;
+                        let r: i32 = td_hui_div255(
+                            src_r * src_a +
+                            i32(px & 255) * rem);
+                        let g: i32 = td_hui_div255(
+                            src_g * src_a +
+                            i32((px >> 8) & 255) * rem);
+                        let b: i32 = td_hui_div255(
+                            src_b * src_a +
+                            i32((px >> 16) & 255) * rem);
+                        let a: i32 = 255;
+                        if ((px >> 24) != 255) {
+                            a = src_a + td_hui_div255(
+                                i32((px >> 24) & 255) * rem);
+                        }
+                        store_u8(dst, r);
+                        store_u8(ptr(i64(dst) + 1), g);
+                        store_u8(ptr(i64(dst) + 2), b);
+                        store_u8(ptr(i64(dst) + 3), a);
+                    }
+                }
+                col = col + 1;
+            }
+        }
+        row = row + 1;
+    }
+    return true;
+}
+
+// Whole-frame copy for the overlay underlay snapshot
+// (dialog/option open-close without root redraw): memcpy
+// at memory bandwidth; .t loop is the host fallback.
+fn td_hui_native_copy(dst: ptr, src: ptr, count: i32) : bool {
+    if (dst == ptr(0) || src == ptr(0) || count <= 0) {
+        return false;
+    }
+    if (load_i64(ptr(i64(dst) - 16)) != 4707198747792265777 ||
+        load_i64(ptr(i64(src) - 16)) != 4707198747792265777) {
+        return false;
+    }
+    if (load_i64(ptr(i64(dst) - 8)) < i64(count) ||
+        load_i64(ptr(i64(src) - 8)) < i64(count)) {
+        return false;
+    }
+    let ignored: ptr = memcpy(dst, src, i64(count) * 4);
     return true;
 }
 
