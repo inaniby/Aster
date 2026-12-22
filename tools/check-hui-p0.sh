@@ -1036,4 +1036,12 @@ if [ -n "${ASTER_OLD:-}" ]; then
     echo "PASS old native counter still on Java bridge (old-fail leg)"
 fi
 
+# 语义桥 S0/S1 (2026-12-22): 语义帧文件与无障碍吃帧针,
+# 旧树无 语义.t 必 FAIL。
+grep -q "类 HUI语义桥" stdlib-t-hui/语义.t || {
+    echo "FAIL semantic frame file missing (S0/S1)"; exit 1; }
+grep -q "HUI语义桥.生成帧" stdlib-t-hui/平台桥.t || {
+    echo "FAIL a11y not eating semantic frame (S1)"; exit 1; }
+echo "PASS semantic frame present (S0/S1)"
+
 echo "ALL PASS: check-hui-p0"

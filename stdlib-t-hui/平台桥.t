@@ -137,9 +137,12 @@
 类 HUI安卓宿主
 	@code
 	public static android.view.View huiHostView;
-	public static String[] huiSemLabels = new String[128];
-	public static int[] huiSemRoles = new int[128];
-	public static int[] huiSemBounds = new int[512];
+	public static String[] huiSemLabels = new String[512];
+	public static String[] huiSemValues = new String[512];
+	public static int[] huiSemRoles = new int[512];
+	public static int[] huiSemStates = new int[512];
+	public static int[] huiSemActions = new int[512];
+	public static int[] huiSemBounds = new int[2048];
 	public static int huiSemCount = 0;
 	public static String huiEditorText = "";
 	public static int huiEditorCursor = 0;
@@ -249,16 +252,47 @@
 						android.view.accessibility.AccessibilityNodeInfo.obtain();
 					info.setParent(HUIHostView.this);
 					info.setContentDescription(huiSemLabels[virtualViewId]);
+					if (huiSemValues[virtualViewId] != null
+							&& huiSemValues[virtualViewId].length() > 0)
+						info.setText(huiSemValues[virtualViewId]);
 					int role = huiSemRoles[virtualViewId];
+					int state = huiSemStates[virtualViewId];
+					int actions = huiSemActions[virtualViewId];
 					info.setClassName(role == 3 ? "android.widget.EditText"
-						: role == 4 || role == 5 ? "android.widget.CheckBox"
+						: role == 4 ? "android.widget.CheckBox"
+						: role == 5 ? "android.widget.RadioButton"
 						: role == 6 ? "android.widget.Switch"
 						: role == 7 ? "android.widget.SeekBar"
 						: role == 8 ? "android.widget.ProgressBar"
+						: role == 9 ? "android.widget.ImageView"
 						: role == 10 ? "android.widget.ListView"
+						: role == 14 ? "android.widget.ScrollView"
+						: role == 15 ? "android.widget.Spinner"
+						: role == 2 || role == 11 || role == 17
+							|| role == 18 || role == 20 || role == 24
+							? "android.widget.TextView"
+						: role == 22 || role == 23 || role == 16
+							? "android.view.ViewGroup"
 						: "android.widget.Button");
-					info.setClickable(true);
-					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK);
+					info.setEnabled((state & 2) != 0);
+					info.setFocusable((actions & 512) != 0);
+					info.setFocused((state & 4) != 0);
+					info.setCheckable(role == 4 || role == 5 || role == 6);
+					info.setChecked((state & 8) != 0);
+					info.setSelected((state & 8) != 0);
+					info.setScrollable((state & 32) != 0);
+					info.setPassword((state & 64) != 0);
+					info.setEditable((state & 128) != 0);
+					boolean clickable = (actions & 1) != 0 || (actions & 256) != 0;
+					info.setClickable(clickable);
+					if (clickable)
+						info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK);
+					if ((actions & 32) != 0) {
+						info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+						info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+					}
+					if ((actions & 4) != 0)
+						info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT);
 					int o = virtualViewId * 4;
 					info.setBoundsInParent(new android.graphics.Rect(
 						huiSemBounds[o], huiSemBounds[o + 1],
@@ -267,13 +301,31 @@
 					return info;
 				}
 				@Override public boolean performAction(int virtualViewId, int action, android.os.Bundle arguments) {
-					if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK
-						&& virtualViewId >= 0 && virtualViewId < huiSemCount) {
-						#mem<HUI安卓宿主.静态语义点击>(virtualViewId);
+					if (virtualViewId < 0 || virtualViewId >= huiSemCount)
+						return false;
+					if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) {
+						#mem<HUI安卓宿主.静态语义动作>(virtualViewId, 1, "");
+						return true;
+					}
+					if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
+						#mem<HUI安卓宿主.静态语义动作>(virtualViewId, 32, "");
+						return true;
+					}
+					if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+						#mem<HUI安卓宿主.静态语义动作>(virtualViewId, 32, "-100000");
+						return true;
+					}
+					if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT) {
+						CharSequence text = arguments == null ? null
+							: arguments.getCharSequence(
+								android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE);
+						#mem<HUI安卓宿主.静态语义动作>(virtualViewId, 4,
+							text == null ? "" : text.toString());
 						return true;
 					}
 					return false;
 				}
+
 			};
 		}
 	}
@@ -286,6 +338,7 @@
 	变量 适配器 : HUI安卓画布?
 	变量 已安装 : 逻辑型 = 假
 	变量 语义组件表 : 组件基类[]
+	变量 语义节点表 : HUI语义节点[]
 	变量 语义数量 : 整数 = 0
 
 	@静态
@@ -386,11 +439,14 @@
 	结束 方法
 
 	@静态
-	方法 设置语义节点(索引 : 整数, 标签 : 文本, 角色 : 整数, 左 : 整数, 上 : 整数, 右 : 整数, 下 : 整数)
+	方法 设置语义节点(索引 : 整数, 标签 : 文本, 值 : 文本, 角色 : 整数, 状态 : 整数, 动作掩码 : 整数, 左 : 整数, 上 : 整数, 右 : 整数, 下 : 整数)
 		@code
-		if (#索引 >= 0 && #索引 < 128) {
+		if (#索引 >= 0 && #索引 < 512) {
 			huiSemLabels[#索引] = #标签;
+			huiSemValues[#索引] = #值;
 			huiSemRoles[#索引] = #角色;
+			huiSemStates[#索引] = #状态;
+			huiSemActions[#索引] = #动作掩码;
 			int o = #索引 * 4;
 			huiSemBounds[o] = #左;
 			huiSemBounds[o + 1] = #上;
@@ -436,67 +492,80 @@
 		当前适配器.设置目标(画布)
 		所属窗口.绘制根布局(适配器, 宽, 高)
 		画布.恢复()
-		同步语义树(密度)
+		同步语义树(密度, 宽, 高)
 	结束 方法
 
-	// 语义树同步（P1 无障碍最小集）：遍历根+浮层收集
-	// 角色/标签非空组件，节点表交 Java 虚拟节点通道。
-	方法 同步语义树(密度 : 小数)
+	// 语义树同步（S1）：吃 HUI语义桥 生成的语义帧
+	// （唯一真相源），旧独立遍历已删。无障碍节点为帧
+	// 的过滤视图：容器/分割线/无角色且无标签的纯结构
+	// 节点不进虚拟节点树，其余（含按钮/文本/合成子项，
+	// 旧遍历漏报者）全进；上限 512（旧 128）。
+	方法 同步语义树(密度 : 小数, 宽dp : 小数, 高dp : 小数)
 		语义数量 = 0
 		如果 所属窗口 == 空 则
 			返回()
 		结束 如果
-		变量 根 : 组件基类 = 所属窗口.取根布局()
-		如果 根 != 空 则
-			收集语义(根, 密度)
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(所属窗口.取根布局(), 所属窗口.取浮层(), 密度, 宽dp, 高dp, 0)
+		如果 取数组长度(语义组件表) < 512 则
+			变量 新表 : 组件基类[512]
+			语义组件表 = 新表
+			变量 新节点表 : HUI语义节点[512]
+			语义节点表 = 新节点表
 		结束 如果
-		变量 浮层 : 组件基类 = 所属窗口.取浮层()
-		如果 浮层 != 空 且 浮层.可见 则
-			收集语义(浮层, 密度)
-		结束 如果
+		变量 表 : 组件基类[] = 语义组件表
+		变量 节点表 : HUI语义节点[] = 语义节点表
+		变量 i : 整数 = 0
+		循环(i < 帧.数量 且 语义数量 < 512)
+			变量 节点 : HUI语义节点 = 帧.取节点(i)
+			变量 进树 : 逻辑型 = 真
+			如果 节点.角色 == HUI语义.容器 或 节点.角色 == HUI语义.分割线 则
+				进树 = HUI文本.是否为空(节点.标签) == 假
+			结束 如果
+			如果 节点.角色 == HUI语义.无 且 HUI文本.是否为空(节点.标签) 则
+				进树 = 假
+			结束 如果
+			如果 进树 则
+				表[语义数量] = 节点.组件
+				节点表[语义数量] = 节点
+				HUI安卓宿主.设置语义节点(语义数量, 节点.标签, 节点.值, 节点.角色, 节点.状态, 节点.动作掩码, (节点.左 * 密度 : 整数), (节点.上 * 密度 : 整数), ((节点.左 + 节点.宽) * 密度 : 整数), ((节点.上 + 节点.高) * 密度 : 整数))
+				语义数量 = 语义数量 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
 		HUI安卓宿主.设置语义数量(语义数量)
 	结束 方法
 
-	方法 收集语义(组件 : 组件基类, 密度 : 小数)
-		如果 组件.可见 == 假 或 语义数量 >= 128 则
-			返回()
-		结束 如果
-		变量 标签 : 文本 = 组件.取语义标签()
-		如果 组件.语义角色 != 0 或 HUI文本.是否为空(标签) == 假 则
-			如果 取数组长度(语义组件表) < 128 则
-				变量 新表 : 组件基类[128]
-				语义组件表 = 新表
-			结束 如果
-			变量 表 : 组件基类[] = 语义组件表
-			表[语义数量] = 组件
-			HUI安卓宿主.设置语义节点(语义数量, 标签, 组件.语义角色, (组件.左 * 密度 : 整数), (组件.上 * 密度 : 整数), ((组件.左 + 组件.实际宽度) * 密度 : 整数), ((组件.上 + 组件.实际高度) * 密度 : 整数))
-			语义数量 = 语义数量 + 1
-		结束 如果
-		变量 i : 整数 = 0
-		循环(i < 组件.取子组件数量())
-			收集语义(组件.取子组件(i), 密度)
-			i = i + 1
-		结束 循环
-	结束 方法
-
 	@静态
-	方法 静态语义点击(索引 : 整数)
+	方法 静态语义动作(索引 : 整数, 动作 : 整数, 参数 : 文本)
 		变量 宿主 : HUI安卓宿主 = 当前宿主
 		如果 宿主 != 空 则
-			宿主.语义点击(索引)
+			宿主.语义动作(索引, 动作, 参数)
 		结束 如果
 	结束 方法
 
-	方法 语义点击(索引 : 整数)
+	// 语义动作直发组件（合成子项带条目索引参数）；组件
+	// 未处理且为激活时回退 bounds 中心合成触摸。
+	方法 语义动作(索引 : 整数, 动作 : 整数, 参数 : 文本)
 		如果 索引 < 0 或 索引 >= 语义数量 或 所属窗口 == 空 则
 			返回()
 		结束 如果
 		变量 表 : 组件基类[] = 语义组件表
+		变量 节点表 : HUI语义节点[] = 语义节点表
 		变量 组件 : 组件基类 = 表[索引]
-		变量 中横 : 小数 = 组件.左 + 组件.实际宽度 / 2.0
-		变量 中纵 : 小数 = 组件.上 + 组件.实际高度 / 2.0
-		所属窗口.处理触摸坐标(HUI触摸.按下, 中横, 中纵)
-		所属窗口.处理触摸坐标(HUI触摸.抬起, 中横, 中纵)
+		变量 节点 : HUI语义节点 = 节点表[索引]
+		变量 实际参数 : 文本 = 参数
+		如果 节点.子项索引 >= 0 则
+			实际参数 = 节点.动作参数
+		结束 如果
+		如果 组件.处理语义动作(动作, 实际参数) 则
+			返回()
+		结束 如果
+		如果 动作 == HUI语义动作.激活 则
+			变量 中横 : 小数 = 节点.左 + 节点.宽 / 2.0
+			变量 中纵 : 小数 = 节点.上 + 节点.高 / 2.0
+			所属窗口.处理触摸坐标(HUI触摸.按下, 中横, 中纵)
+			所属窗口.处理触摸坐标(HUI触摸.抬起, 中横, 中纵)
+		结束 如果
 	结束 方法
 
 	@静态

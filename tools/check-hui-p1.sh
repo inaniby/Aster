@@ -824,4 +824,398 @@ grep -q "保留帧禁用探针=通过" "$TMP/hui-blit.out" || {
     echo "FAIL retained-frame disabled/dirty routing probe"; cat "$TMP/hui-blit.out"; exit 1; }
 echo "PASS scroll-frame compositing + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 滚动帧差异 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 全量差异 "$TMP/hui-blit.out")"
 
+# 语义桥 S0/S1 (2026-12-22): schema/角色动作表扩、组件
+# 基类语义标识+值/状态/动作虚拟、编译器字段路径注入+
+# 标识参数校验、新语义.t 帧生成+快照JSON+diff、安卓
+# 无障碍改吃帧。源码针旧树必 FAIL（无 语义.t/取语义值/
+# 生成帧/标识校验），新树 PASS；行为靠无头探针 JSON
+# 对账（python 解析快照/diff 独立断言）。
+for needle in "类 HUI语义桥" "方法 生成帧" "方法 快照JSON" "方法 差分JSON"; do
+    grep -q "$needle" stdlib-t-hui/语义.t || {
+        echo "FAIL semantic frame missing $needle (S0/S1)"; exit 1; }
+done
+for needle in "方法 取语义值" "方法 取语义状态" "方法 取语义动作" \
+    "方法 处理语义动作" "属性读 语义标识" "常量 容器 : 整数 = 16"; do
+    grep -q "$needle" stdlib-t-hui/核心.t || {
+        echo "FAIL semantic base missing $needle (S0)"; exit 1; }
+done
+grep -q "HUI语义桥.生成帧" stdlib-t-hui/平台桥.t || {
+    echo "FAIL a11y not eating semantic frame (S1)"; exit 1; }
+if grep -q "方法 收集语义" stdlib-t-hui/平台桥.t; then
+    echo "FAIL old a11y traversal still present (S1)"; exit 1
+fi
+grep -q "duplicate semantic identifier" src/ir/t_lowering.cpp || {
+    echo "FAIL compiler identifier uniqueness missing (S0)"; exit 1; }
+grep -q "语义字段路径" src/ir/t_lowering.cpp || {
+    echo "FAIL compiler field-path injection missing (S0)"; exit 1; }
+if command -v strings >/dev/null 2>&1 && [ -s "$TMP/classes.dex" ]; then
+    for needle in huiSemValues setCheckable setPassword setEditable; do
+        grep -aq "$needle" "$TMP/classes.dex" || {
+            echo "FAIL a11y frame node fields missing $needle"; exit 1; }
+    done
+    echo "PASS a11y eats frame (value/state/action in activity dex)"
+fi
+cat >"$TMP/hui-sem-stub.t" <<'TEOF'
+包名 探针.语义桩
+
+@全局类
+类 探针记录
+	@静态
+	变量 开关事件 : 整数 = 0
+	@静态
+	变量 按钮事件 : 整数 = 0
+	@静态
+	变量 姓名事件 : 整数 = 0
+	@静态
+	变量 滑杆事件 : 整数 = 0
+	@静态
+	变量 下拉事件 : 整数 = 0
+	@静态
+	变量 列表事件 : 整数 = 0
+结束 类
+
+@全局类
+类 HUI安卓测量
+	@静态
+	方法 测量宽度(文本内容 : 文本, 字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 文本内容.长度 * 字号 * 0.6
+	结束 方法
+	@静态
+	方法 测量高度(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 字号 * 1.2
+	结束 方法
+	@静态
+	方法 测量上升(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 -字号 * 0.94
+	结束 方法
+结束 类
+
+类 HUI窗口
+	变量 根布局 : 组件基类?
+	变量 浮层 : 组件基类?
+	方法 请求刷新显示()
+	结束 方法
+	方法 设置根布局(根 : 组件基类)
+		根布局 = 根
+		组件基类.当前窗口 = 本对象
+		组件基类.根组件登记 = 根
+	结束 方法
+	方法 取根布局() : 组件基类
+		返回 根布局
+	结束 方法
+	方法 显示浮层(组件 : 组件基类)
+		浮层 = 组件
+		组件基类.浮层根组件 = 组件
+	结束 方法
+	方法 关闭浮层()
+		浮层 = 空
+		组件基类.浮层根组件 = 空
+	结束 方法
+	方法 取浮层() : 组件基类
+		返回 浮层
+	结束 方法
+	方法 设置焦点(组件 : 组件基类)
+	结束 方法
+结束 类
+TEOF
+cat >"$TMP/hui-sem.t" <<'TEOF'
+包名 探针.语义
+
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[settings.root]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+	@组件配置({标题=[[HUI 设置]], 显示返回=真, 标识=[[settings.topbar]]}, 父布局=主布局)
+	变量 顶栏组件 : 顶栏
+	@组件配置({权重=1, 标识=[[settings.scroll]]}, 父布局=主布局)
+	变量 滚动区 : 滚动容器
+	@组件配置({间距=14, 内边距=20, 标识=[[settings.content]]}, 父布局=滚动区)
+	变量 内容布局 : 纵向布局
+	@组件配置({文本=[[就绪]], 字号=14, 标识=[[settings.status]]}, 父布局=内容布局)
+	变量 状态文本 : 文本组件
+	@组件配置({标签=[[姓名]], 提示文本=[[请输入姓名]], 文本=[[结绳]], 标识=[[settings.name]]}, 父布局=内容布局)
+	变量 姓名输入 : 输入框
+	@组件配置({标签=[[密码]], 提示文本=[[请输入密码]], 密码=真, 文本=[[secret123]], 标识=[[settings.password]]}, 父布局=内容布局)
+	变量 密码输入 : 输入框
+	@组件配置({标签=[[主题]], 选项=[[MD亮|MD暗|HUI亮|HUI暗]], 选中索引=0, 标识=[[settings.theme]]}, 父布局=内容布局)
+	变量 主题下拉 : 下拉选择
+	@组件配置({文本=[[深色模式]], 标识=[[settings.dark]]}, 父布局=内容布局)
+	变量 深色开关 : 开关组件
+	@组件配置({最小值=0, 最大值=100, 值=60, 宽度=-1, 标识=[[settings.volume]]}, 父布局=内容布局)
+	变量 音量滑杆 : 滑杆
+	@组件配置({标题文本=[[条目一|条目二|条目三|条目四|条目五|条目六|条目七|条目八]], 项目数量=100, 高度=224, 宽度=-1, 标识=[[settings.items]]}, 父布局=内容布局)
+	变量 条目列表 : 虚拟列表
+	@组件配置({文本=[[打开对话框]], 宽度=-1, 标识=[[settings.dialog.open]]}, 父布局=内容布局)
+	变量 对话框按钮 : 按钮组件
+	@组件配置({选项文本=[[首页|发现|我的]], 选中索引=0, 标识=[[settings.bottom]]}, 父布局=主布局)
+	变量 底部栏 : 底栏
+
+	事件 深色开关:选中改变()
+		探针记录.开关事件 = 探针记录.开关事件 + 1
+	结束 事件
+	事件 对话框按钮:被单击()
+		探针记录.按钮事件 = 探针记录.按钮事件 + 1
+	结束 事件
+	事件 姓名输入:文本改变()
+		探针记录.姓名事件 = 探针记录.姓名事件 + 1
+	结束 事件
+	事件 音量滑杆:值改变()
+		探针记录.滑杆事件 = 探针记录.滑杆事件 + 1
+	结束 事件
+	事件 主题下拉:选中改变()
+		探针记录.下拉事件 = 探针记录.下拉事件 + 1
+	结束 事件
+	事件 条目列表:选中改变()
+		探针记录.列表事件 = 探针记录.列表事件 + 1
+	结束 事件
+结束 类
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口 : 启动窗口 = 创建 启动窗口
+		变量 游离 : 文本组件 = 创建 文本组件
+		游离.文本 = [[游离文本]]
+		窗口.内容布局.添加组件(游离)
+		变量 长文本 : 文本组件 = 创建 文本组件
+		变量 长串 : 文本 = [[]]
+		变量 i : 整数 = 0
+		循环(i < 300)
+			长串 = 长串 + [[a]]
+			i = i + 1
+		结束 循环
+		长文本.文本 = 长串
+		窗口.内容布局.添加组件(长文本)
+		变量 根 : 组件基类 = 窗口.取根布局()
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+		变量 帧一 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1000)
+		控制台.输出行([[SNAPSHOT=]] + HUI语义桥.快照JSON(帧一))
+		打印整数([[节点数]], 帧一.数量)
+		打印整数([[版本一]], 帧一.版本)
+		变量 无障碍数 : 整数 = 0
+		i = 0
+		循环(i < 帧一.数量)
+			变量 节点 : HUI语义节点 = 帧一.取节点(i)
+			变量 进树 : 逻辑型 = 真
+			如果 节点.角色 == HUI语义.容器 或 节点.角色 == HUI语义.分割线 则
+				进树 = HUI文本.是否为空(节点.标签) == 假
+			结束 如果
+			如果 节点.角色 == HUI语义.无 且 HUI文本.是否为空(节点.标签) 则
+				进树 = 假
+			结束 如果
+			如果 进树 则
+				无障碍数 = 无障碍数 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		打印整数([[无障碍数]], 无障碍数)
+		变量 帧同 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1010)
+		打印整数([[同帧版本]], 帧同.版本)
+		控制台.输出行([[DIFF0=]] + HUI语义桥.差分JSON(帧一, 帧同))
+		如果 窗口.深色开关.处理语义动作(HUI语义动作.激活, [[]]) == 假 则
+			控制台.输出行([[开关动作失败]])
+			返回 1
+		结束 如果
+		变量 帧二 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1100)
+		打印整数([[版本二]], 帧二.版本)
+		控制台.输出行([[DIFF1=]] + HUI语义桥.差分JSON(帧一, 帧二))
+		打印整数([[开关事件]], 探针记录.开关事件)
+		变量 特殊 : 文本 = [[李]] + HUI文本.码点文本(34) + HUI文本.码点文本(92) + HUI文本.码点文本(10) + [[四]]
+		如果 窗口.姓名输入.处理语义动作(HUI语义动作.设文本, 特殊) == 假 则
+			控制台.输出行([[设文本失败]])
+			返回 1
+		结束 如果
+		窗口.对话框按钮.处理语义动作(HUI语义动作.激活, [[]])
+		窗口.音量滑杆.处理语义动作(HUI语义动作.增加, [[]])
+		窗口.主题下拉.处理语义动作(HUI语义动作.选定, [[2]])
+		变量 条目节点 : HUI语义节点 = 帧二.查找([[settings.items#2]])
+		如果 条目节点 == 空 则
+			控制台.输出行([[条目节点缺失]])
+			返回 1
+		结束 如果
+		条目节点.组件.处理语义动作(HUI语义动作.选定, 条目节点.动作参数)
+		打印整数([[按钮事件]], 探针记录.按钮事件)
+		打印整数([[姓名事件]], 探针记录.姓名事件)
+		打印整数([[滑杆事件]], 探针记录.滑杆事件)
+		打印整数([[下拉事件]], 探针记录.下拉事件)
+		打印整数([[列表事件]], 探针记录.列表事件)
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+		变量 帧三 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1200)
+		控制台.输出行([[SNAPSHOT2=]] + HUI语义桥.快照JSON(帧三))
+		HUI语义桥.标记待生成(2000)
+		如果 HUI语义桥.是否静默(2000, 50) 则
+			控制台.输出行([[静默判定失败=待生成仍静默]])
+			返回 1
+		结束 如果
+		变量 帧四 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 2100)
+		如果 HUI语义桥.是否静默(2200, 50) == 假 则
+			控制台.输出行([[静默判定失败=窗口后未静默]])
+			返回 1
+		结束 如果
+		控制台.输出行([[静默判定=通过]])
+		变量 大根 : 纵向布局 = 创建 纵向布局
+		变量 组 : 整数 = 0
+		循环(组 < 4)
+			变量 子布局 : 纵向布局 = 创建 纵向布局
+			i = 0
+			循环(i < 40)
+				变量 项 : 文本组件 = 创建 文本组件
+				项.文本 = [[项]] + i.到文本()
+				子布局.添加组件(项)
+				i = i + 1
+			结束 循环
+			大根.添加组件(子布局)
+			组 = 组 + 1
+		结束 循环
+		大根.测量(411.0, 914.0)
+		大根.排布(0.0, 0.0, 411.0, 914.0)
+		变量 大帧 : HUI语义帧 = HUI语义桥.生成帧(大根, 空, 1.0, 411.0, 914.0, 3000)
+		打印整数([[大帧节点数]], 大帧.数量)
+		控制台.输出行([[语义探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-sem.t" \
+    -o "$TMP/hui-sem" >"$TMP/hui-sem.build.log" 2>&1 || {
+    echo "FAIL semantic probe build"; tail -5 "$TMP/hui-sem.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-sem" >"$TMP/hui-sem.out" 2>&1 || {
+    echo "FAIL semantic probe run"; cat "$TMP/hui-sem.out"; exit 1; }
+python3 - "$TMP/hui-sem.out" <<'PYEOF' || {
+import json, sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+kv = {}
+snap = snap2 = diff0 = diff1 = None
+for line in lines:
+    if line.startswith('SNAPSHOT2='): snap2 = json.loads(line[10:])
+    elif line.startswith('SNAPSHOT='): snap = json.loads(line[9:])
+    elif line.startswith('DIFF0='): diff0 = json.loads(line[6:])
+    elif line.startswith('DIFF1='): diff1 = json.loads(line[6:])
+    elif '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+assert snap and snap2 and diff0 is not None and diff1, 'missing probe lines'
+nodes = {n['id']: n for n in snap['nodes']}
+assert len(nodes) == len(snap['nodes']) == int(kv['节点数']), 'id not unique'
+assert snap['treeVersion'] == 1 and int(kv['同帧版本']) == 1
+assert diff0['ops'] == [], diff0
+# 字段路径注入 + identifier 身份三层
+dark = nodes['settings.dark']
+assert dark['fieldPath'] == '主布局/滚动区/内容布局/深色开关', dark
+assert dark['idStability'] == 'identifier' and not dark['fragile']
+assert dark['parent'] == 'settings.content' and dark['role'] == 'switch'
+assert nodes['settings.root']['role'] == 'container'
+assert nodes['settings.topbar']['role'] == 'toolbar'
+assert nodes['settings.scroll']['role'] == 'scroll'
+assert 'scrollable' in nodes['settings.scroll']['state']
+assert nodes['settings.status']['role'] == 'text'
+assert nodes['settings.dialog.open']['role'] == 'button'
+assert 'tap' in nodes['settings.dialog.open']['actions']
+# 密码脱敏: value 恒空 + password 状态, 快照无明文
+pw = nodes['settings.password']
+assert pw['value'] == '' and 'password' in pw['state'], pw
+assert 'secret123' not in json.dumps(snap), 'password leaked'
+# 虚拟列表只报可见项 + 总数/首可见
+items = nodes['settings.items']
+assert items['role'] == 'list' and items['itemTotal'] == 100
+assert items['firstVisible'] == 0
+synthetic = [n for n in snap['nodes'] if n['id'].startswith('settings.items#')]
+assert len(synthetic) == 5, len(synthetic)
+assert all(n['role'] == 'listitem' for n in synthetic)
+# 结构路径 fragile + 截断标记
+fragile = [n for n in snap['nodes'] if n['fragile']]
+assert len(fragile) == 2 and all(n['idStability'] == 'fragile' for n in fragile)
+trunc = [n for n in snap['nodes'] if n.get('truncated')]
+assert len(trunc) == 1 and len(trunc[0]['label'].encode()) == 256
+# diff: 切开关只出一条 update
+assert diff1['base'] == 1 and diff1['treeVersion'] == 2
+assert len(diff1['ops']) == 1, diff1
+op = diff1['ops'][0]
+assert op['op'] == 'update' and op['id'] == 'settings.dark'
+assert op['fields']['value'] == 'true'
+assert 'checked' in op['fields']['state']
+assert int(kv['开关事件']) == 1
+# 动作直发: 设文本转义/按钮/滑杆增/下拉选定/列表选定
+n2 = {n['id']: n for n in snap2['nodes']}
+assert n2['settings.name']['value'] == '李"\\\n四', n2['settings.name']
+assert n2['settings.volume']['value'] == '65'
+assert n2['settings.theme']['value'] == 'HUI亮'
+assert n2['settings.items']['value'] == '条目三'
+for k in ('按钮事件', '姓名事件', '滑杆事件', '下拉事件', '列表事件'):
+    assert int(kv[k]) == 1, (k, kv.get(k))
+assert kv.get('静默判定') == '通过'
+assert int(kv['大帧节点数']) == 165, kv['大帧节点数']
+# 无障碍过滤视图与帧一致
+def in_a11y(n):
+    if n['role'] in ('container', 'separator'):
+        return bool(n['label'])
+    if n['role'] == 'none' and not n['label']:
+        return False
+    return True
+assert sum(1 for n in snap['nodes'] if in_a11y(n)) == int(kv['无障碍数'])
+snap_bytes = len([l for l in lines if l.startswith('SNAPSHOT=')][0].encode())
+diff_bytes = len([l for l in lines if l.startswith('DIFF1=')][0].encode())
+print(f"semantic probe nodes={len(snap['nodes'])} snapshot={snap_bytes}B diff1={diff_bytes}B a11y={kv['无障碍数']}")
+PYEOF
+    echo "FAIL semantic probe assertions"; cat "$TMP/hui-sem.out"; exit 1; }
+echo "PASS semantic frame snapshot/diff/actions probe (S0/S1)"
+# 标识编译期校验: 重复/非法标识具名报错 (旧编译器无此
+# 校验、构建成功必 FAIL 本针)
+cat >"$TMP/hui-sem-dup.t" <<'TEOF'
+包名 探针.重复标识
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[a.root]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+	@组件配置({文本=[[一]], 标识=[[a.same]]}, 父布局=主布局)
+	变量 甲 : 文本组件
+	@组件配置({文本=[[二]], 标识=[[a.same]]}, 父布局=主布局)
+	变量 乙 : 文本组件
+结束 类
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		返回 0
+	结束 方法
+结束 类
+TEOF
+cat >"$TMP/hui-sem-bad.t" <<'TEOF'
+包名 探针.非法标识
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[设置.主题]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+结束 类
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		返回 0
+	结束 方法
+结束 类
+TEOF
+for leg in dup bad; do
+    if "$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+        stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+        stdlib-t-hui/文本.t stdlib-t-hui/语义.t \
+        stdlib-t-hui/光栅.t stdlib-t-hui/字形.t \
+        "$TMP/hui-sem-$leg.t" -o "$TMP/hui-sem-$leg" \
+        >"$TMP/hui-sem-$leg.log" 2>&1; then
+        echo "FAIL $leg identifier accepted (S0)"; exit 1
+    fi
+done
+grep -q "duplicate semantic identifier" "$TMP/hui-sem-dup.log" || {
+    echo "FAIL duplicate identifier not named"; cat "$TMP/hui-sem-dup.log"; exit 1; }
+grep -q "not a valid semantic identifier" "$TMP/hui-sem-bad.log" || {
+    echo "FAIL invalid identifier not named"; cat "$TMP/hui-sem-bad.log"; exit 1; }
+echo "PASS identifier compile-time validation (S0)"
+
+
 echo "check-hui-p1 PASS"

@@ -14308,6 +14308,11 @@ struct HuiLayoutInfo {
     std::string fieldType;
     std::string parent; // 父布局 field name, "" = none
     bool isRoot = false;
+    // S0 semantic identifier from {标识=[[..]]} / {语义标识=[[..]]},
+    // "" = none. Validated in huiParseLayout, uniqueness per
+    // owner class in huiValidateLayoutClass.
+    std::string identifier;
+    TNodePos identifierPos;
 };
 
 // Parse + strictly validate one marked field's @组件配置 /
@@ -14416,6 +14421,51 @@ HuiLayoutInfo huiParseLayout(TLoweringContext& ctx,
         if (entry.isParentLayoutProp) continue;
         if (entry.name == "父布局") setParent(entry.value, entry.pos);
         else if (entry.name == "根布局") setRoot(entry.value, entry.pos);
+        else if (entry.name == "标识" || entry.name == "语义标识") {
+            // S0: identifier is a non-localized stable identity
+            // for semantic-frame hard location. It must be a
+            // text literal in [A-Za-z][A-Za-z0-9_.-]* so skill
+            // scripts can embed it without quoting surprises;
+            // anything else is a named compile error, never a
+            // silent drop. Lowering maps 标识 to the component's
+            // 语义标识 property (tLowerLayout).
+            const TNodePos& pos = entry.pos.line ? entry.pos : config.pos;
+            if (!entry.value ||
+                entry.value->kind != TExprKind::Literal ||
+                (entry.value->literalKind != TLiteralKind::String &&
+                 entry.value->literalKind != TLiteralKind::LongString))
+                failSugg(pos,
+                         "标识 on '" + where +
+                             "' must be a text literal",
+                         "写法：标识=[[settings.theme]]（非本地化"
+                         "稳定标识，技能硬定位只许用它）");
+            const std::string& id = entry.value->literalValue;
+            bool ok = !id.empty() && id.size() <= 128 &&
+                      ((id[0] >= 'A' && id[0] <= 'Z') ||
+                       (id[0] >= 'a' && id[0] <= 'z'));
+            for (size_t i = 1; ok && i < id.size(); ++i) {
+                char c = id[i];
+                ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                     (c >= '0' && c <= '9') || c == '_' || c == '.' ||
+                     c == '-';
+                if (c == '.' && id[i - 1] == '.') ok = false;
+            }
+            if (ok && (id.back() == '.' || id.back() == '-')) ok = false;
+            if (!ok)
+                failSugg(pos,
+                         "标识 '" + id + "' on '" + where +
+                             "' is not a valid semantic identifier",
+                         "标识须为 [A-Za-z][A-Za-z0-9_.-]*、不以"
+                         " . 或 - 结尾、无连续点，如 "
+                         "settings.theme");
+            if (!info.identifier.empty() && info.identifier != id)
+                failSugg(pos,
+                         "标识 on '" + where + "' is given twice ('" +
+                             info.identifier + "' and '" + id + "')",
+                         "只保留一处标识");
+            info.identifier = id;
+            info.identifierPos = pos;
+        }
     }
     return info;
 }
@@ -14429,6 +14479,24 @@ void huiValidateLayoutClass(TLoweringContext& ctx,
                             const std::vector<HuiLayoutInfo>& fields) {
     std::map<std::string, const HuiLayoutInfo*> byName;
     for (const auto& info : fields) byName[info.field->name] = &info;
+    // S0: semantic identifiers are unique per owner class
+    // (one window tree); a duplicate would make frame id
+    // lookup and skill hard location ambiguous.
+    std::map<std::string, const HuiLayoutInfo*> byIdentifier;
+    for (const auto& info : fields) {
+        if (info.identifier.empty()) continue;
+        auto inserted = byIdentifier.emplace(info.identifier, &info);
+        if (!inserted.second)
+            failSugg(info.identifierPos,
+                     "duplicate semantic identifier '" +
+                         info.identifier + "' on '" + owner + "." +
+                         info.field->name + "' (first: '" + owner +
+                         "." + inserted.first->second->field->name +
+                         "')",
+                     "同一窗口内标识必须唯一；给其中一个组件换"
+                     "一个标识，如 settings.theme / "
+                     "settings.language");
+    }
     const HuiLayoutInfo* root = nullptr;
     for (const auto& info : fields) {
         const std::string where = owner + "." + info.field->name;
@@ -14530,8 +14598,45 @@ std::vector<Stmt> huiPhase2Stmts(
         e->pos = pos;
         return e;
     };
+    std::map<std::string, const HuiLayoutInfo*> byName;
+    for (const auto& info : fields) byName[info.field->name] = &info;
     for (const auto& info : fields) {
         const TNodePos& pos = info.field->pos;
+        // S0: inject the declarative field path (parent field
+        // chain, e.g. 主布局/滚动区/内容布局/深色开关) into
+        // the component's 语义字段路径 property before attach,
+        // so the semantic frame has a stable identity even
+        // without an author identifier. Only when the marked
+        // component type actually declares that writable
+        // property; unmarked fields never reach this path and
+        // lower byte for byte as before.
+        if (const TPropInfo* prop =
+                findProp(ctx, info.fieldType, "语义字段路径", false)) {
+            std::string path = info.field->name;
+            std::string cur = info.parent;
+            std::set<std::string> seen{info.field->name};
+            while (!cur.empty() && seen.insert(cur).second) {
+                path = cur + "/" + path;
+                auto it = byName.find(cur);
+                cur = it == byName.end() ? "" : it->second->parent;
+            }
+            TPropInfo copy = *prop;
+            Stmt stmt = mkStmt(Stmt::Expr, pos);
+            E call = mkCall(copy.symbol, pos);
+            call->sourceName = "语义字段路径";
+            E receiver = mkExpr(Expr::Field, pos);
+            receiver->a = mkVar("__aster_cn_init_object", pos);
+            receiver->name = info.field->name;
+            call->args.push_back(castReceiverToOwner(
+                ctx, copy.owner, info.fieldType, std::move(receiver),
+                pos));
+            E value = mkExpr(Expr::String, pos);
+            value->name = internString(ctx, path);
+            value->isStringValue = true;
+            call->args.push_back(std::move(value));
+            stmt.expr = std::move(call);
+            out.push_back(std::move(stmt));
+        }
         if (!info.parent.empty()) {
             const TFieldInfo* parent =
                 findField(ctx, owner, info.parent);
@@ -14657,6 +14762,13 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
         } else if (entry.name == "父布局" &&
                    !entry.isParentLayoutProp) {
             parentVariable = renderExprText(entry.value);
+        } else if (marked && entry.name == "标识" &&
+                   !entry.isParentLayoutProp) {
+            // S0: 标识 is the table spelling of the component's
+            // 语义标识 property; validated in huiParseLayout.
+            TTableEntry renamed = entry;
+            renamed.name = "语义标识";
+            propertyEntries.push_back(renamed);
         } else {
             propertyEntries.push_back(entry);
         }
