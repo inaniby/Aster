@@ -83,6 +83,10 @@ if command -v strings >/dev/null 2>&1; then
                 echo "FAIL B2 $carrier dex missing $needle"; exit 1; }
         done
     done
+    # device82: 语义同步日志只安卓窗口宿主 (原生无无障碍
+    # 通道、宿主类被裁), 只查 activity dex。
+    grep -aq "hui sem sync" "$TMP/input-activity.dex" || {
+        echo "FAIL B2 activity dex missing hui sem sync"; exit 1; }
     unzip -p "$TMP/inputprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/input.so" 2>/dev/null || true
     for needle in 复制 剪切 粘贴 全选 邮箱格式不正确; do
         grep -aq "$needle" "$TMP/input.so" || {
@@ -1025,6 +1029,11 @@ done
 echo "PASS density from host display + anyDensity (device71 regression)"
 grep -q "setVisibleToUser(visible)" stdlib-t-hui/平台桥.t || {
     echo "FAIL a11y visibleToUser not from clipped bounds (device70)"; exit 1; }
+# device82 bounds 跟随收缩: 同步每帧发 content-changed
+# 事件 (光标闪烁亦发) 致 uiautomator dump 等不到 idle
+# 读旧 XML; 帧版本不变跳过同步+事件。旧树无此字段 FAIL。
+grep -q "上次语义版本" stdlib-t-hui/平台桥.t || {
+    echo "FAIL a11y sync not version-deduped (device82)"; exit 1; }
 grep -q "方法 取语义提示" stdlib-t-hui/核心.t || {
     echo "FAIL semantic hint/selection surface missing (device70)"; exit 1; }
 grep -q "duplicate semantic identifier" src/ir/t_lowering.cpp || {
@@ -1279,6 +1288,22 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 		根.排布(0.0, 0.0, 411.0, 914.0)
 		变量 帧三 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1200)
 		控制台.输出行([[SNAPSHOT2=]] + HUI语义桥.快照JSON(帧三))
+		// device82 bounds 跟随键盘收缩: 内容高 914->503.62
+		// 重排布+祖先滚动滚入后, 语义帧 bounds 须报收缩
+		// 后位置 (旧判定 dump bounds 键盘前后同值)。
+		变量 收缩前节点 : HUI语义节点 = 帧三.查找([[settings.dialog.open]])
+		打印整数([[收缩前上]], (收缩前节点.上 : 整数))
+		根.测量(411.0, 503.62)
+		根.排布(0.0, 0.0, 411.0, 503.62)
+		窗口.滚动区.确保子组件可见(窗口.对话框按钮)
+		根.测量(411.0, 503.62)
+		根.排布(0.0, 0.0, 411.0, 503.62)
+		变量 帧缩 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 503.62, 1300)
+		变量 收缩后节点 : HUI语义节点 = 帧缩.查找([[settings.dialog.open]])
+		打印整数([[收缩后上]], (收缩后节点.上 : 整数))
+		打印整数([[收缩后下]], ((收缩后节点.上 + 收缩后节点.高) : 整数))
+		打印整数([[收缩版本]], 帧缩.版本)
+		打印整数([[收缩前版本]], 帧三.版本)
 		HUI语义桥.标记待生成(2000)
 		如果 HUI语义桥.是否静默(2000, 50) 则
 			控制台.输出行([[静默判定失败=待生成仍静默]])
@@ -1403,6 +1428,10 @@ assert name.get('hint') == '请输入姓名', name
 assert 'editable' in name['state'] and 'settext' in name['actions'], name
 sel = name.get('selection'); assert sel and sel[0] == sel[1] and 0 <= sel[0] <= 2, name
 assert pw.get('hint') == '请输入密码' and 'selection' not in pw, pw
+# device82 bounds 跟随收缩: 上移入收缩后视口且版本递增
+assert int(kv['收缩后上']) < int(kv['收缩前上']) - 50, kv
+assert int(kv['收缩后下']) <= 512, kv
+assert int(kv['收缩版本']) > int(kv['收缩前版本']), kv
 assert kv.get('静默判定') == '通过'
 assert int(kv['大帧节点数']) == 165, kv['大帧节点数']
 # 无障碍过滤视图与帧一致
