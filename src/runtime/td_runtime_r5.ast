@@ -962,20 +962,20 @@ fn td_hui_native_surface_impl(kind: i32, window: ptr) : void {
             }
         }
         // Frame-rate vote (API 30+, dlsym probe, failure is
-        // non-fatal): vote 60, not 120. Full-redraw frames
-        // cost ~25-35ms on device (retained frame disabled
-        // device64, ghosting persisted -- retained pixels
-        // were not the source; video frames are clean, the
-        // ghost is presentation cadence). A 120 vote puts
-        // choreographer callbacks on an 8.3ms grid, so a
-        // 25ms draw lands the next callback at +25.0 or
-        // +33.3ms with jitter and display durations
-        // alternate -- judder/double-image. At 60 the
-        // callback grid is 16.7ms and the pacing grid in
-        // td_hui_frame_cb quantizes production to a uniform
-        // 33.3ms cadence (2 refreshes/frame). Compatibility
-        // 0 = DEFAULT; touch boost/other layers may still
-        // hold the panel at 120, pacing works either way.
+        // non-fatal): vote 120 again (device67 video: scroll
+        // content already moves on every 8.3ms recording
+        // frame -- scroll-frame compositing cut draw below
+        // one 120Hz slot -- but the device65 60 vote makes
+        // SurfaceFlinger hold/drop buffers against a 120Hz
+        // panel, alternating display durations = the
+        // remaining ghost). The device64 judder that forced
+        // the 60 vote (25-35ms full-redraw frames on an
+        // 8.3ms grid) is now handled by the adaptive pacing
+        // grid in td_hui_frame_cb: period is a whole number
+        // of measured vsync periods covering the last draw
+        // cost, so expensive frames still land on a uniform
+        // 2/3/4-refresh cadence and cheap scroll frames run
+        // at panel rate. Compatibility 0 = DEFAULT.
         if (g_td_hui_set_frame_rate_tried == 0) {
             g_td_hui_set_frame_rate_tried = 1;
             td_rt_android_probe();
@@ -988,11 +988,11 @@ fn td_hui_native_surface_impl(kind: i32, window: ptr) : void {
         if (g_td_hui_set_frame_rate_fn != ptr(0)) {
             let vote: fn(ptr, f32, i32) : i32 =
                 g_td_hui_set_frame_rate_fn;
-            let rc: i32 = vote(window, f32(60.0), 0);
+            let rc: i32 = vote(window, f32(120.0), 0);
             if (rc != 0) {
-                td_log(1, "hui native surface: ANativeWindow_setFrameRate 60 vote failed");
+                td_log(1, "hui native surface: ANativeWindow_setFrameRate 120 vote failed");
             } else {
-                td_log(0, "hui native surface: frame rate vote 60Hz, RGBX_8888 opaque, paced cadence");
+                td_log(0, "hui native surface: frame rate vote 120Hz, RGBX_8888 opaque, adaptive paced cadence");
             }
         } else {
             td_log(1, "hui native surface: ANativeWindow_setFrameRate unavailable, no vote");
@@ -1341,26 +1341,29 @@ fn td_hui_native_register(self: ptr, surface_fn: ptr, touch_fn: ptr,
 // change. Symbols dlsym'd on demand. If choreographer is
 // unavailable the frame runs immediately (old behaviour).
 //
-// Frame pacing (device64: retained frame fully disabled,
-// every frame full fill + whole-tree redraw, ghosting
-// persisted; user video frames are clean pixels, scroll
-// production ~20-36fps): the ghost is cadence, not stale
-// pixels. Draw+present costs ~25-35ms, so on an 8.3/16.7ms
-// callback grid the next callback lands +25.0 or +33.3ms
-// with jitter and SurfaceFlinger display durations
-// alternate -- sample-and-hold double image. Pace
-// production onto a uniform grid: period 16.7ms when the
-// last draw fit a 60Hz slot, else 33.3ms; a callback that
-// arrives before its slot reposts instead of drawing.
-// Isolated frames (slot in the past) draw immediately, no
-// added tap latency; a draw that overruns its period
-// never waits an extra period (next slot is one period
-// after this frame_time, already past). Physics dt then
-// sees the uniform cadence. Frame stats log every 120
-// drawn frames so the next round reads draw/present cost
-// from logcat instead of guessing.
+// Frame pacing (device64: full-redraw frames 25-35ms on
+// an 8.3ms callback grid landed +25.0/+33.3ms alternating
+// -- sample-and-hold double image; device65 60 vote +
+// 16.7/33.3 grid fixed the alternation but capped cheap
+// frames at 60 and fought the 120Hz panel). Adaptive
+// grid (device67 video: scroll content moves every 8.3ms
+// recording frame, draw fits one 120Hz slot, ghost
+// remains): measure the vsync period from callback
+// frame_time deltas (min-tracking, 120Hz default), pace
+// production to a whole number of vsync periods covering
+// the last draw cost (1..4 refreshes/frame); a callback
+// before its slot reposts. Cheap scroll frames run at
+// panel rate, expensive full frames keep a uniform
+// multi-refresh cadence. Isolated frames (slot in the
+// past) draw immediately, no added tap latency; a draw
+// that overruns its period never waits an extra period.
+// Frame stats log every 120 drawn frames (draw/present
+// avg/max, vsync/period) for the next round.
 let g_td_hui_next_slot_ns: i64 = 0;
 let g_td_hui_last_draw_ns: i64 = 0;
+let g_td_hui_vsync_ns: i64 = 8333333;
+let g_td_hui_last_cb_frame_time: i64 = 0;
+let g_td_hui_period_ns: i64 = 8333333;
 let g_td_hui_stat_frames: i32 = 0;
 let g_td_hui_stat_draw_ns: i64 = 0;
 let g_td_hui_stat_draw_max_ns: i64 = 0;
@@ -1439,6 +1442,12 @@ fn td_hui_frame_stats_log() : void {
     pos = td_log_buf_str(ptr(&buf[0]), pos, " paced_skips=");
     pos = td_log_buf_int(ptr(&buf[0]), pos,
         g_td_hui_stat_paced_skips);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " vsync_us=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos,
+        i32(g_td_hui_vsync_ns / 1000));
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " period_us=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos,
+        i32(g_td_hui_period_ns / 1000));
     td_log_buf_flush(0, ptr(&buf[0]));
     g_td_hui_stat_frames = 0;
     g_td_hui_stat_draw_ns = 0;
@@ -1449,11 +1458,26 @@ fn td_hui_frame_stats_log() : void {
     g_td_hui_stat_paced_skips = 0;
 }
 fn td_hui_frame_cb(frame_time: i64, data: ptr) : void {
+    // Vsync period estimate: consecutive callback deltas
+    // on the refresh grid (gated reposts also arrive per
+    // refresh); min-track within 4..12ms so a 144Hz panel
+    // (6.9ms) refines the 120Hz default, missed callbacks
+    // (multiples) never widen it.
+    if (frame_time > 0 && g_td_hui_last_cb_frame_time > 0) {
+        let cb_delta: i64 =
+            frame_time - g_td_hui_last_cb_frame_time;
+        if (cb_delta > 4000000 && cb_delta < 12000000 &&
+            cb_delta < g_td_hui_vsync_ns) {
+            g_td_hui_vsync_ns = cb_delta;
+        }
+    }
+    if (frame_time > 0) {
+        g_td_hui_last_cb_frame_time = frame_time;
+    }
     // Pacing gate: callback before its slot reposts (frame
     // stays pending, latest touch state wins at the slot).
     // 2ms tolerance absorbs vsync timestamp rounding.
     if (frame_time > 0 && g_td_hui_next_slot_ns > 0 &&
-        g_td_hui_last_draw_ns > 16666667 &&
         frame_time < g_td_hui_next_slot_ns - 2000000) {
         g_td_hui_stat_paced_skips =
             g_td_hui_stat_paced_skips + 1;
@@ -1476,11 +1500,19 @@ fn td_hui_frame_cb(frame_time: i64, data: ptr) : void {
         g_td_hui_frame_exec_ns = now_ns;
     }
     if (frame_time > 0) {
-        let period: i64 = 16666667;
-        if (g_td_hui_last_draw_ns > 16666667) {
-            period = 33333333;
+        // Whole refreshes covering the last draw cost,
+        // clamped 1..4: scroll frames at panel rate, full
+        // frames on a uniform multi-refresh cadence.
+        let refreshes: i64 = 1;
+        if (g_td_hui_last_draw_ns > g_td_hui_vsync_ns) {
+            refreshes = (g_td_hui_last_draw_ns +
+                         g_td_hui_vsync_ns - 1) /
+                        g_td_hui_vsync_ns;
+            if (refreshes > 4) { refreshes = 4; }
         }
-        g_td_hui_next_slot_ns = frame_time + period;
+        g_td_hui_period_ns = refreshes * g_td_hui_vsync_ns;
+        g_td_hui_next_slot_ns =
+            frame_time + g_td_hui_period_ns;
     }
     if (g_td_hui_frame_fn == ptr(0) ||
         g_td_hui_self == ptr(0)) { return; }
@@ -1614,6 +1646,91 @@ fn td_hui_native_present(pixels: ptr, width: i32, height: i32) : bool {
         td_log(1, "hui native present: unsupported window format or empty buffer");
         return false;
     }
+    let present_end_ns: i64 = td_hui_now_ns();
+    if (present_start_ns > 0 &&
+        present_end_ns > present_start_ns) {
+        let present_ns: i64 =
+            present_end_ns - present_start_ns;
+        g_td_hui_stat_presents = g_td_hui_stat_presents + 1;
+        g_td_hui_stat_present_ns =
+            g_td_hui_stat_present_ns + present_ns;
+        if (present_ns > g_td_hui_stat_present_max_ns) {
+            g_td_hui_stat_present_max_ns = present_ns;
+        }
+    }
+    return true;
+}
+
+// Region present for scroll frames: only the scroll
+// viewport rows changed (generation guard on the .t side:
+// full/sub-scroll generations unchanged, bars outside the
+// viewport are pixel-identical to every queued buffer, so
+// copying just the viewport into the dequeued buffer is
+// exact). Lock carries the dirty rect as a hint; copy is
+// viewport rows only instead of the whole 13MB frame.
+// RGBA/RGBX only -- other formats answer false and the
+// caller falls back to the full present.
+fn td_hui_native_present_region(pixels: ptr, width: i32,
+                               height: i32, left: i32,
+                               top: i32, right: i32,
+                               bottom: i32) : bool {
+    if (pixels == ptr(0) || width <= 0 || height <= 0 ||
+        left < 0 || top < 0 || right > width ||
+        bottom > height || right <= left ||
+        bottom <= top) {
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 16)) != 4707198747792265777) {
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 8)) < i64(width) * i64(height)) {
+        return false;
+    }
+    let window: ptr = g_td_native_window;
+    if (window == ptr(0) || td_native_window_fns_available() == 0) {
+        return false;
+    }
+    let lock_fn: fn(ptr, ptr, ptr) : i32 = td_rt_android_fn(18);
+    let unlock_fn: fn(ptr) : void = td_rt_android_fn(19);
+    let present_start_ns: i64 = td_hui_now_ns();
+    let dirty: u8[16] = 0;
+    store_i64(ptr(&dirty[0]),
+              i64(left) | (i64(top) << 32));
+    store_i64(ptr(i64(ptr(&dirty[0])) + 8),
+              i64(right) | (i64(bottom) << 32));
+    let wbuf: u8[48] = 0;
+    let rc: i32 = lock_fn(window, ptr(&wbuf[0]),
+                          ptr(&dirty[0]));
+    let bits: ptr = load_ptr(ptr(i64(ptr(&wbuf[0])) + 16));
+    if (rc != 0 || bits == ptr(0)) {
+        td_log(1, "hui native present region: ANativeWindow_lock failed");
+        return false;
+    }
+    let buf_width: i32 = i32(td_rt_load_i32(ptr(&wbuf[0])));
+    let buf_height: i32 =
+        i32(td_rt_load_i32(ptr(i64(ptr(&wbuf[0])) + 4)));
+    let buf_stride: i32 =
+        i32(td_rt_load_i32(ptr(i64(ptr(&wbuf[0])) + 8)));
+    let buf_format: i32 =
+        i32(td_rt_load_i32(ptr(i64(ptr(&wbuf[0])) + 12)));
+    let drawn: i32 = 0;
+    if (buf_stride > 0 && right <= buf_width &&
+        bottom <= buf_height &&
+        (buf_format == 1 || buf_format == 2)) {
+        let y: i32 = top;
+        while (y < bottom) {
+            let ignored: ptr = memcpy(
+                ptr(i64(bits) +
+                    (i64(y) * i64(buf_stride) + i64(left)) * 4),
+                ptr(i64(pixels) +
+                    (i64(y) * i64(width) + i64(left)) * 4),
+                i64(right - left) * 4);
+            y = y + 1;
+        }
+        drawn = 1;
+    }
+    unlock_fn(window);
+    if (drawn == 0) { return false; }
     let present_end_ns: i64 = td_hui_now_ns();
     if (present_start_ns > 0 &&
         present_end_ns > present_start_ns) {

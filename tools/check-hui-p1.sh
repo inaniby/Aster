@@ -471,12 +471,28 @@ for needle in g_td_hui_next_slot_ns td_hui_post_frame_cb \
     grep -q "$needle" src/runtime/td_runtime_r5.ast || {
         echo "FAIL frame pacing missing $needle (device64 ghost)"; exit 1; }
 done
-grep -q "vote(window, f32(60.0), 0)" src/runtime/td_runtime_r5.ast || {
-    echo "FAIL frame rate vote not 60 (device64 ghost)"; exit 1; }
-if grep -q "vote(window, f32(120.0), 0)" src/runtime/td_runtime_r5.ast; then
-    echo "FAIL frame rate vote still 120 (device64 ghost)"; exit 1
+# device67 亲测视频逐帧: 滚动内容每 8.3ms 录制帧都在
+# 平移 (滚动帧合成后 draw 已进 120Hz 单槽), 60 投票与
+# 120Hz 面板打架致显示时长交替、叠影仍在。修复: 投票
+# 回 120 + 自适应节拍 (实测 vsync 周期 min 跟踪, 节拍
+# = 覆盖上帧成本的整刷新数 1..4, 贵帧仍均匀多刷新)
+# + 滚动帧区域提交 (只拷视口行)。旧树 60 投票/固定
+# 16.7-33.3 网格/无区域提交必 FAIL。
+grep -q "vote(window, f32(120.0), 0)" src/runtime/td_runtime_r5.ast || {
+    echo "FAIL frame rate vote not 120 (device67 ghost)"; exit 1; }
+if grep -q "vote(window, f32(60.0), 0)" src/runtime/td_runtime_r5.ast; then
+    echo "FAIL frame rate vote still 60 (device67 ghost)"; exit 1
 fi
-echo "PASS frame pacing 60 vote + uniform cadence + stats (device64 ghost)"
+for needle in g_td_hui_vsync_ns g_td_hui_period_ns \
+    td_hui_native_present_region "vsync_us="; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL adaptive pacing missing $needle (device67 ghost)"; exit 1; }
+done
+grep -q "td_hui_native_present_region" src/ir/t_lowering.cpp || {
+    echo "FAIL region present primitive not lowered (device67 ghost)"; exit 1; }
+grep -q "原生表面提交区域" stdlib-t-hui/平台桥.t || {
+    echo "FAIL scroll frame region present missing (device67 ghost)"; exit 1; }
+echo "PASS adaptive pacing 120 vote + vsync grid + region present (device67 ghost)"
 
 # 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
 # 帧成本大头是逐行 .t 调用——圆角矩形逐行跨度、alpha
