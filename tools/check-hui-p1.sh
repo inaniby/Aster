@@ -852,8 +852,18 @@ fi
 # supports-screens 必 FAIL, 新包 PASS。
 grep -q "huiHostView.getDisplay()" stdlib-t-hui/平台桥.t || {
     echo "FAIL density not from host display (device71)"; exit 1; }
-grep -q "display.getMetrics(metrics)" stdlib-t-hui/平台桥.t || {
+grep -q "display.getMetrics(compat)" stdlib-t-hui/平台桥.t || {
     echo "FAIL density not from display metrics (device71)"; exit 1; }
+# device72 回归: getMetrics 是应用兼容口径 (仍 320dpi),
+# 密度须取 getRealMetrics; 且 component.property 片段
+# (浏览框组件 configChanges) 曾覆盖 carrier 0x1F90 为
+# 0x6A0 丢 density 位致兼容缩放, manifest 合并须并集
+# (0x1F90|0x6A0=0x1FB0)。旧树/旧包无 getRealMetrics、
+# 清单 configChanges=0x6A0 必 FAIL, 新包 PASS。
+grep -q "display.getRealMetrics(metrics)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL density not from real display metrics (device72)"; exit 1; }
+grep -q "applyComponentProp" src/manifest/manifest.cpp || {
+    echo "FAIL configChanges union merge missing (device72)"; exit 1; }
 grep -q 'supports-screens android:anyDensity="true"' \
     stdlib-t-hui/平台桥.t || {
     echo "FAIL manifest lacks supports-screens anyDensity (device71)"; exit 1; }
@@ -865,6 +875,15 @@ for carrier in activity native; do
         exit 1; }
     grep -aq "anyDensity" "$TMP/manifest-$carrier.xml" || {
         echo "FAIL settings $carrier manifest lacks anyDensity (device71)"
+        exit 1; }
+    # configChanges 并集值 0x1FB0 小端入 AXML typed value;
+    # 旧包为覆盖值 0x6A0。
+    python3 - "$TMP/manifest-$carrier.xml" <<'PYEOF' || {
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+sys.exit(0 if struct.pack("<I", 0x1FB0) in data else 1)
+PYEOF
+        echo "FAIL settings $carrier configChanges not union 0x1FB0 (device72)"
         exit 1; }
 done
 echo "PASS density from host display + anyDensity (device71 regression)"
@@ -890,7 +909,7 @@ if command -v strings >/dev/null 2>&1 && [ -s "$TMP/classes.dex" ]; then
     # 新包 PASS。
     for needle in huiSemValues setCheckable setPassword setEditable \
         setSource setBoundsInScreen setHintText setTextSelection \
-        huiSemVisibleBounds huiSemHints getMetrics; do
+        huiSemVisibleBounds huiSemHints getMetrics getRealMetrics; do
         grep -aq "$needle" "$TMP/classes.dex" || {
             echo "FAIL a11y frame node fields missing $needle"; exit 1; }
     done

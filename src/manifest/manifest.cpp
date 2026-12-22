@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <map>
 #include <set>
 
@@ -184,6 +185,84 @@ void prepareComponentsUnder(Node& parent, const std::string& packageName,
     for (Node& child : parent.children)
         if (isComponentTag(child.name))
             prepareComponent(child, packageName, where);
+}
+
+// android:configChanges is a flag set, not a scalar: a
+// component.property fragment declaring the changes it handles
+// must UNION with the carrier's generated value, never replace
+// it. Replacement silently dropped the carrier's density /
+// screenLayout / smallestScreenSize bits (device72: the
+// 浏览框组件 fragment "orientation|screenSize|keyboardHidden|
+// uiMode" overwrote the generated 0x1F90 with 0x6A0, and the
+// activity then ran in density-compat scaling on a 420dpi
+// virtual display -- resources/metrics reported 320dpi and
+// a11y bounds px no longer matched display touch px).
+// Values arrive as flag names joined by '|' or as a hex/dec
+// integer; unknown names are a named error.
+uint32_t parseConfigChanges(const std::string& value,
+                            const std::string& where) {
+    static const std::map<std::string, uint32_t> flags = {
+        {"mcc", 0x0001}, {"mnc", 0x0002}, {"locale", 0x0004},
+        {"touchscreen", 0x0008}, {"keyboard", 0x0010},
+        {"keyboardHidden", 0x0020}, {"navigation", 0x0040},
+        {"orientation", 0x0080}, {"screenLayout", 0x0100},
+        {"uiMode", 0x0200}, {"screenSize", 0x0400},
+        {"smallestScreenSize", 0x0800}, {"density", 0x1000},
+        {"layoutDirection", 0x2000}, {"colorMode", 0x4000},
+        {"fontScale", 0x40000000u},
+    };
+    std::string text = trim(value);
+    if (text.empty())
+        throw Error(where + ": empty android:configChanges value");
+    if (text[0] >= '0' && text[0] <= '9') {
+        try {
+            size_t used = 0;
+            unsigned long v = std::stoul(text, &used, 0);
+            if (used != text.size()) throw std::invalid_argument("");
+            return uint32_t(v);
+        } catch (...) {
+            throw Error(where + ": invalid android:configChanges '" +
+                        value + "'");
+        }
+    }
+    uint32_t out = 0;
+    size_t begin = 0;
+    for (;;) {
+        size_t bar = text.find('|', begin);
+        std::string name = trim(text.substr(
+            begin, bar == std::string::npos ? bar : bar - begin));
+        auto it = flags.find(name);
+        if (it == flags.end())
+            throw Error(where + ": unknown android:configChanges "
+                                "flag '" +
+                        name + "'");
+        out |= it->second;
+        if (bar == std::string::npos) break;
+        begin = bar + 1;
+    }
+    return out;
+}
+
+std::string formatConfigChanges(uint32_t value) {
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "0x%X", value);
+    return buf;
+}
+
+// Apply one component.property attribute; configChanges unions
+// with any value already on the element.
+void applyComponentProp(Node& node, const std::string& name,
+                        const std::string& value,
+                        const std::string& where) {
+    if (name == "android:configChanges") {
+        std::string existing = node.attribute(name);
+        uint32_t merged = parseConfigChanges(value, where);
+        if (!existing.empty())
+            merged |= parseConfigChanges(existing, where);
+        setAttribute(node, name, formatConfigChanges(merged));
+        return;
+    }
+    setAttribute(node, name, value);
 }
 
 }  // namespace
@@ -757,6 +836,25 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
                     startsWith(kv.first, "xmlns:"))
                     continue;
                 auto seen = seenComponentProps.find(kv.first);
+                if (kv.first == "android:configChanges") {
+                    // Flag set: fragments union, never conflict.
+                    uint32_t merged =
+                        parseConfigChanges(kv.second, where);
+                    if (seen != seenComponentProps.end())
+                        merged |=
+                            parseConfigChanges(seen->second, where);
+                    std::string text = formatConfigChanges(merged);
+                    if (seen == seenComponentProps.end()) {
+                        seenComponentProps[kv.first] = text;
+                        componentProps.emplace_back(kv.first, text);
+                    } else {
+                        seen->second = text;
+                        for (auto& prop : componentProps)
+                            if (prop.first == kv.first)
+                                prop.second = text;
+                    }
+                    continue;
+                }
                 if (seen != seenComponentProps.end() &&
                     seen->second != kv.second)
                     throw Error(where + ": conflicting component "
@@ -837,11 +935,13 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
     }
 
     for (const auto& kv : componentProps)
-        setAttribute(mainActivity, kv.first, kv.second);
+        applyComponentProp(mainActivity, kv.first, kv.second,
+                           "manifest component.property");
     application.children.push_back(mainActivity);
     for (Node component : decl.components) {
         for (const auto& kv : componentProps)
-            setAttribute(component, kv.first, kv.second);
+            applyComponentProp(component, kv.first, kv.second,
+                               "manifest component.property");
         if (!isComponentTag(component.name))
             throw Error("manifest: Decl component <" + component.name +
                         "> is not an activity/service/receiver/provider");
@@ -851,7 +951,8 @@ std::vector<uint8_t> generateAxml(const Decl& decl) {
     for (Node& fragment : applicationFragments) {
         if (isComponentTag(fragment.name)) {
             for (const auto& kv : componentProps)
-                setAttribute(fragment, kv.first, kv.second);
+                applyComponentProp(fragment, kv.first, kv.second,
+                                   "manifest component.property");
             prepareComponent(fragment, decl.packageName,
                              "manifest fragment");
         }

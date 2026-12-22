@@ -1371,6 +1371,7 @@ let g_td_hui_stat_present_ns: i64 = 0;
 let g_td_hui_stat_present_max_ns: i64 = 0;
 let g_td_hui_stat_presents: i32 = 0;
 let g_td_hui_stat_paced_skips: i32 = 0;
+let g_td_hui_density_logged_dpi: i32 = -1;
 fn td_hui_now_ns() : i64 {
     let sec: i64 = 0;
     let nsec: i64 = 0;
@@ -2158,6 +2159,15 @@ fn td_hui_config_query(kind: i32) : i32 {
 
 fn td_hui_native_density() : f64 {
     let dpi: i32 = td_hui_config_query(0);
+    if (dpi != g_td_hui_density_logged_dpi) {
+        g_td_hui_density_logged_dpi = dpi;
+        let buf: u8[128] = 0;
+        let pos: i32 = 0;
+        pos = td_log_buf_str(ptr(&buf[0]), pos,
+            "hui density native configDpi=");
+        pos = td_log_buf_int(ptr(&buf[0]), pos, dpi);
+        td_log_buf_flush(0, ptr(&buf[0]));
+    }
     // ACONFIGURATION_DENSITY_DEFAULT=0, ANY=0xfffe, NONE=0xffff.
     if (dpi <= 0 || dpi >= 65534) {
         td_log(1, "hui native density: AConfiguration unavailable, fallback 1.0");

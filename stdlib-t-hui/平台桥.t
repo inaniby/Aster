@@ -150,6 +150,7 @@
 	public static String huiEditorText = "";
 	public static int huiEditorCursor = 0;
 	public static int huiImeGeneration = 0;
+	public static boolean huiDensityLogged = false;
 	public static class HUIHostView extends android.view.View {
 		public HUIHostView(android.content.Context c) {
 			super(c);
@@ -513,15 +514,18 @@
 		@end
 	结束 方法
 
-	// 密度取宿主视图所在 Display, 不取 Resources/
-	// Application 口径: device71 虚拟屏 420dpi 上宿主
-	// Resources 仍报 320dpi (density=2.0, 行距 108px=
-	// 54dp), bounds 中心 raw px 点按命中上方行; 所在
-	// Display 的 metrics 才是屏物理密度 (2.625), 排布
-	// dp/绘制缩放/触摸换算/bounds px 须同源。清单另
-	// 声明 supports-screens anyDensity (见 HUI窗口),
-	// 关兼容缩放使窗口像素与屏像素一致。宿主未装时
-	// 回退 Application 口径。
+	// 密度取宿主视图所在 Display 的真实 metrics, 不取
+	// Resources/Application 口径: device71/72 虚拟屏
+	// 420dpi 上 Resources 与 Display.getMetrics 仍报
+	// 320dpi (density=2.0, 行距 108px=54dp) -- getMetrics
+	// 是应用兼容口径, getRealMetrics 才是屏物理密度
+	// (2.625); 排布 dp/绘制缩放/触摸换算/bounds px 须
+	// 同源。兼容缩放本身的根因在清单: component.property
+	// 片段曾覆盖 carrier configChanges 丢 density 位
+	// (manifest 合并已改并集), supports-screens
+	// anyDensity 另声明 (见 HUI窗口)。宿主未装时回退
+	// Application 口径。首次取密度打一行来源日志
+	// (hui density ...) 供判定实证各口径数值。
 	方法 取密度() : 小数
 		变量 宿主密度 : 小数 = HUI安卓宿主.取宿主密度()
 		如果 宿主密度 > 0.0 则
@@ -535,12 +539,31 @@
 		@code
 		if (huiHostView == null) return 0.0;
 		android.view.Display display = huiHostView.getDisplay();
+		float realDensity = 0.0f;
 		if (display != null) {
 			android.util.DisplayMetrics metrics =
 				new android.util.DisplayMetrics();
-			display.getMetrics(metrics);
-			if (metrics.density > 0.0f) return metrics.density;
+			display.getRealMetrics(metrics);
+			realDensity = metrics.density;
 		}
+		if (!huiDensityLogged && display != null) {
+			huiDensityLogged = true;
+			android.util.DisplayMetrics compat =
+				new android.util.DisplayMetrics();
+			display.getMetrics(compat);
+			android.util.DisplayMetrics res =
+				huiHostView.getResources().getDisplayMetrics();
+			int configDpi = huiHostView.getResources()
+				.getConfiguration().densityDpi;
+			android.util.Log.i("HUI", "hui density real="
+				+ realDensity + " compat=" + compat.density
+				+ " resources=" + res.density
+				+ " configDpi=" + configDpi
+				+ " host=" + huiHostView.getWidth() + "x"
+				+ huiHostView.getHeight()
+				+ " display=" + display.getDisplayId());
+		}
+		if (realDensity > 0.0f) return realDensity;
 		return huiHostView.getResources().getDisplayMetrics().density;
 		@end
 	结束 方法
