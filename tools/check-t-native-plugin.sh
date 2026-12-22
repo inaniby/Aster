@@ -1,22 +1,24 @@
 #!/bin/sh
-# .t native plugin check (2026-12-22): build-t --so --native-plugin
-# contract template + @导出 generic exports + --rope/--soname/
-# --gc-keep/--strip.
+# .t native plugin check (2026-12-22, typed API 2026-12-23):
+# build-t --so --native-plugin contract template (typed entries
+# 菜单动作/补全/工具链构建 + 原生宿主 named methods, JSON inside
+# the shim; legacy 调用 JSON entry compatible) + @导出 generic
+# exports + --rope/--soname/--gc-keep/--strip.
 #
 # Evidence is external-tool based, not compiler self-report:
 # readelf (dynsym/soname/symtab) for the export surface and a
 # qemu-aarch64 C host that dlopens the .so and drives
 # query/call/set_host, host callback, exception -> rc != 0,
 # unknown op, out-cap overflow, and a generic @导出 library.
-# The example plugin (examples/t-native-plugin) brings JSON via
-# --rope (pure .t JSON rope) plus the Linux 基本库 rope
-# (stdlib-t-linux, ten files); gc must prune the unused library
-# and keep exactly the three contract symbols in .dynsym.
+# The example plugin (examples/t-native-plugin) is typed and
+# builds with no rope at all (shim JSON is self-contained);
+# gc must keep exactly the three contract symbols in .dynsym.
+# A typed-only plugin below tours every 原生宿主 named method.
 #
-# Old-fail leg: ASTER_OLD=<pre-feature aster> must fail to build
-# the example (no --native-plugin) -- capability-probed via
-# build-t --help, the check-gc-sections pattern. Without
-# ASTER_OLD the leg is reported as skipped, never as passed.
+# Old-fail leg: ASTER_OLD=<pre-typed aster> must fail to build
+# the typed example (no 菜单动作参数/插件结果 types, or no
+# --native-plugin at all). Without ASTER_OLD the leg is
+# reported as skipped, never as passed.
 # Usage: sh tools/check-t-native-plugin.sh [aster-binary]
 set -eu
 BIN="${1:-build-linux/aster}"
@@ -28,14 +30,12 @@ PASS=0
 pass() { PASS=$((PASS + 1)); echo "PASS: $1"; }
 fail() { echo "FAIL: $1" >&2; exit 1; }
 
-# --- example plugin: contract template + ropes -------------------
+# --- example plugin: typed contract, no rope ---------------------
 "$BIN" build-t --so --soname plugin.so --strip \
     --native-plugin example.t-native-hello \
-    --rope examples/t-native-plugin/rope \
-    --rope stdlib-t-linux \
     examples/t-native-plugin/main.t -o "$TMP/plugin.so" \
     >"$TMP/build.log" 2>&1 || { cat "$TMP/build.log" >&2; fail "example plugin build"; }
-pass "example plugin builds (--native-plugin + --rope JSON + Linux 基本库)"
+pass "typed example plugin builds (--native-plugin, no rope)"
 grep -q "tiehuxer_native_query_v1" "$TMP/build.log" || fail "build log missing query export note"
 pass "build notes name the contract exports"
 
@@ -77,17 +77,28 @@ typedef struct {
   int abi_version;
   int (*call)(const char*, const char*, char*, int);
 } Host;
+static int seen_progress = 0, seen_notify = 0;
 static int host_call(const char* op, const char* params, char* out, int cap) {
-  if (strcmp(op, "host.ping") != 0) {
-    snprintf(out, cap, "host: unknown op %s", op);
-    return 7;
+  if (strcmp(op, "project.info") == 0) {
+    snprintf(out, cap, "{\"name\":\"演示工程\",\"type\":\"tie\",\"path\":\"/proj\"}");
+    return 0;
   }
-  if (!strstr(params, "example.t-native-hello")) {
-    snprintf(out, cap, "host: bad params %s", params);
-    return 8;
+  if (strcmp(op, "progress.report") == 0) {
+    if (!strstr(params, "\"percent\":50")) {
+      snprintf(out, cap, "host: bad progress params %s", params);
+      return 8;
+    }
+    seen_progress = 1;
+    snprintf(out, cap, "{\"shown\":true}");
+    return 0;
   }
-  snprintf(out, cap, "{\"message\":\"pong\"}");
-  return 0;
+  if (strcmp(op, "diagnostics.notify") == 0) {
+    seen_notify = 1;
+    snprintf(out, cap, "{}");
+    return 0;
+  }
+  snprintf(out, cap, "host: unknown op %s", op);
+  return 7;
 }
 static int checks = 0;
 #define CHECK(cond, msg) do { checks++; if (!(cond)) { \
@@ -104,37 +115,92 @@ int main(int argc, char** argv) {
   const Info* info = query();
   CHECK(info && info->abi_version == 1, "query abi=1");
   CHECK(info && strcmp(info->id, "example.t-native-hello") == 0, "query id");
-  char out[4096];
-  /* Before set_host: menu_action must fail by name, not crash. */
+  char out[8192];
+  /* Before set_host: typed menu_action must fail by name. */
   int rc = call("menu_action",
-      "{\"selected_text\":\"abc\"}", out, sizeof out);
+      "{\"qualified_id\":\"example.hello\",\"selected_text\":\"abc\"}",
+      out, sizeof out);
   CHECK(rc != 0 && strstr(out, "原生宿主未设置") != NULL,
         "host callback before set_host fails by name");
   Host host = {1, host_call};
   set_host(&host);
-  /* JSON parse (escapes + unicode) + host callback + generate. */
+  /* Typed menu: params fields + settings + host named methods
+     (project.info/progress.report) + result message/effects.
+     Escapes + \u in selected_text must decode and re-escape. */
   rc = call("menu_action",
-      "{\"selected_text\":\"a\\\"b\\u7ed3\\u7ef3\",\"n\":42}",
+      "{\"qualified_id\":\"example.hello\","
+      "\"class_name\":\"example.HelloAction\","
+      "\"project_type\":\"tie\",\"file_extension\":\"t\","
+      "\"selected_text\":\"a\\\"b\\u7ed3\\u7ef3\","
+      "\"target_rel_path\":\"src/main.t\",\"target_kind\":\"file\","
+      "\"settings\":{\"问候\":\"您好\"}}",
       out, sizeof out);
-  CHECK(rc == 0, "menu_action rc=0");
+  CHECK(rc == 0, "typed menu_action rc=0");
   CHECK(strstr(out, "\"message\"") != NULL, "result has message");
-  CHECK(strstr(out, "pong") != NULL, "host callback result in message");
+  CHECK(strstr(out, "您好") != NULL, "settings 取文本 in message");
+  CHECK(strstr(out, "演示工程") != NULL, "原生宿主.项目信息 in message");
   CHECK(strstr(out, "结绳") != NULL, "JSON \\u escape decoded");
   CHECK(strstr(out, "a\\\"b") != NULL, "JSON quote escape round-trips");
-  /* Exception -> rc != 0 + error text. */
+  CHECK(strstr(out, "\"effects\"") != NULL &&
+        strstr(out, "\"type\":\"notify\"") != NULL &&
+        strstr(out, "example.hello") != NULL,
+        "插件结果 添加通知 effect serialized");
+  CHECK(seen_progress, "原生宿主.报告进度 reached host with percent");
+  /* Typed completion: items with kinds. */
+  rc = call("completion",
+      "{\"class_name\":\"example.Complete\",\"prefix\":\"输\","
+      "\"file_path\":\"src/main.t\",\"language_id\":\"tiecode\","
+      "\"line\":3,\"column\":5,\"settings\":{}}",
+      out, sizeof out);
+  CHECK(rc == 0, "typed completion rc=0");
+  CHECK(strstr(out, "\"items\"") != NULL, "completion items present");
+  CHECK(strstr(out, "\"kind\":\"keyword\"") != NULL, "添加关键字 kind");
+  CHECK(strstr(out, "\"kind\":\"function\"") != NULL, "添加函数 kind");
+  CHECK(strstr(out, "\"kind\":\"snippet\"") != NULL, "添加片段 kind");
+  CHECK(strstr(out, "\"insert_text\"") != NULL, "insert_text present");
+  /* Typed toolchain: nested project + sources[] + settings. */
+  rc = call("toolchain_build",
+      "{\"tool\":\"example.tool\",\"class_name\":\"example.Build\","
+      "\"build_target\":\"apk\",\"action\":\"build\",\"kind\":\"debug\","
+      "\"release\":false,\"config_id\":\"example.debug\","
+      "\"config_title\":\"调试\",\"project\":{\"name\":\"演示工程\","
+      "\"type\":\"tie\",\"path\":\"/proj\",\"package_name\":\"com.example\"},"
+      "\"output_dir\":\"/proj/build\",\"output_rel_path\":\"build\","
+      "\"entry_file\":\"src/main.t\","
+      "\"sources\":[\"src/main.t\",\"src/util.t\"],\"settings\":{}}",
+      out, sizeof out);
+  CHECK(rc == 0, "typed toolchain_build rc=0");
+  CHECK(strstr(out, "\"ok\":true") != NULL, "toolchain ok=true");
+  CHECK(strstr(out, "演示工程") != NULL, "toolchain project name parsed");
+  CHECK(strstr(out, "\"log\":[") != NULL &&
+        strstr(out, "源文件 2 个") != NULL,
+        "toolchain sources count + log serialized");
+  CHECK(strstr(out, "\"package_name\":\"com.example\"") != NULL,
+        "toolchain package_name serialized");
+  CHECK(strstr(out, "\"diagnostics\":[]") != NULL,
+        "toolchain diagnostics array present");
+  rc = call("toolchain_build",
+      "{\"tool\":\"example.tool\",\"sources\":[],\"settings\":{}}",
+      out, sizeof out);
+  CHECK(rc == 0 && strstr(out, "\"ok\":false") != NULL,
+        "toolchain empty sources -> 失败 ok=false");
+  /* Legacy entry still reachable for non-typed ops. */
   rc = call("explode", "{}", out, sizeof out);
   CHECK(rc != 0 && strstr(out, "explode") != NULL,
-        "exception becomes rc!=0 + error text");
-  /* Host non-zero -> rc != 0 carrying the host error text. */
+        "legacy explode exception rc!=0 + error text");
   rc = call("host_fail", "{}", out, sizeof out);
   CHECK(rc != 0 && strstr(out, "host: unknown op") != NULL,
-        "host callback failure becomes rc!=0 + host text");
-  /* Unknown op must fail. */
+        "legacy host failure rc!=0 + host text");
+  /* Unknown op falls to legacy entry, which throws by name. */
   rc = call("no_such_op", "{}", out, sizeof out);
   CHECK(rc != 0 && strstr(out, "未知操作") != NULL, "unknown op fails");
-  /* Bad params JSON fails by name. */
+  /* Bad params JSON fails by name on typed entries. */
   rc = call("menu_action", "{oops", out, sizeof out);
-  CHECK(rc != 0 && strstr(out, "JSON") != NULL, "bad params JSON fails");
+  CHECK(rc != 0 && strstr(out, "参数 JSON 无效") != NULL,
+        "bad menu params JSON fails by name");
+  rc = call("completion", "[1,2]", out, sizeof out);
+  CHECK(rc != 0 && strstr(out, "参数 JSON 无效") != NULL,
+        "non-object completion params fails by name");
   /* Out cap overflow: rc != 0, NUL-terminated inside cap, and
      never a truncated result claiming success. */
   char small[16];
@@ -158,7 +224,7 @@ SYSROOT=$(aarch64-linux-gnu-gcc -print-sysroot)
 qemu-aarch64 -L "$SYSROOT" "$TMP/host" "$TMP/plugin.so" >"$TMP/host.log" 2>&1 \
     || { cat "$TMP/host.log" >&2; fail "qemu C host contract run"; }
 cat "$TMP/host.log"
-pass "qemu C host: query/call/set_host/callback/exception/cap"
+pass "qemu C host: typed menu/completion/toolchain + legacy + cap"
 
 # --- generic @导出 library ---------------------------------------
 cat >"$TMP/lib.t" <<'EOF'
@@ -305,7 +371,7 @@ cat >"$TMP/nocall.t" <<'EOF'
     结束 方法
 结束 类
 EOF
-expect_fail "--native-plugin missing 调用 named error" "原生插件.调用 is missing" \
+expect_fail "--native-plugin no entry named error" "no plugin entry" \
     "$BIN" build-t --so --native-plugin example.x "$TMP/nocall.t" -o "$TMP/nocall.so"
 expect_fail "--rope missing directory named error" "rope directory not found" \
     "$BIN" build-t --so --rope "$TMP/no-such-rope" "$TMP/lib.t" -o "$TMP/rope.so"
@@ -329,6 +395,62 @@ cat >"$TMP/badident.t" <<'EOF'
 EOF
 expect_fail "--native-plugin 标识 wrong signature named error" "标识(): 文本" \
     "$BIN" build-t --so --native-plugin example.x "$TMP/badident.t" -o "$TMP/badident.so"
+cat >"$TMP/badmenu.t" <<'EOF'
+类 原生插件
+    @静态
+    方法 菜单动作(参数 : 文本) : 插件结果
+        返回 插件结果.空()
+    结束 方法
+结束 类
+EOF
+expect_fail "typed 菜单动作 wrong param type named error" "菜单动作参数" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/badmenu.t" -o "$TMP/badmenu.so"
+cat >"$TMP/badreturn.t" <<'EOF'
+类 原生插件
+    @静态
+    方法 补全(参数 : 补全参数) : 文本
+        返回 [[{}]]
+    结束 方法
+结束 类
+EOF
+expect_fail "typed 补全 wrong return type named error" "补全结果" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/badreturn.t" -o "$TMP/badreturn.so"
+cat >"$TMP/reserved.t" <<'EOF'
+类 插件结果
+    变量 消息 : 文本
+结束 类
+类 原生插件
+    @静态
+    方法 菜单动作(参数 : 菜单动作参数) : 插件结果
+        返回 插件结果.空()
+    结束 方法
+结束 类
+EOF
+expect_fail "reserved typed class redefinition named error" "reserved" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/reserved.t" -o "$TMP/reserved.so"
+cat >"$TMP/dupentry.t" <<'EOF'
+类 原生插件
+    @静态
+    方法 菜单动作(参数 : 菜单动作参数) : 插件结果
+        返回 插件结果.空()
+    结束 方法
+    @静态
+    方法 菜单动作(参数 : 菜单动作参数) : 插件结果
+        返回 插件结果.空()
+    结束 方法
+结束 类
+EOF
+expect_fail "duplicate typed entry named error" "more than once" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/dupentry.t" -o "$TMP/dupentry.so"
+cat >"$TMP/nonstaticentry.t" <<'EOF'
+类 原生插件
+    方法 菜单动作(参数 : 菜单动作参数) : 插件结果
+        返回 插件结果.空()
+    结束 方法
+结束 类
+EOF
+expect_fail "typed entry non-static named error" "requires @静态" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/nonstaticentry.t" -o "$TMP/nonstaticentry.so"
 cat >"$TMP/prim.t" <<'EOF'
 类 甲
     @静态
@@ -412,6 +534,9 @@ int main(int argc, char** argv) {
       strcmp(info->id, "example.default-id") != 0) return 1;
   char out[256];
   if (call("anything", "{}", out, sizeof out) != 0) return 1;
+  /* Typed op with only the legacy entry falls back to it. */
+  if (call("menu_action", "{}", out, sizeof out) != 0) return 1;
+  if (call("completion", "{}", out, sizeof out) != 0) return 1;
   if (!strstr(out, "hi")) return 1;
   printf("PASS host: default id + stripped plugin call\n");
   return 0;
@@ -420,22 +545,238 @@ EOF
 aarch64-linux-gnu-gcc -O1 -o "$TMP/minhost" "$TMP/minhost.c" -ldl
 qemu-aarch64 -L "$SYSROOT" "$TMP/minhost" "$TMP/min.so" \
     || fail "qemu default-id plugin host"
-pass "default id (no 标识) + --strip plugin callable under qemu"
+pass "legacy-only plugin: default id + typed ops fall back to 调用"
+
+# --- typed-only plugin: 原生宿主 named-method tour ----------------
+# No legacy entry, no rope: menu tours every named host method
+# and all four effect kinds; missing typed entry and unknown op
+# must throw by name; settings 取整数/取逻辑值 exercised.
+cat >"$TMP/typed.t" <<'EOF'
+类 原生插件
+    @静态
+    方法 菜单动作(参数 : 菜单动作参数) : 插件结果
+        变量 摘要 : 文本 = [[]]
+        变量 工程 : 项目信息 = 原生宿主.项目信息()
+        摘要 = 摘要 + 工程.名称 + [[|]] + 工程.类型 + [[|]] + 工程.路径
+        变量 设置 : 插件设置 = 原生宿主.项目设置()
+        摘要 = 摘要 + [[|]] + 设置.取文本([[主题]], [[无]])
+        摘要 = 摘要 + [[|]] + Linux长整数到文本(参数.设置.取整数([[次数]], 0))
+        如果 参数.设置.取逻辑值([[开关]], 假) 则
+            摘要 = 摘要 + [[|开]]
+        否则
+            摘要 = 摘要 + [[|关]]
+        结束 如果
+        原生宿主.通知([[巡游通知]])
+        原生宿主.上报诊断([[警告]], [[巡游诊断]])
+        原生宿主.上报位置诊断([[错误]], [[巡游位置诊断]], [[src/main.t]], 7, 9)
+        摘要 = 摘要 + [[|]] + 原生宿主.读取工作区文本([[README.md]])
+        原生宿主.写入工作区文本([[out.txt]], [[写出内容]])
+        原生宿主.请求删除工作区文件([[old.txt]])
+        变量 目标 : 工作区目标 = 原生宿主.工作区目标()
+        摘要 = 摘要 + [[|]] + 目标.路径 + [[|]] + 目标.类型
+        摘要 = 摘要 + [[|]] + 原生宿主.选中文本()
+        变量 文档 : 文档快照 = 原生宿主.文档文本()
+        摘要 = 摘要 + [[|]] + 文档.路径 + [[|]] + 文档.文本内容
+        如果 文档.是否截断 则
+            摘要 = 摘要 + [[|截断]]
+        结束 如果
+        原生宿主.替换选中文本([[替换后]])
+        变量 上下文 : 补全上下文 = 原生宿主.补全上下文()
+        摘要 = 摘要 + [[|]] + 上下文.前缀 + [[|]] + 上下文.语言标识
+        摘要 = 摘要 + [[|]] + Linux长整数到文本(上下文.行)
+        变量 快照 : 设计器快照 = 原生宿主.设计器快照()
+        如果 快照.是否已加载 则
+            摘要 = 摘要 + [[|]] + 快照.文件名 + [[|]] + Linux长整数到文本(快照.节点数量) + [[|]] + 快照.选中标识
+        结束 如果
+        变量 结果 : 插件结果 = 插件结果.通知(摘要)
+        结果.添加通知([[效果通知]])
+        结果.替换选中文本([[效果替换]])
+        结果.写入文件([[gen.txt]], [[生成内容]])
+        结果.请求删除文件([[del.txt]])
+        返回 结果
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --so --soname typed.so --strip \
+    --native-plugin example.typed "$TMP/typed.t" \
+    -o "$TMP/typed.so" >"$TMP/typed-build.log" 2>&1 \
+    || { cat "$TMP/typed-build.log" >&2; fail "typed-only plugin build"; }
+pass "typed-only plugin builds (no legacy entry, no rope)"
+cat >"$TMP/typedhost.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+typedef struct { int abi_version; const char* id; } Info;
+typedef struct {
+  int abi_version;
+  int (*call)(const char*, const char*, char*, int);
+} Host;
+static int seen = 0;
+#define SEEN(n) seen |= (1 << (n))
+static int host_call(const char* op, const char* params, char* out, int cap) {
+  if (strcmp(op, "project.info") == 0) {
+    snprintf(out, cap, "{\"name\":\"巡游工程\",\"type\":\"tie\",\"path\":\"/p\"}");
+  } else if (strcmp(op, "project.settings") == 0) {
+    snprintf(out, cap, "{\"settings\":{\"主题\":\"深色\"}}");
+  } else if (strcmp(op, "diagnostics.notify") == 0) {
+    if (!strstr(params, "巡游通知")) return 8;
+    SEEN(0); snprintf(out, cap, "{}");
+  } else if (strcmp(op, "diagnostics.report") == 0) {
+    if (strstr(params, "\"line\":7") && strstr(params, "\"column\":9") &&
+        strstr(params, "src/main.t")) SEEN(2);
+    else if (strstr(params, "\"level\":\"警告\"")) SEEN(1);
+    else return 8;
+    snprintf(out, cap, "{}");
+  } else if (strcmp(op, "workspace.read_text") == 0) {
+    if (!strstr(params, "README.md")) return 8;
+    snprintf(out, cap, "{\"content\":\"文件内容\",\"truncated\":false}");
+  } else if (strcmp(op, "workspace.write_text") == 0) {
+    if (!strstr(params, "out.txt") || !strstr(params, "写出内容")) return 8;
+    SEEN(3); snprintf(out, cap, "{\"queued\":false}");
+  } else if (strcmp(op, "workspace.request_delete") == 0) {
+    if (!strstr(params, "old.txt")) return 8;
+    SEEN(4); snprintf(out, cap, "{\"queued\":true}");
+  } else if (strcmp(op, "workspace.target") == 0) {
+    snprintf(out, cap, "{\"path\":\"src\",\"kind\":\"dir\"}");
+  } else if (strcmp(op, "editor.selected_text") == 0) {
+    snprintf(out, cap, "{\"text\":\"选中词\"}");
+  } else if (strcmp(op, "editor.document_text") == 0) {
+    snprintf(out, cap, "{\"path\":\"src/main.t\",\"text\":\"文档正文\",\"truncated\":true}");
+  } else if (strcmp(op, "editor.replace_selection") == 0) {
+    if (!strstr(params, "替换后")) return 8;
+    SEEN(5); snprintf(out, cap, "{\"queued\":false}");
+  } else if (strcmp(op, "complete.context") == 0) {
+    snprintf(out, cap, "{\"prefix\":\"输\",\"file_path\":\"src/main.t\","
+             "\"language_id\":\"tiecode\",\"line\":11,\"column\":2,"
+             "\"class_name\":\"example.Complete\"}");
+  } else if (strcmp(op, "designer.snapshot") == 0) {
+    snprintf(out, cap, "{\"loaded\":true,\"file_name\":\"main.layout\","
+             "\"class_name\":\"example.Main\",\"node_count\":12,"
+             "\"selected_id\":\"node-3\"}");
+  } else {
+    snprintf(out, cap, "host: unknown op %s", op);
+    return 7;
+  }
+  return 0;
+}
+static int checks = 0;
+#define CHECK(cond, msg) do { checks++; if (!(cond)) { \
+  fprintf(stderr, "FAIL typedhost: %s (out=%s)\n", msg, out); return 1; } \
+  printf("PASS typedhost: %s\n", msg); } while (0)
+int main(int argc, char** argv) {
+  void* h = dlopen(argv[1], RTLD_NOW);
+  if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+  int (*call)(const char*, const char*, char*, int) =
+      (void*)dlsym(h, "tiehuxer_native_call_v1");
+  void (*set_host)(const Host*) = (void*)dlsym(h, "tiehuxer_native_set_host_v1");
+  char out[8192] = "";
+  CHECK(call && set_host, "dlsym call/set_host");
+  Host host = {1, host_call};
+  set_host(&host);
+  int rc = call("menu_action",
+      "{\"qualified_id\":\"example.tour\",\"settings\":{\"次数\":42,\"开关\":true}}",
+      out, sizeof out);
+  CHECK(rc == 0, "typed tour menu_action rc=0");
+  CHECK(strstr(out, "巡游工程|tie|/p|深色|42|开") != NULL,
+        "project/settings/取整数/取逻辑值 in summary");
+  CHECK(strstr(out, "文件内容|src|dir|选中词") != NULL,
+        "read_text/target/selected_text in summary");
+  CHECK(strstr(out, "src/main.t|文档正文|截断") != NULL,
+        "文档快照 路径/文本内容/是否截断 in summary");
+  CHECK(strstr(out, "输|tiecode|11") != NULL, "补全上下文 in summary");
+  CHECK(strstr(out, "main.layout|12|node-3") != NULL,
+        "设计器快照 in summary");
+  CHECK(seen == 0x3f, "all void named host methods reached host");
+  CHECK(strstr(out, "\"type\":\"notify\"") != NULL &&
+        strstr(out, "\"type\":\"replace_selection\"") != NULL &&
+        strstr(out, "\"type\":\"write_text\"") != NULL &&
+        strstr(out, "\"type\":\"request_delete\"") != NULL,
+        "all four effect kinds serialized");
+  CHECK(strstr(out, "gen.txt") != NULL && strstr(out, "del.txt") != NULL,
+        "effect paths serialized");
+  rc = call("completion", "{}", out, sizeof out);
+  CHECK(rc != 0 && strstr(out, "未实现补全入口") != NULL,
+        "missing typed entry throws by name");
+  rc = call("toolchain_build", "{}", out, sizeof out);
+  CHECK(rc != 0 && strstr(out, "未实现工具链构建入口") != NULL,
+        "missing toolchain entry throws by name");
+  rc = call("whatever", "{}", out, sizeof out);
+  CHECK(rc != 0 && strstr(out, "未知操作") != NULL,
+        "typed-only unknown op throws by name");
+  printf("typedhost checks: %d\n", checks);
+  return 0;
+}
+EOF
+aarch64-linux-gnu-gcc -O1 -o "$TMP/typedhost" "$TMP/typedhost.c" -ldl
+qemu-aarch64 -L "$SYSROOT" "$TMP/typedhost" "$TMP/typed.so" \
+    >"$TMP/typedhost.log" 2>&1 \
+    || { cat "$TMP/typedhost.log" >&2; fail "qemu typed-only host tour"; }
+cat "$TMP/typedhost.log"
+pass "qemu C host: 原生宿主 named-method tour + effects + missing entry"
+
+# Effects overflow (17th) and null typed return throw by name.
+cat >"$TMP/overflow.t" <<'EOF'
+类 原生插件
+    @静态
+    方法 菜单动作(参数 : 菜单动作参数) : 插件结果
+        变量 结果 : 插件结果 = 插件结果.空()
+        变量 i : 整数 = 0
+        循环(i < 17)
+            结果.添加通知([[n]])
+            i = i + 1
+        结束 循环
+        返回 结果
+    结束 方法
+结束 类
+EOF
+cat >"$TMP/nullret.t" <<'EOF'
+类 原生插件
+    @静态
+    方法 补全(参数 : 补全参数) : 补全结果
+        返回 空
+    结束 方法
+结束 类
+EOF
+for pair in "overflow menu_action 上限" "nullret completion 返回了空"; do
+    set -- $pair
+    "$BIN" build-t --so --soname "$1.so" --strip \
+        --native-plugin "example.$1" "$TMP/$1.t" \
+        -o "$TMP/$1.so" >"$TMP/$1-build.log" 2>&1 \
+        || { cat "$TMP/$1-build.log" >&2; fail "$1 plugin build"; }
+    cat >"$TMP/errhost.c" <<EOF
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char** argv) {
+  void* h = dlopen(argv[1], RTLD_NOW);
+  if (!h) return 1;
+  int (*call)(const char*, const char*, char*, int) =
+      (void*)dlsym(h, "tiehuxer_native_call_v1");
+  char out[1024];
+  int rc = call("$2", "{}", out, sizeof out);
+  if (rc == 0 || !strstr(out, "$3")) {
+    fprintf(stderr, "rc=%d out=%s\n", rc, out);
+    return 1;
+  }
+  printf("PASS errhost: $1 -> %s\n", out);
+  return 0;
+}
+EOF
+    aarch64-linux-gnu-gcc -O1 -o "$TMP/errhost" "$TMP/errhost.c" -ldl
+    qemu-aarch64 -L "$SYSROOT" "$TMP/errhost" "$TMP/$1.so" \
+        || fail "qemu $1 named-throw host"
+    pass "$1 throws by name under qemu host"
+done
 
 # --- old-fail leg --------------------------------------------------
 if [ -n "${ASTER_OLD:-}" ]; then
-    if "$ASTER_OLD" build-t --help 2>&1 | grep -q -- "--native-plugin"; then
-        echo "SKIP old-fail: ASTER_OLD already has --native-plugin"
-    else
-        if "$ASTER_OLD" build-t --so --soname plugin.so \
-            --native-plugin example.t-native-hello \
-            --rope examples/t-native-plugin/rope \
-            examples/t-native-plugin/main.t -o "$TMP/old-plugin.so" \
-            >"$TMP/old.log" 2>&1; then
-            fail "old aster unexpectedly built the native plugin"
-        fi
-        pass "old aster FAIL leg (no --native-plugin/--rope/@导出)"
+    if "$ASTER_OLD" build-t --so --soname plugin.so \
+        --native-plugin example.t-native-hello \
+        examples/t-native-plugin/main.t -o "$TMP/old-plugin.so" \
+        >"$TMP/old.log" 2>&1; then
+        fail "old aster unexpectedly built the typed native plugin"
     fi
+    pass "old aster FAIL leg (no typed plugin API)"
 else
     echo "SKIP old-fail: ASTER_OLD not set"
 fi
