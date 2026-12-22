@@ -372,6 +372,13 @@ done
 # 原生 DEX 须含 HUIImeView/onCreateInputConnection/
 # commitText (旧包 device58 全无必 FAIL), 安卓窗口 DEX
 # 须裁掉 HUIImeView; 原生 DEX 仍无 drawText (上已查)。
+# device59 后 (2026-12-22 用户亲测): 原生连键盘都不弹。
+# 显示输入法旧实现 .t 懒安装序与 @code 显隐段混在同一
+# 方法, 混合段未降级成 DEX 叶子、静默占位, 原生 DEX/.so
+# 无 showSoftInput/restartInput/postDelayed。修复拆纯
+# @code 执行显示输入法 + 设置根布局预安装 + 无条件强制
+# 显示。独立检查: 原生 DEX 须含三串 (旧包 device59 全无
+# 必 FAIL), 不靠源码针。
 python3 - "$TMP/settings-native.apk" "$TMP/settings-activity.apk" <<'PYEOF' || {
 import sys, zipfile
 def dex(apk):
@@ -379,7 +386,8 @@ def dex(apk):
     return b''.join(z.read(n) for n in z.namelist() if n.endswith('.dex'))
 native, activity = dex(sys.argv[1]), dex(sys.argv[2])
 need = [b'HUIImeView', b'onCreateInputConnection', b'commitText',
-        b'setComposingText', b'finishComposingText']
+        b'setComposingText', b'finishComposingText',
+        b'showSoftInput', b'restartInput', b'postDelayed']
 missing = [n for n in need if n not in native]
 print('native ime view dex strings missing:', missing)
 sys.exit(1 if missing or b'HUIImeView' in activity else 0)

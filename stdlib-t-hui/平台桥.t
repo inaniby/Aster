@@ -582,6 +582,7 @@
 				光栅 = 创建 HUI光栅画布
 				宿主已安装 = 真
 				原生表面登记()
+				HUI原生输入法宿主.预安装()
 				主题.设置系统深色(原生表面深色())
 			否则
 				变量 宿主 : HUI安卓宿主 = 创建 HUI安卓宿主
@@ -920,6 +921,8 @@
 			super(c);
 			setFocusable(true);
 			setFocusableInTouchMode(true);
+			setVisibility(android.view.View.VISIBLE);
+			setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
 			setAlpha(0f);
 		}
 		@Override public boolean onCheckIsTextEditor() { return true; }
@@ -992,45 +995,89 @@
 		@code
 		if (huiNativeImeView != null) return;
 		android.view.View v = #组件.getView();
+		if (v == null || !(v.getContext() instanceof android.app.Activity)) {
+			android.util.Log.i("HUI", "native ime install skipped: no activity context");
+			return;
+		}
 		android.app.Activity act = (android.app.Activity) v.getContext();
-		huiNativeImeView = new HUIImeView(act);
+		HUIImeView imeView = new HUIImeView(act);
 		android.view.ViewGroup decor = (android.view.ViewGroup) act.getWindow().getDecorView();
-		decor.addView(huiNativeImeView, new android.view.ViewGroup.LayoutParams(1, 1));
+		android.widget.FrameLayout.LayoutParams params =
+			new android.widget.FrameLayout.LayoutParams(1, 1);
+		params.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
+		decor.addView(imeView, params);
+		huiNativeImeView = imeView;
+		android.util.Log.i("HUI", "native ime view installed attached=" + imeView.isAttachedToWindow());
 		@end
 	结束 方法
 
 	@静态
-	方法 显示输入法(显示 : 逻辑型)
-		如果 显示 且 已安装 == 假 则
+	方法 安装状态() : 整数
+		@code
+		return huiNativeImeView == null ? 0 : 1;
+		@end
+	结束 方法
+
+	@静态
+	方法 预安装()
+		如果 已安装 == 假 则
 			变量 探针画板 : 画板 = 创建 画板
 			HUI原生输入法宿主.安装宿主视图(探针画板)
-			已安装 = 真
+			已安装 = HUI原生输入法宿主.安装状态() != 0
 		结束 如果
+	结束 方法
+
+	// 显示/隐藏必须拆成纯 @code 静态方法：旧实现把 .t
+	// 懒安装序与 @code 显隐段混在同一方法，混合段未降级
+	// 成 DEX 叶子、静默占位，requestFocus/restartInput/
+	// showSoftInput 在 device59 原生 DEX/.so 中根本不存在，
+	// 键盘从不弹（2026-12-22 用户亲测回归）。安卓宿主
+	// 显示输入法是纯 @code 故正常降级。延迟强制显示无条件
+	// 执行（同安卓宿主 device52/53 教训，不以可见高度跳过）。
+	@静态
+	方法 执行显示输入法(显示 : 逻辑型)
 		@code
-		if (huiNativeImeView == null) return;
+		if (huiNativeImeView == null) {
+			android.util.Log.i("HUI", "native ime show skipped: view null");
+			return;
+		}
 		final android.view.inputmethod.InputMethodManager imm =
 			(android.view.inputmethod.InputMethodManager) huiNativeImeView.getContext()
 				.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
 		if (imm == null) return;
 		final int generation = ++huiNativeImeGeneration;
 		if (#显示) {
-			huiNativeImeView.requestFocus();
+			boolean focused = huiNativeImeView.requestFocus();
 			imm.restartInput(huiNativeImeView);
-			imm.showSoftInput(huiNativeImeView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+			boolean shown = imm.showSoftInput(huiNativeImeView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+			android.util.Log.i("HUI", "native ime show focus=" + focused
+				+ " shown=" + shown
+				+ " attached=" + huiNativeImeView.isAttachedToWindow()
+				+ " hasFocus=" + huiNativeImeView.hasFocus()
+				+ " windowFocus=" + huiNativeImeView.hasWindowFocus());
 			huiNativeImeView.postDelayed(new Runnable() {
 				@Override public void run() {
 					if (huiNativeImeView == null || generation != huiNativeImeGeneration) return;
-					if (imm.getInputMethodWindowVisibleHeight() <= 0) {
-						huiNativeImeView.requestFocus();
-						imm.restartInput(huiNativeImeView);
-						imm.showSoftInput(huiNativeImeView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
-					}
+					boolean focused = huiNativeImeView.requestFocus();
+					imm.restartInput(huiNativeImeView);
+					boolean shown = imm.showSoftInput(huiNativeImeView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
+					android.util.Log.i("HUI", "native ime forced focus=" + focused
+						+ " shown=" + shown
+						+ " hasFocus=" + huiNativeImeView.hasFocus());
 				}
 			}, 350);
 		} else {
 			imm.hideSoftInputFromWindow(huiNativeImeView.getWindowToken(), 0);
 		}
 		@end
+	结束 方法
+
+	@静态
+	方法 显示输入法(显示 : 逻辑型)
+		如果 显示 则
+			HUI原生输入法宿主.预安装()
+		结束 如果
+		HUI原生输入法宿主.执行显示输入法(显示)
 	结束 方法
 
 	@静态
