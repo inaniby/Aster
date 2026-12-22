@@ -2301,10 +2301,24 @@ bool isArrayTypeName(const std::string& typeName) {
     return typeName.size() >= 2 &&
            typeName.compare(typeName.size() - 2, 2, "[]") == 0;
 }
+// Array-typed name in either spelling: "文本[]" / "文本[24]"
+// (a generic argument such as "集合<文本[]>" ends in '>', not
+// a dimension, and is not an array type).
+bool isArrayDimTypeName(std::string_view typeName) {
+    if (typeName.size() < 3 || typeName.back() != ']') return false;
+    std::size_t open = typeName.rfind('[');
+    if (open == std::string_view::npos) return false;
+    for (std::size_t i = open + 1; i + 1 < typeName.size(); ++i)
+        if (typeName[i] < '0' || typeName[i] > '9') return false;
+    return true;
+}
 std::string elemTypeName(const std::string& typeName) {
-    return isArrayTypeName(typeName)
-               ? typeName.substr(0, typeName.size() - 2)
-               : typeName;
+    // Both spellings: "文本[]" and fixed-size "组件基类[64]"
+    // (the latter used to survive as the element type, and
+    // member lookup then stripped the dimension itself).
+    if (isArrayDimTypeName(typeName))
+        return typeName.substr(0, typeName.rfind('['));
+    return typeName;
 }
 
 // A bare generic template name (`变量 集合 : 集合` in
@@ -2347,8 +2361,20 @@ struct ChainName {
         }
     }
     // Lookup start: the name itself when registered, else
-    // its base type name, then the template redirect.
+    // its base type name, then the template redirect. An
+    // array-typed receiver keeps its full name (never
+    // registered), so member lookup misses instead of
+    // falling through to the element class: "文本[]" used
+    // to resolve 文本's [] operator (charAt) for element
+    // reads, silently turning every option string into an
+    // empty string on device84 (the Android 基本库 文本
+    // class carries [] -> 字符; the Linux one does not,
+    // which is why the host probe stayed green).
     void setStart(TLoweringContext& ctx, std::string_view className) {
+        if (isArrayDimTypeName(className)) {
+            view = className;
+            return;
+        }
         setConcrete(ctx, ctx.classes.count(className)
                              ? className
                              : baseTypeNameView(className));
