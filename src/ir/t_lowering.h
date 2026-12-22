@@ -74,6 +74,20 @@ struct TLoweringOptions {
     // 打开 answers an invalid library with a named reason instead
     // of an unresolvable import) and for APK lowering.
     bool linuxDlImport = false;
+    // build-t --so only: @导出("c_name") on a @静态 method names
+    // the exact C symbol the driver exports from the shared
+    // object (2026-12-22 .t native plugin line). Off everywhere
+    // else (APK / --linux PIE / lower-t), where the annotation
+    // is refused by name instead of silently dropped.
+    bool nativeExports = false;
+    // build-t --so --native-plugin <id> only: the contract
+    // template shim the driver synthesises (原生宿主 / 原生插件契约
+    // classes) may call the 原生插件* primitives (C string <->
+    // 文本 conversion, out-buffer write with cap check, host
+    // table callback, pending-exception throw/take). Author code
+    // uses 原生宿主.调用 / 原生宿主.抛出异常, never the primitives
+    // directly; without this flag they are refused by name.
+    bool nativePlugin = false;
 };
 
 // One P4-bound record produced by lowering: binding (指代类/imports/

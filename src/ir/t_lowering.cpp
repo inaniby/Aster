@@ -1040,6 +1040,28 @@ void ensureLinuxCallInt2(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxCallInt3(TLoweringContext& ctx, const TNodePos& pos);
 void ensureLinuxCallTextToInt(TLoweringContext& ctx,
                               const TNodePos& pos);
+// 原生插件 contract primitives (build-t --so --native-plugin
+// only, options.nativePlugin): the driver-synthesised shim
+// classes call these; author code never does. See the
+// definitions beside ensureLinuxCallText.
+void ensureNativePluginQueryInfo(TLoweringContext& ctx,
+                                 const TNodePos& pos);
+void ensureNativePluginCopyText(TLoweringContext& ctx,
+                                const TNodePos& pos);
+void ensureNativePluginWriteText(TLoweringContext& ctx,
+                                 const TNodePos& pos);
+void ensureNativePluginSetHost(TLoweringContext& ctx,
+                               const TNodePos& pos);
+void ensureNativePluginHostCall(TLoweringContext& ctx,
+                                const TNodePos& pos);
+void ensureNativePluginThrow(TLoweringContext& ctx,
+                             const TNodePos& pos);
+void ensureNativePluginExcPending(TLoweringContext& ctx,
+                                  const TNodePos& pos);
+void ensureNativePluginExcTakeText(TLoweringContext& ctx,
+                                   const TNodePos& pos);
+void ensureNativePluginExcClear(TLoweringContext& ctx,
+                                const TNodePos& pos);
 // Arena copy of a NUL-terminated char* (null answers ""); shared
 // by dlerror / 调用文本函数 results and @外部函数 文本 returns.
 void ensureLinuxCopyText(TLoweringContext& ctx,
@@ -1953,6 +1975,33 @@ void checkAnnotations(TLoweringContext& ctx,
     }();
     for (const auto& a : anns) {
         if (kDigested.find(a.name)) continue;
+        if (a.name == "导出") {
+            // @导出([[c_name]]) on a @静态 method (2026-12-22 .t
+            // native plugin line): the build-t --so driver
+            // validates the signature (参数 指针/整数/长整数,
+            // 返回 整数/长整数/指针/空), renames the lowered
+            // symbol to the exact C name and restricts .dynsym
+            // to the exported set. Lowering only gates the
+            // placement and the shape; every other target
+            // (APK / PIE / lower-t) refuses it by name so the
+            // export intent is never silently dropped.
+            if (!ctx.options.nativeExports)
+                fail(a.pos, "@导出 on '" + owner +
+                                (member.empty() ? std::string()
+                                                : "." + member) +
+                                "' is only supported in build-t "
+                                "--so (shared object); use aster "
+                                "build-t --so [--native-plugin "
+                                "<id>] to export a C symbol");
+            if (!embedded || member.empty() || classLevel)
+                fail(a.pos, "@导出 on '" + owner +
+                                (member.empty() ? std::string()
+                                                : "." + member) +
+                                "' is not a method; only a @静态 "
+                                "method declaration is supported, "
+                                "refusing to drop it");
+            continue;
+        }
         if (a.name == "外部结构体") {
             // @外部结构体 on a class declares the C struct
             // layout its instance fields map to (Linux 动态库
@@ -5738,6 +5787,44 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                  "__aster_cn_t_linux_call_text_to_int",
                  {"长整数", "文本", nullptr}, 2,
                  ensureLinuxCallTextToInt},
+                // 原生插件 contract shim primitives
+                // (build-t --so --native-plugin only; the gate
+                // below refuses them by name elsewhere).
+                {"原生插件查询信息",
+                 "__aster_cn_t_native_query_info",
+                 {"文本", nullptr, nullptr}, 1,
+                 ensureNativePluginQueryInfo},
+                {"原生插件复制文本",
+                 "__aster_cn_t_native_copy_text",
+                 {"指针", nullptr, nullptr}, 1,
+                 ensureNativePluginCopyText},
+                {"原生插件写出文本",
+                 "__aster_cn_t_native_write_text",
+                 {"文本", "指针", "整数"}, 3,
+                 ensureNativePluginWriteText},
+                {"原生插件设置宿主",
+                 "__aster_cn_t_native_set_host",
+                 {"指针", nullptr, nullptr}, 1,
+                 ensureNativePluginSetHost},
+                {"原生插件宿主调用",
+                 "__aster_cn_t_native_host_call",
+                 {"文本", "文本", nullptr}, 2,
+                 ensureNativePluginHostCall},
+                {"原生插件抛出", "__aster_cn_t_native_throw",
+                 {"文本", nullptr, nullptr}, 1,
+                 ensureNativePluginThrow},
+                {"原生插件异常待处理",
+                 "__aster_cn_t_native_exc_pending",
+                 {nullptr, nullptr, nullptr}, 0,
+                 ensureNativePluginExcPending},
+                {"原生插件取异常",
+                 "__aster_cn_t_native_exc_take_text",
+                 {nullptr, nullptr, nullptr}, 0,
+                 ensureNativePluginExcTakeText},
+                {"原生插件清除异常",
+                 "__aster_cn_t_native_exc_clear",
+                 {nullptr, nullptr, nullptr}, 0,
+                 ensureNativePluginExcClear},
             };
             for (const LinuxPrim& prim : kLinuxPrims) {
                 if (name != prim.name ||
@@ -5746,6 +5833,16 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                 if (findMethod(ctx, ctx.frame.className, name,
                                e->args.size()))
                     break;
+                if (!ctx.options.nativePlugin &&
+                    name.rfind("原生插件", 0) == 0)
+                    fail(e->pos, name +
+                                     " is a native-plugin "
+                                     "contract primitive, only "
+                                     "available in build-t --so "
+                                     "--native-plugin <id>; "
+                                     "author code calls "
+                                     "原生宿主.调用 / "
+                                     "原生宿主.抛出异常 instead");
                 prim.ensure(ctx, e->pos);
                 E call = mkCall(prim.symbol, e->pos);
                 call->sourceName = name;
@@ -5755,7 +5852,10 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                     if (std::string(prim.argTypes[i]) == "文本")
                         arg = mkCast(std::move(arg),
                                      tyPtrToElem(Ty::U8), e->pos);
-                    else if (std::string(prim.argTypes[i]) == "对象")
+                    else if (std::string(prim.argTypes[i]) ==
+                                 "对象" ||
+                             std::string(prim.argTypes[i]) ==
+                                 "指针")
                         arg = mkCast(std::move(arg), Ty::Ptr, e->pos);
                     call->args.push_back(std::move(arg));
                 }
@@ -27040,6 +27140,523 @@ void ensureLinuxCallFloat(TLoweringContext& ctx,
     fn.body.push_back(returnStmt(
         lxFnCall(ExprList(lxVar("__aster_cn_t_lx_x", pos)), pos),
         pos));
+    lxFinish(ctx, fn);
+}
+
+// ---------------------------------------------------------------------------
+// 原生插件 contract primitives (2026-12-22, build-t --so
+// --native-plugin <id>): the driver synthesises the contract
+// shim as .t classes (原生宿主 for the author, 原生插件契约 for
+// the three C exports) and these primitives are its byte-level
+// floor -- the same compiler-synthesised classic-AST shape as
+// the Linux primitives above, zero libc, no C shim. Author code
+// never names them (the prim table refuses them without
+// options.nativePlugin); the author surface is
+// 原生插件.调用(操作, 参数) / 原生宿主.调用 / 原生宿主.抛出异常.
+//
+// Contract (tiehuxer_native.h v1): query answers a static
+// {i32 abi=1, const char* id}; call(op, params, out, cap)
+// writes a NUL-terminated JSON result or error text and
+// returns 0 / non-zero; set_host stores the host table whose
+// call(op, params, out, cap) the plugin may invoke inside
+// call. Limits: params <= 128 KiB, result <= 220 KiB (host
+// side); the host-callback out buffer here is 220 KiB.
+// ---------------------------------------------------------------------------
+namespace {
+// store_i64(base + off, value) as a statement; base is a ptr
+// local/global name. The exc primitives' shape.
+Stmt npStoreI64(const char* base, int64_t off, E value,
+                const TNodePos& pos) {
+    E add = lxBin(Expr::Add, mkCast(lxVar(base, pos), Ty::I64, pos),
+                  lxNum(off, pos), pos);
+    return mkExprStmt(
+        mkCallArgs("store_i64",
+                   ExprList(mkCast(std::move(add), Ty::Ptr, pos),
+                            mkCast(std::move(value), Ty::I64, pos)),
+                   pos),
+        pos);
+}
+E npLoadI64(const char* base, int64_t off, const TNodePos& pos) {
+    E add = lxBin(Expr::Add, mkCast(lxVar(base, pos), Ty::I64, pos),
+                  lxNum(off, pos), pos);
+    return mkCallArgs(
+        "load_i64",
+        ExprList(mkCast(std::move(add), Ty::Ptr, pos)), pos);
+}
+// Raise the pending .t exception with a message text (the
+// exc slot the shim reads back after the author call). There
+// is no unwinding in the native .t shape: 抛出异常 records the
+// failure and the author returns immediately; the shim turns a
+// pending exception into rc != 0 + error text even when the
+// author returned a result, so ignoring the throw cannot
+// masquerade as success.
+Stmt npThrowText(E message, const TNodePos& pos) {
+    StmtList body;
+    body.v.push_back(mkExprStmt(
+        lxCall("__aster_cn_t_exc_set_message",
+               ExprList(mkCast(std::move(message), Ty::Ptr, pos)),
+               pos),
+        pos));
+    body.v.push_back(mkExprStmt(
+        lxCall("__aster_cn_t_exc_set",
+               ExprList(mkCast(lxNum(0, pos), Ty::Ptr, pos)), pos),
+        pos));
+    // A bare if(1) groups the two statements as one Stmt.
+    return lxIf(lxNum(1, pos), std::move(body), pos);
+}
+} // namespace
+
+// 原生插件查询信息(标识) -> 指针: the TiehuxerNativeInfo block.
+// Arena-allocated once (never freed, static lifetime), abi
+// slot rewritten on every query; a null 标识 answers "" so the
+// host id check refuses the load by name instead of crashing.
+void ensureNativePluginQueryInfo(TLoweringContext& ctx,
+                                 const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_native_query_info"))
+        return;
+    ensureArena(ctx, pos);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_native_info", Ty::Ptr);
+    Function fn = lxFunction("__aster_cn_t_native_query_info",
+                             "原生插件查询信息", Ty::Ptr);
+    addParam(fn, "__aster_cn_t_np_id", tyPtrToElem(Ty::U8));
+    {
+        StmtList alloc;
+        alloc.v.push_back(mkAssignStmt(
+            "__aster_cn_t_native_info",
+            mkCast(lxAlloc(lxNum(16, pos), pos), Ty::Ptr, pos),
+            pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_native_info", pos),
+                  lxNum(0, pos), pos),
+            std::move(alloc), pos));
+    }
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq, lxVar("__aster_cn_t_native_info", pos),
+              lxNum(0, pos), pos),
+        lxNum(0, pos), pos));
+    // info[0] as i64: abi_version=1 in the low i32, padding 0.
+    fn.body.push_back(npStoreI64("__aster_cn_t_native_info", 0,
+                                 lxNum(1, pos), pos));
+    {
+        StmtList nullId;
+        nullId.v.push_back(mkAssignStmt(
+            "__aster_cn_t_np_id", lxLiteralText(ctx, "", pos),
+            pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_np_id", pos),
+                  lxNum(0, pos), pos),
+            std::move(nullId), pos));
+    }
+    fn.body.push_back(npStoreI64(
+        "__aster_cn_t_native_info", 8,
+        mkCast(lxVar("__aster_cn_t_np_id", pos), Ty::I64, pos),
+        pos));
+    fn.body.push_back(returnStmt(
+        lxVar("__aster_cn_t_native_info", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// 原生插件复制文本(指针) -> 文本: arena copy of a host C string
+// (null answers ""), so the author text outlives the call
+// frame the host buffer belongs to.
+void ensureNativePluginCopyText(TLoweringContext& ctx,
+                                const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_native_copy_text"))
+        return;
+    ensureLinuxCopyText(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_native_copy_text",
+                             "原生插件复制文本",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_np_src", Ty::Ptr);
+    fn.body.push_back(returnStmt(
+        lxCall("__aster_cn_t_linux_copy_text",
+               ExprList(mkCast(lxVar("__aster_cn_t_np_src", pos),
+                               tyPtrToElem(Ty::U8), pos)),
+               pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
+// 原生插件写出文本(文本, 输出指针, 容量) -> 整数 rc: copy the
+// result/error text into the host out buffer with a cap check.
+// 0 = written whole; 2 = result exceeds cap (an error text is
+// written instead, truncated only if even that exceeds cap --
+// never a truncated result claiming success); 3 = null text
+// (error text written). A null out / non-positive cap answers
+// 2 without touching memory.
+void ensureNativePluginWriteText(TLoweringContext& ctx,
+                                 const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_native_write_text"))
+        return;
+    ensureStrLength(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_native_write_text",
+                             "原生插件写出文本", Ty::I32);
+    addParam(fn, "__aster_cn_t_np_text", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_np_out", Ty::Ptr);
+    addParam(fn, "__aster_cn_t_np_cap", Ty::I32);
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Or,
+              lxBin(Expr::Eq, lxVar("__aster_cn_t_np_out", pos),
+                    lxNum(0, pos), pos),
+              lxBin(Expr::Le, lxVar("__aster_cn_t_np_cap", pos),
+                    lxNum(0, pos), pos),
+              pos),
+        lxNum(2, pos), pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_np_src", tyPtrToElem(Ty::U8),
+        lxVar("__aster_cn_t_np_text", pos), pos));
+    fn.body.push_back(
+        mkLetStmt("__aster_cn_t_np_rc", Ty::I32, lxNum(0, pos), pos));
+    {
+        StmtList nullText;
+        nullText.v.push_back(mkAssignStmt(
+            "__aster_cn_t_np_src",
+            lxLiteralText(ctx, "原生插件返回空文本", pos), pos));
+        nullText.v.push_back(
+            mkAssignStmt("__aster_cn_t_np_rc", lxNum(3, pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_np_src", pos),
+                  lxNum(0, pos), pos),
+            std::move(nullText), pos));
+    }
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_np_len", Ty::I32,
+        lxCall("__aster_cn_t_str_length",
+               ExprList(lxVar("__aster_cn_t_np_src", pos)), pos),
+        pos));
+    {
+        // Over cap: swap in the named error (only when the
+        // text itself was the result; a null-text error that
+        // exceeds cap keeps rc=3 and truncates the error).
+        StmtList over;
+        StmtList swap;
+        swap.v.push_back(mkAssignStmt(
+            "__aster_cn_t_np_src",
+            lxLiteralText(ctx, "原生插件结果超出输出缓冲容量", pos),
+            pos));
+        swap.v.push_back(mkAssignStmt(
+            "__aster_cn_t_np_len",
+            lxCall("__aster_cn_t_str_length",
+                   ExprList(lxVar("__aster_cn_t_np_src", pos)), pos),
+            pos));
+        swap.v.push_back(
+            mkAssignStmt("__aster_cn_t_np_rc", lxNum(2, pos), pos));
+        over.v.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_np_rc", pos),
+                  lxNum(0, pos), pos),
+            std::move(swap), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ge, lxVar("__aster_cn_t_np_len", pos),
+                  lxVar("__aster_cn_t_np_cap", pos), pos),
+            std::move(over), pos));
+    }
+    // n = min(len, cap - 1); copy n bytes; out[n] = 0.
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_np_n", Ty::I32,
+        lxVar("__aster_cn_t_np_len", pos), pos));
+    {
+        StmtList clamp;
+        clamp.v.push_back(mkAssignStmt(
+            "__aster_cn_t_np_n",
+            lxBin(Expr::Sub, lxVar("__aster_cn_t_np_cap", pos),
+                  lxNum(1, pos), pos),
+            pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ge, lxVar("__aster_cn_t_np_n", pos),
+                  lxVar("__aster_cn_t_np_cap", pos), pos),
+            std::move(clamp), pos));
+    }
+    fn.body.push_back(
+        mkLetStmt("__aster_cn_t_np_i", Ty::I32, lxNum(0, pos), pos));
+    {
+        // Byte store through the ptr param: index a u8* cast
+        // of it (lxByteStore indexes the named variable, whose
+        // type here is ptr, so spell the store out).
+        StmtList copy;
+        Stmt store = mkStmt(Stmt::FieldAssign, pos);
+        E access = mkExpr(Expr::Index, pos);
+        access->a = mkCast(lxVar("__aster_cn_t_np_out", pos),
+                           tyPtrToElem(Ty::U8), pos);
+        access->b = lxVar("__aster_cn_t_np_i", pos);
+        store.idx = std::move(access);
+        store.expr = lxByteAt("__aster_cn_t_np_src",
+                              lxVar("__aster_cn_t_np_i", pos), pos);
+        copy.v.push_back(std::move(store));
+        copy.v.push_back(lxInc("__aster_cn_t_np_i", pos));
+        fn.body.push_back(lxWhile(
+            lxBin(Expr::Lt, lxVar("__aster_cn_t_np_i", pos),
+                  lxVar("__aster_cn_t_np_n", pos), pos),
+            std::move(copy), pos));
+    }
+    {
+        Stmt store = mkStmt(Stmt::FieldAssign, pos);
+        E access = mkExpr(Expr::Index, pos);
+        access->a = mkCast(lxVar("__aster_cn_t_np_out", pos),
+                           tyPtrToElem(Ty::U8), pos);
+        access->b = lxVar("__aster_cn_t_np_n", pos);
+        store.idx = std::move(access);
+        store.expr = lxNum(0, pos);
+        fn.body.push_back(std::move(store));
+    }
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_np_rc", pos), pos));
+    lxFinish(ctx, fn);
+}
+
+// 原生插件设置宿主(指针): store the TiehuxerNativeHost table.
+// A null table or an abi_version other than 1 clears the slot,
+// so a later 原生宿主.调用 fails by name instead of calling
+// through a mismatched table.
+void ensureNativePluginSetHost(TLoweringContext& ctx,
+                               const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_native_set_host"))
+        return;
+    addPrimitiveGlobal(ctx, "__aster_cn_t_native_host", Ty::Ptr);
+    Function fn = lxFunction("__aster_cn_t_native_set_host",
+                             "原生插件设置宿主", Ty::Void);
+    addParam(fn, "__aster_cn_t_np_host", Ty::Ptr);
+    fn.body.push_back(mkAssignStmt(
+        "__aster_cn_t_native_host",
+        lxVar("__aster_cn_t_np_host", pos), pos));
+    {
+        StmtList clear;
+        clear.v.push_back(mkAssignStmt(
+            "__aster_cn_t_native_host",
+            mkCast(lxNum(0, pos), Ty::Ptr, pos), pos));
+        // abi_version is the i32 at offset 0; load_i64 reads
+        // it with the padding, so mask to 32 bits. The null
+        // check must short-circuit before the load: nested ifs
+        // (Expr::Or does not guarantee it).
+        StmtList checkAbi;
+        checkAbi.v.push_back(lxIf(
+            lxBin(Expr::Ne,
+                  lxBin(Expr::BitAnd,
+                        npLoadI64("__aster_cn_t_np_host", 0, pos),
+                        lxNum(4294967295LL, pos), pos),
+                  lxNum(1, pos), pos),
+            std::move(clear), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_np_host", pos),
+                  lxNum(0, pos), pos),
+            std::move(checkAbi), pos));
+    }
+    fn.body.push_back(mkStmt(Stmt::Return, pos));
+    lxFinish(ctx, fn);
+}
+
+// 原生插件宿主调用(操作, 参数) -> 文本: 原生宿主.调用's floor.
+// Unset host / missing call slot / arena failure / host
+// non-zero all raise the pending .t exception with a named
+// message and answer ""; the shim converts the pending
+// exception to rc != 0. The out buffer is the contract result
+// limit (220 KiB), arena-allocated per call.
+void ensureNativePluginHostCall(TLoweringContext& ctx,
+                                const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_native_host_call"))
+        return;
+    ensureArena(ctx, pos);
+    ensureLinuxCopyText(ctx, pos);
+    ensureStrLength(ctx, pos);
+    ensureExcPrimitives(ctx, pos);
+    addPrimitiveGlobal(ctx, "__aster_cn_t_native_host", Ty::Ptr);
+    Function fn = lxFunction("__aster_cn_t_native_host_call",
+                             "原生插件宿主调用",
+                             tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_np_op", tyPtrToElem(Ty::U8));
+    addParam(fn, "__aster_cn_t_np_params", tyPtrToElem(Ty::U8));
+    {
+        StmtList unset;
+        unset.v.push_back(npThrowText(
+            lxLiteralText(
+                ctx,
+                "原生宿主未设置：宿主尚未调用 "
+                "tiehuxer_native_set_host_v1，无法回调宿主",
+                pos),
+            pos));
+        unset.v.push_back(
+            returnStmt(lxLiteralText(ctx, "", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_native_host", pos),
+                  lxNum(0, pos), pos),
+            std::move(unset), pos));
+    }
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_np_fn", Ty::I64,
+        npLoadI64("__aster_cn_t_native_host", 8, pos), pos));
+    {
+        StmtList missing;
+        missing.v.push_back(npThrowText(
+            lxLiteralText(ctx, "原生宿主回调表缺少 call 函数", pos),
+            pos));
+        missing.v.push_back(
+            returnStmt(lxLiteralText(ctx, "", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_np_fn", pos),
+                  lxNum(0, pos), pos),
+            std::move(missing), pos));
+    }
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_np_buf", tyPtrToElem(Ty::U8),
+        lxAlloc(lxNum(220 * 1024, pos), pos), pos));
+    {
+        StmtList oom;
+        oom.v.push_back(npThrowText(
+            lxLiteralText(ctx, "原生插件内存不足（宿主回调缓冲）",
+                          pos),
+            pos));
+        oom.v.push_back(
+            returnStmt(lxLiteralText(ctx, "", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_np_buf", pos),
+                  lxNum(0, pos), pos),
+            std::move(oom), pos));
+    }
+    for (const char* arg : {"__aster_cn_t_np_op",
+                            "__aster_cn_t_np_params"}) {
+        StmtList nullArg;
+        nullArg.v.push_back(mkAssignStmt(
+            arg, lxLiteralText(ctx, "", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar(arg, pos), lxNum(0, pos), pos),
+            std::move(nullArg), pos));
+    }
+    fn.body.push_back(lxFnLet(
+        {tyPtrToElem(Ty::U8), tyPtrToElem(Ty::U8),
+         tyPtrToElem(Ty::U8), Ty::I32},
+        Ty::I32, "__aster_cn_t_np_fn", pos));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_np_rc", Ty::I32,
+        lxFnCall(ExprList(lxVar("__aster_cn_t_np_op", pos),
+                          lxVar("__aster_cn_t_np_params", pos),
+                          lxVar("__aster_cn_t_np_buf", pos),
+                          lxNum(220 * 1024, pos)),
+                 pos),
+        pos));
+    // Defensive NUL at the last byte before any copy reads it.
+    fn.body.push_back(lxByteStore("__aster_cn_t_np_buf",
+                                  lxNum(220 * 1024 - 1, pos),
+                                  lxNum(0, pos), pos));
+    {
+        StmtList failed;
+        failed.v.push_back(mkLetStmt(
+            "__aster_cn_t_np_msg", tyPtrToElem(Ty::U8),
+            lxCall("__aster_cn_t_linux_copy_text",
+                   ExprList(lxVar("__aster_cn_t_np_buf", pos)),
+                   pos),
+            pos));
+        StmtList emptyMsg;
+        emptyMsg.v.push_back(mkAssignStmt(
+            "__aster_cn_t_np_msg",
+            lxLiteralText(
+                ctx, "宿主回调失败（返回码非零且无错误文本）", pos),
+            pos));
+        failed.v.push_back(lxIf(
+            lxBin(Expr::Eq,
+                  lxCall("__aster_cn_t_str_length",
+                         ExprList(
+                             lxVar("__aster_cn_t_np_msg", pos)),
+                         pos),
+                  lxNum(0, pos), pos),
+            std::move(emptyMsg), pos));
+        failed.v.push_back(
+            npThrowText(lxVar("__aster_cn_t_np_msg", pos), pos));
+        failed.v.push_back(
+            returnStmt(lxLiteralText(ctx, "", pos), pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Ne, lxVar("__aster_cn_t_np_rc", pos),
+                  lxNum(0, pos), pos),
+            std::move(failed), pos));
+    }
+    fn.body.push_back(returnStmt(
+        lxCall("__aster_cn_t_linux_copy_text",
+               ExprList(lxVar("__aster_cn_t_np_buf", pos)), pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+
+// 原生插件抛出(信息): 原生宿主.抛出异常's floor.
+void ensureNativePluginThrow(TLoweringContext& ctx,
+                             const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_native_throw"))
+        return;
+    ensureExcPrimitives(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_native_throw",
+                             "原生插件抛出", Ty::Void);
+    addParam(fn, "__aster_cn_t_np_msg", tyPtrToElem(Ty::U8));
+    {
+        StmtList nullMsg;
+        nullMsg.v.push_back(mkAssignStmt(
+            "__aster_cn_t_np_msg",
+            lxLiteralText(ctx, "原生插件抛出异常（无消息）", pos),
+            pos));
+        fn.body.push_back(lxIf(
+            lxBin(Expr::Eq, lxVar("__aster_cn_t_np_msg", pos),
+                  lxNum(0, pos), pos),
+            std::move(nullMsg), pos));
+    }
+    fn.body.push_back(
+        npThrowText(lxVar("__aster_cn_t_np_msg", pos), pos));
+    fn.body.push_back(mkStmt(Stmt::Return, pos));
+    lxFinish(ctx, fn);
+}
+
+// 原生插件异常待处理() -> 整数 / 原生插件取异常() -> 文本（取走并
+// 清除）/ 原生插件清除异常(): the shim's exception plumbing.
+void ensureNativePluginExcPending(TLoweringContext& ctx,
+                                  const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_native_exc_pending"))
+        return;
+    ensureExcPrimitives(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_native_exc_pending",
+                             "原生插件异常待处理", Ty::I32);
+    fn.body.push_back(returnStmt(
+        lxCall("__aster_cn_t_exc_is_pending", ExprList(), pos),
+        pos));
+    lxFinish(ctx, fn);
+}
+void ensureNativePluginExcTakeText(TLoweringContext& ctx,
+                                   const TNodePos& pos) {
+    if (ctx.functionNames.count(
+            "__aster_cn_t_native_exc_take_text"))
+        return;
+    ensureExcPrimitives(ctx, pos);
+    ensureLinuxCopyText(ctx, pos);
+    ensureStrLength(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_native_exc_take_text",
+                             "原生插件取异常",
+                             tyPtrToElem(Ty::U8));
+    fn.body.push_back(mkLetStmt(
+        "__aster_cn_t_np_msg", tyPtrToElem(Ty::U8),
+        lxCall("__aster_cn_t_linux_copy_text",
+               ExprList(mkCast(
+                   lxCall("__aster_cn_t_exc_message_get",
+                          ExprList(), pos),
+                   tyPtrToElem(Ty::U8), pos)),
+               pos),
+        pos));
+    fn.body.push_back(mkExprStmt(
+        lxCall("__aster_cn_t_exc_clear", ExprList(), pos), pos));
+    fn.body.push_back(ifReturn(
+        lxBin(Expr::Eq,
+              lxCall("__aster_cn_t_str_length",
+                     ExprList(lxVar("__aster_cn_t_np_msg", pos)),
+                     pos),
+              lxNum(0, pos), pos),
+        lxLiteralText(ctx, "原生插件抛出异常（无消息）", pos), pos));
+    fn.body.push_back(
+        returnStmt(lxVar("__aster_cn_t_np_msg", pos), pos));
+    lxFinish(ctx, fn);
+}
+void ensureNativePluginExcClear(TLoweringContext& ctx,
+                                const TNodePos& pos) {
+    if (ctx.functionNames.count("__aster_cn_t_native_exc_clear"))
+        return;
+    ensureExcPrimitives(ctx, pos);
+    Function fn = lxFunction("__aster_cn_t_native_exc_clear",
+                             "原生插件清除异常", Ty::Void);
+    fn.body.push_back(mkExprStmt(
+        lxCall("__aster_cn_t_exc_clear", ExprList(), pos), pos));
+    fn.body.push_back(mkStmt(Stmt::Return, pos));
     lxFinish(ctx, fn);
 }
 

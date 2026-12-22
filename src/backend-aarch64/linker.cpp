@@ -6461,7 +6461,8 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        const std::vector<std::string>& gcWeak,
                        const std::vector<std::string>* objectKeys,
                        const AntiTamperOptions* antiTamper,
-                       const std::map<std::string,std::string>& importLibraries){
+                       const std::map<std::string,std::string>& importLibraries,
+                       bool compactLayoutAllowed){
     if(inputs.empty())throw Error("link-so requires at least one input object");
     LinkTimer linkTimer;
     // Incremental link units: resolve each input to its parsed
@@ -7405,7 +7406,7 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
     // restriction + strip, no debug/eh_frame): the build-t-apk
     // package .so. Inspection shapes (--export-all/--no-strip)
     // and every other link keep the historical layout.
-    spec.compactLayout=exportOnly&&stripSymtab&&
+    spec.compactLayout=compactLayoutAllowed&&exportOnly&&stripSymtab&&
         mergedDebugLine.empty()&&mergedDebugInfo.empty()&&
         mergedEhFrame.empty();
     if(antiTamper){

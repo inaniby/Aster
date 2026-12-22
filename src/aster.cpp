@@ -15178,11 +15178,474 @@ fn td_task_group_cancel_all(group: ptr) : void {
     }
 }
 )LXRT";
+// ---------------------------------------------------------------------------
+// .t native plugin / @导出 driver support (2026-12-22).
+//
+// build-t --so gains: --soname/--gc-keep/--strip (linker
+// passthrough), --rope <dir> (sorted recursive .t bring-in,
+// fail-closed), @导出([[c_name]]) on @静态 methods (exact C
+// symbol, .dynsym restricted to the exported set), and
+// --native-plugin <id> (contract template: the author writes
+// 类 原生插件 with @静态 调用(操作, 参数): 文本, the compiler
+// synthesises the shim .t classes 原生宿主 / 原生插件契约 over
+// the 原生插件* lowering primitives -- no C shim, author zero
+// C concepts). See examples/t-native-plugin/README.md.
+// ---------------------------------------------------------------------------
+struct TNativeExport {
+    std::string symbol;  // exact C name
+    std::string owner;   // .t class
+    std::string method;  // .t method
+    std::string mangled; // lowered symbol before rename
+};
+static const aster::TAnnotation* tAnnFind(
+        const std::vector<aster::TAnnotation>& anns,
+        const char* name) {
+    for (const auto& ann : anns)
+        if (ann.name == name) return &ann;
+    return nullptr;
+}
+static bool tAnnHas(const std::vector<aster::TAnnotation>& anns,
+                    const char* name) {
+    return tAnnFind(anns, name) != nullptr;
+}
+static std::string tNativeWhere(const aster::TClassDecl& cls,
+                                const std::string& member,
+                                unsigned line) {
+    std::string where = cls.name;
+    if (!member.empty()) where += "." + member;
+    if (!cls.sourceFile.empty())
+        where += " (" + cls.sourceFile + ":" +
+                 std::to_string(line) + ")";
+    return where;
+}
+static bool tIsCIdent(const std::string& name) {
+    if (name.empty()) return false;
+    auto head = [](unsigned char c) {
+        return std::isalpha(c) || c == '_';
+    };
+    if (!head(static_cast<unsigned char>(name[0]))) return false;
+    for (size_t i = 1; i < name.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(name[i]);
+        if (!std::isalnum(c) && c != '_') return false;
+    }
+    return true;
+}
+// Plain type name for signature checks; arrays/generics/
+// nullable render with a suffix so they never match the
+// allowed sets by accident.
+static std::string tPlainTypeName(const aster::TTypeRef& type) {
+    std::string name = type.name;
+    if (!type.genericArgs.empty()) name += "<...>";
+    for (size_t i = 0; i < type.arrayDims.size(); ++i) name += "[]";
+    if (type.nullable) name += "?";
+    return name;
+}
+static bool tExportParamType(const std::string& name) {
+    return name == "指针" || name == "整数" || name == "整型" ||
+           name == "int" || name == "长整数" || name == "长整型" ||
+           name == "long";
+}
+static bool tExportReturnType(const std::string& name) {
+    return name.empty() || name == "空" || name == "void" ||
+           tExportParamType(name);
+}
+// Scan + validate every @导出 in the merged program. Any
+// misplaced or ill-typed export is a named error with a
+// suggestion; duplicate C names name both owners.
+static std::vector<TNativeExport> tScanNativeExports(
+        const aster::TProgram& program) {
+    std::vector<TNativeExport> exports;
+    std::map<std::string, std::string> seen;
+    for (const auto& cls : program.classes) {
+        if (tAnnHas(cls.annotations, "导出"))
+            throw Error("build-t --so: @导出 on class " +
+                        tNativeWhere(cls, "", cls.pos.line) +
+                        " is not supported; put @导出([[c_name]]) "
+                        "on a @静态 method instead");
+        std::map<std::string, int> methodNameCount;
+        for (const auto& member : cls.members) {
+            using aster::TMemberKind;
+            if (member.kind != TMemberKind::Method) {
+                const std::vector<aster::TAnnotation>* anns =
+                    nullptr;
+                std::string memberName;
+                unsigned line = member.pos.line;
+                switch (member.kind) {
+                case TMemberKind::Field:
+                    anns = &member.field.annotations;
+                    memberName = member.field.name;
+                    break;
+                case TMemberKind::Property:
+                    anns = &member.property.annotations;
+                    memberName = member.property.name;
+                    break;
+                case TMemberKind::EventDecl:
+                    anns = &member.eventDecl.annotations;
+                    memberName = member.eventDecl.name;
+                    break;
+                case TMemberKind::EventBlock:
+                    anns = &member.eventBlock.annotations;
+                    memberName = member.eventBlock.eventName;
+                    break;
+                default:
+                    anns = &member.annotations;
+                    break;
+                }
+                if (anns && tAnnHas(*anns, "导出"))
+                    throw Error(
+                        "build-t --so: @导出 on " +
+                        tNativeWhere(cls, memberName, line) +
+                        " is not a method; only a @静态 method "
+                        "can be exported as a C symbol");
+                continue;
+            }
+            const auto& method = member.method;
+            const bool isProp = tAnnHas(method.annotations, "属性读") ||
+                                tAnnHas(method.annotations, "属性写");
+            int priorSameName = 0;
+            if (!isProp) {
+                priorSameName = methodNameCount[method.name]++;
+            }
+            const aster::TAnnotation* ann =
+                tAnnFind(method.annotations, "导出");
+            if (!ann) continue;
+            const std::string where =
+                tNativeWhere(cls, method.name, method.pos.line);
+            if (!cls.genericParams.empty())
+                throw Error("build-t --so: @导出 on " + where +
+                            ": generic class methods have no "
+                            "single C symbol; export a @静态 "
+                            "method of a non-generic class");
+            if (method.isOperator)
+                throw Error("build-t --so: @导出 on operator " +
+                            where +
+                            " is not supported; export a named "
+                            "@静态 method instead");
+            if (!tAnnHas(method.annotations, "静态"))
+                throw Error("build-t --so: @导出 on " + where +
+                            " requires @静态 (a C symbol has no "
+                            "receiver); add @静态 above the "
+                            "method");
+            if (tAnnHas(method.annotations, "外部函数"))
+                throw Error("build-t --so: @导出 on " + where +
+                            " conflicts with @外部函数 (an "
+                            "import declaration cannot also be "
+                            "an export)");
+            if (!ann->chain.empty() || ann->args.size() != 1 ||
+                !ann->args[0].name.empty() || !ann->args[0].value ||
+                ann->args[0].value->kind !=
+                    aster::TExprKind::Literal ||
+                (ann->args[0].value->literalKind !=
+                     aster::TLiteralKind::String &&
+                 ann->args[0].value->literalKind !=
+                     aster::TLiteralKind::LongString))
+                throw Error("build-t --so: @导出 on " + where +
+                            " takes exactly one string argument, "
+                            "e.g. @导出([[my_c_function]])");
+            const std::string symbol =
+                ann->args[0].value->literalValue;
+            if (!tIsCIdent(symbol))
+                throw Error("build-t --so: @导出 name '" + symbol +
+                            "' on " + where +
+                            " is not a valid C identifier "
+                            "([A-Za-z_][A-Za-z0-9_]*)");
+            for (const auto& param : method.params) {
+                const std::string typeName =
+                    param.hasType ? tPlainTypeName(param.type)
+                                  : std::string("对象");
+                if (!tExportParamType(typeName))
+                    throw Error(
+                        "build-t --so: @导出 " + where +
+                        " parameter '" + param.name + "' has type " +
+                        typeName +
+                        "; exported parameters are limited to "
+                        "指针/整数/长整数 (suggestion: pass 文本 "
+                        "as 指针 and convert inside, or use "
+                        "--native-plugin for the JSON-text "
+                        "contract)");
+                if (param.hasDefault)
+                    throw Error("build-t --so: @导出 " + where +
+                                " parameter '" + param.name +
+                                "' has a default value; a C "
+                                "symbol has no defaults, remove "
+                                "the default");
+            }
+            const std::string returnName =
+                method.hasReturnType
+                    ? tPlainTypeName(method.returnType)
+                    : std::string();
+            if (!tExportReturnType(returnName))
+                throw Error("build-t --so: @导出 " + where +
+                            " returns " + returnName +
+                            "; exported returns are limited to "
+                            "整数/长整数/指针/空 (suggestion: "
+                            "write 文本 into a caller 指针 buffer, "
+                            "or use --native-plugin)");
+            auto dup = seen.find(symbol);
+            if (dup != seen.end())
+                throw Error("build-t --so: duplicate @导出 name '" +
+                            symbol + "' on " + where +
+                            " (already exported by " + dup->second +
+                            "); rename one of them");
+            seen[symbol] = where;
+            TNativeExport exp;
+            exp.symbol = symbol;
+            exp.owner = cls.name;
+            exp.method = method.name;
+            exp.mangled = "__aster_cn_method_" +
+                          aster::cnMangleSymbolPart(cls.name) + "_" +
+                          aster::cnMangleSymbolPart(method.name);
+            // Overloads: lowering suffixes later same-name
+            // methods by arity (registerClass).
+            if (priorSameName > 0)
+                exp.mangled +=
+                    "_" + std::to_string(method.params.size());
+            exports.push_back(std::move(exp));
+        }
+    }
+    return exports;
+}
+// --rope <dir>: every .t under the directory (recursive),
+// sorted by path, brought in before the entry files. A missing
+// directory or a directory without .t files is a named error,
+// never a silent empty bring-in.
+static std::vector<std::string> tRopeExpand(
+        const std::vector<std::string>& dirs) {
+    std::vector<std::string> files;
+    for (const auto& dir : dirs) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(dir, ec))
+            throw Error("build-t --rope: rope directory not "
+                        "found: " +
+                        dir +
+                        " (suggestion: pass an existing "
+                        "directory of .t files, e.g. --rope "
+                        "stdlib-t-linux)");
+        std::vector<std::string> found;
+        for (const auto& entry :
+             std::filesystem::recursive_directory_iterator(dir, ec)) {
+            if (ec)
+                throw Error("build-t --rope: cannot read rope "
+                            "directory " +
+                            dir + ": " + ec.message());
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string path = entry.path().string();
+            if (path.size() > 2 &&
+                path.compare(path.size() - 2, 2, ".t") == 0)
+                found.push_back(path);
+        }
+        if (found.empty())
+            throw Error("build-t --rope: no .t files in rope "
+                        "directory: " +
+                        dir);
+        std::sort(found.begin(), found.end());
+        std::cerr << "aster build-t: note: --rope " << dir << " ("
+                  << found.size() << " .t files)\n";
+        files.insert(files.end(), found.begin(), found.end());
+    }
+    return files;
+}
+// --native-plugin <id>: validate the author contract class and
+// append the synthesised shim classes. The shim is .t source
+// parsed like --define's 构建定义, so the whole contract floor
+// is .t + lowering primitives, no C.
+static void tNativePluginInject(aster::TProgram& merged,
+                                const std::string& id) {
+    const aster::TClassDecl* plugin = nullptr;
+    int pluginCount = 0;
+    for (const auto& cls : merged.classes) {
+        if (cls.name == "原生宿主" || cls.name == "原生插件契约")
+            throw Error("build-t --native-plugin: class " +
+                        cls.name +
+                        " is reserved by the contract template "
+                        "(the compiler synthesises it); rename "
+                        "your class");
+        if (cls.name == "原生插件") {
+            plugin = &cls;
+            ++pluginCount;
+        }
+    }
+    if (pluginCount == 0)
+        throw Error(
+            "build-t --native-plugin " + id +
+            ": no class 原生插件 found; the contract template "
+            "is: 类 原生插件 with @静态 方法 调用(操作: 文本, "
+            "参数: 文本): 文本 (and optionally @静态 方法 "
+            "标识(): 文本)");
+    if (pluginCount > 1)
+        throw Error("build-t --native-plugin " + id +
+                    ": class 原生插件 is defined " +
+                    std::to_string(pluginCount) +
+                    " times; keep exactly one contract class");
+    const aster::TMethodDecl* call = nullptr;
+    const aster::TMethodDecl* ident = nullptr;
+    for (const auto& member : plugin->members) {
+        if (member.kind != aster::TMemberKind::Method) continue;
+        const auto& method = member.method;
+        if (method.name == "调用") {
+            if (call)
+                throw Error("build-t --native-plugin " + id +
+                            ": 原生插件.调用 is defined more "
+                            "than once; keep one "
+                            "调用(操作: 文本, 参数: 文本): 文本");
+            call = &method;
+        } else if (method.name == "标识") {
+            if (ident)
+                throw Error("build-t --native-plugin " + id +
+                            ": 原生插件.标识 is defined more "
+                            "than once; keep one 标识(): 文本");
+            ident = &method;
+        }
+    }
+    if (!call)
+        throw Error("build-t --native-plugin " + id +
+                    ": 原生插件.调用 is missing; add @静态 方法 "
+                    "调用(操作: 文本, 参数: 文本): 文本 to class "
+                    "原生插件 (操作 is the host operation name, "
+                    "参数/return are JSON text)");
+    auto checkContractMethod =
+        [&](const aster::TMethodDecl& method, size_t params,
+            const char* shape) {
+            const std::string where =
+                tNativeWhere(*plugin, method.name, method.pos.line);
+            if (!tAnnHas(method.annotations, "静态"))
+                throw Error("build-t --native-plugin " + id +
+                            ": " + where + " requires @静态; " +
+                            shape);
+            if (method.params.size() != params)
+                throw Error("build-t --native-plugin " + id +
+                            ": " + where + " takes " +
+                            std::to_string(method.params.size()) +
+                            " parameters; " + shape);
+            for (const auto& param : method.params) {
+                const std::string typeName =
+                    param.hasType ? tPlainTypeName(param.type)
+                                  : std::string("对象");
+                if (typeName != "文本" && typeName != "字符串")
+                    throw Error("build-t --native-plugin " + id +
+                                ": " + where + " parameter '" +
+                                param.name + "' has type " +
+                                typeName + "; " + shape);
+            }
+            const std::string returnName =
+                method.hasReturnType
+                    ? tPlainTypeName(method.returnType)
+                    : std::string();
+            if (returnName != "文本" && returnName != "字符串")
+                throw Error("build-t --native-plugin " + id +
+                            ": " + where + " returns " +
+                            (returnName.empty() ? std::string("空")
+                                                : returnName) +
+                            "; " + shape);
+        };
+    checkContractMethod(
+        *call, 2,
+        "the contract shape is @静态 方法 调用(操作: 文本, "
+        "参数: 文本): 文本");
+    if (ident)
+        checkContractMethod(*ident, 0,
+                            "the contract shape is @静态 方法 "
+                            "标识(): 文本");
+    const std::string idExpr =
+        ident ? "原生插件.标识()" : "[[" + id + "]]";
+    const std::string src =
+        "// Synthesised by build-t --native-plugin " + id +
+        " (contract template shim; author surface is 原生插件 / "
+        "原生宿主, the byte floor is the 原生插件* primitives).\n"
+        "类 原生宿主\n"
+        "    @静态\n"
+        "    方法 调用(操作 : 文本, 参数 : 文本) : 文本\n"
+        "        返回 原生插件宿主调用(操作, 参数)\n"
+        "    结束 方法\n"
+        "    @静态\n"
+        "    方法 抛出异常(信息 : 文本)\n"
+        "        原生插件抛出(信息)\n"
+        "    结束 方法\n"
+        "结束 类\n"
+        "类 原生插件契约\n"
+        "    @静态\n"
+        "    @导出([[tiehuxer_native_query_v1]])\n"
+        "    方法 查询() : 指针\n"
+        "        返回 原生插件查询信息(" +
+        idExpr +
+        ")\n"
+        "    结束 方法\n"
+        "    @静态\n"
+        "    @导出([[tiehuxer_native_call_v1]])\n"
+        "    方法 调用入口(操作指针 : 指针, 参数指针 : 指针, "
+        "输出指针 : 指针, 输出容量 : 整数) : 整数\n"
+        "        原生插件清除异常()\n"
+        "        变量 操作 : 文本 = 原生插件复制文本(操作指针)\n"
+        "        变量 参数 : 文本 = 原生插件复制文本(参数指针)\n"
+        "        变量 结果 : 文本 = 原生插件.调用(操作, 参数)\n"
+        "        如果 原生插件异常待处理() != 0 则\n"
+        "            变量 码 : 整数 = 原生插件写出文本("
+        "原生插件取异常(), 输出指针, 输出容量)\n"
+        "            如果 码 == 0 则\n"
+        "                返回 1\n"
+        "            结束 如果\n"
+        "            返回 码\n"
+        "        结束 如果\n"
+        "        返回 原生插件写出文本(结果, 输出指针, 输出容量)\n"
+        "    结束 方法\n"
+        "    @静态\n"
+        "    @导出([[tiehuxer_native_set_host_v1]])\n"
+        "    方法 设置宿主(宿主指针 : 指针)\n"
+        "        原生插件设置宿主(宿主指针)\n"
+        "    结束 方法\n"
+        "结束 类\n";
+    aster::TProgram prog = aster::tfrontend::parseTProgram(
+        src, "<--native-plugin>");
+    for (auto& cls : prog.classes)
+        merged.classes.push_back(std::move(cls));
+}
+// Rename a lowered symbol everywhere it is referenced
+// (definition, call/address expressions, data relocations,
+// event handler records) so internal calls keep working under
+// the exported C name.
+static void tRenameSymbol(aster::TLoweringResult& result,
+                          const std::string& from,
+                          const std::string& to) {
+    std::function<void(Expr*)> walkExpr = [&](Expr* e) {
+        if (!e) return;
+        if (e->name == from) e->name = to;
+        walkExpr(e->a.get());
+        walkExpr(e->b.get());
+        for (auto& arg : e->args) walkExpr(arg.get());
+    };
+    std::function<void(std::vector<Stmt>&)> walkBody =
+        [&](std::vector<Stmt>& body) {
+            for (auto& stmt : body) {
+                walkExpr(stmt.expr.get());
+                walkExpr(stmt.idx.get());
+                walkBody(stmt.thenBody);
+                walkBody(stmt.elseBody);
+                walkBody(stmt.forInit);
+                walkBody(stmt.forStep);
+                for (auto& caseExpr : stmt.caseExprs)
+                    walkExpr(caseExpr.get());
+                for (auto& caseBody : stmt.caseBodies)
+                    walkBody(caseBody);
+            }
+        };
+    for (auto& fn : result.functions) {
+        if (fn.name == from) fn.name = to;
+        walkBody(fn.body);
+    }
+    for (auto& global : result.globals) {
+        walkExpr(global.initExpr.get());
+        walkBody(global.runtimeInitStatements);
+        for (auto& reloc : global.dataRelocs)
+            if (reloc.symbol == from) reloc.symbol = to;
+    }
+    for (auto& handler : result.eventHandlers)
+        if (handler.symbol == from) handler.symbol = to;
+}
 static int runBuildT(int argc,char**argv){
-    bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false,web=false;std::string output;std::vector<std::string> files;
-    const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so] [--strict] [--placeholder-externals] [--define NAME[=VALUE]]... [--diagnostics-json] <file.t>... -o <output>";
+    bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false,web=false,stripSymtab=false;std::string output,soname,nativePluginId;std::vector<std::string> files,gcKeep,ropeDirs;
+    const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so [--soname <name>] [--gc-keep <sym>]... [--strip] [--native-plugin <id>] [--rope <dir>]...] [--strict] [--placeholder-externals] [--define NAME[=VALUE]]... [--diagnostics-json] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t,\n           系统操作.t, 网络操作.t, 动态库.t;\n           found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n  --diagnostics-json  structured diagnostics: one JSON line\n           (last stderr line) {success, diagnostics[{severity,\n           message, file, line, column, endLine, endColumn,\n           code}]}; stdout and artifact bytes unchanged\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t,\n           系统操作.t, 网络操作.t, 动态库.t;\n           found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n  --diagnostics-json  structured diagnostics: one JSON line\n           (last stderr line) {success, diagnostics[{severity,\n           message, file, line, column, endLine, endColumn,\n           code}]}; stdout and artifact bytes unchanged\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n  --so  shared object; @导出([[c_name]]) on a @静态 method\n           exports that exact C symbol (参数 指针/整数/长整数,\n           返回 整数/长整数/指针/空) and restricts .dynsym to\n           the exported set, gc-sections rooted at the exports\n  --soname <name>  DT_SONAME of the --so output (e.g. plugin.so)\n  --gc-keep <sym>  extra gc root symbol (repeatable, comma list ok)\n  --strip  drop .symtab/.strtab from the --so output\n  --native-plugin <id>  contract template: 类 原生插件 with\n           @静态 调用(操作: 文本, 参数: 文本): 文本 (+ optional\n           @静态 标识(): 文本); synthesises the tiehuxer_native_\n           query/call/set_host_v1 exports, 原生宿主.调用 host\n           callback and 原生宿主.抛出异常\n  --rope <dir>  bring in every .t under <dir> (recursive, sorted)\n           before the entry files; repeatable, missing/empty\n           directory is a named error\n";return 0;}
         else if(a=="--so")shared=true;
         else if(a=="--linux")linuxStdlib=true;
         else if(a=="--linux-static"){linuxStdlib=true;staticPie=true;}
@@ -15190,6 +15653,31 @@ static int runBuildT(int argc,char**argv){
         else if(a=="--web")web=true;
         else if(a=="--strict")strict=true;
         else if(a=="--placeholder-externals")placeholder=true;
+        else if(a=="--strip")stripSymtab=true;
+        else if(a=="--soname"||a.rfind("--soname=",0)==0){
+            if(a=="--soname"){if(i+1>=argc){std::cerr<<"aster build-t: --soname requires a name\n";return 2;}soname=argv[++i];}
+            else soname=a.substr(9);
+            if(soname.empty()){std::cerr<<"aster build-t: --soname requires a non-empty name\n";return 2;}}
+        else if(a=="--gc-keep"||a.rfind("--gc-keep=",0)==0){
+            std::string v;
+            if(a=="--gc-keep"){if(i+1>=argc){std::cerr<<"aster build-t: --gc-keep requires a symbol name\n";return 2;}v=argv[++i];}
+            else v=a.substr(10);
+            size_t at=0;bool any=false;
+            while(at<=v.size()){size_t comma=v.find(',',at);std::string name=v.substr(at,comma==std::string::npos?std::string::npos:comma-at);if(!name.empty()){gcKeep.push_back(name);any=true;}if(comma==std::string::npos)break;at=comma+1;}
+            if(!any){std::cerr<<"aster build-t: --gc-keep requires a symbol name\n";return 2;}}
+        else if(a=="--native-plugin"||a.rfind("--native-plugin=",0)==0){
+            if(a=="--native-plugin"){if(i+1>=argc){std::cerr<<"aster build-t: --native-plugin requires a plugin id\n";return 2;}nativePluginId=argv[++i];}
+            else nativePluginId=a.substr(16);
+            bool idOk=!nativePluginId.empty();
+            for(unsigned char c:nativePluginId)
+                if(!std::isalnum(c)&&c!='.'&&c!='-'&&c!='_')idOk=false;
+            if(!idOk){std::cerr<<"aster build-t: --native-plugin id '"<<nativePluginId<<"' is invalid (letters/digits/./-/_ only, e.g. example.t-native-hello)\n";return 2;}}
+        else if(a=="--rope"||a.rfind("--rope=",0)==0){
+            std::string v;
+            if(a=="--rope"){if(i+1>=argc){std::cerr<<"aster build-t: --rope requires a directory\n";return 2;}v=argv[++i];}
+            else v=a.substr(7);
+            if(v.empty()){std::cerr<<"aster build-t: --rope requires a directory\n";return 2;}
+            ropeDirs.push_back(v);}
         else if(a=="--define"||a.rfind("--define=",0)==0){
             std::string v,err;
             if(a=="--define"){if(i+1>=argc){std::cerr<<"aster build-t: --define requires NAME[=VALUE]\n";return 2;}v=argv[++i];}
@@ -15201,6 +15689,7 @@ static int runBuildT(int argc,char**argv){
     if(files.empty()||output.empty()){std::cerr<<"aster build-t: usage: "<<usage<<"\n";return 2;}
     if((linuxStdlib||staticPie)&&shared){std::cerr<<"aster build-t: --linux/--linux-static/--static-pie produce a PIE executable and cannot combine with --so\n";return 2;}
     if(web&&(shared||linuxStdlib||staticPie||strict||placeholder)){std::cerr<<"aster build-t: --web produces HTML and cannot combine with --so/--linux/--linux-static/--static-pie/--strict/--placeholder-externals\n";return 2;}
+    if(!shared&&(!soname.empty()||!gcKeep.empty()||stripSymtab||!nativePluginId.empty()||!ropeDirs.empty())){std::cerr<<"aster build-t: --soname/--gc-keep/--strip/--native-plugin/--rope only apply to --so shared objects\n";return 2;}
     if(web){
         // --web: bring in the self-written 网页基本库 (declarations;
         // the emitter maps components to DOM directly), same
@@ -15386,8 +15875,30 @@ static int runBuildT(int argc,char**argv){
                      <<" (控制台.t, 文件操作.t, 时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t, 系统操作.t, 网络操作.t, 动态库.t)\n";
         }
     }
+    if(!ropeDirs.empty()){
+        // --rope: sorted recursive .t bring-in before the entry
+        // files (library first, like --linux/--web prepends).
+        // A file also named explicitly is brought in once.
+        std::vector<std::string> ropeFiles=tRopeExpand(ropeDirs);
+        auto absoluteOf=[](const std::string& path){
+            std::error_code ec;
+            std::filesystem::path abs=std::filesystem::absolute(path,ec);
+            return ec?path:abs.lexically_normal().string();};
+        std::set<std::string> explicitFiles;
+        for(const auto& f:files)explicitFiles.insert(absoluteOf(f));
+        std::vector<std::string> bringIn;
+        for(const auto& f:ropeFiles)
+            if(!explicitFiles.count(absoluteOf(f)))bringIn.push_back(f);
+        files.insert(files.begin(),bringIn.begin(),bringIn.end());
+    }
     aster::TProgram merged=mergeTProgramFiles(files,"build-t");
+    if(!nativePluginId.empty())tNativePluginInject(merged,nativePluginId);
+    std::vector<TNativeExport> nativeExports=tScanNativeExports(merged);
+    if(!nativeExports.empty()&&!shared)
+        throw Error("build-t: @导出 is only supported in build-t --so (shared object); the exported C symbol '"+nativeExports[0].symbol+"' has no .dynsym to land in otherwise");
     aster::TLoweringOptions options;options.strictUnresolved=strict;options.linuxTaskRuntime=true;
+    options.nativeExports=shared;
+    options.nativePlugin=!nativePluginId.empty();
     // 动态库 (stdlib-t-linux/动态库.t): only an image a dynamic
     // linker loads (--linux PIE with linker64, or --so) can import
     // dlopen/dlsym/dlclose/dlerror; static/ET_EXEC shapes get the
@@ -15395,6 +15906,21 @@ static int runBuildT(int argc,char**argv){
     options.linuxDlImport=shared||(linuxStdlib&&!staticPie);
     aster::TLoweringResult result=aster::tLowerProgram(merged,options);
     diagEmitNotes(result.notes,"aster build-t: note: ");
+    for(const auto& exp:nativeExports){
+        bool defined=false;
+        for(const auto& fn:result.functions){
+            if(fn.name==exp.mangled&&!fn.external)defined=true;
+            else if(fn.name==exp.symbol)
+                throw Error("build-t --so: @导出 name '"+exp.symbol+"' on "+exp.owner+"."+exp.method+" collides with an existing symbol of the same name; rename the export");
+        }
+        for(const auto& global:result.globals)
+            if(global.name==exp.symbol)
+                throw Error("build-t --so: @导出 name '"+exp.symbol+"' on "+exp.owner+"."+exp.method+" collides with an existing global of the same name; rename the export");
+        if(!defined)
+            throw Error("build-t --so: @导出 "+exp.owner+"."+exp.method+" ('"+exp.symbol+"') produced no defined function (skipped by @编译条件 or an overload shape the export scan cannot name); refusing to ship a missing export");
+        tRenameSymbol(result,exp.mangled,exp.symbol);
+        std::cerr<<"aster build-t: note: @导出 "<<exp.owner<<"."<<exp.method<<" -> "<<exp.symbol<<"\n";
+    }
     // @外部函数 declarations (binding:外部函数 records,
     // "<symbol> <library|-> <signature>"): the explicit
     // symbol -> DT_NEEDED library map for the linker. A "-"
@@ -15798,7 +16324,21 @@ static int runBuildT(int argc,char**argv){
             linkObjs.push_back(tempRuntime);
             std::cerr<<"aster build-t: note: Linux 协程运行时已 spliced (td_task_* contract)\n";
         }
-        if(shared)linkSharedObjects(linkObjs,output,output,{},4096,false,false,false,{},nullptr,nullptr,{},nullptr,nullptr,importLibraries);
+        if(shared){
+            // Export restriction + gc: with any @导出 (or the
+            // --native-plugin contract exports) only the exported
+            // names enter .dynsym, everything else stays hidden,
+            // and gc-sections prunes from the exports plus
+            // __aster_init plus --gc-keep roots. A plain --so
+            // without exports/gc-keep keeps the historical
+            // whole-surface link byte for byte.
+            std::vector<std::string> exportNames;
+            for(const auto& exp:nativeExports)exportNames.push_back(exp.symbol);
+            std::vector<std::string> gcRoots=gcKeep;
+            gcRoots.insert(gcRoots.end(),exportNames.begin(),exportNames.end());
+            const bool gcSections=!nativeExports.empty()||!gcKeep.empty();
+            linkSharedObjects(linkObjs,output,soname.empty()?output:soname,{},4096,gcSections,stripSymtab,false,gcRoots,nullptr,nativeExports.empty()?nullptr:&exportNames,{},nullptr,nullptr,importLibraries,false);
+        }
         // --linux: Android terminal direct run. ET_DYN PIE with
         // PT_INTERP /system/bin/linker64 (bionic refuses ET_EXEC and
         // a bare static PIE gets no linker TLS setup), 16 KB pages

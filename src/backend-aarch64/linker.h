@@ -587,7 +587,14 @@ void linkSharedObjects(const std::vector<std::string>& inputs,const std::string&
                        // -> DT_NEEDED library, overriding the
                        // ndkLibraryFor derivation for that symbol.
                        // Empty (default) keeps bytes identical.
-                       const std::map<std::string,std::string>& importLibraries={});
+                       const std::map<std::string,std::string>& importLibraries={},
+                       // Compact (APS2 Android packed relocations)
+                       // layout opt-out: the release APK shape
+                       // keeps it (default); build-t --so passes
+                       // false so a plugin/library .so stays
+                       // loadable by non-bionic loaders (host
+                       // glibc dlopen has no DT_ANDROID_RELA).
+                       bool compactLayoutAllowed=true);
 
 std::string baseNameOf(const std::string& p);
 
