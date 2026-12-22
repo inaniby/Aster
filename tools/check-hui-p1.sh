@@ -849,7 +849,11 @@ grep -q "duplicate semantic identifier" src/ir/t_lowering.cpp || {
 grep -q "语义字段路径" src/ir/t_lowering.cpp || {
     echo "FAIL compiler field-path injection missing (S0)"; exit 1; }
 if command -v strings >/dev/null 2>&1 && [ -s "$TMP/classes.dex" ]; then
-    for needle in huiSemValues setCheckable setPassword setEditable; do
+    # device69 回归: 虚拟节点无 source 身份, dump 中
+    # checkable/checked/password/scrollable 全 0; 旧包 DEX
+    # 无 setSource/setBoundsInScreen 必 FAIL, 新包 PASS。
+    for needle in huiSemValues setCheckable setPassword setEditable \
+        setSource setBoundsInScreen; do
         grep -aq "$needle" "$TMP/classes.dex" || {
             echo "FAIL a11y frame node fields missing $needle"; exit 1; }
     done

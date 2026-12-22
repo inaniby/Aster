@@ -250,7 +250,17 @@
 					if (virtualViewId < 0 || virtualViewId >= huiSemCount) return null;
 					android.view.accessibility.AccessibilityNodeInfo info =
 						android.view.accessibility.AccessibilityNodeInfo.obtain();
-					info.setParent(HUIHostView.this);
+					// 虚拟节点身份（device69: dump 中 checkable/
+					// checked/password/scrollable 全 0，class/clickable
+					// 正常）：obtain() 空节点无 source，框架侧节点
+					// 身份不完整。按 AccessibilityNodeProvider 虚拟
+					// 视图标准形补 setSource(host, virtualViewId)+
+					// setParent(host, HOST_VIEW_ID)+包名+important，
+					// 与宿主 addChild(host, i) 对账。
+					info.setSource(HUIHostView.this, virtualViewId);
+					info.setParent(HUIHostView.this, HOST_VIEW_ID);
+					info.setPackageName(HUIHostView.this.getContext().getPackageName());
+					info.setImportantForAccessibility(true);
 					info.setContentDescription(huiSemLabels[virtualViewId]);
 					if (huiSemValues[virtualViewId] != null
 							&& huiSemValues[virtualViewId].length() > 0)
@@ -297,6 +307,11 @@
 					info.setBoundsInParent(new android.graphics.Rect(
 						huiSemBounds[o], huiSemBounds[o + 1],
 						huiSemBounds[o + 2], huiSemBounds[o + 3]));
+					int[] loc = new int[2];
+					HUIHostView.this.getLocationOnScreen(loc);
+					info.setBoundsInScreen(new android.graphics.Rect(
+						loc[0] + huiSemBounds[o], loc[1] + huiSemBounds[o + 1],
+						loc[0] + huiSemBounds[o + 2], loc[1] + huiSemBounds[o + 3]));
 					info.setVisibleToUser(true);
 					return info;
 				}
