@@ -61,6 +61,30 @@ if command -v strings >/dev/null 2>&1; then
         done
         echo "PASS native dex free of Java draw/host channel"
     fi
+    # A1 FRAMELOG (device75): td_hui_frame_stats_log 是诊断日志,
+    # release 包按 R10 日志剥离整段删调用 (旧判定包 0 行根因),
+    # --debug-log 判定包才发射。旧 FAIL: release 判定包抓不到;
+    # 新 PASS: release 无统计串、debug-log 有。
+    unzip -p "$TMP/settings-native.apk" "lib/arm64-v8a/libp1.so" \
+        >"$TMP/native.so" 2>/dev/null || true
+    if [ -s "$TMP/native.so" ] && grep -aq "hui frame stats" "$TMP/native.so"; then
+        echo "FAIL release native contains frame stats log (strip regressed)"
+        exit 1
+    fi
+    "$BIN" build-t-apk --carrier native --debug-log \
+        --placeholder-externals --runtime-dir src/runtime \
+        --package com.example.hui_p1 --label p1 --so-name p1 \
+        $STD $HUI examples/hui-settings/main.t \
+        -o "$TMP/settings-native-debuglog.apk" \
+        >"$TMP/settings-native-debuglog.log" 2>&1 || {
+        echo "FAIL settings native debug-log build"
+        tail -5 "$TMP/settings-native-debuglog.log"; exit 1; }
+    unzip -p "$TMP/settings-native-debuglog.apk" "lib/arm64-v8a/libp1.so" \
+        >"$TMP/native-debuglog.so" 2>/dev/null || true
+    grep -aq "hui frame stats" "$TMP/native-debuglog.so" || {
+        echo "FAIL debug-log native missing frame stats log (A1)"
+        exit 1; }
+    echo "PASS frame stats log stripped in release, present with --debug-log"
 fi
 # 回归 (device23, 2026-12-21): linker pair-fusion 把
 # __aster_init 第 33 个闭包槽 sp+512 的相邻 str 融成
