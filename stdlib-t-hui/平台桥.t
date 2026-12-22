@@ -151,6 +151,12 @@
 	public static int huiEditorCursor = 0;
 	public static int huiImeGeneration = 0;
 	public static boolean huiDensityLogged = false;
+	// IME inset (device81): targetSdk 35 edge-to-edge 下
+	// adjustResize 不再收缩窗口, 键盘高须经 WindowInsets
+	// 喂给内容高。已应用值/待应用值/去抖代次。
+	public static int huiImeInsetPx = 0;
+	public static int huiImePendingPx = 0;
+	public static int huiImeInsetGeneration = 0;
 	public static class HUIHostView extends android.view.View {
 		public HUIHostView(android.content.Context c) {
 			super(c);
@@ -415,13 +421,49 @@
 		@code
 		android.view.View v = #组件.getView();
 		android.app.Activity act = (android.app.Activity) v.getContext();
-		// 键盘避让（B2）：adjustResize 使宿主高度随键盘
-		// 收缩，布局高即避让后内容高，双载体同口径；
-		// 焦点输入框滚入视口由窗口排布后处理。
+		// 键盘避让（B2/device81）：adjustResize 在
+		// targetSdk 35 edge-to-edge 下不再收缩窗口，
+		// 保留作旧系统兜底；键盘高经宿主 IME inset
+		// 监听扣内容高，焦点滚入由窗口排布后处理。
 		act.getWindow().setSoftInputMode(
 			android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 		huiHostView = new HUIHostView(act);
 		act.setContentView(huiHostView);
+		// 内容高 = 画布高 - IME inset。inset 动画逐帧
+		// 变化, 只在稳定值 (80ms 无新值) 应用一次,
+		// 免逐帧全量重排; 收起回 0 立即恢复。监听形
+		// 照 TieDirect insets 先例 (具名变量+setter);
+		// 构造器匿名类与重写 onApplyWindowInsets 两形
+		// 均被前端静默丢弃/占位 (dex 无串实证)。返回
+		// insets 不消费。API<30 无 Type.ime, 旧
+		// adjustResize 收缩宿主本身, inset 恒 0 不双扣。
+		android.view.View.OnApplyWindowInsetsListener insetsListener =
+			new android.view.View.OnApplyWindowInsetsListener() {
+			public android.view.WindowInsets onApplyWindowInsets(
+					android.view.View v,
+					android.view.WindowInsets insets) {
+				int bottom = 0;
+				if (android.os.Build.VERSION.SDK_INT >= 30)
+					bottom = insets.getInsets(
+						android.view.WindowInsets.Type.ime()).bottom;
+				huiImePendingPx = bottom;
+				huiImeInsetGeneration = huiImeInsetGeneration + 1;
+				if (bottom == 0) {
+					if (huiImeInsetPx != 0) {
+						huiImeInsetPx = 0;
+						android.util.Log.i("HUI",
+							"hui ime inset px=0 carrier=activity");
+						v.invalidate();
+					}
+				} else {
+					#mem<HUI安卓宿主.延迟应用键盘高>(
+						huiImeInsetGeneration);
+				}
+				return insets;
+			}
+		};
+		huiHostView.setOnApplyWindowInsetsListener(insetsListener);
+		huiHostView.requestApplyInsets();
 		huiHostView.requestFocus();
 		@end
 	结束 方法
@@ -635,6 +677,37 @@
 		@end
 	结束 方法
 
+	// 已应用的键盘高 (px, device81 IME inset 稳定值)。
+	@静态
+	方法 取键盘高px() : 整数
+		@code
+		return huiImeInsetPx;
+		@end
+	结束 方法
+
+	// IME inset 稳定值应用 (device81): 监听只记录待
+	// 应用值并转交此处延迟 80ms; 期间有新值代次不符
+	// 作废, 动画逐帧不重排, 稳定后一次收缩+滚入。
+	// 两层匿名类引用外层静态字段会被前端静默丢弃
+	// (dex 无串实证), 延迟 Runnable 须在此一层形。
+	@静态
+	方法 延迟应用键盘高(代次 : 整数)
+		@code
+		if (huiHostView == null) return;
+		final int generation = #代次;
+		huiHostView.postDelayed(new Runnable() {
+			@Override public void run() {
+				if (generation != huiImeInsetGeneration) return;
+				if (huiImePendingPx == huiImeInsetPx) return;
+				huiImeInsetPx = huiImePendingPx;
+				android.util.Log.i("HUI", "hui ime inset px="
+					+ huiImeInsetPx + " carrier=activity");
+				if (huiHostView != null) huiHostView.invalidate();
+			}
+		}, 80);
+		@end
+	结束 方法
+
 	@静态
 	方法 静态绘制(画布 : 画布对象)
 		变量 宿主 : HUI安卓宿主 = 当前宿主
@@ -650,7 +723,13 @@
 			返回()
 		结束 如果
 		变量 宽 : 小数 = 画布.宽度() / 密度
-		变量 高 : 小数 = 画布.高度() / 密度
+		// 键盘避让 (device81): 内容高扣 IME inset,
+		// 收缩触发排布根主体滚入焦点; 背景仍填满画布,
+		// 键盘区由键盘盖住。收起 inset 回 0 高恢复。
+		变量 高 : 小数 = 画布.高度() / 密度 - HUI安卓宿主.取键盘高px() / 密度
+		如果 高 < 0.0 则
+			高 = 0.0
+		结束 如果
 		画布.保存()
 		画布.缩放((密度 : 单精度小数), (密度 : 单精度小数))
 		变量 当前适配器 : HUI安卓画布 = 适配器
@@ -825,6 +904,10 @@
 	// 不干预用户滚动。
 	变量 焦点待滚入 : 逻辑型 = 假
 	变量 上次内容高 : 小数 = 0.0
+	// 原生帧内容高 (含键盘扣减): 变化时全绘代次
+	// 递增, 保留帧/底图/滚动帧路由不得跨高度复用
+	// 旧像素 (底栏移位残影)。
+	变量 上帧内容高dp : 小数 = -1.0
 
 	// 设置根布局：编译器展开 @组件配置 根布局=真 的 HUI 字段
 	// 时调用（在用户 创建完毕 之前），也可手动调用换根。
@@ -953,6 +1036,17 @@
 	@静态
 	方法 静态长按到时(代次 : 整数)
 		输入框.静态长按到时(代次)
+	结束 方法
+
+	// IME inset 稳定值应用后刷新 (device81): 原生
+	// IME View 监听经此触发 vsync 帧, 帧内读键盘高
+	// 扣内容高。安卓窗口侧直接 invalidate 宿主。
+	@静态
+	方法 静态键盘避让刷新()
+		变量 窗口 : HUI窗口 = 组件基类.当前窗口
+		如果 窗口 != 空 则
+			窗口.请求刷新显示()
+		结束 如果
 	结束 方法
 
 	方法 取焦点组件() : 组件基类
@@ -1280,7 +1374,17 @@
 			密度 = 1.0
 		结束 如果
 		变量 内容宽dp : 小数 = (有效内容右() - 有效内容左()) / 密度
-		变量 内容高dp : 小数 = (有效内容下() - 有效内容上()) / 密度
+		// 键盘避让 (device81): 内容高扣 IME inset,
+		// 收缩触发排布根主体滚入焦点; 表面像素仍全高
+		// 提交, 键盘区由键盘盖住。收起恢复全高。
+		变量 内容高dp : 小数 = (有效内容下() - 有效内容上()) / 密度 - HUI原生输入法宿主.取键盘高px() / 密度
+		如果 内容高dp < 0.0 则
+			内容高dp = 0.0
+		结束 如果
+		如果 上帧内容高dp >= 0.0 且 (内容高dp > 上帧内容高dp + 0.5 或 内容高dp < 上帧内容高dp - 0.5) 则
+			组件基类.全绘代次 = 组件基类.全绘代次 + 1
+		结束 如果
+		上帧内容高dp = 内容高dp
 		排布根主体(内容宽dp, 内容高dp)
 		变量 区域提交 : 逻辑型 = 假
 		变量 区域左px : 整数 = 0
@@ -1380,6 +1484,11 @@
 	public static String huiNativeEditorText = "";
 	public static int huiNativeEditorCursor = 0;
 	public static int huiNativeImeGeneration = 0;
+	// IME inset (device81): 同安卓窗口, 已应用/待应用/
+	// 去抖代次。只读键盘高喂原生内容高, 不扩绘制/触摸。
+	public static int huiNativeImeInsetPx = 0;
+	public static int huiNativeImePendingPx = 0;
+	public static int huiNativeImeInsetGeneration = 0;
 	public static class HUIImeView extends android.view.View {
 		public HUIImeView(android.content.Context c) {
 			super(c);
@@ -1464,8 +1573,9 @@
 			return;
 		}
 		android.app.Activity act = (android.app.Activity) v.getContext();
-		// 键盘避让（B2）：同安卓窗口 adjustResize，
-		// content rect 随键盘收缩。
+		// 键盘避让（B2/device81）：adjustResize 旧系统
+		// 兜底；edge-to-edge 下 content rect 不收缩，
+		// 键盘高经本 View IME inset 监听扣内容高。
 		act.getWindow().setSoftInputMode(
 			android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 		HUIImeView imeView = new HUIImeView(act);
@@ -1473,8 +1583,43 @@
 		android.widget.FrameLayout.LayoutParams params =
 			new android.widget.FrameLayout.LayoutParams(1, 1);
 		params.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
-		decor.addView(imeView, params);
+		// 插 decor 首位 (device81): insets 分发按子序,
+		// 内容子树若先消费, 本 View 收不到 IME inset;
+		// 1x1 透明在内容之下不挡触摸/绘制, 焦点不受
+		// z 序影响。监听返回 insets 不消费, 内容照常收。
+		decor.addView(imeView, 0, params);
 		huiNativeImeView = imeView;
+		// 监听形同安卓窗口 (TieDirect 先例); 稳定值
+		// 去抖 80ms, 收起回 0 立即恢复; API<30 inset
+		// 恒 0, 旧 adjustResize 收缩不双扣。
+		android.view.View.OnApplyWindowInsetsListener insetsListener =
+			new android.view.View.OnApplyWindowInsetsListener() {
+			public android.view.WindowInsets onApplyWindowInsets(
+					android.view.View v,
+					android.view.WindowInsets insets) {
+				int bottom = 0;
+				if (android.os.Build.VERSION.SDK_INT >= 30)
+					bottom = insets.getInsets(
+						android.view.WindowInsets.Type.ime()).bottom;
+				huiNativeImePendingPx = bottom;
+				huiNativeImeInsetGeneration =
+					huiNativeImeInsetGeneration + 1;
+				if (bottom == 0) {
+					if (huiNativeImeInsetPx != 0) {
+						huiNativeImeInsetPx = 0;
+						android.util.Log.i("HUI",
+							"hui ime inset px=0 carrier=native");
+						#mem<HUI窗口.静态键盘避让刷新>();
+					}
+				} else {
+					#mem<HUI原生输入法宿主.延迟应用键盘高>(
+						huiNativeImeInsetGeneration);
+				}
+				return insets;
+			}
+		};
+		imeView.setOnApplyWindowInsetsListener(insetsListener);
+		imeView.requestApplyInsets();
 		android.util.Log.i("HUI", "native ime view installed attached=" + imeView.isAttachedToWindow());
 		@end
 	结束 方法
@@ -1572,6 +1717,36 @@
 				#mem<HUI窗口.静态长按到时>(generation);
 			}
 		}, 500);
+		@end
+	结束 方法
+
+	// 已应用的键盘高 (px, device81 IME inset 稳定值)。
+	@静态
+	方法 取键盘高px() : 整数
+		@code
+		return huiNativeImeInsetPx;
+		@end
+	结束 方法
+
+	// IME inset 稳定值应用 (device81): 同安卓窗口,
+	// 监听转交此处延迟 80ms 一层匿名形。
+	@静态
+	方法 延迟应用键盘高(代次 : 整数)
+		@code
+		if (huiNativeImeView == null) return;
+		final int generation = #代次;
+		huiNativeImeView.postDelayed(new Runnable() {
+			@Override public void run() {
+				if (generation != huiNativeImeInsetGeneration)
+					return;
+				if (huiNativeImePendingPx == huiNativeImeInsetPx)
+					return;
+				huiNativeImeInsetPx = huiNativeImePendingPx;
+				android.util.Log.i("HUI", "hui ime inset px="
+					+ huiNativeImeInsetPx + " carrier=native");
+				#mem<HUI窗口.静态键盘避让刷新>();
+			}
+		}, 80);
 		@end
 	结束 方法
 

@@ -66,8 +66,19 @@ if command -v strings >/dev/null 2>&1; then
         # device80 键盘避让未实证: 虚拟屏无键盘像素、聚焦后
         # dump 不可用。避让排布后打 hui kb avoid 日志直证
         # (旧包 dex 无此串即旧 FAIL)。
+        # device81 键盘避让未成立: targetSdk 35 edge-to-edge
+        # 下 adjustResize 不再收缩, 双载体 0/2 收缩。修复:
+        # 宿主/IME View 接 IME insets 稳定值扣内容高。旧包
+        # (device81) 双载体 dex 无 setOnApplyWindowInsetsListener
+        # 与 hui ime inset 串即旧 FAIL, 新包有即新 PASS。
+        # 监听须安装方法内具名变量形 (TieDirect 先例);
+        # 构造器匿名类/重写 onApplyWindowInsets/两层
+        # 匿名类引用外层静态字段均被前端静默丢弃或
+        # 占位 (dex 无串/宿主整类被裁实证), 延迟应用
+        # 转交静态方法一层匿名形。
         for needle in ClipboardManager setPrimaryClip getPrimaryClip \
-            SOFT_INPUT_ADJUST_RESIZE "hui kb avoid"; do
+            SOFT_INPUT_ADJUST_RESIZE "hui kb avoid" \
+            setOnApplyWindowInsetsListener "hui ime inset"; do
             grep -aq "$needle" "$TMP/input-$carrier.dex" || {
                 echo "FAIL B2 $carrier dex missing $needle"; exit 1; }
         done
@@ -221,9 +232,14 @@ echo "PASS cursor alignment + dropdown IME (2026-12-21 regression)"
 # FAIL（无 huiImeGeneration、inset 跳过、窗口先设焦点）。
 grep -q "huiImeGeneration" stdlib-t-hui/平台桥.t || {
     echo "FAIL ime show generation guard missing (device52/53 regression)"; exit 1; }
-if grep -q "WindowInsets.Type.ime" stdlib-t-hui/平台桥.t; then
+# device81 后 Type.ime 为键盘避让 inset 监听合法用途;
+# 旧病形是延迟强制显示以 isVisible(Type.ime) 跳过。
+if grep -q "isVisible(android.view.WindowInsets.Type.ime" \
+        stdlib-t-hui/平台桥.t; then
     echo "FAIL ime forced show still skipped on stale inset"; exit 1
 fi
+grep -q "方法 取键盘高px" stdlib-t-hui/平台桥.t || {
+    echo "FAIL ime inset height not fed to content (device81)"; exit 1; }
 python3 - <<'PYEOF' || {
 import pathlib, sys
 s = pathlib.Path('stdlib-t-hui/平台桥.t').read_text()
