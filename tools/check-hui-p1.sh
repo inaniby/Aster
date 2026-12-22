@@ -76,6 +76,12 @@ if command -v strings >/dev/null 2>&1; then
     done
     echo "PASS B2 clipboard/adjustResize/selection-menu needles"
 fi
+# device79 ANR 回归针: 选词类别不同须退出循环; 跳过循环
+# (continue) 不推进下标死循环。旧树输入.t 含 2 处即 FAIL。
+if grep -qE "^[[:space:]]*跳过循环" stdlib-t-hui/输入.t; then
+    echo "FAIL B2 select-word uses continue instead of break (device79 ANR)"; exit 1
+fi
+echo "PASS B2 select-word break needle (device79 ANR)"
 
 # 输入法/无障碍桥在安卓窗口包内（DEX 字符串独立检查）
 if command -v strings >/dev/null 2>&1; then
