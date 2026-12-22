@@ -63,8 +63,11 @@ build_verify inputprobe examples/hui-input/main.t
 if command -v strings >/dev/null 2>&1; then
     for carrier in activity native; do
         unzip -p "$TMP/inputprobe-$carrier.apk" classes.dex >"$TMP/input-$carrier.dex" 2>/dev/null || true
+        # device80 键盘避让未实证: 虚拟屏无键盘像素、聚焦后
+        # dump 不可用。避让排布后打 hui kb avoid 日志直证
+        # (旧包 dex 无此串即旧 FAIL)。
         for needle in ClipboardManager setPrimaryClip getPrimaryClip \
-            SOFT_INPUT_ADJUST_RESIZE; do
+            SOFT_INPUT_ADJUST_RESIZE "hui kb avoid"; do
             grep -aq "$needle" "$TMP/input-$carrier.dex" || {
                 echo "FAIL B2 $carrier dex missing $needle"; exit 1; }
         done
