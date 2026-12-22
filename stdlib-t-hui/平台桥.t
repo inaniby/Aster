@@ -606,11 +606,15 @@
 			// 同组件再点：键盘被收起/首显失败后须能重弹，
 			// 旧实现直接返回、再点无反应（device29 kb2）。
 			如果 组件 != 空 则
-				如果 组件.需要输入法() 且 原生表面是否启用() == 假 则
-					HUI安卓宿主.同步编辑器(组件.取编辑文本(), 组件.取编辑光标())
+				如果 组件.需要输入法() 则
+					如果 原生表面是否启用() 则
+						HUI原生输入法宿主.同步编辑器(组件.取编辑文本(), 组件.取编辑光标())
+					否则
+						HUI安卓宿主.同步编辑器(组件.取编辑文本(), 组件.取编辑光标())
+					结束 如果
 				结束 如果
 				如果 原生表面是否启用() 则
-					原生显示输入法(组件.需要输入法())
+					HUI原生输入法宿主.显示输入法(组件.需要输入法())
 				否则
 					HUI安卓宿主.显示输入法(组件.需要输入法())
 				结束 如果
@@ -627,11 +631,15 @@
 			焦点组件.设置焦点环可见(触摸获焦 == 假)
 		结束 如果
 		变量 需要输入 : 逻辑型 = 焦点组件 != 空 且 焦点组件.需要输入法()
-		如果 需要输入 且 原生表面是否启用() == 假 则
-			HUI安卓宿主.同步编辑器(焦点组件.取编辑文本(), 焦点组件.取编辑光标())
+		如果 需要输入 则
+			如果 原生表面是否启用() 则
+				HUI原生输入法宿主.同步编辑器(焦点组件.取编辑文本(), 焦点组件.取编辑光标())
+			否则
+				HUI安卓宿主.同步编辑器(焦点组件.取编辑文本(), 焦点组件.取编辑光标())
+			结束 如果
 		结束 如果
 		如果 原生表面是否启用() 则
-			原生显示输入法(需要输入)
+			HUI原生输入法宿主.显示输入法(需要输入)
 		否则
 			HUI安卓宿主.显示输入法(需要输入)
 		结束 如果
@@ -887,3 +895,170 @@
 		结束 如果
 	结束 方法
 结束 类
+
+// 原生载体输入法宿主：NativeContentView 是普通 View、
+// onCheckIsTextEditor=false，IMM 只给 dummy
+// InputConnection，百度键盘 commitText/setComposingText
+// 全落 dummy，英文/中文候选都不上屏（2026-12-22 用户
+// 亲测：键盘能弹、文字不上屏；此前「上屏靠按键 unicode
+// 事件」假设对百度不成立）。上屏必须有真
+// InputConnection，这在 Android 上只能由 View 子类
+// onCreateInputConnection 提供——原生路穷尽后的最小
+// Java 面：1x1 透明 IME 专用 View，只接输入法连接，
+// 绘制/触摸/布局仍全走原生表面，不进 Java 通道。
+// 懒安装：首次需要输入法时经画板 peer 的
+// view.getContext() 回真载体 Activity（P0 实证路径），
+// 加到 decor 覆盖层。分发经组件基类.当前窗口。
+类 HUI原生输入法宿主
+	@code
+	public static android.view.View huiNativeImeView;
+	public static String huiNativeEditorText = "";
+	public static int huiNativeEditorCursor = 0;
+	public static int huiNativeImeGeneration = 0;
+	public static class HUIImeView extends android.view.View {
+		public HUIImeView(android.content.Context c) {
+			super(c);
+			setFocusable(true);
+			setFocusableInTouchMode(true);
+			setAlpha(0f);
+		}
+		@Override public boolean onCheckIsTextEditor() { return true; }
+		@Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
+			outAttrs.inputType = android.text.InputType.TYPE_CLASS_TEXT;
+			outAttrs.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+				| android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+			outAttrs.initialSelStart = Math.max(0, Math.min(huiNativeEditorCursor, huiNativeEditorText.length()));
+			outAttrs.initialSelEnd = outAttrs.initialSelStart;
+			android.view.inputmethod.BaseInputConnection conn =
+				new android.view.inputmethod.BaseInputConnection(this, true) {
+				@Override public boolean commitText(CharSequence text, int newCursorPosition) {
+					super.commitText(text, newCursorPosition);
+					#mem<HUI原生输入法宿主.静态上屏>(text.toString(), false);
+					return true;
+				}
+				@Override public boolean setComposingText(CharSequence text, int newCursorPosition) {
+					super.setComposingText(text, newCursorPosition);
+					#mem<HUI原生输入法宿主.静态上屏>(text.toString(), true);
+					return true;
+				}
+				@Override public boolean finishComposingText() {
+					super.finishComposingText();
+					#mem<HUI原生输入法宿主.静态结束组字>();
+					return true;
+				}
+				@Override public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+					super.deleteSurroundingText(beforeLength, afterLength);
+					for (int i = 0; i < beforeLength; i++)
+						#mem<HUI原生输入法宿主.静态按键>(67, 0);
+					for (int i = 0; i < afterLength; i++)
+						#mem<HUI原生输入法宿主.静态按键>(112, 0);
+					return true;
+				}
+				@Override public boolean performEditorAction(int actionCode) {
+					if (actionCode != android.view.inputmethod.EditorInfo.IME_ACTION_NONE)
+						#mem<HUI原生输入法宿主.静态按键>(66, 0);
+					return true;
+				}
+				@Override public boolean sendKeyEvent(android.view.KeyEvent e) {
+					if (e.getAction() == android.view.KeyEvent.ACTION_DOWN)
+						return #mem<HUI原生输入法宿主.静态按键>(e.getKeyCode(), e.getUnicodeChar());
+					return true;
+				}
+			};
+			android.text.Editable editable = conn.getEditable();
+			if (editable != null) {
+				editable.replace(0, editable.length(), huiNativeEditorText);
+				int cursor = Math.max(0, Math.min(huiNativeEditorCursor, editable.length()));
+				android.text.Selection.setSelection(editable, cursor);
+			}
+			return conn;
+		}
+	}
+	@end
+
+	@静态
+	变量 已安装 : 逻辑型 = 假
+
+	@静态
+	方法 同步编辑器(文本内容 : 文本, 光标 : 整数)
+		@code
+		huiNativeEditorText = #文本内容 == null ? "" : #文本内容;
+		huiNativeEditorCursor = #光标;
+		@end
+	结束 方法
+
+	@静态
+	方法 安装宿主视图(组件 : 可视化组件)
+		@code
+		if (huiNativeImeView != null) return;
+		android.view.View v = #组件.getView();
+		android.app.Activity act = (android.app.Activity) v.getContext();
+		huiNativeImeView = new HUIImeView(act);
+		android.view.ViewGroup decor = (android.view.ViewGroup) act.getWindow().getDecorView();
+		decor.addView(huiNativeImeView, new android.view.ViewGroup.LayoutParams(1, 1));
+		@end
+	结束 方法
+
+	@静态
+	方法 显示输入法(显示 : 逻辑型)
+		如果 显示 且 已安装 == 假 则
+			变量 探针画板 : 画板 = 创建 画板
+			HUI原生输入法宿主.安装宿主视图(探针画板)
+			已安装 = 真
+		结束 如果
+		@code
+		if (huiNativeImeView == null) return;
+		final android.view.inputmethod.InputMethodManager imm =
+			(android.view.inputmethod.InputMethodManager) huiNativeImeView.getContext()
+				.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
+		if (imm == null) return;
+		final int generation = ++huiNativeImeGeneration;
+		if (#显示) {
+			huiNativeImeView.requestFocus();
+			imm.restartInput(huiNativeImeView);
+			imm.showSoftInput(huiNativeImeView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+			huiNativeImeView.postDelayed(new Runnable() {
+				@Override public void run() {
+					if (huiNativeImeView == null || generation != huiNativeImeGeneration) return;
+					if (imm.getInputMethodWindowVisibleHeight() <= 0) {
+						huiNativeImeView.requestFocus();
+						imm.restartInput(huiNativeImeView);
+						imm.showSoftInput(huiNativeImeView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
+					}
+				}
+			}, 350);
+		} else {
+			imm.hideSoftInputFromWindow(huiNativeImeView.getWindowToken(), 0);
+		}
+		@end
+	结束 方法
+
+	@静态
+	方法 静态按键(键码 : 整数, 码点 : 整数) : 逻辑型
+		变量 窗口 : HUI窗口 = 组件基类.当前窗口
+		如果 窗口 == 空 则
+			返回 假
+		结束 如果
+		如果 窗口.处理按键坐标(键码, 码点) 则
+			返回 真
+		结束 如果
+		返回 假
+	结束 方法
+
+	@静态
+	方法 静态上屏(文本内容 : 文本, 是否组字 : 逻辑型)
+		变量 窗口 : HUI窗口 = 组件基类.当前窗口
+		如果 窗口 != 空 则
+			窗口.处理输入文本(文本内容, 是否组字)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 静态结束组字()
+		变量 窗口 : HUI窗口 = 组件基类.当前窗口
+		如果 窗口 != 空 则
+			窗口.处理结束组字()
+		结束 如果
+	结束 方法
+结束 类
+

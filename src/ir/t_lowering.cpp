@@ -4050,8 +4050,10 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
             const std::string& callee = e->object->name;
             if (callee == "取数组长度") return "整数";
             if ((callee == "原生表面是否启用" ||
-                 callee == "原生表面提交" || callee == "原生表面深色") &&
-                e->args.size() == (callee == "原生表面提交" ? 3u : 0u) &&
+                 callee == "原生表面提交" || callee == "原生表面深色" ||
+                 callee == "原生像素平移") &&
+                e->args.size() == (callee == "原生表面提交" ? 3u
+                                   : callee == "原生像素平移" ? 7u : 0u) &&
                 !findMethod(ctx, ctx.frame.className, callee,
                             e->args.size()))
                 return "逻辑型";
@@ -5774,6 +5776,26 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                     lowerExpr(ctx, e->args[1].expr, "整数"));
                 call->args.push_back(
                     lowerExpr(ctx, e->args[2].expr, "整数"));
+                return call;
+            }
+            if (nativePrim("原生像素平移", 7)) {
+                if (!ctx.options.nativeSurface)
+                    return mkBoolLit(false, e->pos);
+                // Retained-frame scroll blit in the runtime
+                // (memmove per row); .t per-pixel loop is the
+                // host-probe fallback when this answers false.
+                ensureExternal(ctx, "td_hui_native_blit",
+                               {Ty::Ptr, Ty::I32, Ty::I32, Ty::I32,
+                                Ty::I32, Ty::I32, Ty::I32},
+                               Ty::Bool, name);
+                E call = mkCall("td_hui_native_blit", e->pos);
+                call->sourceName = name;
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[0].expr, "整数[]"), Ty::Ptr,
+                    e->pos));
+                for (size_t i = 1; i < 7; ++i)
+                    call->args.push_back(
+                        lowerExpr(ctx, e->args[i].expr, "整数"));
                 return call;
             }
             if (nativePrim("原生表面密度", 0)) {

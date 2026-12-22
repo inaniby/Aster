@@ -364,21 +364,41 @@ for needle in getDecorView setFocusableInTouchMode restartInput \
     grep -q "$needle" src/runtime/td_runtime_r5.ast || {
         echo "FAIL native ime served-view fix missing $needle"; exit 1; }
 done
+# device58 后 (2026-12-22 用户亲测): 键盘能弹但英文/中文
+# 候选不上屏。NativeContentView 非文本编辑器, IMM 给
+# dummy InputConnection, 百度 commitText 全落 dummy。
+# 修复: 原生最小 IME 专用 View (HUIImeView, 1x1 透明,
+# 只接 InputConnection, 绘制/触摸仍原生)。独立检查:
+# 原生 DEX 须含 HUIImeView/onCreateInputConnection/
+# commitText (旧包 device58 全无必 FAIL), 安卓窗口 DEX
+# 须裁掉 HUIImeView; 原生 DEX 仍无 drawText (上已查)。
 python3 - "$TMP/settings-native.apk" "$TMP/settings-activity.apk" <<'PYEOF' || {
 import sys, zipfile
-def so(apk):
+def dex(apk):
     z = zipfile.ZipFile(apk)
-    return z.read([n for n in z.namelist() if n.endswith('.so')][0])
-native, activity = so(sys.argv[1]), so(sys.argv[2])
-need = [b'getDecorView', b'setFocusableInTouchMode',
-        b'restartInput', b'hideSoftInputFromWindow']
+    return b''.join(z.read(n) for n in z.namelist() if n.endswith('.dex'))
+native, activity = dex(sys.argv[1]), dex(sys.argv[2])
+need = [b'HUIImeView', b'onCreateInputConnection', b'commitText',
+        b'setComposingText', b'finishComposingText']
 missing = [n for n in need if n not in native]
-print('native ime jni strings missing:', missing)
-sys.exit(1 if missing or b'getDecorView' in activity else 0)
+print('native ime view dex strings missing:', missing)
+sys.exit(1 if missing or b'HUIImeView' in activity else 0)
 PYEOF
-    echo "FAIL native ime served-view strings (device56 regression)"
+    echo "FAIL native ime view dex strings (device58 commit regression)"
     exit 1; }
-echo "PASS native ime served-view JNI path in native .so only (device56 regression)"
+echo "PASS native ime-only view in native dex, pruned in activity (device58 regression)"
+# device58 后 present 深压: 帧缓冲 RGBA 字节序 present
+# memcpy + 滚动平移运行时 memmove。源码针旧树必 FAIL。
+for needle in td_hui_native_blit "memcpy(bits, pixels" \
+    getInputMethodWindowVisibleHeight td_hui_cb_window_focus; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL present/ime-focus missing $needle"; exit 1; }
+done
+grep -q "方法 交换红蓝" stdlib-t-hui/光栅.t || {
+    echo "FAIL framebuffer not RGBA byte order"; exit 1; }
+grep -q "原生像素平移" stdlib-t-hui/光栅.t || {
+    echo "FAIL scroll blit not runtime memmove"; exit 1; }
+echo "PASS present memcpy + blit memmove + ime focus needles"
 
 
 # 回归 (device56 后续, 2026-12-21 原生滚动深修): 整帧全屏
