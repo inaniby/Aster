@@ -133,6 +133,7 @@ extern fn td_register_carrier_natives() : void;
 extern fn td_register_js_methods_maybe() : void;
 extern fn td_unregister_receiver(activity_obj: ptr) : void;
 extern fn td_js_interface_release_all() : void;
+extern fn td_now_monotonic(out_sec: ptr, out_nsec: ptr) : i32;
 extern fn dlopen(name: ptr, flags: i32) : ptr;
 extern fn dlsym(handle: ptr, name: ptr) : ptr;
 extern fn memset(dst: ptr, c: i32, n: i64) : ptr;
@@ -848,10 +849,16 @@ let g_td_hui_frame_fn: ptr = ptr(0);
 let g_td_hui_frame_pending: i32 = 0;
 // Frame/touch timestamps for time-based scroll physics:
 // per-frame inertia steps made step size jitter with frame
-// rate (judder/ghosting at 25fps). Frame interval from the
-// choreographer callback, touch time from
+// rate (judder/ghosting at 25fps). Frame interval is the
+// real execution-time delta of the choreographer callback
+// (CLOCK_MONOTONIC at callback entry): the frame_time
+// argument is the nominal vsync timestamp, so when drawing
+// overruns a period its delta stays 16.7/8.3ms while frames
+// actually present ~25ms apart -- inertia steps were sized
+// for the nominal period but displayed at the real one
+// (ghost audit 2026-12-22, defect 7). Touch time from
 // AInputEvent_getEventTime (dlsym on demand).
-let g_td_hui_frame_time_ns: i64 = 0;
+let g_td_hui_frame_exec_ns: i64 = 0;
 let g_td_hui_frame_interval_ms: i32 = 16;
 let g_td_hui_touch_time_ms: i32 = 0;
 let g_td_hui_event_time_fn: ptr = ptr(0);
@@ -914,6 +921,13 @@ fn td_hui_window_size(window: ptr, width_out: ptr, height_out: ptr) : void {
     store_i64(height_out, i64(get_height(window)));
 }
 
+// Window that already received geometry + frame-rate vote
+// (late registration replays kind 3 for an existing surface;
+// vote once per window, never per redraw).
+let g_td_hui_voted_window: ptr = ptr(0);
+let g_td_hui_set_frame_rate_fn: ptr = ptr(0);
+let g_td_hui_set_frame_rate_tried: i32 = 0;
+
 // kind: 1 created, 2 resized, 3 redraw, 4 destroyed, 5 content.
 fn td_hui_native_surface_impl(kind: i32, window: ptr) : void {
     if (kind == 4) {
@@ -924,20 +938,57 @@ fn td_hui_native_surface_impl(kind: i32, window: ptr) : void {
         if (g_td_native_window == window) {
             g_td_native_window = ptr(0);
         }
+        if (g_td_hui_voted_window == window) {
+            g_td_hui_voted_window = ptr(0);
+        }
         return;
     }
     if (window != ptr(0)) { g_td_native_window = window; }
-    if (kind == 1 && window != ptr(0)) {
-        // RGBA_8888 geometry like td_on_native_window_created,
-        // but no opaque-black first frame: the .t notify below
-        // presents the component tree over the surface.
+    if (window != ptr(0) && g_td_hui_voted_window != window &&
+        (kind == 1 || kind == 3)) {
+        g_td_hui_voted_window = window;
+        // RGBX_8888 (2): the framebuffer is opaque (background
+        // fill first, alpha only blends over it), so the layer
+        // is opaque and SurfaceFlinger can take the cheap
+        // composition path; present already handles format 2
+        // as row memcpy. No opaque-black first frame: the .t
+        // notify below presents the component tree.
         let set_geom: ptr = td_rt_android_fn(17);
         if (set_geom != ptr(0)) {
             let f: fn(ptr, i32, i32, i32) : i32 = set_geom;
-            let rc: i32 = f(window, 0, 0, 1);
+            let rc: i32 = f(window, 0, 0, 2);
             if (rc != 0) {
-                td_log(1, "hui native surface: setBuffersGeometry RGBA_8888 failed");
+                td_log(1, "hui native surface: setBuffersGeometry RGBX_8888 failed");
             }
+        }
+        // Frame-rate vote (API 30+, dlsym probe, failure is
+        // non-fatal): without a vote SurfaceFlinger picks the
+        // refresh rate from touch boost / history and the
+        // panel drifted between 60 and 120Hz during fling
+        // inertia -- 60Hz segments double the step size and
+        // read as ghosting (user video 2026-12-22, ghost
+        // audit defect 1). HWUI votes; the native surface
+        // must too. Compatibility 0 = DEFAULT.
+        if (g_td_hui_set_frame_rate_tried == 0) {
+            g_td_hui_set_frame_rate_tried = 1;
+            td_rt_android_probe();
+            let h: ptr = g_td_rt_android_handle;
+            if (h != ptr(0)) {
+                g_td_hui_set_frame_rate_fn =
+                    dlsym(h, "ANativeWindow_setFrameRate");
+            }
+        }
+        if (g_td_hui_set_frame_rate_fn != ptr(0)) {
+            let vote: fn(ptr, f32, i32) : i32 =
+                g_td_hui_set_frame_rate_fn;
+            let rc: i32 = vote(window, f32(120.0), 0);
+            if (rc != 0) {
+                td_log(1, "hui native surface: ANativeWindow_setFrameRate 120 vote failed");
+            } else {
+                td_log(0, "hui native surface: frame rate vote 120Hz, RGBX_8888 opaque");
+            }
+        } else {
+            td_log(1, "hui native surface: ANativeWindow_setFrameRate unavailable, no vote");
         }
     }
     let width: i64 = 0;
@@ -1284,47 +1335,63 @@ fn td_hui_native_register(self: ptr, surface_fn: ptr, touch_fn: ptr,
 // unavailable the frame runs immediately (old behaviour).
 fn td_hui_frame_cb(frame_time: i64, data: ptr) : void {
     g_td_hui_frame_pending = 0;
-    if (frame_time > 0) {
-        if (g_td_hui_frame_time_ns > 0) {
+    // Real execution delta, not the nominal vsync timestamp
+    // in frame_time (see g_td_hui_frame_exec_ns). Rounded to
+    // nearest ms; .t clamps to 4..50 for physics.
+    let sec: i64 = 0;
+    let nsec: i64 = 0;
+    if (td_now_monotonic(ptr(&sec), ptr(&nsec)) == 0) {
+        let now_ns: i64 = sec * 1000000000 + nsec;
+        if (g_td_hui_frame_exec_ns > 0) {
             let delta: i64 =
-                (frame_time - g_td_hui_frame_time_ns) / 1000000;
+                (now_ns - g_td_hui_frame_exec_ns + 500000) /
+                1000000;
             if (delta > 0 && delta < 1000) {
                 g_td_hui_frame_interval_ms = i32(delta);
             }
         }
-        g_td_hui_frame_time_ns = frame_time;
+        g_td_hui_frame_exec_ns = now_ns;
     }
     if (g_td_hui_frame_fn == ptr(0) ||
         g_td_hui_self == ptr(0)) { return; }
     let cb: fn(ptr) : void = g_td_hui_frame_fn;
     cb(g_td_hui_self);
 }
+// Choreographer symbols + instance cached after first use
+// (the old path dlsym'd two symbols and re-fetched the
+// instance on every frame request).
+let g_td_hui_choreographer: ptr = ptr(0);
+let g_td_hui_choreographer_post: ptr = ptr(0);
+let g_td_hui_choreographer_tried: i32 = 0;
 fn td_hui_native_request_frame() : void {
     if (g_td_hui_frame_fn == ptr(0) ||
         g_td_hui_self == ptr(0)) { return; }
     if (g_td_hui_frame_pending != 0) { return; }
-    td_rt_android_probe();
-    let h: ptr = g_td_rt_android_handle;
-    let get_p: ptr = ptr(0);
-    let post_p: ptr = ptr(0);
-    if (h != ptr(0)) {
-        get_p = dlsym(h, "AChoreographer_getInstance");
-        post_p = dlsym(h, "AChoreographer_postFrameCallback64");
+    if (g_td_hui_choreographer_tried == 0) {
+        g_td_hui_choreographer_tried = 1;
+        td_rt_android_probe();
+        let h: ptr = g_td_rt_android_handle;
+        if (h != ptr(0)) {
+            let get_p: ptr =
+                dlsym(h, "AChoreographer_getInstance");
+            g_td_hui_choreographer_post =
+                dlsym(h, "AChoreographer_postFrameCallback64");
+            if (get_p != ptr(0)) {
+                let get_instance: fn() : ptr = get_p;
+                g_td_hui_choreographer = get_instance();
+            }
+        }
     }
-    if (get_p == ptr(0) || post_p == ptr(0)) {
-        td_hui_frame_cb(0, ptr(0));
-        return;
-    }
-    let get_instance: fn() : ptr = get_p;
-    let choreographer: ptr = get_instance();
-    if (choreographer == ptr(0)) {
+    if (g_td_hui_choreographer == ptr(0) ||
+        g_td_hui_choreographer_post == ptr(0)) {
         td_hui_frame_cb(0, ptr(0));
         return;
     }
     g_td_hui_frame_pending = 1;
-    let post: fn(ptr, ptr, ptr) : void = post_p;
+    let post: fn(ptr, ptr, ptr) : void =
+        g_td_hui_choreographer_post;
     let cb: fn(i64, ptr) : void = td_hui_frame_cb;
-    post(choreographer, ptr(i64(cb)), ptr(0));
+    post(g_td_hui_choreographer, ptr(i64(cb)), ptr(0));
 }
 
 // Present a .t frame (RGBA byte-order pixels, element pointer with
@@ -1481,6 +1548,76 @@ fn td_hui_native_blit(pixels: ptr, width: i32, left: i32,
 }
 
 
+// Opaque rectangle fill for the retained raster (full-screen
+// background fill, bars, card/span fills): the .t 8-unrolled
+// scalar loop pays bounds-checked array stores per pixel
+// (host probe full-screen fill 19.9ms qemu口径, device est.
+// 4-8ms; ghost audit defect 6). Colour arrives already in
+// stored ABGR order. First row is pair-stored (i64 = two
+// pixels), remaining rows memcpy from it (bionic NEON);
+// a full-width rect is one contiguous doubling memcpy.
+// Caller clips; false on shape mismatch, .t loop fallback.
+fn td_hui_native_fill_rect(pixels: ptr, width: i32,
+                           left: i32, top: i32,
+                           right: i32, bottom: i32,
+                           color: i32) : bool {
+    if (pixels == ptr(0) || width <= 0 || left < 0 ||
+        top < 0 || right > width || right <= left ||
+        bottom <= top) {
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 16)) != 4707198747792265777) {
+        return false;
+    }
+    if (load_i64(ptr(i64(pixels) - 8)) <
+        i64(bottom - 1) * i64(width) + i64(right)) {
+        return false;
+    }
+    let pair: i64 = (i64(color) & 4294967295) |
+                    ((i64(color) & 4294967295) << 32);
+    let count: i32 = right - left;
+    let row0: ptr = ptr(i64(pixels) +
+                        (i64(top) * i64(width) + i64(left)) * 4);
+    let i: i32 = 0;
+    while (i + 1 < count) {
+        store_i64(ptr(i64(row0) + i64(i) * 4), pair);
+        i = i + 2;
+    }
+    if (i < count) {
+        store_u8(ptr(i64(row0) + i64(i) * 4), color & 255);
+        store_u8(ptr(i64(row0) + i64(i) * 4 + 1),
+                 (color >> 8) & 255);
+        store_u8(ptr(i64(row0) + i64(i) * 4 + 2),
+                 (color >> 16) & 255);
+        store_u8(ptr(i64(row0) + i64(i) * 4 + 3),
+                 i32((i64(color) >> 24) & 255));
+    }
+    let rows: i32 = bottom - top;
+    if (left == 0 && right == width) {
+        // Contiguous: doubling memcpy from the first row.
+        let filled: i64 = i64(width) * 4;
+        let total: i64 = i64(width) * i64(rows) * 4;
+        while (filled < total) {
+            let chunk: i64 = filled;
+            if (chunk > total - filled) {
+                chunk = total - filled;
+            }
+            let ignored: ptr = memcpy(
+                ptr(i64(row0) + filled), row0, chunk);
+            filled = filled + chunk;
+        }
+    } else {
+        let y: i32 = 1;
+        while (y < rows) {
+            let ignored: ptr = memcpy(
+                ptr(i64(row0) + i64(y) * i64(width) * 4),
+                row0, i64(count) * 4);
+            y = y + 1;
+        }
+    }
+    return true;
+}
+
 // Alpha span blend for the retained raster (dialog/option
 // mask, pressed/disabled state layers): the .t per-pixel
 // path pays ~9 SDIV per pixel (no constant-division
@@ -1519,6 +1656,40 @@ fn td_hui_native_alpha_span(pixels: ptr, width: i32, y: i32,
     let base: i64 = (i64(y) * i64(width) + i64(left)) * 4;
     let count: i32 = right - left;
     let i: i32 = 0;
+    // 4px per round (dialog mask is a full-screen span:
+    // 3.27M px on device, ghost audit defect 6附带).
+    while (i + 3 < count) {
+        let dst: ptr = ptr(i64(pixels) + base + i64(i) * 4);
+        let quad0: i64 = load_i64(dst);
+        let quad1: i64 = load_i64(ptr(i64(dst) + 8));
+        let out0: i64 = 0;
+        let out1: i64 = 0;
+        let k: i32 = 0;
+        while (k < 4) {
+            let pair: i64 = quad0;
+            if (k >= 2) { pair = quad1; }
+            let px: i64 = (pair >> ((k & 1) * 32)) & 4294967295;
+            let dst_r: i32 = i32(px & 255);
+            let dst_g: i32 = i32((px >> 8) & 255);
+            let dst_b: i32 = i32((px >> 16) & 255);
+            let dst_a: i32 = i32((px >> 24) & 255);
+            let r: i32 = td_hui_div255(pre_r + dst_r * rem);
+            let g: i32 = td_hui_div255(pre_g + dst_g * rem);
+            let b: i32 = td_hui_div255(pre_b + dst_b * rem);
+            let a: i32 = src_a + td_hui_div255(dst_a * rem);
+            let out_px: i64 = i64(r) | (i64(g) << 8) |
+                              (i64(b) << 16) | (i64(a) << 24);
+            if (k < 2) {
+                out0 = out0 | (out_px << (k * 32));
+            } else {
+                out1 = out1 | (out_px << ((k - 2) * 32));
+            }
+            k = k + 1;
+        }
+        store_i64(dst, out0);
+        store_i64(ptr(i64(dst) + 8), out1);
+        i = i + 4;
+    }
     while (i + 1 < count) {
         let dst: ptr = ptr(i64(pixels) + base + i64(i) * 4);
         let pair: i64 = load_i64(dst);
