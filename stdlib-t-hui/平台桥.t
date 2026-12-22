@@ -512,6 +512,7 @@
 		int 模式 = #mem<安卓应用.取安卓应用>().getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
 		#mem<主题.设置系统深色>(模式 == android.content.res.Configuration.UI_MODE_NIGHT_YES);
 		float 字体缩放 = #mem<安卓应用.取安卓应用>().getResources().getConfiguration().fontScale;
+		android.util.Log.i("HUI", "hui fontScale=" + 字体缩放 + " source=app");
 		#mem<主题.设置字体缩放千分>((int) (字体缩放 * 1000.0f));
 		@end
 	结束 方法
@@ -1099,6 +1100,7 @@
 			光栅.设置表面(表面宽, 表面高, 原生密度, 有效内容左(), 有效内容上())
 		结束 如果
 		主题.设置系统深色(原生表面深色())
+		主题.设置字体缩放千分(HUI原生输入法宿主.取字体缩放千分())
 		绘制原生帧()
 	结束 方法
 
@@ -1317,15 +1319,34 @@
 	结束 方法
 
 	// 系统字体缩放千分（B1）：AConfiguration 无 fontScale
-	// 字段，借已登记的最小 IME View 上下文读 Configuration
-	// （只读配置，不扩绘制/触摸 Java 面）。未装回 1000。
+	// 字段，只读 Configuration（不扩绘制/触摸 Java 面）。
+	// device77 未实证根因：旧实现只借最小 IME View 上下文，
+	// 而预安装在设置根布局时画板 peer 上下文还不是 Activity、
+	// 安装被跳过，无输入组件的页面（如文本探针）永远装不上，
+	// 静默回 1000，用户调大系统字体原生不跟随。改：IME View
+	// 已装用其上下文，未装走 Application 上下文兜底（与安卓
+	// 窗口同步系统深色同源，ActivityThread.currentApplication），
+	// 两路都无才回 1000；日志带 source 供判定实证走的哪路。
 	@静态
 	方法 取字体缩放千分() : 整数
 		@code
-		if (huiNativeImeView == null) return 1000;
-		float 字体缩放 = huiNativeImeView.getContext().getResources()
+		android.content.Context 上下文 = null;
+		String 来源 = "none";
+		if (huiNativeImeView != null) {
+			上下文 = huiNativeImeView.getContext();
+			来源 = "ime";
+		} else {
+			上下文 = #mem<安卓应用.取安卓应用>();
+			if (上下文 != null) 来源 = "app";
+		}
+		if (上下文 == null) {
+			android.util.Log.i("HUI", "hui fontScale=1.0 source=none");
+			return 1000;
+		}
+		float 字体缩放 = 上下文.getResources()
 			.getConfiguration().fontScale;
-		android.util.Log.i("HUI", "hui fontScale=" + 字体缩放);
+		android.util.Log.i("HUI", "hui fontScale=" + 字体缩放
+			+ " source=" + 来源);
 		return (int) (字体缩放 * 1000.0f);
 		@end
 	结束 方法

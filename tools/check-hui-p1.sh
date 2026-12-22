@@ -46,6 +46,15 @@ if command -v strings >/dev/null 2>&1; then
     unzip -p "$TMP/textprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/text.so" 2>/dev/null || true
     grep -aq "…" "$TMP/text.so" || {
         echo "FAIL B1 native so missing ellipsis"; exit 1; }
+    # device77: native fontScale only via IME view context, never
+    # installed on input-less pages -> silent 1000. Fix falls back
+    # to Application context and logs source=app/ime; old dex has
+    # no source= string (old FAIL).
+    unzip -p "$TMP/textprobe-native.apk" classes.dex >"$TMP/text-native.dex" 2>/dev/null || true
+    grep -aq "source=" "$TMP/text-native.dex" || {
+        echo "FAIL B1 native dex missing fontScale source fallback"; exit 1; }
+    grep -aq "source=app" "$TMP/text.dex" || {
+        echo "FAIL B1 activity dex missing fontScale source log"; exit 1; }
     echo "PASS B1 text ellipsis + fontScale sync needles"
 fi
 
