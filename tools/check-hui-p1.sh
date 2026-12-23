@@ -1768,6 +1768,283 @@ print(f"semantic probe nodes={len(snap['nodes'])} snapshot={snap_bytes}B diff1={
 PYEOF
     echo "FAIL semantic probe assertions"; cat "$TMP/hui-sem.out"; exit 1; }
 echo "PASS semantic frame snapshot/diff/actions probe (S0/S1)"
+# 语义桥 S2 动作分发 (2026-12-23): 选择器解析/版本
+# 校验/虚拟动作或触摸回退 via/等静默/结果包 + 指令集
+# v0; 子类覆写尾部委托 基础语义动作处理 修长按被吞
+# (S2 前按钮等覆写只认自身动作)。源码针旧树必 FAIL
+# (无 HUI语义执行器/长按回退), 新树 PASS;
+# 行为靠无头探针动作序列跑设置页 + 旧版本拒绝 +
+# 多命中不猜 + 结果 JSON python 独立对账。
+for needle in "类 HUI语义执行器" "类 HUI语义选择器" \
+    "类 HUI语义指令集" "方法 执行(指令表" "ambiguous-selector" \
+    "stale-version" "node-disabled"; do
+    grep -q "$needle" stdlib-t-hui/语义.t || {
+        echo "FAIL semantic executor missing $needle (S2)"; exit 1; }
+done
+# 长按基类回退: 子类覆写只认自身动作, 执行器/无障碍
+# 经 启用长按 直发处理长按 (组件基类加委托方法触发
+# linux 探针段错误, 委托路线弃用, 见 S2 报告)。
+grep -q "目标组件.处理长按()" stdlib-t-hui/语义.t || {
+    echo "FAIL executor longpress fallback missing (S2)"; exit 1; }
+grep -q "组件.处理长按()" stdlib-t-hui/平台桥.t || {
+    echo "FAIL a11y longpress fallback missing (S2)"; exit 1; }
+grep -q "类 HUI窗口语义场景" stdlib-t-hui/平台桥.t || {
+    echo "FAIL window semantic scene adapter missing (S2)"; exit 1; }
+build_verify semanticprobe examples/hui-semantic/main.t
+cat >"$TMP/hui-s2.t" <<'TEOF'
+包名 探针.语义动作
+
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[sem.root]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+	@组件配置({标题=[[语义探针]], 显示返回=真, 标识=[[sem.topbar]]}, 父布局=主布局)
+	变量 顶栏组件 : 顶栏
+	@组件配置({权重=1, 标识=[[sem.scroll]]}, 父布局=主布局)
+	变量 滚动区 : 滚动容器
+	@组件配置({间距=14, 内边距=20, 标识=[[sem.content]]}, 父布局=滚动区)
+	变量 内容布局 : 纵向布局
+	@组件配置({文本=[[就绪]], 字号=14, 标识=[[sem.status]]}, 父布局=内容布局)
+	变量 状态文本 : 文本组件
+	@组件配置({标签=[[姓名]], 提示文本=[[请输入姓名]], 文本=[[结绳]], 标识=[[sem.name]]}, 父布局=内容布局)
+	变量 姓名输入 : 输入框
+	@组件配置({标签=[[主题]], 选项=[[MD亮|MD暗|HUI亮|HUI暗]], 选中索引=0, 标识=[[sem.theme]]}, 父布局=内容布局)
+	变量 主题下拉 : 下拉选择
+	@组件配置({标签=[[城市]], 选项=[[北京|上海|广州|深圳]], 文本=[[北京]], 标识=[[sem.city]]}, 父布局=内容布局)
+	变量 城市组合 : 组合框
+	@组件配置({文本=[[深色模式]], 标识=[[sem.dark]]}, 父布局=内容布局)
+	变量 深色开关 : 开关组件
+	@组件配置({文本=[[触摸回退目标]], 字号=16, 标识=[[sem.touch]]}, 父布局=内容布局)
+	变量 触摸文本 : 文本组件
+	@组件配置({文本=[[重复按钮]], 宽度=-1, 标识=[[sem.dup1]]}, 父布局=内容布局)
+	变量 重复一 : 按钮组件
+	@组件配置({文本=[[重复按钮]], 宽度=-1, 标识=[[sem.dup2]]}, 父布局=内容布局)
+	变量 重复二 : 按钮组件
+	@组件配置({文本=[[禁用按钮]], 宽度=-1, 标识=[[sem.disabled]]}, 父布局=内容布局)
+	变量 禁用按钮 : 按钮组件
+	@组件配置({文本=[[长按按钮]], 启用长按=真, 宽度=-1, 标识=[[sem.long]]}, 父布局=内容布局)
+	变量 长按按钮 : 按钮组件
+	@组件配置({文本=[[打开对话框]], 宽度=-1, 标识=[[sem.dialog.open]]}, 父布局=内容布局)
+	变量 对话框按钮 : 按钮组件
+	变量 对话框实例 : 对话框组件?
+	变量 长按计数 : 整数 = 0
+	变量 重复计数 : 整数 = 0
+	方法 设状态(文本内容 : 文本)
+		状态文本.文本 = 文本内容
+	结束 方法
+	事件 姓名输入:文本改变()
+		设状态([[姓名：]] + 姓名输入.文本)
+	结束 事件
+	事件 主题下拉:选中改变()
+		设状态([[主题：]] + 主题下拉.选中文本)
+	结束 事件
+	事件 城市组合:选中改变()
+		设状态([[城市：]] + 城市组合.选中文本)
+	结束 事件
+	事件 深色开关:选中改变()
+		如果 深色开关.选中 则
+			设状态([[深色模式：开]])
+		否则
+			设状态([[深色模式：关]])
+		结束 如果
+	结束 事件
+	事件 重复一:被单击()
+		重复计数 = 重复计数 + 1
+	结束 事件
+	事件 重复二:被单击()
+		重复计数 = 重复计数 + 10
+	结束 事件
+	事件 长按按钮:被长按()
+		长按计数 = 长按计数 + 1
+	结束 事件
+	事件 对话框按钮:被单击()
+		如果 对话框实例 == 空 则
+			对话框实例 = 创建 对话框组件
+			对话框实例.标题 = [[确认操作]]
+			对话框实例.内容 = [[确定要继续吗？]]
+			订阅事件 对话框实例
+		结束 如果
+		变量 对话框引用 : 对话框组件 = 对话框实例
+		对话框引用.显示()
+	结束 事件
+	事件 对话框实例:确认()
+		设状态([[对话框：确认]])
+	结束 事件
+	事件 对话框实例:取消()
+		设状态([[对话框：取消]])
+	结束 事件
+结束 类
+
+类 探针场景 : HUI语义场景
+	变量 窗口 : 启动窗口?
+	变量 触摸计数 : 整数 = 0
+	方法 取根() : 组件基类
+		返回 窗口.取根布局()
+	结束 方法
+	方法 取浮层() : 组件基类
+		返回 窗口.取浮层()
+	结束 方法
+	方法 重排布()
+		变量 根 : 组件基类 = 窗口.取根布局()
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+		变量 浮层 : 组件基类 = 窗口.取浮层()
+		如果 浮层 != 空 则
+			浮层.测量(411.0, 914.0)
+			浮层.排布(0.0, 0.0, 411.0, 914.0)
+		结束 如果
+	结束 方法
+	方法 合成点按(横 : 小数, 纵 : 小数, 长按 : 逻辑型) : 逻辑型
+		变量 目标 : 组件基类?
+		变量 浮层 : 组件基类 = 窗口.取浮层()
+		如果 浮层 != 空 则
+			目标 = 浮层.命中呈现(横, 纵)
+		结束 如果
+		如果 目标 == 空 则
+			目标 = 窗口.取根布局().命中呈现(横, 纵)
+		结束 如果
+		如果 目标 == 空 则
+			返回 假
+		结束 如果
+		触摸计数 = 触摸计数 + 1
+		目标.处理触摸(HUI触摸.按下, 横, 纵)
+		目标.处理触摸(HUI触摸.抬起, 横, 纵)
+		返回 真
+	结束 方法
+	方法 合成拖动(横 : 小数, 纵 : 小数, 纵移 : 小数) : 逻辑型
+		变量 目标 : 组件基类 = 窗口.取根布局().命中呈现(横, 纵)
+		如果 目标 == 空 则
+			返回 假
+		结束 如果
+		触摸计数 = 触摸计数 + 1
+		目标.处理触摸(HUI触摸.按下, 横, 纵)
+		目标.处理触摸(HUI触摸.移动, 横, 纵 + 纵移)
+		目标.处理触摸(HUI触摸.抬起, 横, 纵 + 纵移)
+		返回 真
+	结束 方法
+结束 类
+
+类 启动类
+	@静态
+	方法 打印结果(名 : 文本, 结果 : HUI语义结果)
+		控制台.输出行(名 + [[=]] + 结果.结果JSON())
+	结束 方法
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口 : 启动窗口 = 创建 启动窗口
+		窗口.禁用按钮.可用 = 假
+		变量 场景 : 探针场景 = 创建 探针场景
+		场景.窗口 = 窗口
+		场景.密度 = 2.625
+		场景.宽dp = 411.0
+		场景.高dp = 914.0
+		变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
+		执行器.场景 = 场景
+		变量 主表 : HUI语义指令[18]
+		主表[0] = HUI语义指令集.设文本(HUI语义指令集.按标识([[sem.name]]), [[李四]])
+		主表[1] = HUI语义指令集.断言文本(HUI语义指令集.按标识([[sem.status]]), [[姓名：李四]])
+		主表[2] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.theme]]))
+		主表[3] = HUI语义指令集.等待节点(HUI语义指令集.按标签角色([[MD暗]], HUI语义.列表项), 2000)
+		主表[4] = HUI语义指令集.点按(HUI语义指令集.按标签角色([[MD暗]], HUI语义.列表项))
+		主表[5] = HUI语义指令集.断言文本(HUI语义指令集.按标识([[sem.status]]), [[主题：MD暗]])
+		主表[6] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.city]]))
+		主表[7] = HUI语义指令集.等待节点(HUI语义指令集.按标签角色([[上海]], HUI语义.列表项), 2000)
+		主表[8] = HUI语义指令集.点按(HUI语义指令集.按标签角色([[上海]], HUI语义.列表项))
+		主表[9] = HUI语义指令集.断言文本(HUI语义指令集.按标识([[sem.status]]), [[城市：上海]])
+		主表[10] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.dark]]))
+		主表[11] = HUI语义指令集.断言文本(HUI语义指令集.按标识([[sem.status]]), [[深色模式：开]])
+		主表[12] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.dialog.open]]))
+		主表[13] = HUI语义指令集.等待节点(HUI语义指令集.按标签角色([[确定]], HUI语义.按钮), 2000)
+		主表[14] = HUI语义指令集.点按(HUI语义指令集.按标签角色([[确定]], HUI语义.按钮))
+		主表[15] = HUI语义指令集.断言文本(HUI语义指令集.按标识([[sem.status]]), [[对话框：确认]])
+		主表[16] = HUI语义指令集.等待消失(HUI语义指令集.按标签角色([[确定]], HUI语义.按钮), 2000)
+		主表[17] = HUI语义指令集.休眠(10)
+		变量 主结果 : HUI语义结果 = 执行器.执行(主表, 0)
+		打印结果([[主结果]], 主结果)
+		变量 旧表 : HUI语义指令[1]
+		旧表[0] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.dark]]))
+		打印结果([[旧版本结果]], 执行器.执行(旧表, 主结果.版本 + 100))
+		变量 多表 : HUI语义指令[1]
+		多表[0] = HUI语义指令集.点按(HUI语义指令集.按标签([[重复按钮]]))
+		打印结果([[多命中结果]], 执行器.执行(多表, 0))
+		变量 索引表 : HUI语义指令[1]
+		索引表[0] = HUI语义指令集.点按(HUI语义指令集.按标签([[重复按钮]]).第几个(1))
+		打印结果([[索引结果]], 执行器.执行(索引表, 0))
+		控制台.输出行([[重复计数=]] + 窗口.重复计数.到文本())
+		变量 禁用表 : HUI语义指令[1]
+		禁用表[0] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.disabled]]))
+		打印结果([[禁用结果]], 执行器.执行(禁用表, 0))
+		变量 杂表 : HUI语义指令[5]
+		杂表[0] = HUI语义指令集.长按(HUI语义指令集.按标识([[sem.long]]))
+		杂表[1] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.touch]]))
+		杂表[2] = HUI语义指令集.滚动(HUI语义指令集.按标识([[sem.scroll]]), [[200]])
+		杂表[3] = HUI语义指令集.断言节点(HUI语义指令集.按标签包含([[打开对话]]))
+		杂表[4] = HUI语义指令集.快照()
+		打印结果([[杂项结果]], 执行器.执行(杂表, 0))
+		控制台.输出行([[长按计数=]] + 窗口.长按计数.到文本())
+		控制台.输出行([[触摸计数=]] + 场景.触摸计数.到文本())
+		变量 超时表 : HUI语义指令[1]
+		超时表[0] = HUI语义指令集.等待节点(HUI语义指令集.按标识([[sem.nope]]), 200)
+		打印结果([[超时结果]], 执行器.执行(超时表, 0))
+		变量 睡表 : HUI语义指令[1]
+		睡表[0] = HUI语义指令集.休眠(99999)
+		打印结果([[超睡结果]], 执行器.执行(睡表, 0))
+		控制台.输出行([[S2探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/图标.t "$TMP/hui-s2.t" \
+    -o "$TMP/hui-s2" >"$TMP/hui-s2.build.log" 2>&1 || {
+    echo "FAIL S2 probe build"; tail -5 "$TMP/hui-s2.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-s2" >"$TMP/hui-s2.out" 2>&1 || {
+    echo "FAIL S2 probe run"; cat "$TMP/hui-s2.out"; exit 1; }
+python3 - "$TMP/hui-s2.out" <<'PYEOF' || {
+import json, sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+res, kv = {}, {}
+for line in lines:
+    if '结果=' in line:
+        k, v = line.split('=', 1); res[k] = json.loads(v)
+    elif '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+assert kv.get('S2探针') == '通过', kv
+main = res['主结果']
+assert main['ok'] and main['failedStep'] == -1 and main['quiet'], main
+assert len(main['steps']) == 18 and all(s['ok'] for s in main['steps']), main['steps']
+vias = [s['via'] for s in main['steps']]
+assert vias[0] == 'semantic' and vias[2] == 'semantic' and vias[4] == 'semantic', vias
+assert vias[6] == 'semantic' and vias[14] == 'semantic' and vias[17] == 'sleep', vias
+assert main['diff']['treeVersion'] == main['treeVersion'] > main['baseVersion'], main['diff']
+stale = res['旧版本结果']
+assert not stale['ok'] and stale['error'] == 'stale-version', stale
+assert stale['snapshot']['treeVersion'] == stale['treeVersion'], stale
+assert stale['steps'] == [], stale
+amb = res['多命中结果']
+assert not amb['ok'] and amb['error'] == 'ambiguous-selector' and amb['failedStep'] == 0, amb
+assert 'snapshot' in amb, amb
+idx = res['索引结果']
+assert idx['ok'] and kv['重复计数'] == '10', (idx, kv)
+dis = res['禁用结果']
+assert not dis['ok'] and dis['error'] == 'node-disabled', dis
+misc = res['杂项结果']
+assert misc['ok'], misc
+mv = [s['via'] for s in misc['steps']]
+assert mv == ['semantic', 'touch', 'semantic', 'assert', 'snapshot'], mv
+assert kv['长按计数'] == '1' and int(kv['触摸计数']) >= 1, kv
+assert 'snapshot' in misc, misc
+tout = res['超时结果']
+assert not tout['ok'] and tout['error'] == 'wait-timeout', tout
+slp = res['超睡结果']
+assert not slp['ok'] and slp['error'] == 'sleep-too-long', slp
+print(f"S2 probe main steps=18 treeVersion={main['treeVersion']} diff_ops={len(main['diff']['ops'])}")
+PYEOF
+    echo "FAIL S2 probe assertions"; cat "$TMP/hui-s2.out"; exit 1; }
+echo "PASS semantic action dispatch probe (S2)"
 # B3 选项形态行为探针 (Linux+qemu): 模型拆拼/复制隔离/
 # 禁用清理/顺序无关、浮层翻转几何/滚动钳制/语义子项。
 # 旧树: 文本数组元素赋值 type mismatch 编译失败即旧
