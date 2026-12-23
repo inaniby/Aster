@@ -409,16 +409,16 @@ TEOF
 hui_headless() {
     # $1=binary $2=out-prefix; returns qemu exit code, output in $2.out
     "$1" build-t --linux-static "$TMP/hui-stub.t" \
-        stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+        stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
         stdlib-t-hui/文本.t stdlib-t-hui/按钮.t \
         stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-headless.t" \
         -o "$2" >"$2.build.log" 2>&1 || { cat "$2.build.log"; return 1; }
     qemu-aarch64 "$2" >"$2.out" 2>&1
 }
 hui_headless "$BIN" "$TMP/headless" || { cat "$TMP/headless.out"; exit 1; }
-for want in "根=非空" "子组件数=3" "子0 左=96 上=366" \
-            "子2 左=95 上=499 宽=220 高=48" "文字数=3" \
-            "命中=非空" "单击数=1" "按钮内容高=48"; do
+for want in "根=非空" "子组件数=3" "子0 左=96 上=370" \
+            "子2 左=95 上=503 宽=220 高=40" "文字数=3" \
+            "命中=非空" "单击数=1" "按钮内容高=40"; do
     grep -q "$want" "$TMP/headless.out" || {
         echo "FAIL headless HUI probe missing: $want"
         cat "$TMP/headless.out"; exit 1; }
@@ -426,7 +426,7 @@ done
 echo "PASS headless HUI measure/layout/draw/hit (bare-call + float-compare)"
 if [ -n "${ASTER_OLD:-}" ]; then
     if hui_headless "$ASTER_OLD" "$TMP/headless-old" && \
-       grep -q "子2 左=95 上=499 宽=220 高=48" "$TMP/headless-old.out"; then
+       grep -q "子2 左=95 上=503 宽=220 高=40" "$TMP/headless-old.out"; then
         echo "FAIL old binary headless probe already renders (old-fail shape gone)"
         cat "$TMP/headless-old.out"; exit 1
     fi
@@ -865,7 +865,7 @@ cat >"$TMP/hui-raster.t" <<'TEOF'
 TEOF
 hui_raster() {
     "$1" build-t --linux-static "$TMP/hui-stub.t" \
-        stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+        stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
         stdlib-t-hui/文本.t stdlib-t-hui/按钮.t \
         stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-raster.t" \
         -o "$2" >"$2.build.log" 2>&1 || { cat "$2.build.log"; return 1; }

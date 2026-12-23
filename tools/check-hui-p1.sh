@@ -625,7 +625,7 @@ cat >"$TMP/hui-geo.t" <<'TEOF'
 结束 类
 TEOF
 "$BIN" build-t --linux-static "$TMP/hui-geo-stub.t" \
-    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
     stdlib-t-hui/选择.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-geo.t" \
     -o "$TMP/hui-geo" >"$TMP/hui-geo.build.log" 2>&1 || {
@@ -1175,7 +1175,7 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 结束 类
 TEOF
 "$BIN" build-t --linux-static "$TMP/hui-blit-stub.t" \
-    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
     stdlib-t-hui/滚动.t stdlib-t-hui/按钮.t stdlib-t-hui/文本.t \
     stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-blit.t" \
     -o "$TMP/hui-blit" >"$TMP/hui-blit.build.log" 2>&1 || {
@@ -1645,7 +1645,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 结束 类
 TEOF
 "$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
-    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
     stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
     stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
@@ -1884,7 +1884,7 @@ cat >"$TMP/hui-options.t" <<'TEOF'
 结束 类
 TEOF
 "$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
-    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
     stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
     stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
@@ -2170,7 +2170,7 @@ cat >"$TMP/hui-presentation.t" <<'TEOF'
 结束 类
 TEOF
 "$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
-    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
     stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
     stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
@@ -2349,7 +2349,7 @@ cat >"$TMP/hui-gesture.t" <<'TEOF'
 结束 类
 TEOF
 "$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
-    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
     stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
     stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
@@ -2567,7 +2567,7 @@ L+=r'''
 open(sys.argv[1],'w').write('\n'.join(L)+'\n')
 PYEOF6
 "$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
-    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
     stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
     stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
@@ -2723,7 +2723,7 @@ cat >"$TMP/hui-platform.t" <<'TEOF'
 结束 类
 TEOF
 "$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
-    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
     stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
     stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
@@ -2790,7 +2790,7 @@ cat >"$TMP/hui-sem-bad.t" <<'TEOF'
 TEOF
 for leg in dup bad; do
     if "$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
-        stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+        stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
         stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
         stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
         stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
@@ -2804,6 +2804,121 @@ grep -q "duplicate semantic identifier" "$TMP/hui-sem-dup.log" || {
 grep -q "not a valid semantic identifier" "$TMP/hui-sem-bad.log" || {
     echo "FAIL invalid identifier not named"; cat "$TMP/hui-sem-bad.log"; exit 1; }
 echo "PASS identifier compile-time validation (S0)"
+
+# 阶段 C 主题完整化: 四家族探针双载体 + 状态栏避让
+# dex 针 (旧树无 status_bar_height/statusOffset 必
+# FAIL) + qemu 令牌/嵌套/种子/整型替换断言 (旧树无
+# 样式.t/生效家族/进入子树, 编译必 FAIL)。
+build_verify themeprobe examples/hui-theme/main.t
+if command -v strings >/dev/null 2>&1; then
+    for carrier in activity native; do
+        unzip -p "$TMP/themeprobe-$carrier.apk" classes.dex >"$TMP/theme-$carrier.dex" 2>/dev/null || true
+        for needle in status_bar_height getInsetsIgnoringVisibility statusOffset; do
+            grep -aq "$needle" "$TMP/theme-$carrier.dex" || {
+                echo "FAIL C $carrier dex missing $needle"; exit 1; }
+        done
+    done
+    echo "PASS C status-bar offset needles both carriers"
+fi
+cat >"$TMP/hui-theme.t" <<'TEOF'
+包名 探针.主题
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		主题.设置家族(主题.MD亮)
+		打印逻辑([[MD亮主色]], (主题.主色 & 16777215) == 0X6750A4)
+		打印逻辑([[MD亮背景]], (主题.背景色 & 16777215) == 0XFFFBFE)
+		打印逻辑([[MD亮正文]], 主题.正文大字号 == 16.0)
+		打印逻辑([[MD亮禁用]], 主题.禁用透明度 == 0.38)
+		打印逻辑([[MD涟漪]], 主题.涟漪启用)
+		主题.设置家族(主题.MD暗)
+		打印逻辑([[MD暗主色]], (主题.主色 & 16777215) == 0XD0BCFF)
+		打印逻辑([[MD暗遮罩]], (主题.遮罩色 & 16777215) == 0)
+		主题.设置家族(主题.HUI亮)
+		打印逻辑([[HUI亮主色]], (主题.主色 & 16777215) == 0X1763EB)
+		打印逻辑([[HUI亮正文]], 主题.正文大字号 == 15.0)
+		打印逻辑([[HUI亮字重]], 主题.标题字重 == 600)
+		打印逻辑([[HUI亮阴影]], 主题.阴影高 == 24.0)
+		打印逻辑([[玻璃模糊]], 主题.玻璃模糊栏 == 10.0 且 主题.玻璃模糊可用 == 假)
+		主题.设置家族(主题.HUI暗)
+		打印逻辑([[HUI暗主色]], (主题.主色 & 16777215) == 0X326FDC)
+		打印逻辑([[HUI暗轮廓]], 主题.轮廓色 == 0X38CCDDFF)
+		// 子树嵌套压栈/恢复 + 逐令牌覆盖
+		主题.设置家族(主题.MD亮)
+		变量 嵌套 : 纵向布局 = 创建 纵向布局
+		嵌套.主题家族 = 3
+		变量 已进入 : 逻辑型 = 主题.进入子树(嵌套)
+		打印逻辑([[嵌套生效]], 已进入 且 主题.生效家族 == 3 且 (主题.主色 & 16777215) == 0X326FDC)
+		主题.退出子树(嵌套, 已进入)
+		打印逻辑([[嵌套恢复]], 主题.生效家族 == 0 且 (主题.主色 & 16777215) == 0X6750A4)
+		变量 覆盖 : 纵向布局 = 创建 纵向布局
+		覆盖.主题主色 = 0XFFB3261E
+		变量 已进入二 : 逻辑型 = 主题.进入子树(覆盖)
+		打印逻辑([[逐令牌覆盖]], 已进入二 且 (主题.主色 & 16777215) == 0XB3261E 且 (主题.背景色 & 16777215) == 0XFFFBFE)
+		主题.退出子树(覆盖, 已进入二)
+		// 种子色只覆盖主色
+		主题.设置主题色(0XFF00696D)
+		打印逻辑([[种子主色]], (主题.主色 & 16777215) == 0X00696D 且 (主题.主容器色 & 16777215) == 0XEADDFF)
+		主题.设置主题色(0)
+		打印逻辑([[种子清除]], (主题.主色 & 16777215) == 0X6750A4)
+		// 样式整型替换无字段合并 + 家族派生
+		变量 自定义 : 按钮样式 = 创建 按钮样式
+		自定义.填充色 = 0XFFB3261E
+		主题样式.设置按钮样式(自定义)
+		打印逻辑([[整型替换]], 主题样式.取按钮样式().圆角 == 0.0)
+		主题样式.清除全部覆盖()
+		打印逻辑([[MD按钮派生]], 主题样式.取按钮样式().圆角 == 20.0)
+		打印逻辑([[MD输入派生]], 主题样式.取输入框样式().最小高 == 56.0)
+		主题.设置家族(主题.HUI亮)
+		打印逻辑([[HUI按钮派生]], 主题样式.取按钮样式().圆角 == 10.0)
+		打印逻辑([[HUI输入派生]], 主题样式.取输入框样式().最小高 == 40.0)
+		打印逻辑([[HUI下拉派生]], 主题样式.取下拉选择样式().最小项高 == 38.0)
+		控制台.输出行([[主题探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    "$TMP/hui-theme.t" -o "$TMP/hui-theme" \
+    >"$TMP/hui-theme.build.log" 2>&1 || {
+    echo "FAIL C theme probe build"; tail -5 "$TMP/hui-theme.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-theme" >"$TMP/hui-theme.out" 2>&1 || {
+    echo "FAIL C theme probe run"; cat "$TMP/hui-theme.out"; exit 1; }
+python3 - "$TMP/hui-theme.out" <<'PYEOF9' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {k:'1' for k in ['MD亮主色','MD亮背景','MD亮正文','MD亮禁用','MD涟漪',
+ 'MD暗主色','MD暗遮罩','HUI亮主色','HUI亮正文','HUI亮字重','HUI亮阴影',
+ '玻璃模糊','HUI暗主色','HUI暗轮廓','嵌套生效','嵌套恢复','逐令牌覆盖',
+ '种子主色','种子清除','整型替换','MD按钮派生','MD输入派生','HUI按钮派生',
+ 'HUI输入派生','HUI下拉派生']}
+exp['主题探针'] = '通过'
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+PYEOF9
+    echo "FAIL C theme probe assertions"; cat "$TMP/hui-theme.out"; exit 1; }
+echo "PASS C theme tokens/nested/seed/style probe (25 assertions)"
 
 
 echo "check-hui-p1 PASS"

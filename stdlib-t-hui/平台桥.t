@@ -14,9 +14,17 @@
 // 两条路的分支都写 如果 原生表面是否启用()，lowering 只
 // 降被选分支：原生包不引用安卓宿主/适配器/Paint 测量，
 // 安卓窗口包不引用原生表面原语/光栅/字形。
-// inset：安卓窗口非沉浸、系统避让状态栏 + 填充系统界面；
-// 原生窗口用 ANativeActivity content rect 作内容区偏移，
-// 背景填满整表面，根布局占内容区。
+// inset：targetSdk 35 edge-to-edge 双载体均全屏
+// (device92 状态栏令牌恒 0、用户主屏亲测原生内容
+// 顶到状态栏下)。阶段 C 修复: 状态栏高读
+// getInsets + getInsetsIgnoringVisibility + 系统
+// dimen status_bar_height 三路取大 (虚拟屏无状态
+// 栏 inset 时 dimen 仍给真实高), 内容顶偏移 =
+// 状态栏高 - 宿主屏位顶 (系统已避让时不双扣),
+// 双载体同口径: 安卓窗口绘制平移/触摸扣减/无障碍
+// bounds 偏移, 原生有效内容上取 content rect 与
+// 状态偏移大者 (触摸/光栅偏移/无障碍同源)。背景
+// 仍填满整表面, 状态栏区由背景色填充。
 
 // 安卓窗口文本测量（Paint）：与 HUI安卓画布 绘制同通道。
 // 测量专用画笔与绘制画笔分开（旧坑：测量改共享画笔颜色
@@ -541,6 +549,7 @@
 	// px quads, log only on change (listener fires per
 	// IME animation frame). Kinds match HUI平台 边距_*.
 	public static int[] huiInsetLast = new int[12];
+	public static int huiStatusOffsetPx = 0;
 	public static float huiDensity(android.view.View v) {
 		android.view.Display display = v.getDisplay();
 		if (display != null) {
@@ -574,7 +583,26 @@
 			quad[1] = insets.getSystemWindowInsetTop();
 			quad[7] = insets.getSystemWindowInsetBottom();
 		}
-		boolean changed = false;
+		// Status bar height fallback (stage C): edge-to-
+		// edge / virtual display may report 0 inset.
+		if (android.os.Build.VERSION.SDK_INT >= 30) {
+			int ignoring = insets.getInsetsIgnoringVisibility(
+				android.view.WindowInsets.Type.statusBars()).top;
+			if (ignoring > quad[1]) quad[1] = ignoring;
+		}
+		if (quad[1] <= 0) {
+			int resId = v.getResources().getIdentifier(
+				"status_bar_height", "dimen", "android");
+			if (resId > 0) quad[1] = v.getResources()
+				.getDimensionPixelSize(resId);
+		}
+		int[] loc = new int[2];
+		v.getLocationOnScreen(loc);
+		int offset = quad[1] - loc[1];
+		if (offset < 0) offset = 0;
+		if (offset > quad[1]) offset = quad[1];
+		boolean changed = offset != huiStatusOffsetPx;
+		huiStatusOffsetPx = offset;
 		for (int i = 0; i < 12; i++)
 			if (quad[i] != huiInsetLast[i]) changed = true;
 		if (!changed) return;
@@ -586,7 +614,8 @@
 				quad[o + 2], quad[o + 3], density);
 		}
 		android.util.Log.i("HUI", "hui insets statusTop="
-			+ quad[1] + " navBottom=" + quad[7]
+			+ quad[1] + " statusOffset=" + huiStatusOffsetPx
+			+ " navBottom=" + quad[7]
 			+ " cutoutTop=" + quad[9] + " carrier=" + carrier);
 	}
 	public static class HUIHostView extends android.view.View {
@@ -1017,6 +1046,14 @@
 		@end
 	结束 方法
 
+	// 状态栏内容顶偏移 px (阶段 C, 系统已避让为 0)。
+	@静态
+	方法 取状态栏偏移px() : 整数
+		@code
+		return huiStatusOffsetPx;
+		@end
+	结束 方法
+
 	// IME inset 稳定值应用 (device81): 监听只记录待
 	// 应用值并转交此处延迟 80ms; 期间有新值代次不符
 	// 作废, 动画逐帧不重排, 稳定后一次收缩+滚入。
@@ -1062,17 +1099,19 @@
 		// 键盘避让 (device81): 内容高扣 IME inset,
 		// 收缩触发排布根主体滚入焦点; 背景仍填满画布,
 		// 键盘区由键盘盖住。收起 inset 回 0 高恢复。
-		变量 高 : 小数 = 画布.高度() / 密度 - HUI安卓宿主.取键盘高px() / 密度
+		变量 状态顶dp : 小数 = HUI安卓宿主.取状态栏偏移px() / 密度
+		变量 高 : 小数 = 画布.高度() / 密度 - 状态顶dp - HUI安卓宿主.取键盘高px() / 密度
 		如果 高 < 0.0 则
 			高 = 0.0
 		结束 如果
 		画布.保存()
 		画布.缩放((密度 : 单精度小数), (密度 : 单精度小数))
+		画布.平移((0.0 : 单精度小数), (状态顶dp : 单精度小数))
 		变量 当前适配器 : HUI安卓画布 = 适配器
 		当前适配器.设置目标(画布)
 		所属窗口.绘制根布局(适配器, 宽, 高)
 		画布.恢复()
-		所属窗口.同步无障碍(密度, 宽, 高, 0, 0)
+		所属窗口.同步无障碍(密度, 宽, 高, 0, HUI安卓宿主.取状态栏偏移px())
 	结束 方法
 
 	@静态
@@ -1080,7 +1119,7 @@
 		变量 宿主 : HUI安卓宿主 = 当前宿主
 		如果 宿主 != 空 且 宿主.所属窗口 != 空 则
 			变量 密度 : 小数 = 宿主.取密度()
-			宿主.所属窗口.处理触摸坐标(动作, 横px / 密度, 纵px / 密度)
+			宿主.所属窗口.处理触摸坐标(动作, 横px / 密度, 纵px / 密度 - HUI安卓宿主.取状态栏偏移px() / 密度)
 		结束 如果
 	结束 方法
 
@@ -1217,6 +1256,7 @@
 	// 时调用（在用户 创建完毕 之前），也可手动调用换根。
 	// 首次调用分载体安装后端并登记静态刷新钩子。
 	方法 设置根布局(根 : 组件基类)
+		主题.确保令牌()
 		浮层栈数 = 0
 		组件基类.浮层根组件 = 空
 		根组件 = 根
@@ -1927,7 +1967,9 @@
 		内容高dp缓存 = 高
 		组件基类.滚动容器数 = 0
 		组件基类.滚动容器登记 = 空
+		变量 已进入主题1 : 逻辑型 = 主题.进入子树(根组件)
 		根组件.测量(宽, 高)
+		主题.退出子树(根组件, 已进入主题1)
 		根组件.排布(0.0, 0.0, 宽, 高)
 		// 键盘避让（B2）：内容高收缩（键盘弹出）或
 		// 焦点刚切到输入框时，把焦点沿祖先链滚入各
@@ -1946,7 +1988,9 @@
 				祖先 = 祖先.父组件
 			结束 循环
 			如果 已滚动 则
+				变量 已进入主题2 : 逻辑型 = 主题.进入子树(根组件)
 				根组件.测量(宽, 高)
+				主题.退出子树(根组件, 已进入主题2)
 				根组件.排布(0.0, 0.0, 宽, 高)
 			结束 如果
 			记录键盘避让(旧内容高, 高, 焦点组件.上,
@@ -1958,7 +2002,9 @@
 		如果 根组件 == 空 则
 			返回()
 		结束 如果
+		变量 已进入主题3 : 逻辑型 = 主题.进入子树(根组件)
 		根组件.绘制(画布)
+		主题.退出子树(根组件, 已进入主题3)
 	结束 方法
 
 	// 只绘栈顶浮层 (下层不绘制), 提示框被动层绘在
@@ -1968,9 +2014,13 @@
 		内容高dp缓存 = 高
 		变量 顶 : 组件基类 = 取浮层()
 		如果 顶 != 空 且 顶.可见 则
+			变量 已进入主题4 : 逻辑型 = 主题.进入子树(顶)
 			顶.测量(宽, 高)
+			主题.退出子树(顶, 已进入主题4)
 			顶.排布(0.0, 0.0, 宽, 高)
+			变量 已进入主题5 : 逻辑型 = 主题.进入子树(顶)
 			顶.绘制(画布)
+			主题.退出子树(顶, 已进入主题5)
 		结束 如果
 		HUI提示.绘制全部(画布, 宽, 高)
 	结束 方法
@@ -2193,10 +2243,17 @@
 		返回 0
 	结束 方法
 	方法 有效内容上() : 整数
+		变量 上 : 整数 = 0
 		如果 内容右 > 内容左 且 内容下 > 内容上 则
-			返回 内容上
+			上 = 内容上
 		结束 如果
-		返回 0
+		// 状态栏避让 (阶段 C): edge-to-edge content
+		// rect 顶为 0, 取状态偏移大者不双扣。
+		变量 状态偏移 : 整数 = HUI原生输入法宿主.取状态栏偏移px()
+		如果 状态偏移 > 上 则
+			上 = 状态偏移
+		结束 如果
+		返回 上
 	结束 方法
 	方法 有效内容右() : 整数
 		如果 内容右 > 内容左 且 内容下 > 内容上 则
@@ -2295,6 +2352,7 @@
 		如果 密度 <= 0.0 则
 			密度 = 1.0
 		结束 如果
+		光栅.设置内容偏移(有效内容左(), 有效内容上())
 		变量 内容宽dp : 小数 = (有效内容右() - 有效内容左()) / 密度
 		// 键盘避让 (device81): 内容高扣 IME inset,
 		// 收缩触发排布根主体滚入焦点; 表面像素仍全高
@@ -2417,6 +2475,7 @@
 	// match HUI平台 边距_*. Read-only via minimal IME
 	// view, drawing/touch stay on native surface.
 	public static int[] huiNativeInsetLast = new int[12];
+	public static int huiNativeStatusOffsetPx = 0;
 	public static float huiNativeDensity(android.view.View v) {
 		android.view.Display display = v.getDisplay();
 		if (display != null) {
@@ -2447,7 +2506,24 @@
 			quad[1] = insets.getSystemWindowInsetTop();
 			quad[7] = insets.getSystemWindowInsetBottom();
 		}
-		boolean changed = false;
+		if (android.os.Build.VERSION.SDK_INT >= 30) {
+			int ignoring = insets.getInsetsIgnoringVisibility(
+				android.view.WindowInsets.Type.statusBars()).top;
+			if (ignoring > quad[1]) quad[1] = ignoring;
+		}
+		if (quad[1] <= 0) {
+			int resId = v.getResources().getIdentifier(
+				"status_bar_height", "dimen", "android");
+			if (resId > 0) quad[1] = v.getResources()
+				.getDimensionPixelSize(resId);
+		}
+		int[] loc = new int[2];
+		v.getLocationOnScreen(loc);
+		int offset = quad[1] - loc[1];
+		if (offset < 0) offset = 0;
+		if (offset > quad[1]) offset = quad[1];
+		boolean changed = offset != huiNativeStatusOffsetPx;
+		huiNativeStatusOffsetPx = offset;
 		for (int i = 0; i < 12; i++)
 			if (quad[i] != huiNativeInsetLast[i]) changed = true;
 		if (!changed) return;
@@ -2459,7 +2535,8 @@
 				quad[o + 2], quad[o + 3], density);
 		}
 		android.util.Log.i("HUI", "hui insets statusTop="
-			+ quad[1] + " navBottom=" + quad[7]
+			+ quad[1] + " statusOffset="
+			+ huiNativeStatusOffsetPx + " navBottom=" + quad[7]
 			+ " cutoutTop=" + quad[9] + " carrier=native");
 	}
 	// 原生无障碍宿主 (device93 修复): 全屏透明 View
@@ -2768,6 +2845,13 @@
 	方法 取键盘高px() : 整数
 		@code
 		return huiNativeImeInsetPx;
+		@end
+	结束 方法
+
+	@静态
+	方法 取状态栏偏移px() : 整数
+		@code
+		return huiNativeStatusOffsetPx;
 		@end
 	结束 方法
 
