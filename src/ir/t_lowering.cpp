@@ -14610,6 +14610,11 @@ HuiLayoutInfo huiParseLayout(TLoweringContext& ctx,
                          form);
             if (arg.value->kind == TExprKind::Table) {
                 entries = arg.value->tableEntries;
+            } else if (arg.value->kind == TExprKind::ArrayLiteral &&
+                       arg.value->elements.empty()) {
+                // Empty {} is the original form's empty property
+                // table, same as the unmarked path below.
+                entries.clear();
             } else if (arg.value->kind == TExprKind::Literal &&
                        (arg.value->literalKind ==
                             TLiteralKind::String ||
@@ -14933,58 +14938,140 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
     const bool marked = isDeclarativeComponentType(ctx, fieldType);
     std::string parentVariable;
     bool isRoot = false;
+    // Markers and the property table may appear in any order:
+    // the original sample form is marker-first
+    // (@组件配置(根布局 = 真, {宽度 = -1, 高度 = -1}) /
+    // @组件配置(父布局 = 线性布局1, {})), the table-first form
+    // (@组件配置({..}, 父布局=X)) is equally accepted. Marked
+    // (HUI declarative) fields keep the strict huiParseLayout
+    // validation; unmarked fields use the any-order parser with
+    // named errors for unknown arguments and duplicate
+    // tables/markers, never silent drops. Entries come from the
+    // {..} table (@组件配置) or the long-text table (@布局配置);
+    // 根布局/父布局 entries inside the table are markers, not
+    // property applications.
+    std::vector<TTableEntry> entries;
+    bool seenRootMarker = false;
+    bool seenParentMarker = false;
+    auto applyRootMarker = [&](const TNodePos& pos,
+                               const TExprPtr& value) {
+        if (seenRootMarker)
+            fail(pos, "@" + config->name +
+                          " duplicate '根布局' marker; refusing to "
+                          "guess which one wins");
+        seenRootMarker = true;
+        std::string v = renderExprText(value);
+        if (v == "真" || v == "true") {
+            isRoot = true;
+        } else if (v == "假" || v == "false") {
+            isRoot = false;
+        } else {
+            fail(pos, "@" + config->name + " '根布局' marker value '" +
+                          v + "' is not 真/假; refusing to drop it");
+        }
+    };
+    auto applyParentMarker = [&](const TNodePos& pos,
+                                 const TExprPtr& value) {
+        if (seenParentMarker)
+            fail(pos, "@" + config->name +
+                          " duplicate '父布局' marker; refusing to "
+                          "guess which one wins");
+        seenParentMarker = true;
+        parentVariable = renderExprText(value);
+        if (parentVariable.empty())
+            fail(pos, "@" + config->name +
+                          " '父布局' marker has no parent variable");
+    };
     if (marked) {
         HuiLayoutInfo info = huiParseLayout(ctx, owner, field, *config);
         parentVariable = info.parent;
         isRoot = info.isRoot;
-    } else {
         for (const auto& arg : config->args) {
-            if (arg.name == "父布局")
-                parentVariable = renderExprText(arg.value);
-            if (arg.name == "根布局")
-                isRoot = renderExprText(arg.value) == "真" ||
-                         renderExprText(arg.value) == "true";
+            if (!arg.name.empty() || !arg.value) continue;
+            const TExprPtr& first = arg.value;
+            if (first->kind == TExprKind::Table) {
+                entries = first->tableEntries;
+            } else if (first->kind == TExprKind::ArrayLiteral &&
+                       first->elements.empty()) {
+                entries.clear(); // empty {} property table
+            } else if (first->kind == TExprKind::Literal &&
+                       (first->literalKind == TLiteralKind::String ||
+                        first->literalKind ==
+                            TLiteralKind::LongString)) {
+                entries = parseLayoutTextTable(first->literalValue,
+                                               config->pos);
+            }
         }
-    }
-    // Entries from the {..} table (@组件配置) or the long-text
-    // table (@布局配置). 根布局/父布局 entries inside the table
-    // are the root/parent markers, not property applications.
-    // Marked fields may put the table after the named args
-    // (huiParseLayout validated exactly one table); unmarked
-    // fields keep the args[0] reading.
-    std::vector<TTableEntry> entries;
-    const TAnnotationArg* tableArg = nullptr;
-    if (marked) {
-        for (const auto& arg : config->args)
-            if (arg.name.empty()) tableArg = &arg;
-    } else if (!config->args.empty()) {
-        tableArg = &config->args[0];
-    }
-    if (tableArg && tableArg->value) {
-        const TExprPtr& first = tableArg->value;
-        if (first->kind == TExprKind::Table) {
-            entries = first->tableEntries;
-        } else if (first->kind == TExprKind::Literal &&
-                   (first->literalKind == TLiteralKind::String ||
-                    first->literalKind == TLiteralKind::LongString)) {
-            entries = parseLayoutTextTable(first->literalValue,
-                                           config->pos);
-        } else {
-            fail(config->pos,
-                 "@" + config->name +
-                     " argument is neither a {..} property table nor "
-                     "a long-text [[key=value,...]] table; refusing "
-                     "to drop it");
+    } else {
+        bool seenTable = false;
+        for (const auto& arg : config->args) {
+            if (!arg.name.empty()) {
+                if (arg.isParentLayoutProp) {
+                    TTableEntry entry;
+                    entry.name = arg.name;
+                    entry.isParentLayoutProp = true;
+                    entry.value = arg.value;
+                    entry.pos = arg.pos;
+                    entries.push_back(entry);
+                } else if (arg.name == "根布局") {
+                    applyRootMarker(arg.pos, arg.value);
+                } else if (arg.name == "父布局") {
+                    applyParentMarker(arg.pos, arg.value);
+                } else {
+                    fail(arg.pos,
+                         "@" + config->name +
+                             " unknown named argument '" + arg.name +
+                             "'; only the 根布局/父布局 markers and "
+                             "one {..} / [[..]] property table are "
+                             "accepted");
+                }
+                continue;
+            }
+            if (seenTable)
+                fail(arg.pos, "@" + config->name +
+                                  " duplicate property table; "
+                                  "refusing to guess which one wins");
+            seenTable = true;
+            const TExprPtr& value = arg.value;
+            if (value && value->kind == TExprKind::Table) {
+                entries.insert(entries.end(),
+                               value->tableEntries.begin(),
+                               value->tableEntries.end());
+            } else if (value &&
+                       value->kind == TExprKind::ArrayLiteral &&
+                       value->elements.empty()) {
+                // Empty {} parses as an empty array literal (the
+                // table/array split needs a first `name =`
+                // entry); in @组件配置 position it is the
+                // original form's empty property table
+                // (@组件配置(根布局 = 真, {})), not an array. A
+                // non-empty array still fails below.
+            } else if (value && value->kind == TExprKind::Literal &&
+                       (value->literalKind == TLiteralKind::String ||
+                        value->literalKind ==
+                            TLiteralKind::LongString)) {
+                std::vector<TTableEntry> textEntries =
+                    parseLayoutTextTable(value->literalValue,
+                                         config->pos);
+                entries.insert(entries.end(), textEntries.begin(),
+                               textEntries.end());
+            } else {
+                fail(arg.pos,
+                     "@" + config->name +
+                         " argument is neither a {..} property table "
+                         "nor a long-text [[key=value,...]] table; "
+                         "refusing to drop it");
+            }
         }
     }
     std::vector<TTableEntry> propertyEntries;
     for (const auto& entry : entries) {
         if (entry.name == "根布局" && !entry.isParentLayoutProp) {
-            std::string v = renderExprText(entry.value);
-            isRoot = v == "真" || v == "true";
+            // Marked: already parsed/validated by huiParseLayout.
+            if (!marked) applyRootMarker(entry.pos, entry.value);
         } else if (entry.name == "父布局" &&
                    !entry.isParentLayoutProp) {
-            parentVariable = renderExprText(entry.value);
+            if (!marked) applyParentMarker(entry.pos, entry.value);
         } else if (marked && entry.name == "标识" &&
                    !entry.isParentLayoutProp) {
             // S0: 标识 is the table spelling of the component's
@@ -15023,6 +15110,34 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
         if (const TFieldInfo* parent =
                 findField(ctx, owner, parentVariable))
             ctx.frame.locals["__aster_cn_parent_type"] = parent->typeName;
+    }
+    if (!marked && !fieldType.empty()) {
+        // Concrete peer half first (unmarked basic-library
+        // fields only; marked HUI components are pure .t with
+        // no Java peer and attach in phase 2) (2026-12-23 designer e-round):
+        // the field auto-creates a native object, and the first
+        // leaf that touches it (property writer / 添加组件 on
+        // the parent) lazily attached a Java half of the leaf
+        // OWNER class (布局组件/可视化组件), never the field's
+        // concrete type -- 线性布局/文本框 peers were pruned
+        // from the DEX, their views never created, and the
+        // built window ran blank. Ensure the concrete peer
+        // (context-seeded, onInit run) before any property or
+        // mount statement; build-t-apk supplies the definition
+        // per field type and fails by name when a defined type
+        // has no instantiable peer.
+        std::string peerType = fieldType;
+        size_t lt = peerType.find('<');
+        if (lt != std::string::npos) peerType = peerType.substr(0, lt);
+        std::string symbol =
+            "__aster_cn_t_layout_peer_" + hexPart(peerType);
+        ensureExternal(ctx, symbol, {Ty::Ptr}, Ty::Void, peerType);
+        Stmt stmt = mkStmt(Stmt::Expr, field.pos);
+        E call = mkCall(symbol, field.pos);
+        call->sourceName = peerType;
+        call->args.push_back(fieldAccess(field.name));
+        stmt.expr = std::move(call);
+        out.push_back(std::move(stmt));
     }
     {
         for (const auto& entry : propertyEntries) {
@@ -15188,6 +15303,42 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                 stmt.expr = std::move(call);
             }
             out.push_back(std::move(stmt));
+        }
+    }
+    if (!marked && !parentVariable.empty()) {
+        // 父布局 marker mounts (unmarked only; marked HUI
+        // fields attach to their parent in phase 2) the component into its parent
+        // layout.  This call was missing: properties were set
+        // and the root was registered, but children were never
+        // added, so a designer-built window ran blank (only
+        // title bar + toast) on device 2026-12-23.
+        std::string parentType =
+            ctx.frame.locals.count("__aster_cn_parent_type")
+                ? ctx.frame.locals["__aster_cn_parent_type"]
+                : "";
+        if (const TMethodInfo* method =
+                findMethod(ctx, parentType, "添加组件", 1)) {
+            // Direct symbol call like the property writers above:
+            // callMethod's name resolution assumes a method frame
+            // with __aster_cn_this, which layout init is not.
+            Stmt stmt = mkStmt(Stmt::Expr, field.pos);
+            E call = mkCall(method->symbol, field.pos);
+            call->sourceName = "添加组件";
+            call->args.push_back(castReceiverToOwner(
+                ctx, method->owner, parentType,
+                fieldAccess(parentVariable), field.pos));
+            call->args.push_back(castReceiverToOwner(
+                ctx,
+                method->paramTypeNames.empty()
+                    ? std::string()
+                    : method->paramTypeNames[0],
+                fieldType, fieldAccess(field.name),
+                field.pos));
+            stmt.expr = std::move(call);
+            out.push_back(std::move(stmt));
+        } else if (!parentType.empty()) {
+            ctx.unresolved(field.pos, "layout parent '" + parentType +
+                                          "' has no 添加组件 method");
         }
     }
     if (isRoot) {

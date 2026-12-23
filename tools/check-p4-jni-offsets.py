@@ -71,6 +71,7 @@ JNI_INDEX = {
     "GetJavaVM": 219,
     "GetStaticFieldID": 144,
     "GetStaticObjectField": 145,
+    "GetStaticIntField": 150,
     "GetStringChars": 165,
     "ReleaseStringChars": 166,
     "NewStringUTF": 167,
@@ -114,7 +115,7 @@ EXPECTED = {
     "GetIntArrayElements", "ReleaseIntArrayElements",
     "RegisterNatives", "ExceptionCheck", "MonitorEnter",
     "MonitorExit", "GetJavaVM", "GetStaticFieldID",
-    "GetStaticObjectField",
+    "GetStaticObjectField", "GetStaticIntField",
 }
 
 failures = []

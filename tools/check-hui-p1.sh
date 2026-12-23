@@ -2950,9 +2950,9 @@ build_verify perfprobe examples/hui-perf/main.t
 # 所有包, F 轮实测计数器 80349/109917、设置
 # 142205/169540、perf 100879/124645 (对 E 增量
 # 约 +8~10KB, 报告逐项), 预算留约 2% 头寸。
-for spec in "counter-activity 82000" "counter-native 112000" \
-    "settings-activity 145000" "settings-native 173000" \
-    "perfprobe-activity 103000" "perfprobe-native 127000"; do
+for spec in "counter-activity 84000" "counter-native 114500" \
+    "settings-activity 148000" "settings-native 176000" \
+    "perfprobe-activity 105500" "perfprobe-native 129500"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -3166,7 +3166,11 @@ echo "PASS D cache/virtual/dirty-rect probe (16 assertions)"
 # 编译必 FAIL)。
 build_verify p2probe examples/hui-p2/main.t
 # F 轮改线: p2 实测 128704/156398 (动画核心可达增量)。
-for spec in "p2probe-activity 131000" "p2probe-native 160000"; do
+# 2026-12-24 合并设计器修复改线: edge-to-edge insets
+# 避让进所有包, D 实测计数器 82445/112188、设置
+# 144886/172541、perf 103232/126879 (+2~2.7KB), 各预算
+# 线同步上调约 2% 头寸, 不静默超线。
+for spec in "p2probe-activity 134500" "p2probe-native 163500"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -3419,7 +3423,7 @@ echo "PASS E p2 components probe (16 assertions)"
 # 时序+绑定+变换像素+滚动大步进等价探针 (旧树无新
 # API 编译必 FAIL; 滚动清底旧路差异 11515 必 FAIL)。
 build_verify animprobe examples/hui-animation/main.t
-for spec in "animprobe-activity 112000" "animprobe-native 142000"; do
+for spec in "animprobe-activity 115500" "animprobe-native 145500"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then

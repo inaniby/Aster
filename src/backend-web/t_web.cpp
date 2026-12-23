@@ -2500,6 +2500,11 @@ LayoutConfig layoutOf(const Emitter& em, const TFieldDecl& field,
             for (const auto& e : arg.value->tableEntries)
                 entries.push_back(e);
         } else if (arg.value &&
+                   arg.value->kind == TExprKind::ArrayLiteral &&
+                   arg.value->elements.empty()) {
+            // Empty {} = empty property table (see t_lowering);
+            // a non-empty array still fails below.
+        } else if (arg.value &&
                    arg.value->kind == TExprKind::Literal &&
                    (arg.value->literalKind == TLiteralKind::String ||
                     arg.value->literalKind == TLiteralKind::LongString)) {
