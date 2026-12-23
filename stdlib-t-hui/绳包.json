@@ -105,23 +105,23 @@
     },
     {
       "path": "源代码/语义.t",
-      "bytes": 59500,
-      "sha256": "b3df1dd7f0bda2ea6d8b15d602051913a2a73d7c40f93a7060c0974fb9c5d267"
+      "bytes": 59812,
+      "sha256": "49a41447c708c3f2dc42008f40d9fba37d9fcb824d2605a6b00067dc1aae29bc"
     },
     {
       "path": "源代码/输入.t",
-      "bytes": 92794,
-      "sha256": "856f7e3f443430962800289de82dcfd121a5298ce480e42b40a54e58573ef798"
+      "bytes": 93172,
+      "sha256": "eb82b5085c6911b6a3c1e6385c5616927aac0281ff7dfb0d132694959c7235fb"
     },
     {
       "path": "源代码/选择.t",
-      "bytes": 53615,
-      "sha256": "d8045b3cb7f90e04a5c169c16858d54e3e670f694033f2424960a399075b3b5e"
+      "bytes": 55039,
+      "sha256": "6672bd1a7288ac069fe4f0d08c124bdc0c9a994df5daa9d90688713eac874cdc"
     },
     {
       "path": "组件元数据.json",
       "bytes": 887710,
-      "sha256": "aaf912fb1a69bfeb2ab60bff9f0d15792fe7c16f9a2d9251639626dcb5328819"
+      "sha256": "a11e63e5346dc9d6e12b737f25bc283c8242e552d26b011fab82e0b49b9d728f"
     },
     {
       "path": "组件目录.md",

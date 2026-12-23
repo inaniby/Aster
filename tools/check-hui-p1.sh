@@ -2264,6 +2264,219 @@ grep -q "HUI调试桥" "$TMP/nobridge.log" || {
     echo "FAIL S3 debug-bridge missing piece not named"
     cat "$TMP/nobridge.log"; exit 1; }
 echo "PASS semantic bridge flag fail-closed named (S3)"
+# 语义桥 S5 判定接入与技能沉淀 (2026-12-24): 设置页
+# 双跑对照资产 (tools/hui-semantic-judge/: 共享断言集/
+# 技能样本/判定脚本/视频管线) + identifier 硬定位补齐
+# (合成子项派生标识 父#索引、选项浮层 父.options#索引、
+# 页签头子项、示例对话框/提示条实例标识)。旧树无
+# tools/hui-semantic-judge 且三处源码针计数 0, 必 FAIL。
+grep -q "子节点.标识 = 节点.标识" stdlib-t-hui/语义.t || {
+    echo "FAIL synthetic child derived identifier missing (S5)"; exit 1; }
+grep -q "浮层.语义标识 = 语义标识 + \[\[.options\]\]" stdlib-t-hui/输入.t || {
+    echo "FAIL options overlay derived identifier missing (S5)"; exit 1; }
+grep -q "settings.dialog\]\]" examples/hui-settings/main.t || {
+    echo "FAIL settings dialog identifier missing (S5)"; exit 1; }
+grep -q "settings.snackbar\]\]" examples/hui-settings/main.t || {
+    echo "FAIL settings snackbar identifier missing (S5)"; exit 1; }
+python3 - <<'PYEOF' || {
+import ast, hashlib, json, re
+base = "tools/hui-semantic-judge/"
+skill = json.load(open(base + "skills/hui-settings-full.skill.json",
+                       encoding="utf-8"))
+assertions = json.load(open(base + "assertions.json",
+                            encoding="utf-8"))
+vd = open(base + "vd-settings-104.py", encoding="utf-8").read()
+tree = ast.parse(vd)
+legacy_keys = None
+for node in tree.body:
+    if isinstance(node, ast.Assign) and getattr(
+            node.targets[0], "id", "") == "LEGACY_KEYS":
+        legacy_keys = {k.value for k in node.value.keys}
+skill_ids = [g["id"] for g in skill["groups"]]
+assert_ids = [a["id"] for a in assertions["assertions"]]
+assert skill_ids == assert_ids, (skill_ids, assert_ids)
+assert legacy_keys == set(assert_ids), legacy_keys
+src = open("examples/hui-settings/main.t", encoding="utf-8").read()
+example_ids = set(re.findall(r"标识=\[\[(settings\.[a-z.-]+)\]\]", src))
+example_ids |= set(re.findall(r"语义标识 = \[\[(settings\.[a-z.-]+)\]\]", src))
+def base_id(ident):
+    ident = re.sub(r"#\d+$", "", ident)
+    ident = re.sub(r"\.options$", "", ident)
+    return ident
+used = []
+for g in skill["groups"]:
+    for st in g["steps"]:
+        sel = st.get("selector") or {}
+        assert set(sel) == {"identifier"}, (g["id"], sel)
+        used.append(sel["identifier"])
+for ident in used:
+    assert base_id(ident) in example_ids, ident
+fp = skill["fingerprint"]["identifiers"]
+assert set(fp) <= example_ids, set(fp) - example_ids
+digest = hashlib.sha256(
+    "\n".join(sorted(fp)).encode()).hexdigest()
+assert digest == skill["fingerprint"]["sha256"]
+assert skill["successCriteria"] and skill["params"]
+print("S5 skill/assertions/legacy consistent groups=%d "
+      "steps=%d identifiers=%d fingerprint=%d"
+      % (len(skill_ids), len(used), len(set(used)), len(fp)))
+PYEOF
+    echo "FAIL S5 skill/assertion consistency"; exit 1; }
+echo "PASS semantic judge skill + dual-run assertion set (S5)"
+# S5 无头行为探针: 由技能 JSON 生成 .t 程序, 设置页
+# 示例全序列分组执行 (与判定脚本同分组口径), 18 组
+# 全过、via 无 touch、指纹标识全在首帧、密码脱敏。
+python3 - "$TMP/hui-s5.t" <<'PYEOF' || {
+import json, sys
+skill = json.load(open(
+    "tools/hui-semantic-judge/skills/"
+    "hui-settings-full.skill.json", encoding="utf-8"))
+params = {k: v["default"] for k, v in skill["params"].items()}
+def subst(s):
+    for k, v in params.items():
+        s = s.replace("{{" + k + "}}", v)
+    return s
+out = ["包名 探针.S5设置页", """
+类 探针场景 : HUI语义场景
+\t变量 窗口 : 启动窗口?
+\t方法 取根() : 组件基类
+\t\t变量 窗口引用 : 启动窗口 = 窗口
+\t\t返回 窗口引用.取根布局()
+\t结束 方法
+\t方法 取浮层() : 组件基类
+\t\t变量 窗口引用 : 启动窗口 = 窗口
+\t\t返回 窗口引用.取浮层()
+\t结束 方法
+\t方法 重排布()
+\t\t变量 窗口引用 : 启动窗口 = 窗口
+\t\t变量 根 : 组件基类 = 窗口引用.取根布局()
+\t\t根.测量(411.0, 914.0)
+\t\t根.排布(0.0, 0.0, 411.0, 914.0)
+\t\t变量 浮层 : 组件基类 = 窗口引用.取浮层()
+\t\t如果 浮层 != 空 则
+\t\t\t浮层.测量(411.0, 914.0)
+\t\t\t浮层.排布(0.0, 0.0, 411.0, 914.0)
+\t\t结束 如果
+\t结束 方法
+结束 类
+
+类 启动类
+\t@静态
+\t方法 启动方法() : 整数
+\t\t变量 窗口 : 启动窗口 = 创建 启动窗口
+\t\t变量 场景 : 探针场景 = 创建 探针场景
+\t\t场景.窗口 = 窗口
+\t\t场景.密度 = 2.625
+\t\t场景.宽dp = 411.0
+\t\t场景.高dp = 914.0
+\t\t变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
+\t\t执行器.场景 = 场景
+\t\t控制台.输出行([[SNAP0=]] + HUI桥协议.处理请求(执行器, [[{"type":"snapshot"}]]))"""]
+for gi, g in enumerate(skill["groups"]):
+    out.append("\t\t变量 表%d : HUI语义指令[%d]"
+               % (gi, len(g["steps"])))
+    for i, st in enumerate(g["steps"]):
+        sel = ("HUI语义指令集.按标识([[%s]])"
+               % st["selector"]["identifier"])
+        op = st["op"]
+        if op == "tap":
+            expr = "HUI语义指令集.点按(%s)" % sel
+        elif op == "setText":
+            expr = "HUI语义指令集.设文本(%s, [[%s]])" % (
+                sel, subst(st["text"]))
+        elif op == "assertText":
+            expr = "HUI语义指令集.断言文本(%s, [[%s]])" % (
+                sel, subst(st["text"]))
+        elif op == "assertNode":
+            expr = "HUI语义指令集.断言节点(%s)" % sel
+        elif op == "waitNode":
+            expr = "HUI语义指令集.等待节点(%s, %d)" % (
+                sel, st.get("timeoutMs", 3000))
+        elif op == "waitGone":
+            expr = "HUI语义指令集.等待消失(%s, %d)" % (
+                sel, st.get("timeoutMs", 3000))
+        elif op == "scroll":
+            expr = "HUI语义指令集.滚动(%s, [[%s]])" % (
+                sel, st["delta"])
+        else:
+            raise ValueError(op)
+        out.append("\t\t表%d[%d] = %s" % (gi, i, expr))
+    out.append("\t\t变量 结果%d : HUI语义结果 = "
+               "执行器.执行(表%d, 0)" % (gi, gi))
+    out.append("\t\t控制台.输出行([[%s=]] + 结果%d.结果JSON())"
+               % (g["id"], gi))
+out.append("\t\t控制台.输出行([[SNAP1=]] + "
+           "HUI桥协议.处理请求(执行器, "
+           "[[{\"type\":\"snapshot\"}]]))")
+out.append("\t\t控制台.输出行([[S5探针=完成]])")
+out.append("\t\t返回 0\n\t结束 方法\n结束 类")
+open(sys.argv[1], "w", encoding="utf-8").write(
+    "\n".join(out) + "\n")
+PYEOF
+    echo "FAIL S5 probe generation"; exit 1; }
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/桥传输.t stdlib-t-hui/图标.t stdlib-t-hui/图片.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t \
+    examples/hui-settings/main.t "$TMP/hui-s5.t" \
+    -o "$TMP/hui-s5" >"$TMP/hui-s5.build.log" 2>&1 || {
+    echo "FAIL S5 probe build"; tail -5 "$TMP/hui-s5.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-s5" >"$TMP/hui-s5.out" 2>&1 || {
+    echo "FAIL S5 probe run"; cat "$TMP/hui-s5.out"; exit 1; }
+python3 - "$TMP/hui-s5.out" <<'PYEOF' || {
+import json, sys
+skill = json.load(open(
+    "tools/hui-semantic-judge/skills/"
+    "hui-settings-full.skill.json", encoding="utf-8"))
+groups, snaps = {}, {}
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    if k.startswith("SNAP"):
+        snaps[k] = json.loads(v)["snapshot"]
+    elif v.startswith("{"):
+        groups[k] = json.loads(v)
+assert [g["id"] for g in skill["groups"]] == list(groups), \
+    list(groups)
+for gid, r in groups.items():
+    assert r["ok"], (gid, r)
+    vias = [s["via"] for s in r["steps"]]
+    assert "touch" not in vias, (gid, vias)
+ids0 = {n["identifier"] for n in snaps["SNAP0"]["nodes"]
+        if n["identifier"]}
+missing = [i for i in skill["fingerprint"]["identifiers"]
+           if i not in ids0]
+assert not missing, missing
+nodes1 = {n["identifier"]: n for n in snaps["SNAP1"]["nodes"]
+          if n["identifier"]}
+assert nodes1["settings.status"]["label"] == "底栏索引：1"
+pw = nodes1["settings.password"]
+assert pw["value"] == "" and "password" in pw["state"], pw
+print("S5 probe groups=%d fingerprint=%d final=%s"
+      % (len(groups), len(ids0),
+         nodes1["settings.status"]["label"]))
+PYEOF
+    echo "FAIL S5 probe assertions"; cat "$TMP/hui-s5.out"; exit 1; }
+echo "PASS semantic settings full-sequence probe (S5)"
+# S5 视频管线自测 (SB B1): 合成帧+合成 h264 跑通
+# 语义回放/实录双 mp4 (含字幕轨) + 保留策略; 无真机
+# 样本时为合成自测, 不冒充实录。ffmpeg 为判定侧工具。
+if command -v ffmpeg >/dev/null 2>&1 && \
+   command -v ffprobe >/dev/null 2>&1; then
+    python3 tools/hui-semantic-judge/semantic_replay.py \
+        --selftest >"$TMP/hui-s5-video.log" 2>&1 || {
+        echo "FAIL S5 video pipeline selftest"
+        cat "$TMP/hui-s5-video.log"; exit 1; }
+    cat "$TMP/hui-s5-video.log"
+    echo "PASS semantic replay/record video pipeline (S5)"
+else
+    echo "SKIP S5 video pipeline selftest (no ffmpeg/ffprobe)"
+fi
 # B3 选项形态行为探针 (Linux+qemu): 模型拆拼/复制隔离/
 # 禁用清理/顺序无关、浮层翻转几何/滚动钳制/语义子项。
 # 旧树: 文本数组元素赋值 type mismatch 编译失败即旧

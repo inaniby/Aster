@@ -1,0 +1,518 @@
+{
+ "schema": 1,
+ "kind": "skill",
+ "name": "hui-settings-full-interaction",
+ "title": "HUI 设置页全交互序列",
+ "target": {
+  "package": "com.example.hui_settings",
+  "page": "examples/hui-settings/main.t",
+  "carriers": [
+   "activity",
+   "native"
+  ]
+ },
+ "applicableVersions": {
+  "bridgeProtocol": 1,
+  "note": "--debug-bridge build only; formal package has no bridge (zero-injection)"
+ },
+ "preconditions": [
+  "settings page freshly launched on virtual display, scroll at top",
+  "theme MD亮, notify on, dark switch off, volume 60, range index 1, tab index 0, bottom index 0",
+  "device-judge lock held by caller for install/IME/main-screen class round"
+ ],
+ "params": {
+  "name": {
+   "default": "ZhangSan",
+   "note": "ASCII default so legacy adb input text can run the same assertion; semantic setText accepts UTF-8"
+  },
+  "password": {
+   "default": "secret104",
+   "note": "value must stay redacted in every frame"
+  },
+  "volume": {
+   "default": "80"
+  }
+ },
+ "fingerprint": {
+  "identifiers": [
+   "settings.root",
+   "settings.topbar",
+   "settings.scroll",
+   "settings.content",
+   "settings.status",
+   "settings.name",
+   "settings.password",
+   "settings.theme",
+   "settings.city",
+   "settings.notify",
+   "settings.light",
+   "settings.dark-radio",
+   "settings.dark",
+   "settings.volume",
+   "settings.range",
+   "settings.tabs",
+   "settings.progress",
+   "settings.items",
+   "settings.dialog.open",
+   "settings.snackbar.open",
+   "settings.bottom"
+  ],
+  "sha256": "43ea93d8849674a784c4de9aeb16e44a7d1f0d78016d95b4e853935a2bf5b631",
+  "check": "snapshot before run: every fingerprint identifier present; missing -> skill stale, do not run"
+ },
+ "successCriteria": [
+  "every group program ok=true",
+  "final status text 底栏索引：1",
+  "password node value empty in all snapshots",
+  "no step via=touch (all semantic/assert/wait)"
+ ],
+ "excluded": [
+  {
+   "identifier": "settings.topbar",
+   "reason": "back action excluded: default back event may leave page; status-only handler not used as judge target"
+  }
+ ],
+ "groups": [
+  {
+   "id": "name",
+   "title": "填姓名",
+   "expect": "姓名：{{name}}",
+   "steps": [
+    {
+     "op": "setText",
+     "selector": {
+      "identifier": "settings.name"
+     },
+     "text": "{{name}}"
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "姓名：{{name}}"
+    }
+   ]
+  },
+  {
+   "id": "password",
+   "title": "填密码(脱敏)",
+   "expect": "password node present, value redacted empty, state contains password",
+   "steps": [
+    {
+     "op": "setText",
+     "selector": {
+      "identifier": "settings.password"
+     },
+     "text": "{{password}}"
+    },
+    {
+     "op": "assertNode",
+     "selector": {
+      "identifier": "settings.password"
+     }
+    }
+   ]
+  },
+  {
+   "id": "theme",
+   "title": "下拉切主题 MD暗",
+   "expect": "主题：MD暗",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.theme"
+     }
+    },
+    {
+     "op": "waitNode",
+     "selector": {
+      "identifier": "settings.theme.options#1"
+     },
+     "timeoutMs": 3000
+    },
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.theme.options#1"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "主题：MD暗"
+    }
+   ]
+  },
+  {
+   "id": "city",
+   "title": "组合框选城市 上海",
+   "expect": "城市：上海",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.city"
+     }
+    },
+    {
+     "op": "waitNode",
+     "selector": {
+      "identifier": "settings.city.options#1"
+     },
+     "timeoutMs": 3000
+    },
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.city.options#1"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "城市：上海"
+    }
+   ]
+  },
+  {
+   "id": "notify",
+   "title": "复选框关通知",
+   "expect": "通知：关",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.notify"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "通知：关"
+    }
+   ]
+  },
+  {
+   "id": "dark-radio",
+   "title": "单选深色",
+   "expect": "外观：深色",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.dark-radio"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "外观：深色"
+    }
+   ]
+  },
+  {
+   "id": "light-radio",
+   "title": "单选浅色",
+   "expect": "外观：浅色",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.light"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "外观：浅色"
+    }
+   ]
+  },
+  {
+   "id": "dark-on",
+   "title": "开关开深色",
+   "expect": "深色模式：开",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.dark"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "深色模式：开"
+    }
+   ]
+  },
+  {
+   "id": "dark-off",
+   "title": "开关关深色",
+   "expect": "深色模式：关",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.dark"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "深色模式：关"
+    }
+   ]
+  },
+  {
+   "id": "volume",
+   "title": "滑杆设值80",
+   "expect": "音量：{{volume}} (legacy tap tolerance 75..85)",
+   "steps": [
+    {
+     "op": "setText",
+     "selector": {
+      "identifier": "settings.volume"
+     },
+     "text": "{{volume}}"
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "音量：{{volume}}"
+    }
+   ]
+  },
+  {
+   "id": "range",
+   "title": "分段选月",
+   "expect": "范围索引：2",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.range#2"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "范围索引：2"
+    }
+   ]
+  },
+  {
+   "id": "tabs",
+   "title": "页签切详情",
+   "expect": "页签索引：1",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.tabs#1"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "页签索引：1"
+    }
+   ]
+  },
+  {
+   "id": "items",
+   "title": "列表选条目三",
+   "expect": "条目索引：2",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.items#2"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "条目索引：2"
+    }
+   ]
+  },
+  {
+   "id": "dialog-confirm",
+   "title": "对话框确认",
+   "expect": "对话框：确认",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.dialog.open"
+     }
+    },
+    {
+     "op": "waitNode",
+     "selector": {
+      "identifier": "settings.dialog#1"
+     },
+     "timeoutMs": 3000
+    },
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.dialog#1"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "对话框：确认"
+    },
+    {
+     "op": "waitGone",
+     "selector": {
+      "identifier": "settings.dialog"
+     },
+     "timeoutMs": 3000
+    }
+   ]
+  },
+  {
+   "id": "dialog-cancel",
+   "title": "对话框取消",
+   "expect": "对话框：取消",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.dialog.open"
+     }
+    },
+    {
+     "op": "waitNode",
+     "selector": {
+      "identifier": "settings.dialog#0"
+     },
+     "timeoutMs": 3000
+    },
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.dialog#0"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "对话框：取消"
+    },
+    {
+     "op": "waitGone",
+     "selector": {
+      "identifier": "settings.dialog"
+     },
+     "timeoutMs": 3000
+    }
+   ]
+  },
+  {
+   "id": "snackbar",
+   "title": "提示条撤销",
+   "expect": "提示条：撤销",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.snackbar.open"
+     }
+    },
+    {
+     "op": "waitNode",
+     "selector": {
+      "identifier": "settings.snackbar#0"
+     },
+     "timeoutMs": 3000
+    },
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.snackbar#0"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "提示条：撤销"
+    }
+   ]
+  },
+  {
+   "id": "scroll",
+   "title": "滚动区滚动",
+   "expect": "status node boundsDp y decreases after scroll (legacy: bounds top decreases or node leaves dump)",
+   "steps": [
+    {
+     "op": "scroll",
+     "selector": {
+      "identifier": "settings.scroll"
+     },
+     "delta": 600
+    },
+    {
+     "op": "assertNode",
+     "selector": {
+      "identifier": "settings.scroll"
+     }
+    }
+   ]
+  },
+  {
+   "id": "bottom",
+   "title": "底栏切发现",
+   "expect": "底栏索引：1",
+   "steps": [
+    {
+     "op": "tap",
+     "selector": {
+      "identifier": "settings.bottom#1"
+     }
+    },
+    {
+     "op": "assertText",
+     "selector": {
+      "identifier": "settings.status"
+     },
+     "text": "底栏索引：1"
+    }
+   ]
+  }
+ ]
+}
