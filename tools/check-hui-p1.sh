@@ -551,6 +551,8 @@ cat >"$TMP/hui-geo-stub.t" <<'TEOF'
 	结束 方法
 	方法 设置焦点(组件 : 组件基类)
 	结束 方法
+	方法 显示工具提示(文本内容 : 文本, 横 : 小数, 纵 : 小数)
+	结束 方法
 结束 类
 
 类 记录画布 : HUI画布
@@ -896,6 +898,8 @@ cat >"$TMP/hui-blit-stub.t" <<'TEOF'
 		返回 浮层
 	结束 方法
 	方法 设置焦点(组件 : 组件基类)
+	结束 方法
+	方法 显示工具提示(文本内容 : 文本, 横 : 小数, 纵 : 小数)
 	结束 方法
 结束 类
 
@@ -1349,6 +1353,8 @@ cat >"$TMP/hui-sem-stub.t" <<'TEOF'
 	变量 下一登记窗口 : HUI窗口?
 	方法 请求刷新显示()
 		刷新请求数 = 刷新请求数 + 1
+	结束 方法
+	方法 显示工具提示(文本内容 : 文本, 横 : 小数, 纵 : 小数)
 	结束 方法
 	方法 设置根布局(根 : 组件基类)
 		根布局 = 根
@@ -3142,6 +3148,215 @@ assert not bad, (bad, kv)
 PYEOF10
     echo "FAIL D perf probe assertions"; cat "$TMP/hui-perf.out"; exit 1; }
 echo "PASS D cache/virtual/dirty-rect probe (16 assertions)"
+
+
+# 阶段 E P2 组件: p2 探针双载体 (旧树无 examples/hui-p2
+# 且无扩展.t 组件, 构建必 FAIL) + 源码针 (15 件组件类/
+# 槽位/工具提示长按仲裁) + qemu 逻辑探针 (旧树无新 API
+# 编译必 FAIL)。
+build_verify p2probe examples/hui-p2/main.t
+for spec in "p2probe-activity 125000" "p2probe-native 152000"; do
+    set -- $spec
+    size=$(wc -c <"$TMP/$1.apk")
+    if [ "$size" -gt "$2" ]; then
+        echo "FAIL E budget $1 $size > $2"; exit 1
+    fi
+    echo "PASS E budget $1 $size <= $2"
+done
+for needle in "类 流式布局" "类 范围滑杆" "类 数字步进框" \
+    "类 日期选择" "类 时间选择" "类 树视图" "类 面包屑" \
+    "类 分栏布局" "类 停靠布局" "类 导航面板" "类 抽屉布局" \
+    "类 文本选择区" "类 下拉刷新" "类 索引页"; do
+    grep -q "$needle" stdlib-t-hui/扩展.t || {
+        echo "FAIL E missing $needle (stage E)"; exit 1; }
+done
+grep -q "属性写 槽位" stdlib-t-hui/核心.t || {
+    echo "FAIL E missing slot property (stage E)"; exit 1; }
+grep -q "属性写 工具提示" stdlib-t-hui/核心.t || {
+    echo "FAIL E missing tooltip property (stage E)"; exit 1; }
+grep -q "长按仲裁 (阶段 E)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL E missing tooltip long-press arbitration (stage E)"; exit 1; }
+if command -v strings >/dev/null 2>&1; then
+    for carrier in activity native; do
+        unzip -p "$TMP/p2probe-$carrier.apk" "lib/arm64-v8a/libp1.so" >"$TMP/p2-$carrier.so" 2>/dev/null || true
+        for needle in 长按我看提示 停靠左 索引页第一页 下拉刷新区第一行; do
+            grep -aq "$needle" "$TMP/p2-$carrier.so" || {
+                echo "FAIL E p2 $carrier so missing $needle"; exit 1; }
+        done
+        # 裁剪: 计数器不含 P2 组件字符串。
+        for banned in 流式行 范围滑杆 数字步进 日期选择 树视图 面包屑 分栏 停靠 导航面板 抽屉 文本选择 下拉刷新 索引页; do
+            if grep -aq "$banned" "$TMP/counter-$carrier.so" || grep -aq "$banned" "$TMP/counter-$carrier.dex"; then
+                echo "FAIL E counter $carrier contains unused $banned"; exit 1
+            fi
+        done
+    done
+    echo "PASS E p2 needles + counter trimming"
+fi
+cat >"$TMP/hui-p2.t" <<'TEOF'
+包名 探针.P2
+
+类 启动类
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			控制台.输出行(名 + [[=1]])
+		否则
+			控制台.输出行(名 + [[=0]])
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 流 : 流式布局 = 创建 流式布局
+		流.间距 = 8.0
+		变量 甲 : 文本组件 = 创建 文本组件
+		甲.文本 = [[甲]]
+		甲.宽度 = 100.0
+		甲.高度 = 30.0
+		流.添加组件(甲)
+		变量 乙 : 文本组件 = 创建 文本组件
+		乙.文本 = [[乙]]
+		乙.宽度 = 100.0
+		乙.高度 = 30.0
+		流.添加组件(乙)
+		变量 丙 : 文本组件 = 创建 文本组件
+		丙.文本 = [[丙]]
+		丙.宽度 = 100.0
+		丙.高度 = 30.0
+		流.添加组件(丙)
+		流.排布(0.0, 0.0, 220.0, 200.0)
+		打印逻辑([[流式换行]], 流.行数 == 2 且 丙.上 > 甲.上 且 乙.左 == 108.0)
+		变量 范 : 范围滑杆 = 创建 范围滑杆
+		范.最小间隔 = 10.0
+		范.起始值 = 95.0
+		打印逻辑([[范围间隔]], 范.结束值 - 范.起始值 >= 10.0 且 范.取语义子项总数() == 2)
+		变量 步 : 数字步进框 = 创建 数字步进框
+		步.最小值 = 0.0
+		步.最大值 = 10.0
+		步.值 = 10.0
+		步.回绕 = 真
+		步.步进调整(1.0)
+		打印逻辑([[步进回绕]], 步.值 == 0.0 且 P2工具.格式化定点(3.14159, 2) == [[3.14]])
+		打印逻辑([[日期星期]], P2工具.星期(2026, 12, 23) == 3 且 P2工具.当月天数(2024, 2) == 29)
+		变量 日选 : 日期选择 = 创建 日期选择
+		日选.年 = 2026
+		日选.月 = 12
+		日选.日 = 31
+		日选.移日(1)
+		打印逻辑([[日期跨年]], 日选.年 == 2027 且 日选.月 == 1 且 日选.日 == 1 且 日选.取语义子项总数() == 31)
+		变量 时选 : 时间选择 = 创建 时间选择
+		时选.时 = 23
+		时选.分 = 55
+		时选.分钟步进 = 5
+		时选.步进列(1, 1)
+		打印逻辑([[时间回绕]], 时选.分 == 0 且 时选.取时间文本() == [[23:00]])
+		变量 树探 : 树视图 = 创建 树视图
+		变量 根 : 树节点 = 树探.添加根节点([[根]])
+		变量 子一 : 树节点 = 根.添加子节点([[子一]])
+		根.添加子节点([[子二]])
+		子一.添加子节点([[孙]])
+		变量 树前 : 逻辑型 = 树探.可见行数 == 1
+		根.展开 = 真
+		子一.展开 = 真
+		打印逻辑([[树展开]], 树前 且 树探.可见行数 == 4 且 树探.取语义子项角色(0) == HUI语义.树项)
+		变量 包屑 : 面包屑 = 创建 面包屑
+		包屑.选项 = [[一|二|三|四|五]]
+		包屑.最大可见项 = 3
+		打印逻辑([[面包屑折叠]], 包屑.显示数量() == 3 且 包屑.显示索引(1) == -2 且 包屑.显示索引(2) == 4)
+		变量 栏 : 分栏布局 = 创建 分栏布局
+		变量 栏左 : 文本组件 = 创建 文本组件
+		栏左.文本 = [[左]]
+		栏.添加组件(栏左)
+		变量 栏右 : 文本组件 = 创建 文本组件
+		栏右.文本 = [[右]]
+		栏.添加组件(栏右)
+		栏.第一栏尺寸 = 1000.0
+		栏.排布(0.0, 0.0, 360.0, 140.0)
+		打印逻辑([[分栏钳制]], 栏.第一栏实际尺寸 == 300.0 且 栏右.左 == 312.0)
+		变量 停 : 停靠布局 = 创建 停靠布局
+		变量 停左 : 文本组件 = 创建 文本组件
+		停左.文本 = [[停左]]
+		停.停靠(停左, HUI停靠位置.左, 80.0)
+		变量 停填 : 文本组件 = 创建 文本组件
+		停填.文本 = [[填充]]
+		停.停靠(停填, HUI停靠位置.填充, 0.0)
+		停.排布(0.0, 0.0, 360.0, 140.0)
+		打印逻辑([[停靠切边]], 停左.实际宽度 == 80.0 且 停填.左 == 80.0 且 停填.实际宽度 == 280.0)
+		变量 导航 : 导航面板 = 创建 导航面板
+		导航.选项 = [[首页|文件|设置]]
+		导航.展开 = 假
+		打印逻辑([[导航面板]], 导航.测量内容宽度(0.0) == 80.0 且 导航.取语义子项总数() == 3)
+		变量 抽屉 : 抽屉布局 = 创建 抽屉布局
+		变量 内容 : 文本组件 = 创建 文本组件
+		内容.文本 = [[内容]]
+		内容.槽位 = 0
+		抽屉.添加组件(内容)
+		变量 屉 : 文本组件 = 创建 文本组件
+		屉.文本 = [[抽屉]]
+		屉.槽位 = 1
+		抽屉.添加组件(屉)
+		抽屉.排布(0.0, 0.0, 360.0, 600.0)
+		变量 抽屉关 : 逻辑型 = 屉.可见 == 假
+		抽屉.打开 = 真
+		抽屉.排布(0.0, 0.0, 360.0, 600.0)
+		打印逻辑([[抽屉槽位]], 抽屉关 且 屉.可见 且 屉.实际宽度 == 280.0)
+		变量 选区 : 文本选择区 = 创建 文本选择区
+		选区.文本 = [[hello world]]
+		选区.选词(7)
+		打印逻辑([[选择区选词]], 选区.选中文本 == [[world]] 且 选区.取语义选区起() == 6)
+		变量 刷 : 下拉刷新 = 创建 下拉刷新
+		刷.触发刷新()
+		变量 刷中 : 逻辑型 = 刷.刷新中
+		刷.刷新中 = 假
+		打印逻辑([[下拉刷新]], 刷中 且 刷.刷新中 == 假 且 刷.可否滚动方向(0, -1))
+		变量 页探 : 索引页 = 创建 索引页
+		变量 页一 : 文本组件 = 创建 文本组件
+		页一.文本 = [[一]]
+		页探.添加组件(页一)
+		变量 页二 : 文本组件 = 创建 文本组件
+		页二.文本 = [[二]]
+		页探.添加组件(页二)
+		页探.排布(0.0, 0.0, 360.0, 80.0)
+		变量 页前 : 逻辑型 = 页一.可见 且 页二.可见 == 假
+		页探.选中索引 = 1
+		页探.排布(0.0, 0.0, 360.0, 80.0)
+		打印逻辑([[索引页]], 页前 且 页二.可见 且 页一.可见 == 假)
+		变量 提示按钮 : 按钮组件 = 创建 按钮组件
+		提示按钮.文本 = [[按钮]]
+		提示按钮.工具提示 = [[提示文本]]
+		打印逻辑([[工具提示语义]], 提示按钮.取语义提示() == [[提示文本]] 且 (提示按钮.取语义动作() & HUI语义动作.长按) != 0)
+		控制台.输出行([[P2探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-p2.t" -o "$TMP/hui-p2" \
+    >"$TMP/hui-p2.build.log" 2>&1 || {
+    echo "FAIL E p2 probe build"; tail -5 "$TMP/hui-p2.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-p2" >"$TMP/hui-p2.out" 2>&1 || {
+    echo "FAIL E p2 probe run"; cat "$TMP/hui-p2.out"; exit 1; }
+python3 - "$TMP/hui-p2.out" <<'PYEOF11' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {k:'1' for k in ['流式换行','范围间隔','步进回绕','日期星期',
+ '日期跨年','时间回绕','树展开','面包屑折叠','分栏钳制','停靠切边',
+ '导航面板','抽屉槽位','选择区选词','下拉刷新','索引页','工具提示语义']}
+exp['P2探针'] = '通过'
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+PYEOF11
+    echo "FAIL E p2 probe assertions"; cat "$TMP/hui-p2.out"; exit 1; }
+echo "PASS E p2 components probe (16 assertions)"
 
 
 echo "check-hui-p1 PASS"
