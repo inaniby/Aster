@@ -205,6 +205,10 @@ if grep -q "步进横\|步进抽样" stdlib-t-hui/展示.t; then
     echo "FAIL B6 old nearest-step sampling still in 展示.t"; exit 1
 fi
 echo "PASS B6 source needles (primitives/decode/icons, no step sampling)"
+# device90 旧败: BMP BGR 自下而上左上为蓝, 探针期望曾写红
+grep -q "BMP像素表\[0\] == -16776961" examples/hui-image/main.t || {
+    echo "FAIL B6 BMP probe expectation (BGR bottom-up top-left blue)"; exit 1; }
+echo "PASS B6 BMP probe expectation needle (device90)"
 
 # 输入法/无障碍桥在安卓窗口包内（DEX 字符串独立检查）
 if command -v strings >/dev/null 2>&1; then
