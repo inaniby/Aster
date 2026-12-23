@@ -1745,11 +1745,15 @@ static bool semaTypeIsPlaceholder(const Expr& e){
                     throw Error(loc(e.line,e.col,"a floating-point value casts only to an integer or to another float"));
                 // Every integer source converts to integer, bool or ptr. A ptr
                 // source converts to integer or ptr (not bool). A bool source
-                // converts only to integer (never to ptr, and bool->bool is the
-                // identity a program never writes). All other pairs are rejected.
+                // converts to integer or itself (never to ptr). bool->bool is
+                // the identity a program never writes, but lowered code does:
+                // a .t conversion to 逻辑型 over an already-bool value emits it
+                // when the basic library's 逻辑型 proxy class is in scope
+                // (host-native f-round: typed plugin + stdlib-t-linux rope).
+                // gen(Cast) normalizes to 0/1, so the identity is exact.
                 if(toInt)         return e.ty;             // int->int, bool->int, ptr->int
                 if(toPtr&&!fromBool) return e.ty;          // int->ptr, ptr->ptr (bool->ptr rejected)
-                if(toBool&&fromInt)  return e.ty;          // int->bool       (ptr->bool rejected)
+                if(toBool&&(fromInt||fromBool))  return e.ty;  // int->bool, bool->bool
                 throw Error(loc(e.line,e.col,"cannot cast "+tyNameFull(from)+" to "+tyName(e.ty)+": a cast must be between integers, between a bool and an integer, between an integer and a ptr, or between two pointers"));
             }
             case Expr::Var: {
