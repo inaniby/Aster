@@ -292,6 +292,8 @@ cat >"$TMP/hui-stub.t" <<'TEOF'
 	结束 方法
 	方法 显示工具提示(文本内容 : 文本, 横 : 小数, 纵 : 小数)
 	结束 方法
+	方法 完成关闭浮层(浮层 : 组件基类)
+	结束 方法
 结束 类
 
 类 记录画布 : HUI画布
@@ -411,7 +413,7 @@ TEOF
 hui_headless() {
     # $1=binary $2=out-prefix; returns qemu exit code, output in $2.out
     "$1" build-t --linux-static "$TMP/hui-stub.t" \
-        stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+        stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
         stdlib-t-hui/文本.t stdlib-t-hui/按钮.t \
         stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-headless.t" \
         -o "$2" >"$2.build.log" 2>&1 || { cat "$2.build.log"; return 1; }
@@ -867,7 +869,7 @@ cat >"$TMP/hui-raster.t" <<'TEOF'
 TEOF
 hui_raster() {
     "$1" build-t --linux-static "$TMP/hui-stub.t" \
-        stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+        stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
         stdlib-t-hui/文本.t stdlib-t-hui/按钮.t \
         stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-raster.t" \
         -o "$2" >"$2.build.log" 2>&1 || { cat "$2.build.log"; return 1; }
