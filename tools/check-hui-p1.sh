@@ -24,7 +24,7 @@ build_verify() {
         "$BIN" verify-t-apk "$TMP/$name-$carrier.apk" >/dev/null 2>&1 || {
             echo "FAIL $name $carrier verify"; exit 1; }
         # 绳包内不得有未解析占位（旧败: 可空字段接收者静默占位）
-        # 组件基类[64] 定长数组类型注记为 P0 既有（子组件表）
+        # 组件基类[64] 注记为旧定长形残留豁免（B7 已动态化）
         if grep "stdlib-t-hui/.*placeholder lowered" "$TMP/$name-$carrier.log" | grep -qv "组件基类\[64\]"; then
             echo "FAIL $name $carrier unresolved placeholder in rope"
             grep "stdlib-t-hui/.*placeholder lowered" "$TMP/$name-$carrier.log" | grep -v "组件基类\[64\]"
@@ -209,6 +209,50 @@ echo "PASS B6 source needles (primitives/decode/icons, no step sampling)"
 grep -q "BMP像素表\[0\] == -16776961" examples/hui-image/main.t || {
     echo "FAIL B6 BMP probe expectation (BGR bottom-up top-left blue)"; exit 1; }
 echo "PASS B6 BMP probe expectation needle (device90)"
+
+# B7 平台细节探针: inset 令牌/深色跟随/多窗口路由/
+# 子组件动态扩容双载体。旧树无 examples/hui-platform
+# 且无 HUI平台/登记窗口, 构建必 FAIL; 双载体 dex 须有
+# hui insets + hui config changed + 分型 inset 名
+# (旧包 dex 无即旧 FAIL), 原生 dex 同针 (IME View 路)。
+build_verify platformprobe examples/hui-platform/main.t
+if command -v strings >/dev/null 2>&1; then
+    for carrier in activity native; do
+        unzip -p "$TMP/platformprobe-$carrier.apk" classes.dex >"$TMP/platform-$carrier.dex" 2>/dev/null || true
+        for needle in "hui insets" "hui config changed" \
+            statusBars navigationBars displayCutout \
+            onConfigurationChanged; do
+            grep -aq "$needle" "$TMP/platform-$carrier.dex" || {
+                echo "FAIL B7 $carrier dex missing $needle"; exit 1; }
+        done
+    done
+    unzip -p "$TMP/platformprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/platform.so" 2>/dev/null || true
+    for needle in 状态栏 子组件 路由 平台细节探针; do
+        grep -aq "$needle" "$TMP/platform.so" || {
+            echo "FAIL B7 native so missing $needle"; exit 1; }
+    done
+    echo "PASS B7 platform probe + inset/config needles"
+fi
+# B7 源码针: 动态子组件/焦点表、注册表、inset 令牌、
+# 配置变化回调齐全; 旧 64 上限形已删 (旧树含即 FAIL)。
+for spec in "类 HUI平台|stdlib-t-hui/核心.t" \
+    "方法 登记窗口|stdlib-t-hui/核心.t" \
+    "方法 取所属窗口|stdlib-t-hui/核心.t" \
+    "变量 子组件表 : 组件基类\[\]|stdlib-t-hui/核心.t" \
+    "变量 焦点收集表 : 组件基类\[\]|stdlib-t-hui/平台桥.t" \
+    "onConfigurationChanged|stdlib-t-hui/平台桥.t" \
+    "huiPublishInsets|stdlib-t-hui/平台桥.t" \
+    "huiNativePublishInsets|stdlib-t-hui/平台桥.t" \
+    "属性读 系统深色|stdlib-t-hui/主题.t" \
+    "注册数量 < 1024|stdlib-t-hui/选择.t"; do
+    needle=${spec%%|*}; file=${spec##*|}
+    grep -q "$needle" "$file" || { echo "FAIL B7 missing $needle in $file"; exit 1; }
+done
+if grep -q "子组件数量 >= 64\|焦点收集数 < 64\|注册数量 < 64" \
+    stdlib-t-hui/核心.t stdlib-t-hui/平台桥.t stdlib-t-hui/选择.t; then
+    echo "FAIL B7 old 64 caps remain"; exit 1
+fi
+echo "PASS B7 source needles (dynamic tables, registry, insets, config)"
 
 # 输入法/无障碍桥在安卓窗口包内（DEX 字符串独立检查）
 if command -v strings >/dev/null 2>&1; then
@@ -433,7 +477,18 @@ cat >"$TMP/hui-geo-stub.t" <<'TEOF'
 结束 类
 
 类 HUI窗口
+	变量 下一登记窗口 : HUI窗口?
+	变量 刷新请求数 : 整数 = 0
 	方法 请求刷新显示()
+		刷新请求数 = 刷新请求数 + 1
+	结束 方法
+	方法 取根布局() : 组件基类
+		返回 空
+	结束 方法
+	方法 浮层索引(组件 : 组件基类) : 整数
+		返回 -1
+	结束 方法
+	方法 设置焦点(组件 : 组件基类)
 	结束 方法
 结束 类
 
@@ -754,7 +809,19 @@ cat >"$TMP/hui-blit-stub.t" <<'TEOF'
 	@静态
 	变量 光标闪烁可见 : 逻辑型 = 真
 	变量 浮层 : 组件基类?
+	变量 下一登记窗口 : HUI窗口?
+	变量 刷新请求数 : 整数 = 0
 	方法 请求刷新显示()
+		刷新请求数 = 刷新请求数 + 1
+	结束 方法
+	方法 取根布局() : 组件基类
+		返回 空
+	结束 方法
+	方法 浮层索引(组件 : 组件基类) : 整数
+		如果 浮层 != 空 且 浮层 == 组件 则
+			返回 0
+		结束 如果
+		返回 -1
 	结束 方法
 	方法 显示浮层(组件 : 组件基类)
 		浮层 = 组件
@@ -1215,12 +1282,30 @@ cat >"$TMP/hui-sem-stub.t" <<'TEOF'
 	变量 末计时种类 : 整数 = 0
 	变量 末计时代次 : 整数 = 0
 	变量 末计时毫秒 : 整数 = 0
+	变量 刷新请求数 : 整数 = 0
+	变量 下一登记窗口 : HUI窗口?
 	方法 请求刷新显示()
+		刷新请求数 = 刷新请求数 + 1
 	结束 方法
 	方法 设置根布局(根 : 组件基类)
 		根布局 = 根
-		组件基类.当前窗口 = 本对象
+		组件基类.登记窗口(本对象)
 		组件基类.根组件登记 = 根
+	结束 方法
+	方法 登记根布局(根 : 组件基类)
+		根布局 = 根
+		组件基类.登记窗口(本对象)
+	结束 方法
+	方法 浮层索引(组件 : 组件基类) : 整数
+		变量 i : 整数 = 0
+		循环(i < 浮层栈数)
+			变量 槽 : 组件基类 = 浮层栈[i]
+			如果 槽 == 组件 则
+				返回 i
+			结束 如果
+			i = i + 1
+		结束 循环
+		返回 -1
 	结束 方法
 	方法 取根布局() : 组件基类
 		返回 根布局
@@ -2458,6 +2543,157 @@ assert not bad, (bad, kv)
 PYEOF7
     echo "FAIL B6 image probe assertions"; cat "$TMP/hui-image.out"; exit 1; }
 echo "PASS B6 decode/bilinear/rounded/fit/icon probe"
+
+
+# B7 平台逻辑探针 (Linux/qemu): 200 子组件动态扩容+
+# 布局/语义计数、双窗口刷新路由不串、inset 令牌
+# 设置/同值空转、系统深色跟随家族。旧树无 HUI平台/
+# 登记窗口/动态表, 编译或断言必 FAIL。
+cat >"$TMP/hui-platform.t" <<'TEOF'
+包名 探针.平台
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口甲 : HUI窗口 = 创建 HUI窗口
+		变量 根甲 : 纵向布局 = 创建 纵向布局
+		窗口甲.设置根布局(根甲)
+		// 子组件动态扩容: 200 项全在场 (旧上限 64)
+		变量 内容 : 纵向布局 = 创建 纵向布局
+		根甲.添加组件(内容)
+		变量 i : 整数 = 0
+		循环(i < 200)
+			变量 项 : 文本组件 = 创建 文本组件
+			项.文本 = [[子项]] + i.到文本()
+			项.字号 = 12.0
+			内容.添加组件(项)
+			i = i + 1
+		结束 循环
+		打印整数([[子组件数]], 内容.取子组件数量())
+		打印逻辑([[末项在场]], 内容.取子组件(199) != 空)
+		打印逻辑([[首项在场]], 内容.取子组件(0) != 空)
+		// 布局: 200 项排布后末项有位置 (高>0 逐项累加)
+		根甲.排布(0.0, 0.0, 411.0, 914.0)
+		变量 末项 : 组件基类 = 内容.取子组件(199)
+		打印逻辑([[末项已排布]], 末项.实际高度 > 0.0)
+		打印逻辑([[末项在首项下]], 末项.上 > 内容.取子组件(0).上)
+		// 语义计数: 帧含 200 子项节点
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根甲, 空, 1.0, 411.0, 914.0, 0)
+		打印整数([[语义节点数]], 帧.数量)
+		// 移除/清空后扩容表仍可用
+		内容.移除组件(内容.取子组件(0))
+		打印整数([[移除后数]], 内容.取子组件数量())
+		// 双窗口路由: 乙窗子项标脏只刷乙
+		变量 窗口乙 : HUI窗口 = 创建 HUI窗口
+		变量 根乙 : 纵向布局 = 创建 纵向布局
+		变量 子乙 : 文本组件 = 创建 文本组件
+		子乙.文本 = [[乙项]]
+		根乙.添加组件(子乙)
+		窗口乙.登记根布局(根乙)
+		打印整数([[窗口数]], 组件基类.取窗口数量())
+		打印逻辑([[子乙归属乙]], 子乙.取所属窗口() == 窗口乙)
+		打印逻辑([[内容归属甲]], 内容.取所属窗口() == 窗口甲)
+		变量 甲前 : 整数 = 窗口甲.刷新请求数
+		变量 乙前 : 整数 = 窗口乙.刷新请求数
+		子乙.文本 = [[乙项改]]
+		打印整数([[乙差]], 窗口乙.刷新请求数 - 乙前)
+		打印整数([[甲差]], 窗口甲.刷新请求数 - 甲前)
+		变量 甲前二 : 整数 = 窗口甲.刷新请求数
+		变量 乙前二 : 整数 = 窗口乙.刷新请求数
+		内容.间距 = 4.0
+		打印整数([[甲差二]], 窗口甲.刷新请求数 - 甲前二)
+		打印整数([[乙差二]], 窗口乙.刷新请求数 - 乙前二)
+		// 注销乙后回退最近活动 (甲), 窗口数回 1
+		组件基类.注销窗口(窗口乙)
+		打印整数([[注销后窗口数]], 组件基类.取窗口数量())
+		打印逻辑([[当前回甲]], 组件基类.当前窗口 == 窗口甲)
+		// inset 令牌: px 写入换算 dp, 同值空转不刷新
+		HUI平台.设置边距px(HUI平台.边距_状态栏, 0, 63, 0, 0, 2.625)
+		打印整数([[状态栏高]], (HUI平台.状态栏高 : 整数))
+		HUI平台.设置边距px(HUI平台.边距_导航栏, 0, 0, 0, 42, 2.625)
+		打印整数([[导航栏高]], (HUI平台.导航栏高 : 整数))
+		HUI平台.设置边距px(HUI平台.边距_挖孔, 0, 84, 0, 0, 2.625)
+		打印整数([[挖孔上]], (HUI平台.挖孔上边距 : 整数))
+		HUI平台.设置边距px(HUI平台.边距_键盘, 0, 0, 0, 840, 2.625)
+		打印整数([[键盘高]], (HUI平台.键盘高 : 整数))
+		变量 甲前三 : 整数 = 窗口甲.刷新请求数
+		HUI平台.设置边距px(HUI平台.边距_键盘, 0, 0, 0, 840, 2.625)
+		打印整数([[同值空转差]], 窗口甲.刷新请求数 - 甲前三)
+		// 深色跟随: 跟随系统家族随系统标记解析
+		主题.设置家族(主题.跟随系统)
+		主题.设置系统深色(真)
+		打印逻辑([[系统深色]], 主题.系统深色)
+		打印整数([[深色家族]], 主题.当前家族)
+		打印逻辑([[是否深色]], 主题.是否深色)
+		主题.设置系统深色(假)
+		打印整数([[亮色家族]], 主题.当前家族)
+		// 单选注册扩容: 100 个同组单选全登记互斥
+		变量 单选表 : 单选框组件[100]
+		变量 j : 整数 = 0
+		循环(j < 100)
+			变量 单 : 单选框组件 = 创建 单选框组件
+			单.组名 = [[探针组]]
+			单.确保初始化()
+			单选表[j] = 单
+			j = j + 1
+		结束 循环
+		变量 首单 : 单选框组件 = 单选表[0]
+		变量 末单 : 单选框组件 = 单选表[99]
+		首单.激活()
+		末单.激活()
+		打印逻辑([[单选末选中]], 末单.选中)
+		打印逻辑([[单选首互斥]], 首单.选中 == 假)
+		控制台.输出行([[平台探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    "$TMP/hui-platform.t" \
+    -o "$TMP/hui-platform" >"$TMP/hui-platform.build.log" 2>&1 || {
+    echo "FAIL B7 platform probe build"; tail -5 "$TMP/hui-platform.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-platform" >"$TMP/hui-platform.out" 2>&1 || {
+    echo "FAIL B7 platform probe run"; cat "$TMP/hui-platform.out"; exit 1; }
+python3 - "$TMP/hui-platform.out" <<'PYEOF8' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {
+ '子组件数':'200','末项在场':'1','首项在场':'1',
+ '末项已排布':'1','末项在首项下':'1','移除后数':'199',
+ '窗口数':'2','子乙归属乙':'1','内容归属甲':'1',
+ '乙差':'1','甲差':'0','甲差二':'1','乙差二':'0',
+ '注销后窗口数':'1','当前回甲':'1',
+ '状态栏高':'24','导航栏高':'16','挖孔上':'32','键盘高':'320',
+ '同值空转差':'0','系统深色':'1','深色家族':'1','是否深色':'1',
+ '亮色家族':'0','单选末选中':'1','单选首互斥':'1',
+ '平台探针':'通过'}
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+assert int(kv.get('语义节点数','0')) >= 200, kv
+PYEOF8
+    echo "FAIL B7 platform probe assertions"; cat "$TMP/hui-platform.out"; exit 1; }
+echo "PASS B7 platform probe (200 children, dual-window routing, insets, dark follow)"
 
 # 标识编译期校验: 重复/非法标识具名报错 (旧编译器无此
 # 校验、构建成功必 FAIL 本针)

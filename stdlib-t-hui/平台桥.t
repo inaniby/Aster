@@ -275,6 +275,58 @@
 	public static int huiImeInsetPx = 0;
 	public static int huiImePendingPx = 0;
 	public static int huiImeInsetGeneration = 0;
+	// B7 inset tokens: last published status/nav/cutout
+	// px quads, log only on change (listener fires per
+	// IME animation frame). Kinds match HUI平台 边距_*.
+	public static int[] huiInsetLast = new int[12];
+	public static float huiDensity(android.view.View v) {
+		android.view.Display display = v.getDisplay();
+		if (display != null) {
+			android.util.DisplayMetrics metrics =
+				new android.util.DisplayMetrics();
+			display.getRealMetrics(metrics);
+			if (metrics.density > 0.0f) return metrics.density;
+		}
+		return v.getResources().getDisplayMetrics().density;
+	}
+	public static void huiPublishInsets(android.view.View v,
+			android.view.WindowInsets insets, String carrier) {
+		int[] quad = new int[12];
+		if (android.os.Build.VERSION.SDK_INT >= 30) {
+			android.graphics.Insets s = insets.getInsets(
+				android.view.WindowInsets.Type.statusBars());
+			android.graphics.Insets n = insets.getInsets(
+				android.view.WindowInsets.Type.navigationBars());
+			android.graphics.Insets c = insets.getInsets(
+				android.view.WindowInsets.Type.displayCutout());
+			quad[0] = s.left; quad[1] = s.top;
+			quad[2] = s.right; quad[3] = s.bottom;
+			quad[4] = n.left; quad[5] = n.top;
+			quad[6] = n.right; quad[7] = n.bottom;
+			quad[8] = c.left; quad[9] = c.top;
+			quad[10] = c.right; quad[11] = c.bottom;
+		} else {
+			// API<30 no Type.* split: system window insets
+			// approximate status (top) / navigation
+			// (bottom), cutout token stays 0.
+			quad[1] = insets.getSystemWindowInsetTop();
+			quad[7] = insets.getSystemWindowInsetBottom();
+		}
+		boolean changed = false;
+		for (int i = 0; i < 12; i++)
+			if (quad[i] != huiInsetLast[i]) changed = true;
+		if (!changed) return;
+		huiInsetLast = quad;
+		float density = huiDensity(v);
+		for (int kind = 1; kind <= 3; kind++) {
+			int o = (kind - 1) * 4;
+			#mem<HUI平台.设置边距px>(kind, quad[o], quad[o + 1],
+				quad[o + 2], quad[o + 3], density);
+		}
+		android.util.Log.i("HUI", "hui insets statusTop="
+			+ quad[1] + " navBottom=" + quad[7]
+			+ " cutoutTop=" + quad[9] + " carrier=" + carrier);
+	}
 	public static class HUIHostView extends android.view.View {
 		public HUIHostView(android.content.Context c) {
 			super(c);
@@ -285,6 +337,16 @@
 		@Override protected void onDraw(android.graphics.Canvas canvas) {
 			super.onDraw(canvas);
 			#mem<HUI安卓宿主.静态绘制>(canvas);
+		}
+		// B7: configChanges union keeps uiMode, activity
+		// not recreated; host view receives the change
+		// and .t resyncs dark/fontScale + full refresh.
+		@Override public void onConfigurationChanged(
+				android.content.res.Configuration newConfig) {
+			super.onConfigurationChanged(newConfig);
+			huiDensityLogged = false;
+			requestApplyInsets();
+			#mem<HUI安卓宿主.静态配置变化>();
 		}
 		@Override public boolean onTouchEvent(android.view.MotionEvent e) {
 			int a = e.getActionMasked();
@@ -585,6 +647,9 @@
 				if (android.os.Build.VERSION.SDK_INT >= 30)
 					bottom = insets.getInsets(
 						android.view.WindowInsets.Type.ime()).bottom;
+				// B7: status/nav/cutout tokens (keyboard
+				// token only on debounced applied value).
+				huiPublishInsets(v, insets, "activity");
 				huiImePendingPx = bottom;
 				huiImeInsetGeneration = huiImeInsetGeneration + 1;
 				if (bottom == 0) {
@@ -592,6 +657,8 @@
 						huiImeInsetPx = 0;
 						android.util.Log.i("HUI",
 							"hui ime inset px=0 carrier=activity");
+						#mem<HUI平台.设置边距px>(4, 0, 0, 0, 0,
+							huiDensity(v));
 						v.invalidate();
 					}
 				} else {
@@ -793,6 +860,24 @@
 		@end
 	结束 方法
 
+	// 配置变化跟随 (B7): 宿主 View onConfigurationChanged
+	// 转交; 同步深色/字体缩放后整树失效刷全部窗口
+	// (强制家族时令牌不变, 状态文本仍须跟随系统值)。
+	@静态
+	方法 静态配置变化()
+		HUI安卓宿主.同步系统深色()
+		HUI安卓宿主.记录配置变化(主题.系统深色)
+		组件基类.标记主题变化()
+	结束 方法
+
+	@静态
+	方法 记录配置变化(深色 : 逻辑型)
+		@code
+		android.util.Log.i("HUI", "hui config changed dark="
+			+ #深色 + " carrier=activity");
+		@end
+	结束 方法
+
 	// 密度取宿主视图所在 Display 的真实 metrics, 不取
 	// Resources/Application 口径: device71/72 虚拟屏
 	// 420dpi 上 Resources 与 Display.getMetrics 仍报
@@ -872,7 +957,11 @@
 				huiImeInsetPx = huiImePendingPx;
 				android.util.Log.i("HUI", "hui ime inset px="
 					+ huiImeInsetPx + " carrier=activity");
-				if (huiHostView != null) huiHostView.invalidate();
+				if (huiHostView != null) {
+					#mem<HUI平台.设置边距px>(4, 0, 0, 0,
+						huiImeInsetPx, huiDensity(huiHostView));
+					huiHostView.invalidate();
+				}
 			}
 		}, 80);
 		@end
@@ -1072,8 +1161,14 @@
 	变量 浮层栈数 : 整数 = 0
 	变量 焦点恢复栈 : 组件基类[8]
 	// Tab 焦点遍历 scratch (递归收集可聚焦组件)。
-	变量 焦点收集表 : 组件基类[64]
+	// B7 动态扩容 (旧定长 64, >64 可聚焦组件 Tab
+	// 循环漏项)。
+	变量 焦点收集表 : 组件基类[]
 	变量 焦点收集数 : 整数 = 0
+	// 刷新请求计数 (B7 多窗口路由探针/判定证据)。
+	变量 刷新请求数 : 整数 = 0
+	// 窗口注册链表下一指针 (组件基类.登记窗口 维护)。
+	变量 下一登记窗口 : HUI窗口?
 	// 浮层底帧快照代次（原生载体）：快照与当前全绘/
 	// 滚动/子滚动代次全等时，浮层打开/内脏/关闭只
 	// 恢复快照+绘浮层（或直接呈现），免整帧重绘。
@@ -1122,7 +1217,7 @@
 		底图全绘代次 = -1
 		浮层帧已绘 = 假
 		组件基类.全绘代次 = 组件基类.全绘代次 + 1
-		组件基类.当前窗口 = 本对象
+		组件基类.登记窗口(本对象)
 		变量 代理 : HUI焦点代理 = 创建 HUI焦点代理
 		代理.所属窗口 = 本对象
 		组件基类.焦点代理 = 代理
@@ -1145,6 +1240,14 @@
 
 	方法 取根布局() : 组件基类
 		返回 根组件
+	结束 方法
+
+	// 多窗口次窗登记 (B7): 只登记根+注册表, 不装宿主
+	// 后端 (单 Activity 载体宿主仍归主窗), 次窗刷新
+	// 请求经主窗宿主呈现。调用方自行请求刷新。
+	方法 登记根布局(根 : 组件基类)
+		根组件 = 根
+		组件基类.登记窗口(本对象)
 	结束 方法
 
 	方法 设置焦点(组件 : 组件基类)
@@ -1277,10 +1380,7 @@
 	// 扣内容高。安卓窗口侧直接 invalidate 宿主。
 	@静态
 	方法 静态键盘避让刷新()
-		变量 窗口 : HUI窗口 = 组件基类.当前窗口
-		如果 窗口 != 空 则
-			窗口.请求刷新显示()
-		结束 如果
+		组件基类.刷新全部窗口()
 	结束 方法
 
 	方法 取焦点组件() : 组件基类
@@ -1440,8 +1540,23 @@
 				// device87: 浮层自定义内容未测量/绘制过,
 				// 可聚焦懒初始化未补, 初始焦点落浮层本身。
 				子.确保初始化()
-				如果 子.可聚焦 且 焦点收集数 < 64 则
-					焦点收集表[焦点收集数] = 子
+				如果 子.可聚焦 则
+					如果 焦点收集表 == 空 或 焦点收集数 >= 取数组长度(焦点收集表) 则
+						变量 新容量 : 整数 = 64
+						如果 焦点收集表 != 空 则
+							新容量 = 取数组长度(焦点收集表) * 2
+						结束 如果
+						变量 新表 : 组件基类[新容量]
+						变量 旧表 : 组件基类[] = 焦点收集表
+						变量 k : 整数 = 0
+						循环(k < 焦点收集数)
+							新表[k] = 旧表[k]
+							k = k + 1
+						结束 循环
+						焦点收集表 = 新表
+					结束 如果
+					变量 表 : 组件基类[] = 焦点收集表
+					表[焦点收集数] = 子
 					焦点收集数 = 焦点收集数 + 1
 				结束 如果
 				收集可聚焦(子)
@@ -1454,7 +1569,8 @@
 		焦点收集数 = 0
 		收集可聚焦(浮层)
 		如果 焦点收集数 > 0 则
-			返回 焦点收集表[0]
+			变量 表 : 组件基类[] = 焦点收集表
+			返回 表[0]
 		结束 如果
 		返回 空
 	结束 方法
@@ -1485,9 +1601,10 @@
 			结束 如果
 		结束 如果
 		变量 当前索引 : 整数 = -1
+		变量 表 : 组件基类[] = 焦点收集表
 		变量 i : 整数 = 0
 		循环(i < 焦点收集数)
-			如果 焦点收集表[i] == 焦点组件 则
+			如果 表[i] == 焦点组件 则
 				当前索引 = i
 			结束 如果
 			i = i + 1
@@ -1496,7 +1613,7 @@
 		如果 下一 >= 焦点收集数 则
 			下一 = 0
 		结束 如果
-		设置焦点(焦点收集表[下一])
+		设置焦点(表[下一])
 		返回 真
 	结束 方法
 
@@ -1507,6 +1624,7 @@
 	// 回车确认 ESC 取消), 再焦点组件 (浮层内输入框等,
 	// 对话框回车在输入聚焦时让行, 见对话框 处理按键)。
 	方法 处理按键坐标(键码 : 整数, 码点 : 整数) : 逻辑型
+		组件基类.标记活动窗口(本对象)
 		如果 焦点组件 != 空 则
 			焦点组件.设置焦点环可见(真)
 		结束 如果
@@ -1554,6 +1672,7 @@
 	// 旧路每次触摸/属性变化同步整帧重绘，输入排在旧帧
 	// 后面，真机滚动严重卡顿（2026-12-21 用户视频）。
 	方法 请求刷新显示()
+		刷新请求数 = 刷新请求数 + 1
 		如果 原生表面是否启用() 则
 			原生帧待绘 = 真
 			原生请求帧()
@@ -1716,6 +1835,7 @@
 	// 停祖先惯性时本次点按不激活; 长按/连点/拖动
 	// 事件经核心识别器。坐标 dp。
 	方法 处理触摸坐标(动作 : 整数, 横 : 小数, 纵 : 小数)
+		组件基类.标记活动窗口(本对象)
 		如果 根组件 == 空 则
 			返回()
 		结束 如果
@@ -1965,6 +2085,9 @@
 		结束 如果
 		主题.设置系统深色(原生表面深色())
 		主题.设置字体缩放千分(HUI原生输入法宿主.取字体缩放千分())
+		HUI原生输入法宿主.记录配置变化(主题.系统深色)
+		HUI原生输入法宿主.请求边距刷新()
+		组件基类.标记主题变化()
 		绘制原生帧()
 	结束 方法
 
@@ -2102,6 +2225,55 @@
 	public static int huiNativeImeInsetPx = 0;
 	public static int huiNativeImePendingPx = 0;
 	public static int huiNativeImeInsetGeneration = 0;
+	// B7 inset tokens, same口径 as activity host; kinds
+	// match HUI平台 边距_*. Read-only via minimal IME
+	// view, drawing/touch stay on native surface.
+	public static int[] huiNativeInsetLast = new int[12];
+	public static float huiNativeDensity(android.view.View v) {
+		android.view.Display display = v.getDisplay();
+		if (display != null) {
+			android.util.DisplayMetrics metrics =
+				new android.util.DisplayMetrics();
+			display.getRealMetrics(metrics);
+			if (metrics.density > 0.0f) return metrics.density;
+		}
+		return v.getResources().getDisplayMetrics().density;
+	}
+	public static void huiNativePublishInsets(android.view.View v,
+			android.view.WindowInsets insets) {
+		int[] quad = new int[12];
+		if (android.os.Build.VERSION.SDK_INT >= 30) {
+			android.graphics.Insets s = insets.getInsets(
+				android.view.WindowInsets.Type.statusBars());
+			android.graphics.Insets n = insets.getInsets(
+				android.view.WindowInsets.Type.navigationBars());
+			android.graphics.Insets c = insets.getInsets(
+				android.view.WindowInsets.Type.displayCutout());
+			quad[0] = s.left; quad[1] = s.top;
+			quad[2] = s.right; quad[3] = s.bottom;
+			quad[4] = n.left; quad[5] = n.top;
+			quad[6] = n.right; quad[7] = n.bottom;
+			quad[8] = c.left; quad[9] = c.top;
+			quad[10] = c.right; quad[11] = c.bottom;
+		} else {
+			quad[1] = insets.getSystemWindowInsetTop();
+			quad[7] = insets.getSystemWindowInsetBottom();
+		}
+		boolean changed = false;
+		for (int i = 0; i < 12; i++)
+			if (quad[i] != huiNativeInsetLast[i]) changed = true;
+		if (!changed) return;
+		huiNativeInsetLast = quad;
+		float density = huiNativeDensity(v);
+		for (int kind = 1; kind <= 3; kind++) {
+			int o = (kind - 1) * 4;
+			#mem<HUI平台.设置边距px>(kind, quad[o], quad[o + 1],
+				quad[o + 2], quad[o + 3], density);
+		}
+		android.util.Log.i("HUI", "hui insets statusTop="
+			+ quad[1] + " navBottom=" + quad[7]
+			+ " cutoutTop=" + quad[9] + " carrier=native");
+	}
 	public static class HUIImeView extends android.view.View {
 		public HUIImeView(android.content.Context c) {
 			super(c);
@@ -2214,6 +2386,7 @@
 				if (android.os.Build.VERSION.SDK_INT >= 30)
 					bottom = insets.getInsets(
 						android.view.WindowInsets.Type.ime()).bottom;
+				huiNativePublishInsets(v, insets);
 				huiNativeImePendingPx = bottom;
 				huiNativeImeInsetGeneration =
 					huiNativeImeInsetGeneration + 1;
@@ -2222,6 +2395,8 @@
 						huiNativeImeInsetPx = 0;
 						android.util.Log.i("HUI",
 							"hui ime inset px=0 carrier=native");
+						#mem<HUI平台.设置边距px>(4, 0, 0, 0, 0,
+							huiNativeDensity(v));
 						#mem<HUI窗口.静态键盘避让刷新>();
 					}
 				} else {
@@ -2378,6 +2553,10 @@
 				huiNativeImeInsetPx = huiNativeImePendingPx;
 				android.util.Log.i("HUI", "hui ime inset px="
 					+ huiNativeImeInsetPx + " carrier=native");
+				if (huiNativeImeView != null)
+					#mem<HUI平台.设置边距px>(4, 0, 0, 0,
+						huiNativeImeInsetPx,
+						huiNativeDensity(huiNativeImeView));
 				#mem<HUI窗口.静态键盘避让刷新>();
 			}
 		}, 80);
@@ -2388,6 +2567,24 @@
 	方法 安装状态() : 整数
 		@code
 		return huiNativeImeView == null ? 0 : 1;
+		@end
+	结束 方法
+
+	@静态
+	方法 记录配置变化(深色 : 逻辑型)
+		@code
+		android.util.Log.i("HUI", "hui config changed dark="
+			+ #深色 + " carrier=native");
+		@end
+	结束 方法
+
+	// 配置变化后重发 insets (B7): 状态栏/挖孔可能随
+	// 方向/深色变化, 监听同值空转不标脏。
+	@静态
+	方法 请求边距刷新()
+		@code
+		if (huiNativeImeView != null)
+			huiNativeImeView.requestApplyInsets();
 		@end
 	结束 方法
 
