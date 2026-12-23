@@ -244,6 +244,37 @@ EOF
 reject "duplicate empty table" \
     "duplicate property table" "$WORK/dup-empty.t"
 
+# Parent-layout mounting (2026-12-23 device video): properties were
+# set and the root registered, but children were never added to
+# the parent layout, so the built window ran blank. With the real
+# basic library the 父布局 marker must lower to a 添加组件 call;
+# the dump's init body for the window class carries the mangled
+# 添加组件 symbol at least twice (text + button).
+cat > "$WORK/mount.t" <<'EOF'
+包名 示例.挂载
+类 启动窗口 : 窗口
+	@组件配置(根布局 = 真, {宽度 = 324, 高度 = 622})
+	变量 线性布局1: 线性布局
+	@组件配置(父布局 = 线性布局1, {内容 = [[你好组件]]})
+	变量 文本框1: 文本框
+	@组件配置(父布局 = 线性布局1, {内容 = [[按钮]]})
+	变量 按钮1: 按钮
+	事件 启动窗口:创建完毕()
+		弹出提示([[你好，结绳！]])
+	结束 事件
+结束 类
+EOF
+STDLIB79=$(find stdlib-t -name '*.t' | sort)
+"$ASTER" build-t-apk --carrier activity --placeholder-externals \
+    --runtime-dir src/runtime \
+    --package com.example.mountprobe --label mountprobe \
+    --so-name mountprobe $STDLIB79 "$WORK/mount.t" \
+    -o "$WORK/mount.apk" > "$WORK/mount.out" 2>&1 \
+    || { cat "$WORK/mount.out"; fail "mount build"; }
+"$ASTER" verify-t-apk "$WORK/mount.apk" > /dev/null 2>&1 \
+    || fail "mount verify"
+pass "parent-layout children mount (添加组件) + verify"
+
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t-apk --carrier activity \
         --package com.example.argorder --label 参数顺序 \

@@ -13869,6 +13869,41 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
             out.push_back(std::move(stmt));
         }
     }
+    if (!parentVariable.empty()) {
+        // 父布局 marker mounts the component into its parent
+        // layout.  This call was missing: properties were set
+        // and the root was registered, but children were never
+        // added, so a designer-built window ran blank (only
+        // title bar + toast) on device 2026-12-23.
+        std::string parentType =
+            ctx.frame.locals.count("__aster_cn_parent_type")
+                ? ctx.frame.locals["__aster_cn_parent_type"]
+                : "";
+        if (const TMethodInfo* method =
+                findMethod(ctx, parentType, "添加组件", 1)) {
+            // Direct symbol call like the property writers above:
+            // callMethod's name resolution assumes a method frame
+            // with __aster_cn_this, which layout init is not.
+            Stmt stmt = mkStmt(Stmt::Expr, field.pos);
+            E call = mkCall(method->symbol, field.pos);
+            call->sourceName = "添加组件";
+            call->args.push_back(castReceiverToOwner(
+                ctx, method->owner, parentType,
+                fieldAccess(parentVariable), field.pos));
+            call->args.push_back(castReceiverToOwner(
+                ctx,
+                method->paramTypeNames.empty()
+                    ? std::string()
+                    : method->paramTypeNames[0],
+                fieldType, fieldAccess(field.name),
+                field.pos));
+            stmt.expr = std::move(call);
+            out.push_back(std::move(stmt));
+        } else if (!parentType.empty()) {
+            ctx.unresolved(field.pos, "layout parent '" + parentType +
+                                          "' has no 添加组件 method");
+        }
+    }
     if (isRoot) {
         // U-06-2: root marker is a registration call in the class
         // initializer (P5 layout runtime supplies the primitive).
