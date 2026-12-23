@@ -356,6 +356,132 @@ for carrier in activity native; do
     pass "designer shape concrete peers + root install $carrier"
 done
 
+
+# No-title theme shape (2026-12-23 title-bar five-form judge):
+# @全局主题 + @主题配置.主题类型(MD亮主题_无标题栏) on the
+# designer root/children shape ran blank on the virtual display
+# (root LinearLayout only, no TextView) while base/hide/
+# immersive showed components. Host-side the judged APK was
+# byte-identical to a pre-insets (671ddf3) build; codegen for
+# the DarkActionBar twin differs in exactly one arsc byte (the
+# style parent id), and the parent id itself is the android.jar
+# R$style constant Theme_Material_Light_NoActionBar=16974401
+# (0x01030241). Assert the combined theme+layout artifacts so
+# the shape cannot silently lose the concrete peers, the root
+# install, the insets listener, or the NoActionBar parent:
+# DEX/mapping via assert_designer_mount, style parent + items
+# by an independent ResTable parse, manifest theme reference
+# by an independent AXML parse. The pre-insets binary fails
+# assert_designer_mount on this shape (old-fail leg below).
+cat > "$WORK/notitle.t" <<'EOF'
+@全局主题([[Blue]])
+类 启动窗口 : 窗口
+	@组件配置(根布局 = 真, {纵向布局 = 真})
+	变量 线性布局1: 线性布局
+	@组件配置(父布局 = 线性布局1, {内容 = [[文本一]], 宽度=-1, 高度=-2})
+	变量 文本框1: 文本框
+	@组件配置(父布局 = 线性布局1, {内容 = [[文本二]], 宽度=-1, 高度=-2})
+	变量 文本框2: 文本框
+	事件 启动窗口:创建完毕()
+		标题 = [[标题栏探针]]
+	结束 事件
+	@主题配置.主题类型(主题类型.MD亮主题_无标题栏)
+	@主题配置.主题色([[#2196f3]])
+	@主题配置.强调色([[#2196f3]])
+	@主题配置.按钮背景色([[#2196f3]])
+	变量 蓝色主题: 主题资源 = [[Blue]]
+结束 类
+EOF
+assert_notitle_theme() {
+    python3 - "$1" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+arsc = z.read("resources.arsc")
+man = z.read("AndroidManifest.xml")
+def u16(b, o): return struct.unpack_from("<H", b, o)[0]
+def u32(b, o): return struct.unpack_from("<I", b, o)[0]
+style = None
+pos = u16(arsc, 2)
+while pos + 8 <= len(arsc):
+    typ, size = u16(arsc, pos), u32(arsc, pos + 4)
+    if typ == 0x0200:
+        pkg_id = u32(arsc, pos + 8)
+        key_strings = u32(arsc, pos + 276)
+        def pool_str(pool_off, idx):
+            off = u32(arsc, pool_off + 28 + 4 * idx)
+            start = u32(arsc, pool_off + 20)
+            p = pool_off + start + off
+            for _ in range(2):
+                p += 2 if arsc[p] & 0x80 else 1
+            return arsc[p:arsc.index(b"\0", p)].decode()
+        sub = pos + key_strings
+        sub += u32(arsc, sub + 4)
+        while sub + 8 <= pos + size:
+            st, sh, ss = u16(arsc, sub), u16(arsc, sub + 2), u32(arsc, sub + 4)
+            if st == 0x0201:
+                tid, count = arsc[sub + 8], u32(arsc, sub + 12)
+                entries_start = u32(arsc, sub + 16)
+                for i in range(count):
+                    off = u32(arsc, sub + sh + 4 * i)
+                    if off == 0xFFFFFFFF: continue
+                    e = sub + entries_start + off
+                    if pool_str(pos + key_strings, u32(arsc, e + 4)) == "Blue":
+                        items = [(u32(arsc, e + 16 + 12 * k),
+                                  arsc[e + 16 + 12 * k + 7],
+                                  u32(arsc, e + 16 + 12 * k + 8))
+                                 for k in range(u32(arsc, e + 12))]
+                        style = ((pkg_id << 24) | (tid << 16) | i,
+                                 u32(arsc, e + 8), items)
+            sub += ss
+    pos += size
+assert style, "style/Blue entry missing"
+style_id, parent, items = style
+# Theme.Material.Light.NoActionBar (android.jar R$style
+# Theme_Material_Light_NoActionBar = 16974401).
+assert parent == 0x01030241, hex(parent)
+assert [i[0] for i in items] == [0x0101042b, 0x01010433, 0x01010434], items
+assert all(t == 0x1c and v == 0xFF2196F3 for _, t, v in items), items
+found, res_ids = [], []
+pos = u16(man, 2)
+while pos + 8 <= len(man):
+    typ, size = u16(man, pos), u32(man, pos + 4)
+    if typ == 0x0180:
+        res_ids = [u32(man, pos + 8 + 4 * i)
+                   for i in range((size - 8) // 4)]
+    if typ == 0x0102:
+        attr_start, attr_count = u16(man, pos + 24), u16(man, pos + 28)
+        for i in range(attr_count):
+            a = pos + 16 + attr_start + 20 * i
+            name_idx = u32(man, a + 4)
+            if name_idx < len(res_ids) and res_ids[name_idx] == 0x01010000:
+                found.append((man[a + 15], u32(man, a + 16)))
+    pos += size
+assert (0x01, style_id) in found, f"manifest theme ref {found} != {hex(style_id)}"
+PYEOF
+}
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier "$carrier" \
+        --placeholder-externals \
+        --runtime-dir src/runtime \
+        --package com.example.notitlemount --label notitlemount \
+        --so-name notitlemount $STDLIB79 "$WORK/notitle.t" \
+        -o "$WORK/notitle-$carrier.apk" \
+        > "$WORK/notitle-$carrier.out" 2>&1 \
+        || { cat "$WORK/notitle-$carrier.out"; \
+             fail "notitle theme build $carrier"; }
+    grep -q "theme style/Blue parent 0x1030241 items 3" \
+        "$WORK/notitle-$carrier.out" \
+        || { cat "$WORK/notitle-$carrier.out"; \
+             fail "notitle theme log line $carrier"; }
+    "$ASTER" verify-t-apk "$WORK/notitle-$carrier.apk" \
+        > /dev/null 2>&1 || fail "notitle theme verify $carrier"
+    assert_designer_mount "$WORK/notitle-$carrier.apk" \
+        || fail "notitle theme artifacts $carrier (concrete peers/root install/insets missing)"
+    assert_notitle_theme "$WORK/notitle-$carrier.apk" \
+        || fail "notitle theme style/manifest parse $carrier"
+    pass "notitle theme shape peers + root install + NoActionBar parent $carrier"
+done
+
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t-apk --carrier activity \
         --package com.example.argorder --label 参数顺序 \
@@ -403,6 +529,24 @@ if [ -n "${ASTER_OLD_MOUNT:-}" ]; then
     else
         cat "$WORK/designer-old.out"
         fail "old binary designer build failed for a different reason"
+    fi
+    # Same old binary on the no-title theme shape: builds, but
+    # the combined theme+mount assertion must FAIL (no insets
+    # listener/nk body shipped pre-20712d6).
+    if "$ASTER_OLD_MOUNT" build-t-apk --carrier activity \
+        --placeholder-externals \
+        --runtime-dir src/runtime \
+        --package com.example.notitlemount --label notitlemount \
+        --so-name notitlemount $STDLIB79 "$WORK/notitle.t" \
+        -o "$WORK/notitle-old.apk" \
+        > "$WORK/notitle-old.out" 2>&1; then
+        if assert_designer_mount "$WORK/notitle-old.apk"; then
+            fail "old binary unexpectedly ships notitle insets artifacts"
+        fi
+        pass "old binary: notitle shape no-insets artifacts (old-fail shape)"
+    else
+        cat "$WORK/notitle-old.out"
+        fail "old binary notitle build failed for a different reason"
     fi
 fi
 echo "check-t-component-config-arg-order: all PASS"
