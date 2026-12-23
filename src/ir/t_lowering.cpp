@@ -13753,6 +13753,32 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
                 findField(ctx, owner, parentVariable))
             ctx.frame.locals["__aster_cn_parent_type"] = parent->typeName;
     }
+    if (!fieldType.empty()) {
+        // Concrete peer half first (2026-12-23 designer e-round):
+        // the field auto-creates a native object, and the first
+        // leaf that touches it (property writer / 添加组件 on
+        // the parent) lazily attached a Java half of the leaf
+        // OWNER class (布局组件/可视化组件), never the field's
+        // concrete type -- 线性布局/文本框 peers were pruned
+        // from the DEX, their views never created, and the
+        // built window ran blank. Ensure the concrete peer
+        // (context-seeded, onInit run) before any property or
+        // mount statement; build-t-apk supplies the definition
+        // per field type and fails by name when a defined type
+        // has no instantiable peer.
+        std::string peerType = fieldType;
+        size_t lt = peerType.find('<');
+        if (lt != std::string::npos) peerType = peerType.substr(0, lt);
+        std::string symbol =
+            "__aster_cn_t_layout_peer_" + hexPart(peerType);
+        ensureExternal(ctx, symbol, {Ty::Ptr}, Ty::Void, peerType);
+        Stmt stmt = mkStmt(Stmt::Expr, field.pos);
+        E call = mkCall(symbol, field.pos);
+        call->sourceName = peerType;
+        call->args.push_back(fieldAccess(field.name));
+        stmt.expr = std::move(call);
+        out.push_back(std::move(stmt));
+    }
     {
         for (const auto& entry : propertyEntries) {
             TLayoutRecord record;

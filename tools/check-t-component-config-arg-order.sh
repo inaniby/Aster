@@ -275,6 +275,69 @@ STDLIB79=$(find stdlib-t -name '*.t' | sort)
     || fail "mount verify"
 pass "parent-layout children mount (添加组件) + verify"
 
+# Designer e-round shape (2026-12-23, TieHuxer debug-0eb78a02):
+# root {} + 文本框2 {} + 文本框1 {宽度=140, 高度=90} built and
+# ran, but uiautomator saw only the title TextView. Root causes:
+# __aster_cn_t_layout_set_root was an empty primitive (root view
+# never setContentView'd) and the concrete 线性布局/文本框 peers
+# were pruned from the DEX (leaf glue lazily created the leaf
+# owner class 布局组件/可视化组件 around the native half, so no
+# LinearLayout/TextView ever existed). Assert on the final
+# artifacts, not the emitter: DEX carries the concrete view
+# classes + addView/setContentView, and the mapping shows a
+# real set_root body plus per-type layout_peer ensure bodies.
+cat > "$WORK/designer.t" <<'EOF'
+类 启动窗口 : 窗口
+	@组件配置(根布局 = 真, {})
+	变量 线性布局1: 线性布局
+	@组件配置(父布局 = 线性布局1, {})
+	变量 文本框2: 文本框
+	@组件配置(父布局 = 线性布局1, {宽度=140, 高度=90})
+	变量 文本框1: 文本框
+	事件 启动窗口:创建完毕()
+		申请所有权限()
+		弹出提示([[你好，结绳！]])
+	结束 事件
+结束 类
+EOF
+assert_designer_mount() {
+    apk=$1
+    dex_strings=$(unzip -p "$apk" classes.dex | strings)
+    for needle in "Landroid/widget/LinearLayout;" \
+                  "Landroid/widget/TextView;" \
+                  "addView" "setContentView" "getView" \
+                  "onCreateView"; do
+        printf '%s\n' "$dex_strings" | grep -qx "$needle" \
+            || return 1
+    done
+    # set_root body must be real code, not the old empty stub
+    # (size=18); layout_peer ensure bodies must exist per type.
+    root_size=$(sed -n \
+        's/^function __aster_cn_t_layout_set_root .*size=\([0-9a-f]*\).*/\1/p' \
+        "$apk.mapping")
+    [ -n "$root_size" ] || return 1
+    [ $((0x$root_size)) -gt 256 ] || return 1
+    grep -q "^function __aster_cn_t_layout_peer_" "$apk.mapping" \
+        || return 1
+    return 0
+}
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier "$carrier" \
+        --placeholder-externals \
+        --runtime-dir src/runtime \
+        --package com.example.designermount --label designermount \
+        --so-name designermount $STDLIB79 "$WORK/designer.t" \
+        -o "$WORK/designer-$carrier.apk" \
+        > "$WORK/designer-$carrier.out" 2>&1 \
+        || { cat "$WORK/designer-$carrier.out"; \
+             fail "designer mount build $carrier"; }
+    "$ASTER" verify-t-apk "$WORK/designer-$carrier.apk" \
+        > /dev/null 2>&1 || fail "designer mount verify $carrier"
+    assert_designer_mount "$WORK/designer-$carrier.apk" \
+        || fail "designer mount artifacts $carrier (concrete peers/root install missing)"
+    pass "designer shape concrete peers + root install $carrier"
+done
+
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t-apk --carrier activity \
         --package com.example.argorder --label 参数顺序 \
@@ -302,5 +365,25 @@ if [ -n "${ASTER_OLD:-}" ]; then
         || { cat "$WORK/empty-old.out"; \
              fail "old binary empty-table failed for a different reason"; }
     pass "old binary: empty-table form refused (old-fail shape)"
+fi
+if [ -n "${ASTER_OLD_MOUNT:-}" ]; then
+    # Old binary (1de1290) builds the designer shape but ships
+    # the blank window: no concrete peers in DEX, empty
+    # set_root. The artifact assertion must FAIL on it.
+    if "$ASTER_OLD_MOUNT" build-t-apk --carrier activity \
+        --placeholder-externals \
+        --runtime-dir src/runtime \
+        --package com.example.designermount --label designermount \
+        --so-name designermount $STDLIB79 "$WORK/designer.t" \
+        -o "$WORK/designer-old.apk" \
+        > "$WORK/designer-old.out" 2>&1; then
+        if assert_designer_mount "$WORK/designer-old.apk"; then
+            fail "old binary unexpectedly ships concrete peers/root install"
+        fi
+        pass "old binary: designer shape blank-window artifacts (old-fail shape)"
+    else
+        cat "$WORK/designer-old.out"
+        fail "old binary designer build failed for a different reason"
+    fi
 fi
 echo "check-t-component-config-arg-order: all PASS"

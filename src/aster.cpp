@@ -13957,7 +13957,8 @@ static std::vector<std::string> trapTPlaceholderExternals(
            fn.sourceName=="宽度"||fn.sourceName=="高度"||
            fn.sourceName=="根布局"||fn.sourceName=="运行平台自检"||
            fn.sourceName=="运行Peer自检"||fn.sourceName=="整数到文本"||
-           fn.name=="__aster_cn_t_layout_set_root")continue;
+           fn.name=="__aster_cn_t_layout_set_root"||
+           fn.name.rfind("__aster_cn_t_layout_peer_",0)==0)continue;
         // P7e embedded bootstrap primitives are supplied by the
         // APK bootstrap; trapping them there would silently eat
         // submit/monitor/class-of semantics.
@@ -38107,6 +38108,7 @@ static int runBuildTApk(int argc,char**argv){
                          fn.sourceName=="宽度"||fn.sourceName=="高度"||
                          fn.sourceName=="根布局"||
                          fn.name=="__aster_cn_t_layout_set_root"||
+                         fn.name.rfind("__aster_cn_t_layout_peer_",0)==0||
                          fn.sourceName=="运行平台自检"||
                          fn.sourceName=="运行Peer自检"||
                          fn.sourceName=="整数到文本")){
@@ -39536,9 +39538,138 @@ fn p4_show_text(text: ptr) : void {
             bootstrap+="    let started: i32 = td_hal_m2_start();\n";
             bootstrap+="    if (started == 0) { p4_log(\"p4 m2 start FAILED\"); }\n";
         }
+        if(prim.symbol.rfind("__aster_cn_t_layout_peer_",0)==0){
+            // Layout field concrete peer (2026-12-23 designer
+            // e-round): attach the Java half of the field's own
+            // type before properties/mounting, so leaf receivers
+            // and arguments resolve to 线性布局/文本框 peers
+            // (context-seeded, onInit creates the real view)
+            // instead of lazily creating the leaf owner class
+            // （布局组件/可视化组件） around the native half.
+            // Referencing p7_create_<i> here also roots the
+            // concrete peer through native gc into joint DEX gc;
+            // without it the concrete peers were pruned and the
+            // built window ran blank.
+            int peerIndex=-1;
+            std::string peerBinary;
+            for(size_t i=0;i<peers.size();i++)
+                if(peers[i].tName==prim.sourceName&&
+                   !peers[i].isHolder&&!peers[i].isAbstract){
+                    peerIndex=static_cast<int>(i);
+                    peerBinary=peers[i].binaryName;
+                    break;
+                }
+            if(peerIndex>=0){
+                bootstrap+="    let z: ptr = 0;\n"
+                    "    if (a0 == z) { return; }\n"
+                    "    let env: ptr = p7_env_current();\n"
+                    "    if (env == z) { p4_show_log(\"p4 layout peer "+
+                    p4EscapeAstString(prim.sourceName)+
+                    ": no JNIEnv\"); return; }\n"
+                    "    let existing: ptr = p7_ref_of_native(a0);\n"
+                    "    if (existing != z) {\n"
+                    "        if (p7_is_instance_of(env, existing, \""+
+                    peerBinary+"\") == 0) { p4_show_log(\"p4 layout peer "+
+                    p4EscapeAstString(prim.sourceName)+
+                    ": Java half already bound to another peer class\"); }\n"
+                    "        return;\n"
+                    "    }\n"
+                    "    let peer: ptr = p7_create_"+
+                    std::to_string(peerIndex)+"(env, a0);\n"
+                    "    if (peer == z) { p4_show_log(\"p4 layout peer "+
+                    p4EscapeAstString(prim.sourceName)+
+                    ": create FAILED\"); }\n";
+            }else{
+                bool defined=false;
+                for(const auto& cls:merged.classes)
+                    if(cls.name==prim.sourceName)defined=true;
+                bool live=!reach.active||
+                    reach.liveClasses.count(prim.sourceName)>0;
+                if(defined&&live)
+                    throw Error(
+                        "build-t-apk: layout field type '"+
+                        prim.sourceName+
+                        "' has no instantiable peer class; the "
+                        "@组件配置 component would never get a "
+                        "Java view (refusing to ship a blank "
+                        "window silently)");
+                std::cerr<<"aster build-t-apk: note: layout peer '"
+                         <<prim.sourceName
+                         <<"' not defined/live; ensure-peer is a "
+                           "logged no-op\n";
+                bootstrap+="    p4_show_log(\"p4 layout peer "+
+                    p4EscapeAstString(prim.sourceName)+
+                    ": no peer class, component not created\");\n";
+            }
+        }
+        if(prim.symbol=="__aster_cn_t_layout_set_root"){
+            // 根布局 registration (2026-12-23 designer e-round):
+            // this primitive was an empty body, so the root
+            // layout view was never attached to the Activity
+            // and designer-built windows showed only the title
+            // bar. Attach root.getView() as the content view;
+            // children mount into the parent layout afterwards
+            // in declaration order (addView on an attached
+            // layout is the ordinary Android path).
+            if(peers.empty()){
+                bootstrap+="    p4_show_log(\"p4 layout root: no "
+                           "peer classes, root not installed\");\n";
+            }else{
+                bootstrap+=R"AST(    let z: ptr = 0;
+    let env: ptr = p7_env_current();
+    if (env == z || a0 == z) { p4_show_log("p4 layout root: no JNIEnv or null root"); return; }
+    let peer: ptr = p7_ref_of_native(a0);
+    if (peer == z) { p4_show_log("p4 layout root: root has no Java half (layout peer not ensured)"); return; }
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let cls: ptr = get_class(env, peer);
+    if (p4_check(env) != 0 || cls == z) { p4_show_log("p4 layout root: peer class lookup FAILED"); return; }
+    let get_view: ptr = p4_method(env, cls, "getView", "()Landroid/view/View;");
+    if (get_view == z) { get_view = p4_method(env, cls, "getView", "()Landroid/view/ViewGroup;"); }
+    if (get_view == z) { p4_show_log("p4 layout root: getView not found"); return; }
+    let view: ptr = p4_call_obj(env, peer, get_view, g_p4_args);
+    if (view == z) { p4_show_log("p4 layout root: root view is null"); return; }
+    if (g_p4_activity == z) { p4_show_log("p4 layout root: no Activity"); return; }
+    let act_cls: ptr = get_class(env, g_p4_activity);
+    if (p4_check(env) != 0 || act_cls == z) { p4_show_log("p4 layout root: activity class lookup FAILED"); return; }
+)AST";
+                if(carrier=="native"){
+                    // 安卓原生窗口: addContentView over the
+                    // NativeContentView, mirroring p4_show_text;
+                    // setContentView would replace it.
+                    bootstrap+=R"AST(    let add_content: ptr = p4_method(env, act_cls, "addContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
+    let lp_class: ptr = p4_find_class(env, "android/view/ViewGroup$LayoutParams");
+    let lp_ctor: ptr = z;
+    if (lp_class != z) { lp_ctor = p4_method(env, lp_class, "<init>", "(II)V"); }
+    if (add_content == z || lp_ctor == z) { p4_show_log("p4 layout root: addContentView unavailable"); return; }
+    store_i64(g_p4_args + 0, -1);
+    store_i64(g_p4_args + 8, -1);
+    let lp: ptr = p4_new_object(env, lp_class, lp_ctor, g_p4_args);
+    if (lp == z) { p4_show_log("p4 layout root: LayoutParams FAILED"); return; }
+    *(g_p4_args + 0) = view;
+    *(g_p4_args + 8) = lp;
+    p4_call_void(env, g_p4_activity, add_content, g_p4_args);
+    let view_cls: ptr = get_class(env, view);
+    if (p4_check(env) == 0 && view_cls != z) {
+        let bring_front: ptr = p4_method(env, view_cls, "bringToFront", "()V");
+        if (bring_front != z) { p4_call_void(env, view, bring_front, g_p4_args); }
+    }
+    g_p4_shown = 1;
+    p4_show_log("p4 layout root installed (addContentView)");
+)AST";
+                }else{
+                    bootstrap+=R"AST(    let set_content: ptr = p4_method(env, act_cls, "setContentView", "(Landroid/view/View;)V");
+    if (set_content == z) { p4_show_log("p4 layout root: setContentView not found"); return; }
+    *(g_p4_args + 0) = view;
+    p4_call_void(env, g_p4_activity, set_content, g_p4_args);
+    g_p4_shown = 1;
+    p4_show_log("p4 layout root installed (setContentView)");
+)AST";
+                }
+            }
+        }
         if(prim.ret.k!=Ty::Void&&prim.sourceName!="整数到文本")
             bootstrap+="    return 0;\n";
-        else if(prim.sourceName!="显示问候"&&prim.sourceName!="运行平台自检"&&prim.sourceName!="运行Peer自检"&&prim.sourceName!="整数到文本")bootstrap+="    let captured: i32 = 0;\n";
+        else if(prim.sourceName!="显示问候"&&prim.sourceName!="运行平台自检"&&prim.sourceName!="运行Peer自检"&&prim.sourceName!="整数到文本"&&prim.symbol!="__aster_cn_t_layout_set_root"&&prim.symbol.rfind("__aster_cn_t_layout_peer_",0)!=0)bootstrap+="    let captured: i32 = 0;\n";
         bootstrap+="}\n";
         renames.push_back({name,prim.symbol});
     }
