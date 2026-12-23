@@ -36,6 +36,16 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
     examples/t-native-plugin/main.t -o "$TMP/plugin.so" \
     >"$TMP/build.log" 2>&1 || { cat "$TMP/build.log" >&2; fail "example plugin build"; }
 pass "typed example plugin builds (--native-plugin, no rope)"
+# Host chain (f-round regression): the host always passes the Linux
+# basic library as --rope; its 逻辑型 proxy class made the shim emit
+# a bool->bool identity cast that sema rejected. Same build + rope
+# must succeed.
+"$BIN" build-t --so --soname plugin.so \
+    --native-plugin example.t-native-hello \
+    --rope stdlib-t-linux \
+    examples/t-native-plugin/main.t -o "$TMP/plugin-rope.so" \
+    >"$TMP/build-rope.log" 2>&1 || { cat "$TMP/build-rope.log" >&2; fail "typed example plugin build with stdlib-t-linux rope"; }
+pass "typed example plugin builds with stdlib-t-linux rope (host chain)"
 grep -q "tiehuxer_native_query_v1" "$TMP/build.log" || fail "build log missing query export note"
 pass "build notes name the contract exports"
 
