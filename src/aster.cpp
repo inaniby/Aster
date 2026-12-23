@@ -15445,13 +15445,28 @@ static std::vector<std::string> tRopeExpand(
     }
     return files;
 }
-// --native-plugin <id>: validate the author contract class and
-// append the synthesised shim classes. The shim is .t source
-// parsed like --define's 构建定义, so the whole contract floor
-// is .t + lowering primitives, no C. JSON stays inside the
-// shim: authors write typed entries （菜单动作/补全/工具链构建）
-// and call 原生宿主 named methods; the legacy 调用（操作， 参数）
-// JSON-text entry stays as a compatibility fallback.
+// --native-plugin <id>: validate the author contract and append
+// the synthesised shim classes. The shim is .t source parsed
+// like --define's 构建定义, so the whole contract floor is .t +
+// lowering primitives, no C. JSON stays inside the shim.
+//
+// Author surfaces (exactly one entry form per plugin):
+//  - Original form (2026-12-23, scheme A): author-named entry
+//    classes inheriting a declared base （菜单动作入口 /
+//    补全入口 / 工具链入口 / 构建任务入口）, one class per
+//    extension point, lifecycle as events （被点击 / 补全事件 /
+//    构建事件 / 被执行； build task returns 构建任务结果）,
+//    host capability as 插件工具.* + global 插件提示().
+//    @插件配置.* annotations are validation-only (the plugin
+//    manifest stays authoritative): 扩展点 must match the base
+//    class, ID must match --native-plugin <id>.
+//  - Typed form: 类 原生插件 with @静态 菜单动作/补全/工具链构建
+//    returning result objects, 原生宿主 named methods.
+//  - Legacy form: @静态 调用(操作, 参数): 文本 JSON text.
+// Mixing the original form with 类 原生插件 entries is a named
+// error. 插件入口 / 项目组件 bases are recognised but their
+// lifecycle is not wired to the native worker: named error,
+// never a fake success.
 static void tNativePluginInject(aster::TProgram& merged,
                                 const std::string& id) {
     static const char* kReserved[] = {
@@ -15460,40 +15475,488 @@ static void tNativePluginInject(aster::TProgram& merged,
         "工具链结果", "项目信息", "工作区目标", "文档快照",
         "补全上下文", "设计器快照", "原生插件JSON工具",
         "原生插件JSON节点", "原生插件JSON扫描", "原生插件JSON对象",
+        "插件工具", "插件全局工具", "原生插件效果收集",
+        "构建任务参数", "构建任务结果", "原生插件路径列表",
     };
+    // Extension points of the original form. pointName is the
+    // canonical @插件配置.扩展点(扩展点名称.<pointName>) value;
+    // alias is also accepted. resultParam: the event receives
+    // the result object as second parameter and returns void
+    // (menu instead collects effects via 插件提示/插件工具).
+    struct Point {
+        const char* base;
+        const char* pointName;
+        const char* alias;
+        const char* eventName;
+        const char* paramType;
+        const char* resultType;
+        bool resultParam;
+        bool returnEvent;  // event returns resultType
+        const char* op;
+        const char* entryName;  // typed-form entry name
+        const char* shape;
+    };
+    static const Point kPoints[] = {
+        {"菜单动作入口", "编辑器菜单", "菜单动作", "被点击",
+         "菜单动作参数", "插件结果", false, false, "menu_action",
+         "菜单动作",
+         "事件 <类名>:被点击(参数 : 菜单动作参数)"},
+        {"补全入口", "代码补全", "补全", "补全事件",
+         "补全参数", "补全结果", true, false, "completion", "补全",
+         "事件 <类名>:补全事件(参数 : 补全参数, 结果 : 补全结果)"},
+        {"工具链入口", "工具链", "工具链构建", "构建事件",
+         "工具链参数", "工具链结果", true, false, "toolchain_build",
+         "工具链构建",
+         "事件 <类名>:构建事件(参数 : 工具链参数, 结果 : 工具链结果)"},
+        {"构建任务入口", "构建任务", "构建任务", "被执行",
+         "构建任务参数", "构建任务结果", false, true, "build_task",
+         "构建任务",
+         "事件 <类名>:被执行(任务 : 构建任务参数) : 构建任务结果"},
+    };
+    static const char* kLifecycleBases[] = {"插件入口", "项目组件"};
+    auto pointByBase = [&](const std::string& base) -> const Point* {
+        for (const auto& point : kPoints)
+            if (base == point.base) return &point;
+        return nullptr;
+    };
+    auto isLifecycleBase = [&](const std::string& base) {
+        for (const char* name : kLifecycleBases)
+            if (base == name) return true;
+        return false;
+    };
+    auto fail = [&](const std::string& message) {
+        throw Error("build-t --native-plugin " + id + ": " +
+                    message);
+    };
+    // @插件配置.* annotation fields recognised for validation.
+    // Only 扩展点 and ID have a compiler-side counterpart to
+    // check against; the rest are shape-checked (one string)
+    // and otherwise ignored -- the manifest is authoritative.
+    static const char* kConfigFields[] = {
+        "扩展点", "ID", "名称", "描述", "版本号", "版本名称",
+        "引擎", "作者昵称", "作者邮箱", "作者URL",
+    };
+    struct ClassScan {
+        const Point* point = nullptr;  // entry class by base
+        bool hasPointAnn = false;
+        std::string pointAnn;  // 扩展点名称.<x> suffix
+        bool hasConfigAnn = false;
+        bool consumeDecl = false;  // declaration-only base class
+    };
+    std::vector<ClassScan> scans(merged.classes.size());
+    std::vector<std::string> idAnnotations;
     const aster::TClassDecl* plugin = nullptr;
     int pluginCount = 0;
-    for (const auto& cls : merged.classes) {
+    for (size_t ci = 0; ci < merged.classes.size(); ++ci) {
+        auto& cls = merged.classes[ci];
+        ClassScan& scan = scans[ci];
         for (const char* reserved : kReserved)
             if (cls.name == reserved)
-                throw Error("build-t --native-plugin: class " +
-                            cls.name +
-                            " is reserved by the contract "
-                            "template (the compiler synthesises "
-                            "the typed plugin API); rename your "
-                            "class");
+                fail("class " + cls.name +
+                     " is reserved by the contract template "
+                     "(the compiler synthesises the typed plugin "
+                     "API); rename your class");
+        // Declaration-only base classes / 扩展点名称 (e.g. from
+        // an SDK rope used for completion) are consumed: the
+        // compiler synthesises the real surface. A definition
+        // with behaviour is a reserved-name error.
+        if (pointByBase(cls.name) || isLifecycleBase(cls.name) ||
+            cls.name == "扩展点名称") {
+            for (const auto& member : cls.members) {
+                using aster::TMemberKind;
+                if (member.kind != TMemberKind::EventDecl &&
+                    member.kind != TMemberKind::Field)
+                    fail("class " + cls.name +
+                         " is reserved by the contract template "
+                         "(only a declaration-only " + cls.name +
+                         " with 定义事件/常量 members may be "
+                         "brought in, e.g. from an SDK rope); "
+                         "rename your class");
+            }
+            scan.consumeDecl = true;
+            continue;
+        }
         if (cls.name == "原生插件") {
             plugin = &cls;
             ++pluginCount;
         }
+        if (cls.hasBase) scan.point = pointByBase(cls.base.name);
+        // @插件配置.* validation (class level only).
+        for (const auto& ann : cls.annotations) {
+            if (ann.name != "插件配置" &&
+                ann.name.rfind("插件配置.", 0) != 0)
+                continue;
+            scan.hasConfigAnn = true;
+            const std::string where =
+                tNativeWhere(cls, "", ann.pos.line);
+            if (ann.name == "插件配置" || !ann.chain.empty())
+                fail(where +
+                     ": @插件配置 takes a field, e.g. "
+                     "@插件配置.扩展点(扩展点名称.编辑器菜单) or "
+                     "@插件配置.ID([[example.plugin]])");
+            const std::string field =
+                ann.name.substr(std::string("插件配置.").size());
+            bool known = false;
+            for (const char* name : kConfigFields)
+                if (field == name) known = true;
+            if (!known)
+                fail(where + ": unknown @插件配置." + field +
+                     " (recognised: 扩展点/ID/名称/描述/版本号/"
+                     "版本名称/引擎/作者昵称/作者邮箱/作者URL); "
+                     "annotations only validate against the "
+                     "plugin manifest, which stays authoritative");
+            if (ann.args.size() != 1 ||
+                !ann.args[0].name.empty() || !ann.args[0].value)
+                fail(where + ": @插件配置." + field +
+                     " takes exactly one positional argument");
+            const auto& value = *ann.args[0].value;
+            if (field == "扩展点") {
+                if (scan.hasPointAnn)
+                    fail(where +
+                         ": @插件配置.扩展点 is written more "
+                         "than once on class " + cls.name +
+                         "; one extension point per class");
+                // 扩展点名称.编辑器菜单 parses as a field
+                // access on the name 扩展点名称 (or a dotted
+                // name); accept both spellings of the value.
+                std::string pointValue;
+                if (value.kind == aster::TExprKind::Name &&
+                    value.name.rfind("扩展点名称.", 0) == 0)
+                    pointValue = value.name.substr(
+                        std::string("扩展点名称.").size());
+                else if (value.kind ==
+                             aster::TExprKind::Field &&
+                         value.object &&
+                         value.object->kind ==
+                             aster::TExprKind::Name &&
+                         value.object->name == "扩展点名称")
+                    pointValue = value.name;
+                if (pointValue.empty())
+                    fail(where +
+                         ": @插件配置.扩展点 takes an "
+                         "扩展点名称.<point> value, e.g. "
+                         "@插件配置.扩展点(扩展点名称.编辑器菜单)");
+                scan.hasPointAnn = true;
+                scan.pointAnn = pointValue;
+            } else {
+                if (value.kind != aster::TExprKind::Literal ||
+                    (value.literalKind !=
+                         aster::TLiteralKind::String &&
+                     value.literalKind !=
+                         aster::TLiteralKind::LongString))
+                    fail(where + ": @插件配置." + field +
+                         " takes one string argument, e.g. "
+                         "@插件配置." + field +
+                         "([[example.plugin]])");
+                if (field == "ID")
+                    idAnnotations.push_back(value.literalValue);
+            }
+        }
+        // @插件配置 on a member is never meaningful here.
+        for (const auto& member : cls.members) {
+            const std::vector<aster::TAnnotation>* anns = nullptr;
+            std::string memberName;
+            using aster::TMemberKind;
+            switch (member.kind) {
+            case TMemberKind::Method:
+                anns = &member.method.annotations;
+                memberName = member.method.name;
+                break;
+            case TMemberKind::Field:
+                anns = &member.field.annotations;
+                memberName = member.field.name;
+                break;
+            case TMemberKind::Property:
+                anns = &member.property.annotations;
+                memberName = member.property.name;
+                break;
+            case TMemberKind::EventDecl:
+                anns = &member.eventDecl.annotations;
+                memberName = member.eventDecl.name;
+                break;
+            case TMemberKind::EventBlock:
+                anns = &member.eventBlock.annotations;
+                memberName = member.eventBlock.eventName;
+                break;
+            default:
+                anns = &member.annotations;
+                break;
+            }
+            if (!anns) continue;
+            for (const auto& ann : *anns)
+                if (ann.name == "插件配置" ||
+                    ann.name.rfind("插件配置.", 0) == 0)
+                    fail(tNativeWhere(cls, memberName,
+                                      ann.pos.line) +
+                         ": @" + ann.name +
+                         " belongs on the entry class, not on "
+                         "a member");
+        }
+        // A user @全局类 redefining 插件提示 would make the
+        // global call ambiguous.
+        if (tAnnHas(cls.annotations, "全局类"))
+            for (const auto& member : cls.members)
+                if (member.kind == aster::TMemberKind::Method &&
+                    member.method.name == "插件提示")
+                    fail(tNativeWhere(cls, "插件提示",
+                                      member.method.pos.line) +
+                         ": 插件提示 is the plugin global "
+                         "provided by the contract template; "
+                         "rename your @全局类 method");
+        // Lifecycle bases: recognised, not wired.
+        if (cls.hasBase && isLifecycleBase(cls.base.name))
+            fail(tNativeWhere(cls, "", cls.pos.line) +
+                 ": base class " + cls.base.name +
+                 " (application/project.component lifecycle "
+                 "events 被启动/工程被打开/工程被关闭) is not "
+                 "wired to the native plugin worker (no "
+                 "resident instance across calls); use "
+                 "菜单动作入口/补全入口/工具链入口/构建任务入口 entry "
+                 "classes instead");
+        // 扩展点 annotation vs inherited base must agree.
+        if (scan.hasPointAnn) {
+            const Point* annPoint = nullptr;
+            for (const auto& point : kPoints)
+                if (scan.pointAnn == point.pointName ||
+                    scan.pointAnn == point.alias)
+                    annPoint = &point;
+            if (!annPoint && scan.pointAnn != "插件应用" &&
+                scan.pointAnn != "项目组件")
+                fail(tNativeWhere(cls, "", cls.pos.line) +
+                     ": @插件配置.扩展点(扩展点名称." +
+                     scan.pointAnn +
+                     ") is not a native plugin extension "
+                     "point (编辑器菜单/代码补全/工具链/构建任务)");
+            if (annPoint != scan.point)
+                fail(tNativeWhere(cls, "", cls.pos.line) +
+                     ": @插件配置.扩展点(扩展点名称." +
+                     scan.pointAnn + ") does not match base " +
+                     (cls.hasBase ? cls.base.name
+                                  : std::string("(none)")) +
+                     (annPoint
+                          ? "; inherit " +
+                                std::string(annPoint->base) +
+                                " for this extension point "
+                                "(annotation validates, the "
+                                "manifest stays authoritative)"
+                          : "; this extension point has no "
+                            "native entry class"));
+        }
+        if (scan.hasConfigAnn && !scan.point &&
+            cls.name != "原生插件")
+            fail(tNativeWhere(cls, "", cls.pos.line) +
+                 ": @插件配置.* belongs on an entry class "
+                 "(inheriting 菜单动作入口/补全入口/工具链入口/"
+                 "构建任务入口) "
+                 "or on 类 原生插件, not on helper class " +
+                 cls.name);
     }
+    // ID annotations: one value, equal to --native-plugin <id>
+    // (dual source: manifest/CLI wins, annotation validates).
+    for (const auto& annId : idAnnotations)
+        if (annId != id)
+            fail("@插件配置.ID([[" + annId +
+                 "]]) conflicts with --native-plugin " + id +
+                 "; the plugin manifest id is authoritative, "
+                 "make the annotation match it or remove the "
+                 "annotation");
+    // Entry classes: one per extension point.
+    const aster::TClassDecl* entryClass[4] = {nullptr, nullptr,
+                                              nullptr, nullptr};
+    std::string entryClassName[4];
+    bool hasOriginal = false;
+    for (size_t ci = 0; ci < merged.classes.size(); ++ci) {
+        if (!scans[ci].point) continue;
+        hasOriginal = true;
+        const auto& cls = merged.classes[ci];
+        const size_t pi =
+            static_cast<size_t>(scans[ci].point - kPoints);
+        if (entryClass[pi])
+            fail("extension point " +
+                 std::string(scans[ci].point->pointName) +
+                 " has two entry classes (" +
+                 entryClassName[pi] + " and " + cls.name +
+                 "); one class per extension point -- "
+                 "dispatch multiple menu items inside the "
+                 "event via 参数.类名/参数.动作标识");
+        entryClass[pi] = &cls;
+        entryClassName[pi] = cls.name;
+    }
+    if (hasOriginal && pluginCount > 0)
+        fail("original-form entry classes (inheriting "
+             "菜单动作入口/补全入口/工具链入口/构建任务入口) "
+             "cannot be mixed "
+             "with 类 原生插件 typed/legacy entries; keep one "
+             "entry form per plugin (插件工具/插件提示 are "
+             "available in both forms)");
     const std::string shapes =
-        "typed entries (any subset, at least one): @静态 方法 "
-        "菜单动作(参数: 菜单动作参数): 插件结果 / @静态 方法 "
-        "补全(参数: 补全参数): 补全结果 / @静态 方法 "
-        "工具链构建(参数: 工具链参数): 工具链结果; legacy "
-        "@静态 方法 调用(操作: 文本, 参数: 文本): 文本 also "
-        "accepted; optional @静态 方法 标识(): 文本";
-    if (pluginCount == 0)
-        throw Error("build-t --native-plugin " + id +
-                    ": no class 原生插件 found; the contract "
-                    "template is 类 原生插件 with " +
-                    shapes);
+        "original form: 类 <自命名> : 菜单动作入口 with 事件 "
+        "<类名>:被点击(参数: 菜单动作参数) / 类 <自命名> : "
+        "补全入口 with 事件 <类名>:补全事件(参数: 补全参数, "
+        "结果: 补全结果) / 类 <自命名> : 工具链入口 with 事件 "
+        "<类名>:构建事件(参数: 工具链参数, 结果: 工具链结果) / "
+        "类 <自命名> : 构建任务入口 with 事件 "
+        "<类名>:被执行(任务: 构建任务参数): 构建任务结果 "
+        "(any subset, one class per point); typed form: 类 "
+        "原生插件 with @静态 方法 菜单动作(参数: 菜单动作参数): "
+        "插件结果 / @静态 方法 补全(参数: 补全参数): 补全结果 / "
+        "@静态 方法 工具链构建(参数: 工具链参数): 工具链结果; "
+        "legacy @静态 方法 调用(操作: 文本, 参数: 文本): 文本 "
+        "also accepted; optional @静态 方法 标识(): 文本";
+    if (!hasOriginal && pluginCount == 0)
+        fail("no plugin entry class found; the contract "
+             "template is " +
+             shapes);
     if (pluginCount > 1)
-        throw Error("build-t --native-plugin " + id +
-                    ": class 原生插件 is defined " +
-                    std::to_string(pluginCount) +
-                    " times; keep exactly one contract class");
+        fail("class 原生插件 is defined " +
+             std::to_string(pluginCount) +
+             " times; keep exactly one contract class");
+    // Original form: validate each entry event and rewrite it
+    // to an instance method the shim dispatch can call on a
+    // fresh instance per invocation (worker has no resident
+    // instance; fields do not persist across calls). The base
+    // class and @插件配置.* annotations are consumed here.
+    for (size_t ci = 0; ci < merged.classes.size(); ++ci) {
+        if (!scans[ci].point) continue;
+        auto& cls = merged.classes[ci];
+        const Point& point = *scans[ci].point;
+        if (!cls.genericParams.empty())
+            fail(tNativeWhere(cls, "", cls.pos.line) +
+                 ": entry class " + cls.name +
+                 " cannot be generic (the shim instantiates "
+                 "it directly); drop the type parameters");
+        aster::TMember* eventMember = nullptr;
+        for (auto& member : cls.members) {
+            if (member.kind == aster::TMemberKind::Method &&
+                member.method.name == "原生插件入口事件")
+                fail(tNativeWhere(cls, member.method.name,
+                                  member.method.pos.line) +
+                     ": 原生插件入口事件 is reserved by the "
+                     "contract template; rename your method");
+            if (member.kind != aster::TMemberKind::EventBlock)
+                continue;
+            const auto& block = member.eventBlock;
+            const std::string where = tNativeWhere(
+                cls, block.eventName, block.pos.line);
+            if (block.eventName != point.eventName)
+                fail(where + ": entry class " + cls.name +
+                     " (" + point.base +
+                     ") takes exactly the event " +
+                     point.shape + "; event " +
+                     block.eventName +
+                     " has no native plugin lifecycle to "
+                     "attach to");
+            if (eventMember)
+                fail(where + ": event " + point.eventName +
+                     " is defined more than once in " +
+                     cls.name + "; keep one " + point.shape);
+            const bool selfTarget =
+                !block.target ||
+                block.target->kind == aster::TExprKind::This ||
+                (block.target->kind == aster::TExprKind::Name &&
+                 block.target->name == cls.name);
+            if (!selfTarget)
+                fail(where + ": the entry event target must "
+                             "be the entry class itself, e.g. " +
+                     point.shape);
+            const size_t wantParams = point.resultParam ? 2 : 1;
+            if (block.params.size() != wantParams)
+                fail(where + " takes " +
+                     std::to_string(block.params.size()) +
+                     " parameters; the contract shape is " +
+                     point.shape);
+            const char* wantTypes[2] = {point.paramType,
+                                        point.resultType};
+            for (size_t pi2 = 0; pi2 < wantParams; ++pi2) {
+                const auto& param = block.params[pi2];
+                const std::string typeName =
+                    param.hasType ? tPlainTypeName(param.type)
+                                  : std::string("对象");
+                if (typeName != wantTypes[pi2])
+                    fail(where + " parameter '" + param.name +
+                         "' has type " + typeName +
+                         "; the contract shape is " +
+                         point.shape);
+            }
+            const std::string returnName =
+                block.hasReturnType
+                    ? tPlainTypeName(block.returnType)
+                    : std::string();
+            if (point.returnEvent &&
+                returnName != point.resultType)
+                fail(where + " returns " +
+                     (returnName.empty() ? std::string("空")
+                                         : returnName) +
+                     "; the contract shape is " + point.shape +
+                     " (返回 " + point.resultType +
+                     ".成功() / .失败(消息))");
+            if (!point.returnEvent && !returnName.empty() &&
+                returnName != "空" && returnName != "void")
+                fail(where + " returns " + returnName +
+                     "; entry events return nothing (" +
+                     point.shape +
+                     (point.resultParam
+                          ? "; fill the 结果 object instead)"
+                          : "; use 插件提示/插件工具, effects "
+                            "are collected for the host)"));
+            eventMember = &member;
+        }
+        if (!eventMember)
+            fail(tNativeWhere(cls, "", cls.pos.line) +
+                 ": entry class " + cls.name + " (" +
+                 point.base + ") has no entry event; add " +
+                 point.shape);
+        aster::TMethodDecl method;
+        method.annotations = eventMember->eventBlock.annotations;
+        method.name = "原生插件入口事件";
+        method.params = eventMember->eventBlock.params;
+        if (point.returnEvent) {
+            method.hasReturnType = true;
+            method.returnType =
+                eventMember->eventBlock.returnType;
+        }
+        method.body = eventMember->eventBlock.body;
+        method.pos = eventMember->eventBlock.pos;
+        eventMember->kind = aster::TMemberKind::Method;
+        eventMember->method = std::move(method);
+        cls.hasBase = false;
+        cls.base = aster::TTypeRef();
+        cls.annotations.erase(
+            std::remove_if(
+                cls.annotations.begin(), cls.annotations.end(),
+                [](const aster::TAnnotation& ann) {
+                    return ann.name == "插件配置" ||
+                           ann.name.rfind("插件配置.", 0) == 0;
+                }),
+            cls.annotations.end());
+    }
+    // @插件配置.* on 类 原生插件 is likewise consumed here
+    // (validated above, never reaches lowering).
+    for (auto& cls : merged.classes) {
+        if (cls.name != "原生插件") continue;
+        cls.annotations.erase(
+            std::remove_if(
+                cls.annotations.begin(), cls.annotations.end(),
+                [](const aster::TAnnotation& ann) {
+                    return ann.name == "插件配置" ||
+                           ann.name.rfind("插件配置.", 0) == 0;
+                }),
+            cls.annotations.end());
+    }
+    // Consumed declaration-only classes leave the program.
+    {
+        std::vector<aster::TClassDecl> kept;
+        kept.reserve(merged.classes.size());
+        for (size_t ci = 0; ci < merged.classes.size(); ++ci)
+            if (!scans[ci].consumeDecl)
+                kept.push_back(std::move(merged.classes[ci]));
+        merged.classes = std::move(kept);
+        // Pointers into merged.classes are stale after the
+        // move; re-find 类 原生插件 by name.
+        plugin = nullptr;
+        for (const auto& cls : merged.classes)
+            if (cls.name == "原生插件") plugin = &cls;
+    }
     struct Entry {
         const char* name;
         const char* paramType;   // "" = no parameter
@@ -15512,30 +15975,35 @@ static void tNativePluginInject(aster::TProgram& merged,
          "@静态 方法 调用(操作: 文本, 参数: 文本): 文本"},
         {"标识", "", "文本", "@静态 方法 标识(): 文本"},
     };
-    for (const auto& member : plugin->members) {
-        if (member.kind != aster::TMemberKind::Method) continue;
-        const auto& method = member.method;
-        for (auto& entry : entries) {
-            if (method.name != entry.name) continue;
-            if (entry.method)
-                throw Error("build-t --native-plugin " + id +
-                            ": 原生插件." + entry.name +
-                            " is defined more than once; keep "
-                            "one " +
-                            entry.shape);
-            entry.method = &method;
+    if (plugin) {
+        for (const auto& member : plugin->members) {
+            if (member.kind != aster::TMemberKind::Method)
+                continue;
+            const auto& method = member.method;
+            for (auto& entry : entries) {
+                if (method.name != entry.name) continue;
+                if (entry.method)
+                    fail("原生插件." +
+                         std::string(entry.name) +
+                         " is defined more than once; keep "
+                         "one " +
+                         entry.shape);
+                entry.method = &method;
+            }
         }
     }
-    const bool hasMenu = entries[0].method != nullptr;
-    const bool hasCompletion = entries[1].method != nullptr;
-    const bool hasToolchain = entries[2].method != nullptr;
+    const bool hasMenu =
+        entryClass[0] != nullptr || entries[0].method != nullptr;
+    const bool hasCompletion =
+        entryClass[1] != nullptr || entries[1].method != nullptr;
+    const bool hasToolchain =
+        entryClass[2] != nullptr || entries[2].method != nullptr;
+    const bool hasBuildTask = entryClass[3] != nullptr;
     const bool hasLegacy = entries[3].method != nullptr;
     const bool hasIdent = entries[4].method != nullptr;
-    if (!hasMenu && !hasCompletion && !hasToolchain && !hasLegacy)
-        throw Error("build-t --native-plugin " + id +
-                    ": 原生插件 has no plugin entry; add at "
-                    "least one of " +
-                    shapes);
+    if (!hasMenu && !hasCompletion && !hasToolchain &&
+        !hasBuildTask && !hasLegacy)
+        fail("no plugin entry; add at least one of " + shapes);
     auto checkEntry = [&](const Entry& entry) {
         if (!entry.method) return;
         const auto& method = *entry.method;
@@ -15544,17 +16012,15 @@ static void tNativePluginInject(aster::TProgram& merged,
         const std::string shape =
             std::string("the contract shape is ") + entry.shape;
         if (!tAnnHas(method.annotations, "静态"))
-            throw Error("build-t --native-plugin " + id + ": " +
-                        where + " requires @静态; " + shape);
+            fail(where + " requires @静态; " + shape);
         const size_t wantParams =
             entry.paramType[0] == '\0'
                 ? 0
                 : (std::string(entry.name) == "调用" ? 2 : 1);
         if (method.params.size() != wantParams)
-            throw Error("build-t --native-plugin " + id + ": " +
-                        where + " takes " +
-                        std::to_string(method.params.size()) +
-                        " parameters; " + shape);
+            fail(where + " takes " +
+                 std::to_string(method.params.size()) +
+                 " parameters; " + shape);
         for (const auto& param : method.params) {
             const std::string typeName =
                 param.hasType ? tPlainTypeName(param.type)
@@ -15564,10 +16030,8 @@ static void tNativePluginInject(aster::TProgram& merged,
                 (std::string(entry.paramType) == "文本" &&
                  typeName == "字符串");
             if (!ok)
-                throw Error("build-t --native-plugin " + id +
-                            ": " + where + " parameter '" +
-                            param.name + "' has type " +
-                            typeName + "; " + shape);
+                fail(where + " parameter '" + param.name +
+                     "' has type " + typeName + "; " + shape);
         }
         const std::string returnName =
             method.hasReturnType
@@ -15578,81 +16042,168 @@ static void tNativePluginInject(aster::TProgram& merged,
             (std::string(entry.returnType) == "文本" &&
              returnName == "字符串");
         if (!returnOk)
-            throw Error("build-t --native-plugin " + id + ": " +
-                        where + " returns " +
-                        (returnName.empty() ? std::string("空")
-                                            : returnName) +
-                        "; " + shape);
+            fail(where + " returns " +
+                 (returnName.empty() ? std::string("空")
+                                     : returnName) +
+                 "; " + shape);
     };
     for (const auto& entry : entries) checkEntry(entry);
     const std::string idExpr =
         hasIdent ? "原生插件.标识()" : "[[" + id + "]]";
-    // Dispatch: typed op -> typed entry; missing typed entry
-    // falls back to the legacy 调用 when present; unknown op
-    // likewise, otherwise a named throw (contract: unknown op
-    // must fail).
-    auto typedBranch = [&](const char* op, bool present,
-                           const char* entryName,
-                           const char* paramClass,
-                           const char* resultClass,
-                           const char* shape) {
+    // Dispatch: op -> entry; missing entry falls back to the
+    // legacy 调用 when present; unknown op likewise, otherwise
+    // a named throw (contract: unknown op must fail).
+    auto typedBranch = [&](const Point& point, bool present,
+                           const std::string& invokeBody,
+                           const char* resultShape) {
         std::string body = "        如果 操作 == [[" +
-                           std::string(op) + "]] 则\n";
+                           std::string(point.op) + "]] 则\n";
         body += "            已处理 = 真\n";
         if (present) {
             body += "            变量 " +
-                    std::string(entryName) + "入参 : " +
-                    std::string(paramClass) + " = " + paramClass +
-                    ".从JSON(参数)\n";
+                    std::string(point.entryName) + "入参 : " +
+                    std::string(point.paramType) + " = " +
+                    point.paramType + ".从JSON(参数)\n";
             body += "            如果 原生插件异常待处理() == 0 则\n";
-            body += "                变量 " +
-                    std::string(entryName) + "结果 : " +
-                    std::string(resultClass) + " = 原生插件." +
-                    entryName + "(" + std::string(entryName) + "入参)\n";
-            body += "                如果 原生插件异常待处理() == 0 则\n";
-            body += "                    如果 " +
-                    std::string(entryName) + "结果 == 空 则\n";
-            body += "                        原生插件抛出([[原生插件." +
-                    std::string(entryName) +
-                    " 返回了空，须返回 " + resultClass +
-                    "（如 " + shape + "）]])\n";
-            body += "                    否则\n";
-            body += "                        结果 = " +
-                    std::string(entryName) + "结果.序列化()\n";
-            body += "                    结束 如果\n";
-            body += "                结束 如果\n";
+            body += invokeBody;
             body += "            结束 如果\n";
         } else if (hasLegacy) {
             body += "            结果 = 原生插件.调用(操作, 参数)\n";
         } else {
             body += "            原生插件抛出([[插件未实现" +
-                    std::string(entryName) +
-                    "入口（" + shape +
+                    std::string(point.entryName) +
+                    "入口（" + resultShape +
                     "），且无旧 调用 入口，拒绝该操作]])\n";
         }
         body += "        结束 如果\n";
         return body;
     };
+    // Invocation body per point/form. All run inside the
+    // exception-pending guard after parameter parsing and
+    // assign 结果 (serialized result JSON) on success.
+    auto invokeBody = [&](size_t pi) {
+        const Point& point = kPoints[pi];
+        const std::string entry = point.entryName;
+        std::string body;
+        if (entryClassName[pi].empty()) {
+            // Typed form: static entry returning a result.
+            body += "                变量 " + entry + "结果 : " +
+                    point.resultType + " = 原生插件." + entry +
+                    "(" + entry + "入参)\n";
+            body += "                如果 原生插件异常待处理() == 0 则\n";
+            body += "                    如果 " + entry +
+                    "结果 == 空 则\n";
+            body += "                        原生插件抛出([[原生插件." +
+                    entry + " 返回了空，须返回 " +
+                    point.resultType + "]])\n";
+            body += "                    否则\n";
+            body += "                        结果 = " + entry +
+                    "结果.序列化()\n";
+            body += "                    结束 如果\n";
+            body += "                结束 如果\n";
+            return body;
+        }
+        // Original form: fresh instance, event invocation.
+        body += "                变量 " + entry + "实例 : " +
+                entryClassName[pi] + " = 创建 " +
+                entryClassName[pi] + "\n";
+        if (pi == 0) {
+            // Menu: void event; 插件提示/插件工具 write/delete/
+            // replace collect into this 插件结果 as effects.
+            body += "                变量 " + entry + "结果 : " +
+                    point.resultType + " = 插件结果.空()\n";
+            body += "                原生插件效果收集.开始收集(" + entry +
+                    "结果)\n";
+            body += "                " + entry +
+                    "实例.原生插件入口事件(" + entry + "入参)\n";
+            body += "                原生插件效果收集.结束收集()\n";
+            body += "                如果 原生插件异常待处理() == 0 则\n";
+            body += "                    结果 = " + entry +
+                    "结果.序列化()\n";
+            body += "                结束 如果\n";
+        } else if (pi == 1) {
+            body += "                变量 " + entry + "结果 : " +
+                    point.resultType + " = 创建 " +
+                    point.resultType + "\n";
+            body += "                " + entry +
+                    "实例.原生插件入口事件(" + entry + "入参, " +
+                    entry + "结果)\n";
+            body += "                如果 原生插件异常待处理() == 0 则\n";
+            body += "                    结果 = " + entry +
+                    "结果.序列化()\n";
+            body += "                结束 如果\n";
+        } else if (pi == 3) {
+            // Build task: return-event form (design draft):
+            // 返回 构建任务结果.成功() / .失败(消息).
+            body += "                变量 " + entry + "结果 : " +
+                    point.resultType + " = " + entry +
+                    "实例.原生插件入口事件(" + entry + "入参)\n";
+            body += "                如果 原生插件异常待处理() == 0 则\n";
+            body += "                    如果 " + entry +
+                    "结果 == 空 则\n";
+            body += "                        原生插件抛出([[" +
+                    entryClassName[pi] +
+                    ".被执行 返回了空，须返回 构建任务结果（如 "
+                    "构建任务结果.成功() / 构建任务结果.失败(「…」)）]])\n";
+            body += "                    否则\n";
+            body += "                        结果 = " + entry +
+                    "结果.序列化()\n";
+            body += "                    结束 如果\n";
+            body += "                结束 如果\n";
+        } else {
+            body += "                变量 " + entry + "结果 : " +
+                    point.resultType + " = 工具链结果.失败([[]])\n";
+            body += "                " + entry +
+                    "实例.原生插件入口事件(" + entry + "入参, " +
+                    entry + "结果)\n";
+            body += "                如果 原生插件异常待处理() == 0 则\n";
+            body += "                    如果 " + entry +
+                    "结果.是否成功 == 假 且 " + entry +
+                    "结果.消息 == [[]] 则\n";
+            body += "                        原生插件抛出([[" +
+                    entryClassName[pi] +
+                    ".构建事件 未设置结果：成功须置 结果.是否成功 = 真"
+                    "（并填 结果.消息/结果.输出路径），失败须填 "
+                    "结果.消息]])\n";
+            body += "                    否则\n";
+            body += "                        结果 = " + entry +
+                    "结果.序列化()\n";
+            body += "                    结束 如果\n";
+            body += "                结束 如果\n";
+        }
+        return body;
+    };
     std::string dispatch =
         "        变量 结果 : 文本 = [[]]\n"
         "        变量 已处理 : 逻辑型 = 假\n";
-    dispatch += typedBranch("menu_action", hasMenu, "菜单动作",
-                            "菜单动作参数", "插件结果",
-                            "插件结果.通知(「…」)");
-    dispatch += typedBranch("completion", hasCompletion, "补全",
-                            "补全参数", "补全结果",
-                            "创建 补全结果 后 添加候选(…)");
-    dispatch += typedBranch("toolchain_build", hasToolchain,
-                            "工具链构建", "工具链参数",
-                            "工具链结果",
-                            "工具链结果.成功(「…」,「…」)");
+    dispatch += typedBranch(kPoints[0], hasMenu, invokeBody(0),
+                            "类 <自命名> : 菜单动作入口 + 事件 "
+                            "被点击，或 @静态 方法 菜单动作(参数: "
+                            "菜单动作参数): 插件结果");
+    dispatch += typedBranch(kPoints[1], hasCompletion,
+                            invokeBody(1),
+                            "类 <自命名> : 补全入口 + 事件 "
+                            "补全事件，或 @静态 方法 补全(参数: "
+                            "补全参数): 补全结果");
+    dispatch += typedBranch(kPoints[2], hasToolchain,
+                            invokeBody(2),
+                            "类 <自命名> : 工具链入口 + 事件 "
+                            "构建事件，或 @静态 方法 "
+                            "工具链构建(参数: 工具链参数): "
+                            "工具链结果");
+    dispatch += typedBranch(kPoints[3], hasBuildTask,
+                            invokeBody(3),
+                            "类 <自命名> : 构建任务入口 + 事件 "
+                            "被执行(任务: 构建任务参数): "
+                            "构建任务结果");
     dispatch += "        如果 已处理 == 假 则\n";
     if (hasLegacy)
         dispatch += "            结果 = 原生插件.调用(操作, 参数)\n";
     else
         dispatch +=
             "            原生插件抛出([[未知操作：]] + 操作 + "
-            "[[（本插件只实现类型化入口且无旧 调用 入口）]])\n";
+            "[[（本插件只实现类型化/原版形态入口且无旧 调用 "
+            "入口）]])\n";
     dispatch += "        结束 如果\n";
     static const char* kShim = R"TNP(// ---- JSON 扫描（shim 内部，作者不见）---------------------------
 // 顶层字段扫描：对象解析为键节点链表，嵌套对象/数组保留原文
@@ -16808,11 +17359,337 @@ static void tNativePluginInject(aster::TProgram& merged,
         返回 结果
     结束 方法
 结束 类
+
+
+// ---- 构建任务扩展点（op build_task，宿主任务图锚点）-----------
+// 清单声明任务 id/标题/锚点/depends_on/inputs/outputs/
+// on_failure（宿主排图与批准，编译器不解析清单）；执行时宿主
+// 以 build_task 调用，参数结构化如下。锚点 v1 两真实边界：
+// before_compile（aster 调用前）/ after_package（产物生成后、
+// 安装前），作者以 任务.锚点 分发。写文件限声明 outputs 由
+// 宿主越界具名拒绝，插件侧经 插件工具 写工作区文本。
+
+类 原生插件路径列表
+    变量 列表 : 文本
+    变量 数量 : 整数
+
+    @静态
+    方法 解析(原文 : 文本, 键名 : 文本) : 原生插件路径列表
+        变量 结果 : 原生插件路径列表 = 创建 原生插件路径列表
+        结果.列表 = [[]]
+        结果.数量 = 0
+        如果 原文 == [[]] 则
+            返回 结果
+        结束 如果
+        变量 扫描 : 原生插件JSON扫描 = 创建 原生插件JSON扫描
+        扫描.初始化(原文, [[参数 JSON 无效：]] + 键名 + [[ ]])
+        扫描.跳空白()
+        如果 扫描.当前字节() != 91 则
+            扫描.失败([[期望字符串数组]])
+            原生插件抛出(扫描.错误)
+            返回 结果
+        结束 如果
+        扫描.位置 = 扫描.位置 + 1
+        扫描.跳空白()
+        如果 扫描.当前字节() != 93 则
+            循环(真)
+                扫描.跳空白()
+                变量 路径 : 文本 = 扫描.解析字符串()
+                如果 扫描.错误 != [[]] 则
+                    原生插件抛出(扫描.错误)
+                    返回 结果
+                结束 如果
+                如果 结果.数量 > 0 则
+                    结果.列表 = 结果.列表 + Linux字符到文本(10)
+                结束 如果
+                结果.列表 = 结果.列表 + 路径
+                结果.数量 = 结果.数量 + 1
+                扫描.跳空白()
+                如果 扫描.当前字节() == 44 则
+                    扫描.位置 = 扫描.位置 + 1
+                否则
+                    退出循环
+                结束 如果
+            结束 循环
+        结束 如果
+        扫描.跳空白()
+        如果 扫描.当前字节() != 93 则
+            扫描.失败([[期望右方括号]])
+            原生插件抛出(扫描.错误)
+            返回 结果
+        结束 如果
+        返回 结果
+    结束 方法
+结束 类
+
+类 构建任务参数
+    变量 任务标识 : 文本
+    变量 类名 : 文本
+    变量 标题 : 文本
+    // before_compile / after_package（清单 anchor 原文）。
+    变量 锚点 : 文本
+    变量 工程名称 : 文本
+    变量 工程类型 : 文本
+    变量 工程路径 : 文本
+    变量 包名 : 文本
+    变量 配置标识 : 文本
+    变量 配置标题 : 文本
+    变量 是否正式版 : 逻辑型
+    // 输入/输出列表换行分隔（无尾换行，工程相对路径），
+    // 数量为条数；与清单 inputs[]/outputs[] 对应。
+    变量 输入列表 : 文本
+    变量 输入数量 : 整数
+    变量 输出列表 : 文本
+    变量 输出数量 : 整数
+    变量 设置 : 插件设置 = 空
+
+    @静态
+    方法 从JSON(参数 : 文本) : 构建任务参数
+        变量 结果 : 构建任务参数 = 创建 构建任务参数
+        结果.设置 = 插件设置.从原文([[]])
+        结果.输入列表 = [[]]
+        结果.输入数量 = 0
+        结果.输出列表 = [[]]
+        结果.输出数量 = 0
+        变量 对象 : 原生插件JSON对象 = 原生插件JSON对象.解析(参数, [[参数 JSON 无效：]])
+        如果 对象.错误 != [[]] 则
+            原生插件抛出(对象.错误)
+            返回 结果
+        结束 如果
+        结果.任务标识 = 对象.取文本([[task_id]], [[]])
+        结果.类名 = 对象.取文本([[class_name]], [[]])
+        结果.标题 = 对象.取文本([[title]], [[]])
+        结果.锚点 = 对象.取文本([[anchor]], [[]])
+        结果.配置标识 = 对象.取文本([[config_id]], [[]])
+        结果.配置标题 = 对象.取文本([[config_title]], [[]])
+        结果.是否正式版 = 对象.取逻辑值([[release]], 假)
+        变量 工程原文 : 文本 = 对象.取原文([[project]])
+        如果 工程原文 != [[]] 则
+            变量 工程 : 原生插件JSON对象 = 原生插件JSON对象.解析(工程原文, [[参数 JSON 无效：project ]])
+            如果 工程.错误 != [[]] 则
+                原生插件抛出(工程.错误)
+                返回 结果
+            结束 如果
+            结果.工程名称 = 工程.取文本([[name]], [[]])
+            结果.工程类型 = 工程.取文本([[type]], [[]])
+            结果.工程路径 = 工程.取文本([[path]], [[]])
+            结果.包名 = 工程.取文本([[package_name]], [[]])
+        结束 如果
+        变量 输入 : 原生插件路径列表 = 原生插件路径列表.解析(对象.取原文([[inputs]]), [[inputs]])
+        结果.输入列表 = 输入.列表
+        结果.输入数量 = 输入.数量
+        变量 输出 : 原生插件路径列表 = 原生插件路径列表.解析(对象.取原文([[outputs]]), [[outputs]])
+        结果.输出列表 = 输出.列表
+        结果.输出数量 = 输出.数量
+        结果.设置 = 插件设置.从原文(对象.取原文([[settings]]))
+        返回 结果
+    结束 方法
+结束 类
+
+类 构建任务结果
+    变量 是否成功 : 逻辑型
+    变量 消息 : 文本
+    变量 日志文本 : 文本
+    变量 日志数量 : 整数
+    变量 诊断文本 : 文本
+    变量 诊断数量 : 整数
+
+    @静态
+    方法 成功() : 构建任务结果
+        返回 构建任务结果.成功消息([[]])
+    结束 方法
+
+    @静态
+    方法 成功消息(消息 : 文本) : 构建任务结果
+        变量 结果 : 构建任务结果 = 创建 构建任务结果
+        结果.是否成功 = 真
+        结果.消息 = 消息
+        结果.日志文本 = [[]]
+        结果.日志数量 = 0
+        结果.诊断文本 = [[]]
+        结果.诊断数量 = 0
+        返回 结果
+    结束 方法
+
+    @静态
+    方法 失败(消息 : 文本) : 构建任务结果
+        变量 结果 : 构建任务结果 = 构建任务结果.成功消息(消息)
+        结果.是否成功 = 假
+        返回 结果
+    结束 方法
+
+    方法 添加日志(行 : 文本)
+        如果 本对象.日志数量 > 0 则
+            本对象.日志文本 = 本对象.日志文本 + [[,]]
+        结束 如果
+        本对象.日志文本 = 本对象.日志文本 + 原生插件JSON工具.引用(行)
+        本对象.日志数量 = 本对象.日志数量 + 1
+    结束 方法
+
+    方法 添加诊断(级别 : 文本, 消息 : 文本, 文件 : 文本, 行 : 整数, 列 : 整数)
+        如果 本对象.诊断数量 >= 500 则
+            原生插件抛出([[构建任务结果诊断超过宿主上限 500 条，拒绝继续添加]])
+            返回
+        结束 如果
+        如果 本对象.诊断数量 > 0 则
+            本对象.诊断文本 = 本对象.诊断文本 + [[,]]
+        结束 如果
+        本对象.诊断文本 = 本对象.诊断文本 + [[{]] + 原生插件JSON工具.字段([[severity]], 级别) + [[,]] + 原生插件JSON工具.字段([[message]], 消息) + [[,]] + 原生插件JSON工具.字段([[file]], 文件) + [[,"line":]] + Linux长整数到文本(行) + [[,"column":]] + Linux长整数到文本(列) + [[}]]
+        本对象.诊断数量 = 本对象.诊断数量 + 1
+    结束 方法
+
+    方法 序列化() : 文本
+        变量 结果 : 文本 = [[{"ok":]]
+        如果 本对象.是否成功 则
+            结果 = 结果 + [[true]]
+        否则
+            结果 = 结果 + [[false]]
+        结束 如果
+        结果 = 结果 + [[,]] + 原生插件JSON工具.字段([[message]], 本对象.消息)
+        结果 = 结果 + [[,"log":]] + [[[]] + 本对象.日志文本 + Linux字符到文本(93)
+        结果 = 结果 + [[,"diagnostics":]] + [[[]] + 本对象.诊断文本 + Linux字符到文本(93) + [[}]]
+        返回 结果
+    结束 方法
+结束 类
+
+// ---- 原版形态作者面：插件工具 / 插件提示 ----------------------
+// 插件工具 is the original-form host surface: the same fifteen
+// named host methods as 原生宿主 (which stays for the typed /
+// legacy forms), renamed to the original habit （取项目信息…).
+// Write/delete/replace and 插件提示 collect into the current
+// menu 插件结果 as effects while a 被点击 event runs (host
+// applies them after return, with its confirmation/version
+// discipline); outside a menu event they go through the host
+// call vocabulary immediately, like 原生宿主.
+
+类 原生插件效果收集
+    @静态
+    变量 当前结果 : 插件结果 = 空
+
+    @静态
+    方法 开始收集(结果 : 插件结果)
+        原生插件效果收集.当前结果 = 结果
+    结束 方法
+
+    @静态
+    方法 结束收集()
+        原生插件效果收集.当前结果 = 空
+    结束 方法
+结束 类
+
+@全局类
+类 插件全局工具
+    // 原版全局 插件提示(...)：菜单事件内收为通知 effect，
+    // 其余场合经宿主通知词表即时显示。
+    @静态
+    方法 插件提示(消息 : 文本)
+        如果 原生插件效果收集.当前结果 != 空 则
+            原生插件效果收集.当前结果.添加通知(消息)
+        否则
+            原生宿主.通知(消息)
+        结束 如果
+    结束 方法
+结束 类
+
+类 插件工具
+    @静态
+    方法 取项目信息() : 项目信息
+        返回 原生宿主.项目信息()
+    结束 方法
+
+    @静态
+    方法 取项目设置() : 插件设置
+        返回 原生宿主.项目设置()
+    结束 方法
+
+    @静态
+    方法 报告进度(消息 : 文本, 百分比 : 整数)
+        原生宿主.报告进度(消息, 百分比)
+    结束 方法
+
+    @静态
+    方法 通知(消息 : 文本)
+        插件提示(消息)
+    结束 方法
+
+    @静态
+    方法 上报诊断(级别 : 文本, 消息 : 文本)
+        原生宿主.上报诊断(级别, 消息)
+    结束 方法
+
+    @静态
+    方法 上报位置诊断(级别 : 文本, 消息 : 文本, 文件 : 文本, 行 : 整数, 列 : 整数)
+        原生宿主.上报位置诊断(级别, 消息, 文件, 行, 列)
+    结束 方法
+
+    @静态
+    方法 读取工作区文本(路径 : 文本) : 文本
+        返回 原生宿主.读取工作区文本(路径)
+    结束 方法
+
+    @静态
+    方法 写入工作区文本(路径 : 文本, 内容 : 文本)
+        如果 原生插件效果收集.当前结果 != 空 则
+            原生插件效果收集.当前结果.写入文件(路径, 内容)
+        否则
+            原生宿主.写入工作区文本(路径, 内容)
+        结束 如果
+    结束 方法
+
+    @静态
+    方法 请求删除工作区文件(路径 : 文本)
+        如果 原生插件效果收集.当前结果 != 空 则
+            原生插件效果收集.当前结果.请求删除文件(路径)
+        否则
+            原生宿主.请求删除工作区文件(路径)
+        结束 如果
+    结束 方法
+
+    @静态
+    方法 取工作区目标() : 工作区目标
+        返回 原生宿主.工作区目标()
+    结束 方法
+
+    @静态
+    方法 取选中文本() : 文本
+        返回 原生宿主.选中文本()
+    结束 方法
+
+    @静态
+    方法 取文档文本() : 文档快照
+        返回 原生宿主.文档文本()
+    结束 方法
+
+    @静态
+    方法 替换选中文本(文本 : 文本)
+        如果 原生插件效果收集.当前结果 != 空 则
+            原生插件效果收集.当前结果.替换选中文本(文本)
+        否则
+            原生宿主.替换选中文本(文本)
+        结束 如果
+    结束 方法
+
+    @静态
+    方法 取补全上下文() : 补全上下文
+        返回 原生宿主.补全上下文()
+    结束 方法
+
+    @静态
+    方法 取设计器快照() : 设计器快照
+        返回 原生宿主.设计器快照()
+    结束 方法
+
+    @静态
+    方法 抛出异常(信息 : 文本)
+        原生宿主.抛出异常(信息)
+    结束 方法
+结束 类
 )TNP";
     const std::string src =
         "// Synthesised by build-t --native-plugin " + id +
-        " (contract template shim; author surface is 原生插件 / "
-        "原生宿主 typed API, JSON stays inside the shim, the "
+        " (contract template shim; author surface is the "
+        "original-form entry classes / 插件工具 or 类 原生插件 "
+        "typed API, JSON stays inside the shim, the "
         "byte floor is the 原生插件* primitives).\n" +
         kShim +
         "类 原生插件契约\n"
@@ -16898,7 +17775,7 @@ static int runBuildT(int argc,char**argv){
     bool shared=false,strict=false,placeholder=false,linuxStdlib=false,staticPie=false,web=false,stripSymtab=false;std::string output,soname,nativePluginId;std::vector<std::string> files,gcKeep,ropeDirs;
     const char* usage="aster build-t [--linux|--linux-static|--static-pie|--web] [--so [--soname <name>] [--gc-keep <sym>]... [--strip] [--native-plugin <id>] [--rope <dir>]...] [--strict] [--placeholder-externals] [--define NAME[=VALUE]]... [--diagnostics-json] <file.t>... -o <output>";
     for(int i=2;i<argc;++i){std::string a=argv[i];
-        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t,\n           系统操作.t, 网络操作.t, 动态库.t;\n           found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n  --diagnostics-json  structured diagnostics: one JSON line\n           (last stderr line) {success, diagnostics[{severity,\n           message, file, line, column, endLine, endColumn,\n           code}]}; stdout and artifact bytes unchanged\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n  --so  shared object; @导出([[c_name]]) on a @静态 method\n           exports that exact C symbol (参数 指针/整数/长整数,\n           返回 整数/长整数/指针/空) and restricts .dynsym to\n           the exported set, gc-sections rooted at the exports\n  --soname <name>  DT_SONAME of the --so output (e.g. plugin.so)\n  --gc-keep <sym>  extra gc root symbol (repeatable, comma list ok)\n  --strip  drop .symtab/.strtab from the --so output\n  --native-plugin <id>  contract template: 类 原生插件 with\n           typed entries 菜单动作(菜单动作参数): 插件结果 /\n           补全(补全参数): 补全结果 / 工具链构建(工具链参数):\n           工具链结果 (any subset) or legacy 调用(操作: 文本,\n           参数: 文本): 文本 (+ optional @静态 标识(): 文本);\n           synthesises the tiehuxer_native_query/call/\n           set_host_v1 exports and the 原生宿主 typed host API\n           (JSON stays inside the shim)\n  --rope <dir>  bring in every .t under <dir> (recursive, sorted)\n           before the entry files; repeatable, missing/empty\n           directory is a named error\n";return 0;}
+        if(a=="-h"||a=="--help"){std::cout<<"aster build-t: compile .t (Tiecode) files through .t lowering and the AArch64 backend.\nusage: "<<usage<<"\n  --linux  prepend the Aster Linux 基本库 (控制台.t, 文件操作.t,\n           时间操作.t, 工具类.t, 基本类型.t, 数据结构.t, 多线程.t,\n           系统操作.t, 网络操作.t, 动态库.t;\n           found as a project\n           rope copy 绳包/Linux基本库/源代码/ or stdlib-t-linux/,\n           searched upward from the entry file directory, the\n           cwd, then the compiler directory; explicit library\n           files are not duplicated);\n           entry convention 类 启动类 / 方法 启动方法();\n  --diagnostics-json  structured diagnostics: one JSON line\n           (last stderr line) {success, diagnostics[{severity,\n           message, file, line, column, endLine, endColumn,\n           code}]}; stdout and artifact bytes unchanged\n           output is an Android-terminal PIE (ET_DYN, interpreter\n           /system/bin/linker64, 16 KB pages): push it to the phone,\n           chmod +x, run it directly in Termux / an Android terminal\n  --linux-static  same 基本库 + entry, but a static PIE (ET_DYN,\n           no interpreter, 16 KB pages): the kernel loads it\n           directly, runs on aarch64 Linux and Android terminals\n  --static-pie  static PIE output without prepending the 基本库\n  --web  prepend the Aster 网页基本库 (stdlib-t-webpage/基本类型.t,\n           基本组件.t, 工具.t, found from the cwd or the compiler\n           directory upward) and transpile the entry class\n           (类 启动页 : 网页) to a single-file HTML page (-o index.html)\n  --so  shared object; @导出([[c_name]]) on a @静态 method\n           exports that exact C symbol (参数 指针/整数/长整数,\n           返回 整数/长整数/指针/空) and restricts .dynsym to\n           the exported set, gc-sections rooted at the exports\n  --soname <name>  DT_SONAME of the --so output (e.g. plugin.so)\n  --gc-keep <sym>  extra gc root symbol (repeatable, comma list ok)\n  --strip  drop .symtab/.strtab from the --so output\n  --native-plugin <id>  contract template, original form:\n           author-named entry classes inheriting 菜单动作入口\n           (事件 被点击) / 补全入口 (事件 补全事件) / 工具链入口\n           (事件 构建事件) / 构建任务入口 (事件 被执行,\n           op build_task), one class per point, host via\n           插件工具.* + 插件提示(), @插件配置.* validated\n           against the manifest id; typed form 类 原生插件\n           with @静态 菜单动作/补全/工具链构建 returning\n           result objects, or legacy 调用(操作: 文本,\n           参数: 文本): 文本 (+ optional @静态 标识(): 文本);\n           synthesises the tiehuxer_native_query/call/\n           set_host_v1 exports (JSON stays inside the shim)\n  --rope <dir>  bring in every .t under <dir> (recursive, sorted)\n           before the entry files; repeatable, missing/empty\n           directory is a named error\n";return 0;}
         else if(a=="--so")shared=true;
         else if(a=="--linux")linuxStdlib=true;
         else if(a=="--linux-static"){linuxStdlib=true;staticPie=true;}

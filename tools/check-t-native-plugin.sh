@@ -1,8 +1,12 @@
 #!/bin/sh
-# .t native plugin check (2026-12-22, typed API 2026-12-23):
-# build-t --so --native-plugin contract template (typed entries
-# 菜单动作/补全/工具链构建 + 原生宿主 named methods, JSON inside
-# the shim; legacy 调用 JSON entry compatible) + @导出 generic
+# .t native plugin check (2026-12-22, typed API + original
+# form 2026-12-23): build-t --so --native-plugin contract
+# template (original form: entry classes inheriting
+# 菜单动作入口/补全入口/工具链入口/构建任务入口, events,
+# 插件工具/插件提示,
+# @插件配置 validation; typed entries 菜单动作/补全/工具链构建
+# + 原生宿主 named methods, JSON inside the shim; legacy 调用
+# JSON entry compatible) + @导出 generic
 # exports + --rope/--soname/--gc-keep/--strip.
 #
 # Evidence is external-tool based, not compiler self-report:
@@ -36,6 +40,16 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
     examples/t-native-plugin/main.t -o "$TMP/plugin.so" \
     >"$TMP/build.log" 2>&1 || { cat "$TMP/build.log" >&2; fail "example plugin build"; }
 pass "typed example plugin builds (--native-plugin, no rope)"
+# Host chain (f-round regression): the host always passes the Linux
+# basic library as --rope; its 逻辑型 proxy class made the shim emit
+# a bool->bool identity cast that sema rejected. Same build + rope
+# must succeed.
+"$BIN" build-t --so --soname plugin.so \
+    --native-plugin example.t-native-hello \
+    --rope stdlib-t-linux \
+    examples/t-native-plugin/main.t -o "$TMP/plugin-rope.so" \
+    >"$TMP/build-rope.log" 2>&1 || { cat "$TMP/build-rope.log" >&2; fail "typed example plugin build with stdlib-t-linux rope"; }
+pass "typed example plugin builds with stdlib-t-linux rope (host chain)"
 grep -q "tiehuxer_native_query_v1" "$TMP/build.log" || fail "build log missing query export note"
 pass "build notes name the contract exports"
 
@@ -361,7 +375,7 @@ cat >"$TMP/noplugin.t" <<'EOF'
     结束 方法
 结束 类
 EOF
-expect_fail "--native-plugin missing 原生插件 named error" "no class 原生插件" \
+expect_fail "--native-plugin missing entry class named error" "no plugin entry class" \
     "$BIN" build-t --so --native-plugin example.x "$TMP/noplugin.t" -o "$TMP/noplugin.so"
 cat >"$TMP/nocall.t" <<'EOF'
 类 原生插件
@@ -768,6 +782,724 @@ EOF
     pass "$1 throws by name under qemu host"
 done
 
+# --- original form: entry classes + events + 插件工具 -----------
+# Multi-file, one class per extension point, @插件配置 validated
+# against the manifest id; menu event tours every 插件工具
+# method: write/delete/replace/插件提示 must collect as effects
+# (host must NOT see workspace.write_text etc. during the menu
+# call), the rest go through host_call. A declaration-only SDK
+# rope file (base classes + 扩展点名称) is consumed.
+cat >"$TMP/sdk-decl.t" <<'EOF'
+类 菜单动作入口
+    定义事件 被点击(参数 : 菜单动作参数)
+结束 类
+类 补全入口
+    定义事件 补全事件(参数 : 补全参数, 结果 : 补全结果)
+结束 类
+类 工具链入口
+    定义事件 构建事件(参数 : 工具链参数, 结果 : 工具链结果)
+结束 类
+类 扩展点名称
+    常量 编辑器菜单 : 文本 = [[editor.menu]]
+    常量 代码补全 : 文本 = [[editor.completion]]
+    常量 工具链 : 文本 = [[toolchain]]
+结束 类
+EOF
+cat >"$TMP/orig-menu.t" <<'EOF'
+@插件配置.ID([[example.original]])
+@插件配置.名称([[原版形态巡游]])
+@插件配置.描述([[注解只校验，清单为准]])
+@插件配置.版本号([[1001]])
+@插件配置.版本名称([[1.0]])
+@插件配置.引擎([[plugin]])
+@插件配置.扩展点(扩展点名称.编辑器菜单)
+类 我的菜单动作 : 菜单动作入口
+    变量 计数 : 整数 = 0
+
+    事件 我的菜单动作:被点击(参数 : 菜单动作参数)
+        本对象.计数 = 本对象.计数 + 1
+        变量 摘要 : 文本 = [[计数]] + Linux长整数到文本(本对象.计数)
+        变量 项目 : 项目信息 = 插件工具.取项目信息()
+        摘要 = 摘要 + [[|]] + 项目.名称 + [[|]] + 项目.类型
+        变量 设置 : 插件设置 = 插件工具.取项目设置()
+        摘要 = 摘要 + [[|]] + 设置.取文本([[主题]], [[无]])
+        插件工具.报告进度([[执行中]], 50)
+        插件提示(摘要)
+        插件工具.通知([[工具通知]])
+        插件工具.上报诊断([[警告]], [[巡游诊断]])
+        插件工具.上报位置诊断([[错误]], [[位置诊断]], [[src/main.t]], 7, 9)
+        插件提示([[读：]] + 插件工具.读取工作区文本([[README.md]]))
+        插件工具.写入工作区文本([[gen.txt]], [[生成内容]])
+        插件工具.请求删除工作区文件([[del.txt]])
+        变量 目标 : 工作区目标 = 插件工具.取工作区目标()
+        插件提示([[目标：]] + 目标.路径 + [[|]] + 目标.类型)
+        插件提示([[选中：]] + 插件工具.取选中文本())
+        变量 文档 : 文档快照 = 插件工具.取文档文本()
+        插件提示([[文档：]] + 文档.路径)
+        插件工具.替换选中文本([[替换后]])
+        变量 上下文 : 补全上下文 = 插件工具.取补全上下文()
+        插件提示([[上下文：]] + 上下文.前缀)
+        变量 快照 : 设计器快照 = 插件工具.取设计器快照()
+        插件提示([[快照：]] + 快照.文件名)
+    结束 事件
+结束 类
+EOF
+cat >"$TMP/orig-rest.t" <<'EOF'
+@插件配置.扩展点(扩展点名称.代码补全)
+类 我的补全 : 补全入口
+    事件 我的补全:补全事件(参数 : 补全参数, 结果 : 补全结果)
+        // 菜单事件之外 插件提示 经宿主词表即时通知。
+        插件提示([[补全开始：]] + 参数.前缀)
+        结果.添加关键字([[如果]], [[如果 ]], [[条件分支]])
+        结果.添加片段([[方法模板]], [[方法 名称()]], [[方法骨架]])
+    结束 事件
+结束 类
+
+@插件配置.扩展点(扩展点名称.工具链)
+类 我的构建 : 工具链入口
+    事件 我的构建:构建事件(参数 : 工具链参数, 结果 : 工具链结果)
+        如果 参数.源文件数量 == 0 则
+            结果.消息 = [[没有源文件可构建]]
+            结果.添加诊断([[错误]], [[无源文件]], [[]], 0, 0)
+            返回
+        结束 如果
+        结果.是否成功 = 真
+        结果.消息 = [[构建完成：]] + 参数.工程名称
+        结果.输出路径 = 参数.输出目录
+        结果.包名 = 参数.包名
+        结果.添加日志([[源文件 ]] + Linux长整数到文本(参数.源文件数量) + [[ 个]])
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --so --soname original.so --strip \
+    --native-plugin example.original \
+    "$TMP/sdk-decl.t" "$TMP/orig-menu.t" "$TMP/orig-rest.t" \
+    -o "$TMP/original.so" >"$TMP/original-build.log" 2>&1 \
+    || { cat "$TMP/original-build.log" >&2; fail "original-form plugin build"; }
+pass "original-form plugin builds (multi-file, SDK decl consumed)"
+readelf --dyn-syms -W "$TMP/original.so" >"$TMP/original-dynsym.txt"
+python3 - "$TMP/original-dynsym.txt" <<'PY' || fail "original-form dynsym defined set wrong"
+import sys
+defined = []
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    parts = line.split()
+    if len(parts) >= 8 and parts[0][:-1].isdigit() and parts[6] != "UND":
+        defined.append(parts[7].split("@")[0])
+want = {"tiehuxer_native_query_v1", "tiehuxer_native_call_v1",
+        "tiehuxer_native_set_host_v1"}
+if set(defined) != want:
+    print("defined dynsym:", sorted(defined), file=sys.stderr)
+    sys.exit(1)
+PY
+pass "original-form dynsym == contract three symbols"
+cat >"$TMP/orighost.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+typedef struct { int abi_version; const char* id; } Info;
+typedef struct {
+  int abi_version;
+  int (*call)(const char*, const char*, char*, int);
+} Host;
+static int seen = 0;
+#define SEEN(n) seen |= (1 << (n))
+static int host_call(const char* op, const char* params, char* out, int cap) {
+  if (strcmp(op, "project.info") == 0) {
+    snprintf(out, cap, "{\"name\":\"巡游工程\",\"type\":\"tie\",\"path\":\"/p\"}");
+  } else if (strcmp(op, "project.settings") == 0) {
+    snprintf(out, cap, "{\"settings\":{\"主题\":\"深色\"}}");
+  } else if (strcmp(op, "progress.report") == 0) {
+    if (!strstr(params, "\"percent\":50")) return 8;
+    SEEN(0); snprintf(out, cap, "{}");
+  } else if (strcmp(op, "diagnostics.notify") == 0) {
+    /* Only the completion event may notify immediately; menu
+       插件提示 must arrive as effects, never here. */
+    if (!strstr(params, "补全开始")) return 8;
+    SEEN(1); snprintf(out, cap, "{}");
+  } else if (strcmp(op, "diagnostics.report") == 0) {
+    if (strstr(params, "\"line\":7")) SEEN(3);
+    else if (strstr(params, "\"level\":\"警告\"")) SEEN(2);
+    else return 8;
+    snprintf(out, cap, "{}");
+  } else if (strcmp(op, "workspace.read_text") == 0) {
+    snprintf(out, cap, "{\"content\":\"文件内容\"}");
+  } else if (strcmp(op, "workspace.target") == 0) {
+    snprintf(out, cap, "{\"path\":\"src\",\"kind\":\"dir\"}");
+  } else if (strcmp(op, "editor.selected_text") == 0) {
+    snprintf(out, cap, "{\"text\":\"选中词\"}");
+  } else if (strcmp(op, "editor.document_text") == 0) {
+    snprintf(out, cap, "{\"path\":\"src/main.t\",\"text\":\"正文\",\"truncated\":false}");
+  } else if (strcmp(op, "complete.context") == 0) {
+    snprintf(out, cap, "{\"prefix\":\"输\",\"file_path\":\"src/main.t\","
+             "\"language_id\":\"tiecode\",\"line\":1,\"column\":1,"
+             "\"class_name\":\"example.Complete\"}");
+  } else if (strcmp(op, "designer.snapshot") == 0) {
+    snprintf(out, cap, "{\"loaded\":true,\"file_name\":\"main.layout\","
+             "\"class_name\":\"example.Main\",\"node_count\":3,"
+             "\"selected_id\":\"n1\"}");
+  } else {
+    /* workspace.write_text / request_delete /
+       editor.replace_selection during a menu event must be
+       effects, not host calls. */
+    snprintf(out, cap, "host: unexpected op %s", op);
+    return 7;
+  }
+  return 0;
+}
+static int checks = 0;
+#define CHECK(cond, msg) do { checks++; if (!(cond)) { \
+  fprintf(stderr, "FAIL orighost: %s (out=%s)\n", msg, out); return 1; } \
+  printf("PASS orighost: %s\n", msg); } while (0)
+int main(int argc, char** argv) {
+  void* h = dlopen(argv[1], RTLD_NOW);
+  if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+  const Info* (*query)(void) = (void*)dlsym(h, "tiehuxer_native_query_v1");
+  int (*call)(const char*, const char*, char*, int) =
+      (void*)dlsym(h, "tiehuxer_native_call_v1");
+  void (*set_host)(const Host*) = (void*)dlsym(h, "tiehuxer_native_set_host_v1");
+  char out[8192] = "";
+  CHECK(query && call && set_host, "dlsym contract three symbols");
+  const Info* info = query();
+  CHECK(info && strcmp(info->id, "example.original") == 0, "query id");
+  Host host = {1, host_call};
+  set_host(&host);
+  int rc = call("menu_action",
+      "{\"qualified_id\":\"example.tour\",\"selected_text\":\"abc\"}",
+      out, sizeof out);
+  CHECK(rc == 0, "original menu_action rc=0");
+  CHECK(strstr(out, "\"effects\"") != NULL, "menu effects present");
+  CHECK(strstr(out, "计数1|巡游工程|tie|深色") != NULL,
+        "插件提示 summary effect (field init + 取项目信息/取项目设置)");
+  CHECK(strstr(out, "工具通知") != NULL, "插件工具.通知 effect");
+  CHECK(strstr(out, "读：文件内容") != NULL, "读取工作区文本 effect");
+  CHECK(strstr(out, "\"type\":\"write_text\"") != NULL &&
+        strstr(out, "gen.txt") != NULL,
+        "写入工作区文本 collected as write_text effect");
+  CHECK(strstr(out, "\"type\":\"request_delete\"") != NULL &&
+        strstr(out, "del.txt") != NULL,
+        "请求删除工作区文件 collected as request_delete effect");
+  CHECK(strstr(out, "\"type\":\"replace_selection\"") != NULL &&
+        strstr(out, "替换后") != NULL,
+        "替换选中文本 collected as replace_selection effect");
+  CHECK(strstr(out, "目标：src|dir") != NULL, "取工作区目标 effect");
+  CHECK(strstr(out, "选中：选中词") != NULL, "取选中文本 effect");
+  CHECK(strstr(out, "文档：src/main.t") != NULL, "取文档文本 effect");
+  CHECK(strstr(out, "上下文：输") != NULL, "取补全上下文 effect");
+  CHECK(strstr(out, "快照：main.layout") != NULL, "取设计器快照 effect");
+  CHECK(seen == 0xd, "报告进度/上报诊断/上报位置诊断 reached host");
+  /* Fresh instance per call: field counter restarts at 1. */
+  rc = call("menu_action", "{}", out, sizeof out);
+  CHECK(rc == 0 && strstr(out, "计数1|") != NULL &&
+        strstr(out, "计数2") == NULL,
+        "entry instance is fresh per call (no resident state)");
+  rc = call("completion",
+      "{\"prefix\":\"输\",\"settings\":{}}", out, sizeof out);
+  CHECK(rc == 0, "original completion rc=0");
+  CHECK(strstr(out, "\"kind\":\"keyword\"") != NULL &&
+        strstr(out, "\"kind\":\"snippet\"") != NULL,
+        "补全事件 结果.添加候选 serialized");
+  CHECK(seen & 0x2, "插件提示 outside menu notifies via host");
+  rc = call("toolchain_build",
+      "{\"project\":{\"name\":\"巡游工程\",\"package_name\":\"com.example\"},"
+      "\"output_dir\":\"/p/build\",\"sources\":[\"a.t\",\"b.t\"],"
+      "\"settings\":{}}",
+      out, sizeof out);
+  CHECK(rc == 0 && strstr(out, "\"ok\":true") != NULL,
+        "构建事件 success ok=true");
+  CHECK(strstr(out, "构建完成：巡游工程") != NULL &&
+        strstr(out, "\"package_name\":\"com.example\"") != NULL &&
+        strstr(out, "源文件 2 个") != NULL,
+        "构建事件 结果 fields + log serialized");
+  rc = call("toolchain_build", "{\"sources\":[],\"settings\":{}}",
+            out, sizeof out);
+  CHECK(rc == 0 && strstr(out, "\"ok\":false") != NULL &&
+        strstr(out, "没有源文件可构建") != NULL &&
+        strstr(out, "\"severity\":\"错误\"") != NULL,
+        "构建事件 failure message + diagnostic serialized");
+  rc = call("no_such_op", "{}", out, sizeof out);
+  CHECK(rc != 0 && strstr(out, "未知操作") != NULL,
+        "original-form unknown op throws by name");
+  printf("orighost checks: %d\n", checks);
+  return 0;
+}
+EOF
+aarch64-linux-gnu-gcc -O1 -o "$TMP/orighost" "$TMP/orighost.c" -ldl
+qemu-aarch64 -L "$SYSROOT" "$TMP/orighost" "$TMP/original.so" \
+    >"$TMP/orighost.log" 2>&1 \
+    || { cat "$TMP/orighost.log" >&2; fail "qemu original-form host tour"; }
+cat "$TMP/orighost.log"
+pass "qemu C host: original-form menu/completion/toolchain + effects"
+
+# The shipped original-form example builds as documented.
+"$BIN" build-t --so --soname plugin.so --strip \
+    --native-plugin example.t-native-original \
+    examples/t-native-plugin/original-form.t \
+    -o "$TMP/original-example.so" >"$TMP/original-example.log" 2>&1 \
+    || { cat "$TMP/original-example.log" >&2; fail "original-form example build"; }
+pass "original-form example builds (examples/t-native-plugin/original-form.t)"
+
+# Toolchain event that sets nothing throws by name (no fake ok).
+cat >"$TMP/unset.t" <<'EOF'
+类 我的构建 : 工具链入口
+    事件 我的构建:构建事件(参数 : 工具链参数, 结果 : 工具链结果)
+        结果.添加日志([[只写日志]])
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --so --soname unset.so --strip \
+    --native-plugin example.unset "$TMP/unset.t" \
+    -o "$TMP/unset.so" >"$TMP/unset-build.log" 2>&1 \
+    || { cat "$TMP/unset-build.log" >&2; fail "unset toolchain plugin build"; }
+cat >"$TMP/unset-host.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char** argv) {
+  void* h = dlopen(argv[1], RTLD_NOW);
+  if (!h) return 1;
+  int (*call)(const char*, const char*, char*, int) =
+      (void*)dlsym(h, "tiehuxer_native_call_v1");
+  char out[1024];
+  int rc = call("toolchain_build", "{}", out, sizeof out);
+  if (rc == 0 || !strstr(out, "未设置结果")) {
+    fprintf(stderr, "rc=%d out=%s\n", rc, out);
+    return 1;
+  }
+  printf("PASS unset-host: %s\n", out);
+  return 0;
+}
+EOF
+aarch64-linux-gnu-gcc -O1 -o "$TMP/unset-host" "$TMP/unset-host.c" -ldl
+qemu-aarch64 -L "$SYSROOT" "$TMP/unset-host" "$TMP/unset.so" \
+    || fail "qemu unset toolchain named-throw host"
+pass "构建事件 unset result throws by name under qemu host"
+
+# Typed form may also use 插件工具/插件提示 (shared surface).
+cat >"$TMP/typed-tools.t" <<'EOF'
+类 原生插件
+    @静态
+    方法 菜单动作(参数 : 菜单动作参数) : 插件结果
+        变量 项目 : 项目信息 = 插件工具.取项目信息()
+        插件提示([[类型化形态提示]])
+        返回 插件结果.通知(项目.名称)
+    结束 方法
+结束 类
+EOF
+"$BIN" build-t --so --soname typed-tools.so --strip \
+    --native-plugin example.typed-tools "$TMP/typed-tools.t" \
+    -o "$TMP/typed-tools.so" >"$TMP/typed-tools-build.log" 2>&1 \
+    || { cat "$TMP/typed-tools-build.log" >&2; fail "typed 插件工具 plugin build"; }
+cat >"$TMP/typed-tools-host.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+typedef struct {
+  int abi_version;
+  int (*call)(const char*, const char*, char*, int);
+} Host;
+static int seen_notify = 0;
+static int host_call(const char* op, const char* params, char* out, int cap) {
+  if (strcmp(op, "project.info") == 0) {
+    snprintf(out, cap, "{\"name\":\"工具工程\"}");
+    return 0;
+  }
+  if (strcmp(op, "diagnostics.notify") == 0 &&
+      strstr(params, "类型化形态提示")) {
+    seen_notify = 1;
+    snprintf(out, cap, "{}");
+    return 0;
+  }
+  snprintf(out, cap, "host: unknown op %s", op);
+  return 7;
+}
+int main(int argc, char** argv) {
+  void* h = dlopen(argv[1], RTLD_NOW);
+  if (!h) return 1;
+  int (*call)(const char*, const char*, char*, int) =
+      (void*)dlsym(h, "tiehuxer_native_call_v1");
+  void (*set_host)(const Host*) = (void*)dlsym(h, "tiehuxer_native_set_host_v1");
+  Host host = {1, host_call};
+  set_host(&host);
+  char out[1024];
+  int rc = call("menu_action", "{}", out, sizeof out);
+  if (rc != 0 || !strstr(out, "工具工程") || !seen_notify) {
+    fprintf(stderr, "rc=%d out=%s notify=%d\n", rc, out, seen_notify);
+    return 1;
+  }
+  printf("PASS typed-tools-host: 插件工具/插件提示 in typed form\n");
+  return 0;
+}
+EOF
+aarch64-linux-gnu-gcc -O1 -o "$TMP/typed-tools-host" "$TMP/typed-tools-host.c" -ldl
+qemu-aarch64 -L "$SYSROOT" "$TMP/typed-tools-host" "$TMP/typed-tools.so" \
+    || fail "qemu typed 插件工具 host"
+pass "插件工具/插件提示 usable from typed form (host notify)"
+
+# --- original-form named-error legs --------------------------------
+cat >"$TMP/point-mismatch.t" <<'EOF'
+@插件配置.扩展点(扩展点名称.代码补全)
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "扩展点 annotation vs base mismatch named error" "does not match base" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/point-mismatch.t" -o "$TMP/x.so"
+cat >"$TMP/point-nobase.t" <<'EOF'
+@插件配置.扩展点(扩展点名称.编辑器菜单)
+类 我的菜单
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "扩展点 annotation without base named error" "inherit 菜单动作入口" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/point-nobase.t" -o "$TMP/x.so"
+cat >"$TMP/id-conflict.t" <<'EOF'
+@插件配置.ID([[example.other]])
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "@插件配置.ID vs --native-plugin conflict named error" "conflicts with --native-plugin" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/id-conflict.t" -o "$TMP/x.so"
+cat >"$TMP/config-unknown.t" <<'EOF'
+@插件配置.未知字段([[x]])
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "unknown @插件配置 field named error" "unknown @插件配置" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/config-unknown.t" -o "$TMP/x.so"
+cat >"$TMP/config-helper.t" <<'EOF'
+@插件配置.名称([[x]])
+类 辅助
+    @静态
+    方法 一() : 整数
+        返回 1
+    结束 方法
+结束 类
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "@插件配置 on helper class named error" "helper class" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/config-helper.t" -o "$TMP/x.so"
+cat >"$TMP/config-member.t" <<'EOF'
+类 我的菜单 : 菜单动作入口
+    @插件配置.名称([[x]])
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "@插件配置 on member named error" "belongs on the entry class" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/config-member.t" -o "$TMP/x.so"
+cat >"$TMP/dup-point.t" <<'EOF'
+类 菜单一 : 菜单动作入口
+    事件 菜单一:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+类 菜单二 : 菜单动作入口
+    事件 菜单二:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "two entry classes one point named error" "one class per extension point" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/dup-point.t" -o "$TMP/x.so"
+cat >"$TMP/mixed-forms.t" <<'EOF'
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+类 原生插件
+    @静态
+    方法 补全(参数 : 补全参数) : 补全结果
+        返回 创建 补全结果
+    结束 方法
+结束 类
+EOF
+expect_fail "original + typed form mixing named error" "cannot be mixed" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/mixed-forms.t" -o "$TMP/x.so"
+cat >"$TMP/lifecycle.t" <<'EOF'
+@插件配置.扩展点(扩展点名称.插件应用)
+类 启动窗口 : 插件入口
+    事件 启动窗口:被启动()
+        插件提示([[启动]])
+    结束 事件
+结束 类
+EOF
+expect_fail "插件入口 lifecycle not wired named error" "not wired" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/lifecycle.t" -o "$TMP/x.so"
+cat >"$TMP/lifecycle2.t" <<'EOF'
+类 启动窗口 : 项目组件
+    事件 启动窗口:工程被打开(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "项目组件 lifecycle not wired named error" "not wired" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/lifecycle2.t" -o "$TMP/x.so"
+cat >"$TMP/wrong-event.t" <<'EOF'
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被长按(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "wrong entry event name named error" "被点击" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/wrong-event.t" -o "$TMP/x.so"
+cat >"$TMP/wrong-param.t" <<'EOF'
+类 我的补全 : 补全入口
+    事件 我的补全:补全事件(参数 : 补全参数, 结果 : 文本)
+    结束 事件
+结束 类
+EOF
+expect_fail "wrong entry event result type named error" "补全结果" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/wrong-param.t" -o "$TMP/x.so"
+cat >"$TMP/event-return.t" <<'EOF'
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被点击(参数 : 菜单动作参数) : 插件结果
+        返回 插件结果.空()
+    结束 事件
+结束 类
+EOF
+expect_fail "entry event with return value named error" "return nothing" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/event-return.t" -o "$TMP/x.so"
+cat >"$TMP/no-event.t" <<'EOF'
+类 我的菜单 : 菜单动作入口
+    方法 辅助() : 整数
+        返回 1
+    结束 方法
+结束 类
+EOF
+expect_fail "entry class without event named error" "no entry event" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/no-event.t" -o "$TMP/x.so"
+cat >"$TMP/reserved-tools.t" <<'EOF'
+类 插件工具
+    变量 消息 : 文本
+结束 类
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "reserved 插件工具 redefinition named error" "reserved" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/reserved-tools.t" -o "$TMP/x.so"
+cat >"$TMP/global-tip.t" <<'EOF'
+@全局类
+类 我的全局
+    @静态
+    方法 插件提示(消息 : 文本)
+    结束 方法
+结束 类
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "global 插件提示 redefinition named error" "插件提示 is the plugin global" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/global-tip.t" -o "$TMP/x.so"
+cat >"$TMP/base-behaviour.t" <<'EOF'
+类 菜单动作入口
+    方法 做事() : 整数
+        返回 1
+    结束 方法
+结束 类
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "base class with behaviour named error" "declaration-only" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/base-behaviour.t" -o "$TMP/x.so"
+
+# --- build task point: 构建任务入口 + 被执行 (op build_task) -----
+cat >"$TMP/buildtask.t" <<'EOF'
+@插件配置.ID([[example.buildtask]])
+@插件配置.扩展点(扩展点名称.构建任务)
+类 生成版本号 : 构建任务入口
+    事件 生成版本号:被执行(任务 : 构建任务参数) : 构建任务结果
+        插件工具.报告进度([[生成版本号]], 50)
+        如果 任务.锚点 == [[before_compile]] 则
+            变量 结果 : 构建任务结果 = 构建任务结果.成功消息([[版本号已生成：]] + 任务.工程名称)
+            结果.添加日志([[任务 ]] + 任务.任务标识 + [[/]] + 任务.标题)
+            结果.添加日志([[输入 ]] + Linux长整数到文本(任务.输入数量) + [[：]] + 任务.输入列表)
+            结果.添加日志([[输出 ]] + Linux长整数到文本(任务.输出数量) + [[：]] + 任务.输出列表)
+            结果.添加日志([[配置 ]] + 任务.配置标识 + [[/]] + 任务.包名)
+            如果 任务.是否正式版 则
+                结果.添加日志([[正式版]])
+            结束 如果
+            结果.添加日志([[设置：]] + 任务.设置.取文本([[渠道]], [[无]]))
+            返回 结果
+        结束 如果
+        如果 任务.锚点 == [[after_package]] 则
+            变量 失败结果 : 构建任务结果 = 构建任务结果.失败([[产物校验未通过]])
+            失败结果.添加诊断([[错误]], [[产物缺失]], [[build/app.apk]], 0, 0)
+            返回 失败结果
+        结束 如果
+        返回 构建任务结果.失败([[未知锚点：]] + 任务.锚点)
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --so --soname buildtask.so --strip \
+    --native-plugin example.buildtask "$TMP/buildtask.t" \
+    -o "$TMP/buildtask.so" >"$TMP/buildtask-build.log" 2>&1 \
+    || { cat "$TMP/buildtask-build.log" >&2; fail "build-task plugin build"; }
+pass "build-task-only plugin builds (构建任务入口)"
+cat >"$TMP/buildtask-host.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+typedef struct {
+  int abi_version;
+  int (*call)(const char*, const char*, char*, int);
+} Host;
+static int seen_progress = 0;
+static int host_call(const char* op, const char* params, char* out, int cap) {
+  if (strcmp(op, "progress.report") == 0 &&
+      strstr(params, "\"percent\":50")) {
+    seen_progress = 1;
+    snprintf(out, cap, "{}");
+    return 0;
+  }
+  snprintf(out, cap, "host: unknown op %s", op);
+  return 7;
+}
+static int checks = 0;
+#define CHECK(cond, msg) do { checks++; if (!(cond)) { \
+  fprintf(stderr, "FAIL buildtask-host: %s (out=%s)\n", msg, out); \
+  return 1; } printf("PASS buildtask-host: %s\n", msg); } while (0)
+int main(int argc, char** argv) {
+  void* h = dlopen(argv[1], RTLD_NOW);
+  if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+  int (*call)(const char*, const char*, char*, int) =
+      (void*)dlsym(h, "tiehuxer_native_call_v1");
+  void (*set_host)(const Host*) = (void*)dlsym(h, "tiehuxer_native_set_host_v1");
+  char out[8192] = "";
+  CHECK(call && set_host, "dlsym call/set_host");
+  Host host = {1, host_call};
+  set_host(&host);
+  int rc = call("build_task",
+      "{\"task_id\":\"gen-version\",\"class_name\":\"example.GenVersion\","
+      "\"title\":\"生成版本号\",\"anchor\":\"before_compile\","
+      "\"config_id\":\"example.release\",\"config_title\":\"正式构建\","
+      "\"release\":true,"
+      "\"project\":{\"name\":\"演示工程\",\"type\":\"tie\",\"path\":\"/p\","
+      "\"package_name\":\"com.example\"},"
+      "\"inputs\":[\"version.txt\",\"src/main.t\"],"
+      "\"outputs\":[\"gen/Version.t\"],"
+      "\"settings\":{\"渠道\":\"官网\"}}",
+      out, sizeof out);
+  CHECK(rc == 0, "build_task before_compile rc=0");
+  CHECK(strstr(out, "\"ok\":true") != NULL, "构建任务结果.成功 ok=true");
+  CHECK(strstr(out, "版本号已生成：演示工程") != NULL,
+        "成功消息 + 工程名称 in message");
+  CHECK(strstr(out, "gen-version/生成版本号") != NULL,
+        "任务标识/标题 in log");
+  CHECK(strstr(out, "输入 2") != NULL &&
+        strstr(out, "version.txt") != NULL &&
+        strstr(out, "输出 1") != NULL &&
+        strstr(out, "gen/Version.t") != NULL,
+        "输入/输出列表+数量 in log");
+  CHECK(strstr(out, "example.release/com.example") != NULL &&
+        strstr(out, "正式版") != NULL && strstr(out, "设置：官网") != NULL,
+        "配置标识/包名/是否正式版/设置 in log");
+  CHECK(seen_progress, "插件工具.报告进度 reached host");
+  rc = call("build_task",
+      "{\"task_id\":\"verify\",\"anchor\":\"after_package\","
+      "\"project\":{\"name\":\"演示工程\"},\"inputs\":[],\"outputs\":[],"
+      "\"settings\":{}}",
+      out, sizeof out);
+  CHECK(rc == 0 && strstr(out, "\"ok\":false") != NULL &&
+        strstr(out, "产物校验未通过") != NULL &&
+        strstr(out, "\"severity\":\"错误\"") != NULL &&
+        strstr(out, "build/app.apk") != NULL,
+        "after_package 失败 + 诊断 serialized");
+  rc = call("build_task", "{\"anchor\":\"middle\",\"settings\":{}}",
+            out, sizeof out);
+  CHECK(rc == 0 && strstr(out, "\"ok\":false") != NULL &&
+        strstr(out, "未知锚点：middle") != NULL,
+        "unknown anchor answered by author failure");
+  rc = call("menu_action", "{}", out, sizeof out);
+  CHECK(rc != 0 && strstr(out, "未实现菜单动作入口") != NULL,
+        "missing menu entry throws by name");
+  rc = call("build_task", "{oops", out, sizeof out);
+  CHECK(rc != 0 && strstr(out, "参数 JSON 无效") != NULL,
+        "bad build_task params JSON fails by name");
+  printf("buildtask-host checks: %d\n", checks);
+  return 0;
+}
+EOF
+aarch64-linux-gnu-gcc -O1 -o "$TMP/buildtask-host" "$TMP/buildtask-host.c" -ldl
+qemu-aarch64 -L "$SYSROOT" "$TMP/buildtask-host" "$TMP/buildtask.so" \
+    >"$TMP/buildtask-host.log" 2>&1 \
+    || { cat "$TMP/buildtask-host.log" >&2; fail "qemu build-task host"; }
+cat "$TMP/buildtask-host.log"
+pass "qemu C host: build_task anchors/inputs/outputs/result"
+
+# Null build-task result throws by name.
+cat >"$TMP/buildtask-null.t" <<'EOF'
+类 空任务 : 构建任务入口
+    事件 空任务:被执行(任务 : 构建任务参数) : 构建任务结果
+        返回 空
+    结束 事件
+结束 类
+EOF
+"$BIN" build-t --so --soname buildtask-null.so --strip \
+    --native-plugin example.buildtask-null "$TMP/buildtask-null.t" \
+    -o "$TMP/buildtask-null.so" >"$TMP/buildtask-null-build.log" 2>&1 \
+    || { cat "$TMP/buildtask-null-build.log" >&2; fail "build-task null plugin build"; }
+cat >"$TMP/buildtask-null-host.c" <<'EOF'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char** argv) {
+  void* h = dlopen(argv[1], RTLD_NOW);
+  if (!h) return 1;
+  int (*call)(const char*, const char*, char*, int) =
+      (void*)dlsym(h, "tiehuxer_native_call_v1");
+  char out[1024];
+  int rc = call("build_task", "{}", out, sizeof out);
+  if (rc == 0 || !strstr(out, "返回了空")) {
+    fprintf(stderr, "rc=%d out=%s\n", rc, out);
+    return 1;
+  }
+  printf("PASS buildtask-null-host: %s\n", out);
+  return 0;
+}
+EOF
+aarch64-linux-gnu-gcc -O1 -o "$TMP/buildtask-null-host" "$TMP/buildtask-null-host.c" -ldl
+qemu-aarch64 -L "$SYSROOT" "$TMP/buildtask-null-host" "$TMP/buildtask-null.so" \
+    || fail "qemu build-task null named-throw host"
+pass "被执行 null result throws by name under qemu host"
+
+cat >"$TMP/buildtask-mismatch.t" <<'EOF'
+@插件配置.扩展点(扩展点名称.构建任务)
+类 我的菜单 : 菜单动作入口
+    事件 我的菜单:被点击(参数 : 菜单动作参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "构建任务 annotation vs base mismatch named error" "inherit 构建任务入口" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/buildtask-mismatch.t" -o "$TMP/x.so"
+cat >"$TMP/buildtask-noreturn.t" <<'EOF'
+类 生成版本号 : 构建任务入口
+    事件 生成版本号:被执行(任务 : 构建任务参数)
+    结束 事件
+结束 类
+EOF
+expect_fail "被执行 without result return named error" "构建任务结果" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/buildtask-noreturn.t" -o "$TMP/x.so"
+cat >"$TMP/buildtask-wrongparam.t" <<'EOF'
+类 生成版本号 : 构建任务入口
+    事件 生成版本号:被执行(任务 : 工具链参数) : 构建任务结果
+        返回 构建任务结果.成功()
+    结束 事件
+结束 类
+EOF
+expect_fail "被执行 wrong param type named error" "构建任务参数" \
+    "$BIN" build-t --so --native-plugin example.x "$TMP/buildtask-wrongparam.t" -o "$TMP/x.so"
+
 # --- old-fail leg --------------------------------------------------
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t --so --soname plugin.so \
@@ -777,6 +1509,13 @@ if [ -n "${ASTER_OLD:-}" ]; then
         fail "old aster unexpectedly built the typed native plugin"
     fi
     pass "old aster FAIL leg (no typed plugin API)"
+    if "$ASTER_OLD" build-t --so --soname plugin.so \
+        --native-plugin example.t-native-original \
+        examples/t-native-plugin/original-form.t \
+        -o "$TMP/old-original.so" >"$TMP/old-original.log" 2>&1; then
+        fail "old aster unexpectedly built the original-form plugin"
+    fi
+    pass "old aster FAIL leg (no original-form plugin API)"
 else
     echo "SKIP old-fail: ASTER_OLD not set"
 fi
