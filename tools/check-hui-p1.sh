@@ -157,6 +157,55 @@ if command -v strings >/dev/null 2>&1; then
     echo "PASS B5 gesture probe + timer log needles"
 fi
 
+# B6 图片图标探针: 内嵌 PNG/BMP 解码显示/圆角/cover-
+# contain/矢量图标行双载体。旧树无 examples/hui-image
+# 且无画图片图元/解码/图标库, 构建必 FAIL; 安卓窗口 dex
+# 须有 drawBitmap/clipPath/drawPath (旧包无), 原生 dex
+# 须无 (原生不拉 Java 绘制通道)。
+build_verify imageprobe examples/hui-image/main.t
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/imageprobe-activity.apk" classes.dex >"$TMP/image-activity.dex" 2>/dev/null || true
+    for needle in drawBitmap clipPath createBitmap drawPath; do
+        grep -aq "$needle" "$TMP/image-activity.dex" || {
+            echo "FAIL B6 activity dex missing $needle"; exit 1; }
+    done
+    unzip -p "$TMP/imageprobe-native.apk" classes.dex >"$TMP/image-native.dex" 2>/dev/null || true
+    for banned in drawBitmap clipPath createBitmap drawPath; do
+        if grep -aq "$banned" "$TMP/image-native.dex"; then
+            echo "FAIL B6 native dex contains $banned"; exit 1
+        fi
+    done
+    unzip -p "$TMP/imageprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/image.so" 2>/dev/null || true
+    for needle in 解码通过 图标：搜索 填充裁剪 PNG; do
+        grep -aq "$needle" "$TMP/image.so" || {
+            echo "FAIL B6 native so missing $needle"; exit 1; }
+    done
+    echo "PASS B6 image/icon probe + bitmap/path needles"
+fi
+# B6 源码针: 图元/解码/图标/填充模式齐全, 旧步进抽样已删
+# (旧树展示.t 含步进横即 FAIL)。
+for spec in "方法 画图片|stdlib-t-hui/核心.t" \
+    "方法 画图片|stdlib-t-hui/光栅.t" \
+    "方法 画图片|stdlib-t-hui/平台桥.t" \
+    "方法 画折线|stdlib-t-hui/光栅.t" \
+    "方法 画多边形|stdlib-t-hui/平台桥.t" \
+    "方法 解码PNG|stdlib-t-hui/图片.t" \
+    "方法 解码BMP|stdlib-t-hui/图片.t" \
+    "方法 解码PPM|stdlib-t-hui/图片.t" \
+    "类 HUI图标库|stdlib-t-hui/图标.t" \
+    "图标名|stdlib-t-hui/按钮.t" \
+    "返回图标名|stdlib-t-hui/导航.t" \
+    "图标名数组|stdlib-t-hui/导航.t" \
+    "填充模式|stdlib-t-hui/展示.t" \
+    "从字节加载|stdlib-t-hui/展示.t"; do
+    needle=${spec%%|*}; file=${spec##*|}
+    grep -q "$needle" "$file" || { echo "FAIL B6 missing $needle in $file"; exit 1; }
+done
+if grep -q "步进横\|步进抽样" stdlib-t-hui/展示.t; then
+    echo "FAIL B6 old nearest-step sampling still in 展示.t"; exit 1
+fi
+echo "PASS B6 source needles (primitives/decode/icons, no step sampling)"
+
 # 输入法/无障碍桥在安卓窗口包内（DEX 字符串独立检查）
 if command -v strings >/dev/null 2>&1; then
     unzip -p "$TMP/settings-activity.apk" classes.dex >"$TMP/classes.dex" 2>/dev/null || true
@@ -458,7 +507,7 @@ TEOF
 "$BIN" build-t --linux-static "$TMP/hui-geo-stub.t" \
     stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
     stdlib-t-hui/选择.t stdlib-t-hui/滚动.t \
-    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-geo.t" \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-geo.t" \
     -o "$TMP/hui-geo" >"$TMP/hui-geo.build.log" 2>&1 || {
     echo "FAIL geometry probe build"; tail -5 "$TMP/hui-geo.build.log"; exit 1; }
 qemu-aarch64 "$TMP/hui-geo" >"$TMP/hui-geo.out" 2>&1 || {
@@ -996,7 +1045,7 @@ TEOF
 "$BIN" build-t --linux-static "$TMP/hui-blit-stub.t" \
     stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
     stdlib-t-hui/滚动.t stdlib-t-hui/按钮.t stdlib-t-hui/文本.t \
-    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-blit.t" \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-blit.t" \
     -o "$TMP/hui-blit" >"$TMP/hui-blit.build.log" 2>&1 || {
     echo "FAIL blit probe build"; tail -5 "$TMP/hui-blit.build.log"; exit 1; }
 qemu-aarch64 "$TMP/hui-blit" >"$TMP/hui-blit.out" 2>&1 || {
@@ -1450,7 +1499,7 @@ TEOF
     stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
     stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
-    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-sem.t" \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-sem.t" \
     -o "$TMP/hui-sem" >"$TMP/hui-sem.build.log" 2>&1 || {
     echo "FAIL semantic probe build"; tail -5 "$TMP/hui-sem.build.log"; exit 1; }
 qemu-aarch64 "$TMP/hui-sem" >"$TMP/hui-sem.out" 2>&1 || {
@@ -1689,7 +1738,7 @@ TEOF
     stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
     stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
-    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-options.t" \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-options.t" \
     -o "$TMP/hui-options" >"$TMP/hui-options.build.log" 2>&1 || {
     echo "FAIL B3 options probe build"; tail -5 "$TMP/hui-options.build.log"; exit 1; }
 qemu-aarch64 "$TMP/hui-options" >"$TMP/hui-options.out" 2>&1 || {
@@ -1975,7 +2024,7 @@ TEOF
     stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
     stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
-    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-presentation.t" \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-presentation.t" \
     -o "$TMP/hui-presentation" >"$TMP/hui-presentation.build.log" 2>&1 || {
     echo "FAIL B4 presentation probe build"; tail -5 "$TMP/hui-presentation.build.log"; exit 1; }
 qemu-aarch64 "$TMP/hui-presentation" >"$TMP/hui-presentation.out" 2>&1 || {
@@ -2154,7 +2203,7 @@ TEOF
     stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
     stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
     stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
-    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-gesture.t" \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-gesture.t" \
     -o "$TMP/hui-gesture" >"$TMP/hui-gesture.build.log" 2>&1 || {
     echo "FAIL B5 gesture probe build"; tail -5 "$TMP/hui-gesture.build.log"; exit 1; }
 qemu-aarch64 "$TMP/hui-gesture" >"$TMP/hui-gesture.out" 2>&1 || {
@@ -2183,6 +2232,228 @@ assert not bad, (bad, kv)
 PYEOF5
     echo "FAIL B5 gesture probe assertions"; cat "$TMP/hui-gesture.out"; exit 1; }
 echo "PASS B5 gesture recognizer/arbitration/inertia probe"
+
+# B6 图片图标逻辑探针 (qemu): python 独立生成已知像素
+# PNG (五过滤/dynamic/stored/fixed/调色板+tRNS/灰度/
+# 灰度+透明) /BMP24/32/PPM 样本与期望 ARGB, .t 解码逐值
+# 断言; 双线性中点值、圆角外像素不变、填充模式源矩形、
+# 内置图标全解析/绘制落像素、组件字节加载失败保留。
+# 旧树无图片.t/图标.t 与画图片图元, 构建必 FAIL。
+python3 - "$TMP/hui-image.t" <<'PYEOF6'
+import struct, sys, zlib
+def chunk(t,d):
+    return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+def png(w,h,ctype,raw,extra=b'',level=6,strategy=0):
+    ihdr=struct.pack('>IIBBBBB',w,h,8,ctype,0,0,0)
+    co=zlib.compressobj(level,zlib.DEFLATED,15,8,strategy)
+    return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',ihdr)+extra+chunk(b'IDAT',co.compress(raw)+co.flush())+chunk(b'IEND',b'')
+def argb(a,r,g,b): return (a<<24)|(r<<16)|(g<<8)|b
+samples={}
+px=[[(x*40+y*7)%256,(x*13+y*50)%256,(200-x*30-y*11)%256] for y in range(5) for x in range(4)]
+rows=[[c for p in px[y*4:(y+1)*4] for c in p] for y in range(5)]
+def filt(row,prev,bpp,f):
+    out=[]
+    for i,v in enumerate(row):
+        a=row[i-bpp] if i>=bpp else 0; b=prev[i] if prev else 0
+        c=prev[i-bpp] if prev and i>=bpp else 0
+        if f==0: p=0
+        elif f==1: p=a
+        elif f==2: p=b
+        elif f==3: p=(a+b)//2
+        else:
+            pp=a+b-c; pa,pb,pc=abs(pp-a),abs(pp-b),abs(pp-c)
+            p=a if (pa<=pb and pa<=pc) else (b if pb<=pc else c)
+        out.append((v-p)&255)
+    return bytes([f]+out)
+raw=b''.join(filt(rows[y],rows[y-1] if y else None,3,y) for y in range(5))
+samples['png_rgb']=(png(4,5,2,raw),4,5,[argb(255,*p) for p in px])
+import random
+rnd=random.Random(42)
+px2=[(rnd.randrange(256),rnd.randrange(256),rnd.randrange(256),rnd.randrange(256)) for _ in range(256)]
+raw2=b''.join(b'\x00'+bytes(c for p in px2[y*16:(y+1)*16] for c in p) for y in range(16))
+samples['png_rgba_dyn']=(png(16,16,6,raw2,level=9),16,16,[argb(p[3],p[0],p[1],p[2]) for p in px2])
+px3=[(255,0,0),(0,255,0),(0,0,255),(255,255,0)]
+samples['png_stored']=(png(2,2,2,b'\x00'+bytes(px3[0]+px3[1])+b'\x00'+bytes(px3[2]+px3[3]),level=0),2,2,[argb(255,*p) for p in px3])
+samples['png_fixed']=(png(4,2,2,b'\x00'+bytes([10,20,30]*4)+b'\x00'+bytes([10,20,30]*4),strategy=zlib.Z_FIXED),4,2,[argb(255,10,20,30)]*8)
+plte=chunk(b'PLTE',bytes([255,0,0,0,255,0,0,0,255,9,8,7])); trns=chunk(b'tRNS',bytes([128,255,0]))
+samples['png_pal']=(png(2,2,3,b'\x00\x00\x01\x00\x02\x03',extra=plte+trns),2,2,[argb(128,255,0,0),argb(255,0,255,0),argb(0,0,0,255),argb(255,9,8,7)])
+samples['png_gray']=(png(3,1,0,b'\x00\x0a\x80\xff',extra=chunk(b'tRNS',struct.pack('>H',128))),3,1,[argb(255,10,10,10),argb(0,128,128,128),argb(255,255,255,255)])
+samples['png_graya']=(png(2,1,4,b'\x00\x40\x80\xc0\xff'),2,1,[argb(128,64,64,64),argb(255,192,192,192)])
+def bmp(w,h,bpp,pixels,topdown=False):
+    stride=((bpp*w+31)//32)*4; rows=[]
+    for y in (range(h) if topdown else range(h-1,-1,-1)):
+        row=b''
+        for x in range(w):
+            p=pixels[y*w+x]; row+=bytes([p[2],p[1],p[0]]+([p[3]] if bpp==32 else []))
+        rows.append(row+b'\x00'*(stride-len(row)))
+    data=b''.join(rows)
+    return b'BM'+struct.pack('<IHHI',54+len(data),0,0,54)+struct.pack('<IiiHHIIiiII',40,w,-h if topdown else h,1,bpp,0,len(data),2835,2835,0,0)+data
+pxb=[(255,0,0),(0,255,0),(0,0,255),(1,2,3),(4,5,6),(7,8,9)]
+samples['bmp24']=(bmp(3,2,24,pxb),3,2,[argb(255,*p) for p in pxb])
+samples['bmp32']=(bmp(2,1,32,[(10,20,30,40),(50,60,70,0)],topdown=True),2,1,[argb(40,10,20,30),argb(0,50,60,70)])
+samples['bmp32_zero']=(bmp(2,1,32,[(10,20,30,0),(50,60,70,0)]),2,1,[argb(255,10,20,30),argb(255,50,60,70)])
+samples['ppm6']=(b'P6\n# c\n2 1\n255\n'+bytes([255,0,0,0,128,255]),2,1,[argb(255,255,0,0),argb(255,0,128,255)])
+samples['ppm3']=(b'P3 2 1 100 100 0 50 0 100 25',2,1,[argb(255,255,0,127),argb(255,0,255,63)])
+samples['pgm5']=(b'P5 3 1 255\n'+bytes([0,127,255]),3,1,[argb(255,0,0,0),argb(255,127,127,127),argb(255,255,255,255)])
+samples['jpeg']=(b'\xff\xd8\xff\xe0\x00\x10JFIF\x00',0,0,[])
+def signed(v): return v-2**32 if v>=2**31 else v
+def chunked(name,typ,vals,lines):
+    chunks=[vals[i:i+200] for i in range(0,len(vals),200)] or [[0]]
+    for j,c in enumerate(chunks):
+        lines.append('\t\t变量 %s段%d : %s[] = {%s}'%(name,j,typ,','.join(str(v) for v in c)))
+    expr='%s段0'%name; fn='拼接字节' if typ=='字节' else '拼接整数'
+    for j in range(1,len(chunks)): expr='%s(%s, %s段%d)'%(fn,expr,name,j)
+    lines.append('\t\t变量 %s : %s[] = %s'%(name,typ,expr))
+L=['包名 探针.图片图标','类 启动类']
+for fn,typ in [('拼接字节','字节'),('拼接整数','整数')]:
+    L+=['\t@静态','\t方法 %s(甲 : %s[], 乙 : %s[]) : %s[]'%(fn,typ,typ,typ),
+    '\t\t变量 结果 : %s[取数组长度(甲) + 取数组长度(乙)]'%typ,'\t\t变量 i : 整数 = 0',
+    '\t\t循环(i < 取数组长度(甲))','\t\t\t结果[i] = 甲[i]','\t\t\ti = i + 1','\t\t结束 循环',
+    '\t\t变量 j : 整数 = 0','\t\t循环(j < 取数组长度(乙))',
+    '\t\t\t结果[取数组长度(甲) + j] = 乙[j]','\t\t\tj = j + 1','\t\t结束 循环',
+    '\t\t返回 结果','\t结束 方法']
+L+=['\t@静态','\t方法 打印逻辑(名称 : 文本, 值 : 逻辑型)',
+'\t\t如果 值 则','\t\t\t控制台.输出行(名称 + [[=1]])','\t\t否则',
+'\t\t\t控制台.输出行(名称 + [[=0]])','\t\t结束 如果','\t结束 方法',
+'\t@静态','\t方法 校验(名称 : 文本, 数据 : 字节[], 宽 : 整数, 高 : 整数, 期望 : 整数[])',
+'\t\t变量 结果 : HUI图片数据 = HUI图片解码.解码(数据)',
+'\t\t如果 结果.是否成功() == 假 则','\t\t\t控制台.输出行(名称 + [[=失败:]] + 结果.错误)','\t\t\t返回()','\t\t结束 如果',
+'\t\t变量 不符 : 整数 = 0','\t\t如果 结果.宽 != 宽 或 结果.高 != 高 则','\t\t\t不符 = 不符 + 1000','\t\t结束 如果',
+'\t\t变量 像素表 : 整数[] = 结果.像素','\t\t变量 i : 整数 = 0','\t\t循环(i < 取数组长度(期望))',
+'\t\t\t如果 像素表[i] != 期望[i] 则','\t\t\t\t不符 = 不符 + 1','\t\t\t结束 如果','\t\t\ti = i + 1','\t\t结束 循环',
+'\t\t控制台.输出行(名称 + [[=]] + 不符.到文本())','\t结束 方法',
+'\t@静态','\t方法 启动方法() : 整数']
+for name,(data,w,h,exp) in samples.items():
+    chunked(name+'数据','字节',list(data),L)
+    if name=='jpeg':
+        L.append('\t\t变量 jpeg结果 : HUI图片数据 = HUI图片解码.解码(jpeg数据)')
+        L.append('\t\t控制台.输出行([[jpeg错误=]] + jpeg结果.错误)')
+        continue
+    chunked(name+'期望','整数',[signed(v) for v in exp],L)
+    L.append('\t\t校验([[%s]], %s数据, %d, %d, %s期望)'%(name,name,w,h,name))
+L+=r'''
+		// 双线性中点: 黑白 2 像素拉到 4 宽
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(20, 20, 1.0, 0, 0)
+		画布.填充(-1)
+		变量 双像素 : 整数[] = {-16777216, -1}
+		画布.画图片(0.0, 0.0, 4.0, 1.0, 双像素, 2, 1, 0.0, 0.0, 2.0, 1.0, 0.0)
+		变量 帧 : 整数[] = 画布.取像素()
+		控制台.输出行([[双线性0=]] + (帧[0] & 255).到文本())
+		控制台.输出行([[双线性1=]] + (帧[1] & 255).到文本())
+		控制台.输出行([[双线性2=]] + (帧[2] & 255).到文本())
+		控制台.输出行([[双线性3=]] + (帧[3] & 255).到文本())
+		// 圆角外像素不变, 中心/边中为图片色
+		画布.填充(-16711936)
+		变量 红像素 : 整数[] = {-65536}
+		画布.画图片(0.0, 0.0, 20.0, 20.0, 红像素, 1, 1, 0.0, 0.0, 1.0, 1.0, 10.0)
+		帧 = 画布.取像素()
+		打印逻辑([[圆角外不变]], 帧[0] == -16711936)
+		打印逻辑([[圆角中心]], 帧[210] == -16776961)
+		打印逻辑([[圆角边中]], 帧[10] == -16776961)
+		// 填充模式源/目标矩形 (目标 150x100, 像素 8x8)
+		变量 覆盖矩形 : HUI图片矩形 = HUI图片填充.计算(HUI图片填充.填充裁剪, 150.0, 100.0, 8, 8)
+		控制台.输出行([[cover源高千=]] + (((覆盖矩形.源高 * 1000.0) + 0.5) : 整数).到文本())
+		控制台.输出行([[cover源上千=]] + (((覆盖矩形.源上 * 1000.0) + 0.5) : 整数).到文本())
+		变量 适配矩形 : HUI图片矩形 = HUI图片填充.计算(HUI图片填充.适配, 150.0, 100.0, 8, 8)
+		控制台.输出行([[contain目标宽=]] + (适配矩形.目标宽 : 整数).到文本())
+		控制台.输出行([[contain目标左=]] + (适配矩形.目标左 : 整数).到文本())
+		变量 原始矩形 : HUI图片矩形 = HUI图片填充.计算(HUI图片填充.原始尺寸, 150.0, 100.0, 8, 8)
+		控制台.输出行([[原始目标左=]] + (原始矩形.目标左 : 整数).到文本())
+		变量 拉伸矩形 : HUI图片矩形 = HUI图片填充.计算(HUI图片填充.拉伸, 150.0, 100.0, 8, 8)
+		控制台.输出行([[拉伸源宽=]] + (拉伸矩形.源宽 : 整数).到文本())
+		// 图标内置全解析
+		控制台.输出行([[图标数量=]] + HUI图标库.内置数量().到文本())
+		变量 图标全好 : 逻辑型 = 真
+		变量 图标索引 : 整数 = 0
+		循环(图标索引 < HUI图标库.内置数量())
+			变量 图标名值 : 文本 = HUI图标库.取内置名(图标索引)
+			如果 HUI图标库.是否内置(图标名值) == 假 或 HUI图标库.取路径数(图标名值) <= 0 则
+				图标全好 = 假
+			结束 如果
+			图标索引 = 图标索引 + 1
+		结束 循环
+		打印逻辑([[图标全解析]], 图标全好)
+		打印逻辑([[图标未知]], HUI图标库.是否内置([[不存在]]) == 假 且 HUI图标库.取路径数([[不存在]]) == -1)
+		// 图标绘制落像素 (描边搜索 + 填充星标)
+		画布.设置表面(48, 48, 1.0, 0, 0)
+		画布.填充(-1)
+		打印逻辑([[搜索绘制]], HUI图标库.绘制(画布, [[搜索]], 0.0, 0.0, 48.0, -16777216, 0.0))
+		帧 = 画布.取像素()
+		变量 非白 : 整数 = 0
+		变量 像索引 : 整数 = 0
+		循环(像索引 < 48 * 48)
+			如果 帧[像索引] != -1 则
+				非白 = 非白 + 1
+			结束 如果
+			像索引 = 像索引 + 1
+		结束 循环
+		打印逻辑([[搜索像素]], 非白 > 50)
+		画布.填充(-1)
+		打印逻辑([[星标绘制]], HUI图标库.绘制(画布, [[星标]], 0.0, 0.0, 48.0, -16777216, 0.0))
+		帧 = 画布.取像素()
+		打印逻辑([[星标中心]], 帧[24 * 48 + 24] == -16777216)
+		// 组件字节加载 + 失败保留旧像素
+		变量 图片实例 : 图片组件 = 创建 图片组件
+		打印逻辑([[组件加载]], 图片实例.从字节加载(ppm6数据))
+		控制台.输出行([[组件像素宽=]] + 图片实例.像素宽.到文本())
+		变量 坏字节 : 字节[] = {1, 2, 3}
+		打印逻辑([[组件坏加载]], 图片实例.从字节加载(坏字节) == 假)
+		控制台.输出行([[组件保留宽=]] + 图片实例.像素宽.到文本())
+		打印逻辑([[组件错误非空]], HUI文本.是否为空(图片实例.解码错误) == 假)
+		// 底栏图标名数组进出复制 + 数量回退
+		变量 底栏实例 : 底栏 = 创建 底栏
+		变量 名表 : 文本[] = {[[主页]], [[搜索]], [[通知]]}
+		底栏实例.图标名数组 = 名表
+		名表[0] = [[关闭]]
+		变量 读回表 : 文本[] = 底栏实例.图标名数组
+		打印逻辑([[底栏名表复制]], HUI图标库.文本相等(读回表[0], [[主页]]))
+		控制台.输出行([[底栏数量=]] + 底栏实例.取选项数量().到文本())
+		控制台.输出行([[图片图标探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+'''.splitlines()
+open(sys.argv[1],'w').write('\n'.join(L)+'\n')
+PYEOF6
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    "$TMP/hui-image.t" \
+    -o "$TMP/hui-image" >"$TMP/hui-image.build.log" 2>&1 || {
+    echo "FAIL B6 image probe build"; tail -5 "$TMP/hui-image.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-image" >"$TMP/hui-image.out" 2>&1 || {
+    echo "FAIL B6 image probe run"; cat "$TMP/hui-image.out"; exit 1; }
+python3 - "$TMP/hui-image.out" <<'PYEOF7' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {
+ 'png_rgb':'0','png_rgba_dyn':'0','png_stored':'0',
+ 'png_fixed':'0','png_pal':'0','png_gray':'0',
+ 'png_graya':'0','bmp24':'0','bmp32':'0','bmp32_zero':'0',
+ 'ppm6':'0','ppm3':'0','pgm5':'0',
+ 'jpeg错误':'JPEG 解码未支持',
+ '双线性0':'0','双线性1':'64','双线性2':'191','双线性3':'255',
+ '圆角外不变':'1','圆角中心':'1','圆角边中':'1',
+ 'cover源高千':'5333','cover源上千':'1333',
+ 'contain目标宽':'100','contain目标左':'25',
+ '原始目标左':'71','拉伸源宽':'8',
+ '图标数量':'16','图标全解析':'1','图标未知':'1',
+ '搜索绘制':'1','搜索像素':'1','星标绘制':'1','星标中心':'1',
+ '组件加载':'1','组件像素宽':'2','组件坏加载':'1',
+ '组件保留宽':'2','组件错误非空':'1',
+ '底栏名表复制':'1','底栏数量':'3','图片图标探针':'通过'}
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+PYEOF7
+    echo "FAIL B6 image probe assertions"; cat "$TMP/hui-image.out"; exit 1; }
+echo "PASS B6 decode/bilinear/rounded/fit/icon probe"
 
 # 标识编译期校验: 重复/非法标识具名报错 (旧编译器无此
 # 校验、构建成功必 FAIL 本针)
@@ -2221,7 +2492,7 @@ for leg in dup bad; do
         stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
         stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
         stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
-        stdlib-t-hui/光栅.t stdlib-t-hui/字形.t \
+        stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
         "$TMP/hui-sem-$leg.t" -o "$TMP/hui-sem-$leg" \
         >"$TMP/hui-sem-$leg.log" 2>&1; then
         echo "FAIL $leg identifier accepted (S0)"; exit 1

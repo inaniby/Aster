@@ -400,7 +400,7 @@ hui_headless() {
     "$1" build-t --linux-static "$TMP/hui-stub.t" \
         stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
         stdlib-t-hui/文本.t stdlib-t-hui/按钮.t \
-        stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-headless.t" \
+        stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-headless.t" \
         -o "$2" >"$2.build.log" 2>&1 || { cat "$2.build.log"; return 1; }
     qemu-aarch64 "$2" >"$2.out" 2>&1
 }
@@ -856,7 +856,7 @@ hui_raster() {
     "$1" build-t --linux-static "$TMP/hui-stub.t" \
         stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t \
         stdlib-t-hui/文本.t stdlib-t-hui/按钮.t \
-        stdlib-t-hui/光栅.t stdlib-t-hui/字形.t "$TMP/hui-raster.t" \
+        stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-raster.t" \
         -o "$2" >"$2.build.log" 2>&1 || { cat "$2.build.log"; return 1; }
     qemu-aarch64 "$2" >"$2.out" 2>&1
 }
