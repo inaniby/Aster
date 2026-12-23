@@ -13628,27 +13628,88 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
         field.hasType ? renderTypeName(field.type) : "";
     std::string parentVariable;
     bool isRoot = false;
-    for (const auto& arg : config->args) {
-        if (arg.name == "父布局") parentVariable = renderExprText(arg.value);
-        if (arg.name == "根布局")
-            isRoot = renderExprText(arg.value) == "真" ||
-                     renderExprText(arg.value) == "true";
-    }
-    // Entries from the {..} table (@组件配置) or the long-text
-    // table (@布局配置). 根布局/父布局 entries inside the table
-    // are the root/parent markers, not property applications.
-    std::vector<TTableEntry> entries;
-    if (!config->args.empty() && config->args[0].value) {
-        const TExprPtr& first = config->args[0].value;
-        if (first->kind == TExprKind::Table) {
-            entries = first->tableEntries;
-        } else if (first->kind == TExprKind::Literal &&
-                   (first->literalKind == TLiteralKind::String ||
-                    first->literalKind == TLiteralKind::LongString)) {
-            entries = parseLayoutTextTable(first->literalValue,
-                                           config->pos);
+    bool seenRootMarker = false;
+    bool seenParentMarker = false;
+    auto applyRootMarker = [&](const TNodePos& pos, const TExprPtr& value) {
+        if (seenRootMarker)
+            fail(pos, "@" + config->name +
+                          " duplicate '根布局' marker; refusing to "
+                          "guess which one wins");
+        seenRootMarker = true;
+        std::string v = renderExprText(value);
+        if (v == "真" || v == "true") {
+            isRoot = true;
+        } else if (v == "假" || v == "false") {
+            isRoot = false;
         } else {
-            fail(config->pos,
+            fail(pos, "@" + config->name + " '根布局' marker value '" +
+                          v + "' is not 真/假; refusing to drop it");
+        }
+    };
+    auto applyParentMarker = [&](const TNodePos& pos,
+                                 const TExprPtr& value) {
+        if (seenParentMarker)
+            fail(pos, "@" + config->name +
+                          " duplicate '父布局' marker; refusing to "
+                          "guess which one wins");
+        seenParentMarker = true;
+        parentVariable = renderExprText(value);
+        if (parentVariable.empty())
+            fail(pos, "@" + config->name +
+                          " '父布局' marker has no parent variable");
+    };
+    // Markers and the property table may appear in any order: the
+    // original 结绳 sample form is marker-first
+    // (@组件配置(根布局 = 真, {宽度 = -1, 高度 = -1}) /
+    // @组件配置(父布局 = 线性布局1, {})), the table-first form
+    // (@组件配置({..}, 父布局=X)) is equally accepted. Entries
+    // come from the {..} table (@组件配置) or the long-text table
+    // (@布局配置); 根布局/父布局 entries inside the table are
+    // the root/parent markers, not property applications. Unknown
+    // named arguments and duplicate tables/markers are named
+    // errors, never silent drops.
+    std::vector<TTableEntry> entries;
+    bool seenTable = false;
+    for (const auto& arg : config->args) {
+        if (!arg.name.empty()) {
+            if (arg.isParentLayoutProp) {
+                TTableEntry entry;
+                entry.name = arg.name;
+                entry.isParentLayoutProp = true;
+                entry.value = arg.value;
+                entry.pos = arg.pos;
+                entries.push_back(entry);
+            } else if (arg.name == "根布局") {
+                applyRootMarker(arg.pos, arg.value);
+            } else if (arg.name == "父布局") {
+                applyParentMarker(arg.pos, arg.value);
+            } else {
+                fail(arg.pos,
+                     "@" + config->name + " unknown named argument '" +
+                         arg.name +
+                         "'; only the 根布局/父布局 markers and one "
+                         "{..} / [[..]] property table are accepted");
+            }
+            continue;
+        }
+        if (seenTable)
+            fail(arg.pos, "@" + config->name +
+                              " duplicate property table; refusing to "
+                              "guess which one wins");
+        seenTable = true;
+        const TExprPtr& value = arg.value;
+        if (value && value->kind == TExprKind::Table) {
+            entries.insert(entries.end(), value->tableEntries.begin(),
+                           value->tableEntries.end());
+        } else if (value && value->kind == TExprKind::Literal &&
+                   (value->literalKind == TLiteralKind::String ||
+                    value->literalKind == TLiteralKind::LongString)) {
+            std::vector<TTableEntry> textEntries =
+                parseLayoutTextTable(value->literalValue, config->pos);
+            entries.insert(entries.end(), textEntries.begin(),
+                           textEntries.end());
+        } else {
+            fail(arg.pos,
                  "@" + config->name +
                      " argument is neither a {..} property table nor "
                      "a long-text [[key=value,...]] table; refusing "
@@ -13658,11 +13719,10 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
     std::vector<TTableEntry> propertyEntries;
     for (const auto& entry : entries) {
         if (entry.name == "根布局" && !entry.isParentLayoutProp) {
-            std::string v = renderExprText(entry.value);
-            isRoot = v == "真" || v == "true";
+            applyRootMarker(entry.pos, entry.value);
         } else if (entry.name == "父布局" &&
                    !entry.isParentLayoutProp) {
-            parentVariable = renderExprText(entry.value);
+            applyParentMarker(entry.pos, entry.value);
         } else {
             propertyEntries.push_back(entry);
         }
