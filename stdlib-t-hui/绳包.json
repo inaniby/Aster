@@ -1,0 +1,127 @@
+{
+  "name": "HuxerUI基本库",
+  "version": "0.1.0",
+  "schemaVersion": 1,
+  "package": "结绳.HUI",
+  "layout": "绳包/HuxerUI基本库/{绳包.json,README.md,组件元数据.json,组件目录.md,源代码/*.t}",
+  "compilerDiscovery": "--hui (绳包/HuxerUI基本库/源代码/ or stdlib-t-hui/, missing file fail-closed named)",
+  "componentCount": 56,
+  "paletteCount": 48,
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 29179,
+      "sha256": "56bfc7b2d2d9c286a9ab2e0d7185c08a7fba87d257203b3d140a0605fc75bfb6"
+    },
+    {
+      "path": "源代码/主题.t",
+      "bytes": 32173,
+      "sha256": "247462cb469f04a7979f7b6ec28ca6ca1e72d6149513525052dc11d1513619be"
+    },
+    {
+      "path": "源代码/光栅.t",
+      "bytes": 66456,
+      "sha256": "4e22c7ee5670f6738a81ea110fa6506306822fad4ff546c8ded29f9a838d6d27"
+    },
+    {
+      "path": "源代码/动画.t",
+      "bytes": 27741,
+      "sha256": "1c60f9bfe6dc4141df91999cfebae3bb94a22ec87873b63119030bca02034d20"
+    },
+    {
+      "path": "源代码/呈现.t",
+      "bytes": 43623,
+      "sha256": "fb9341adf8a142098bd6639bbc5d7053408931312a3e8a53efc309d13cd7f482"
+    },
+    {
+      "path": "源代码/图标.t",
+      "bytes": 9372,
+      "sha256": "15025607b33b2aebdebd1275c59eb9b0cc2b16be2754683a016464974c2a7329"
+    },
+    {
+      "path": "源代码/图片.t",
+      "bytes": 35626,
+      "sha256": "248f1994ed5c2e96f26dfd68e66a0c0a778c54a745fd7bfda89ee815684cff47"
+    },
+    {
+      "path": "源代码/字形.t",
+      "bytes": 52038,
+      "sha256": "f837e8db53f9fdc8ba2470125987cbe48854c5cbd7afc29dd282939ca5457d76"
+    },
+    {
+      "path": "源代码/导航.t",
+      "bytes": 51494,
+      "sha256": "82ff9d5cf1f32188581d306bed2ad5dea60c0bf5abd58dbc93d956e2e264a53f"
+    },
+    {
+      "path": "源代码/展示.t",
+      "bytes": 20795,
+      "sha256": "863349e741de61381078ec0e159c0ff4df448c15bacc17a17f01452f07e6c27e"
+    },
+    {
+      "path": "源代码/布局.t",
+      "bytes": 13172,
+      "sha256": "03a33ae8478667de190bf9a95991b44ad4923fee0ebb39e26547771df049c2f0"
+    },
+    {
+      "path": "源代码/平台桥.t",
+      "bytes": 125265,
+      "sha256": "3574fbaa5653642f260262331d1a38fe24a9df059b70991e62524dfcfceb6919"
+    },
+    {
+      "path": "源代码/扩展.t",
+      "bytes": 134692,
+      "sha256": "d6d2e722ac5faea084add91a957727c2ba52992dd01307977189421cfbd6da4f"
+    },
+    {
+      "path": "源代码/按钮.t",
+      "bytes": 19862,
+      "sha256": "680f6dae9b5d13c5bcbbf224e0e13ac01320d98b40008f1a6bf3b8709bf141fe"
+    },
+    {
+      "path": "源代码/文本.t",
+      "bytes": 15279,
+      "sha256": "82c15ba4e1b38c0acef200f82dbb4bfa8a3d1331684f0bd6dc7f707dacb75584"
+    },
+    {
+      "path": "源代码/样式.t",
+      "bytes": 30920,
+      "sha256": "8619e954ed48c0a80e4a07b42d8ed68b12a460bea0193f7cd8665c62c03592b9"
+    },
+    {
+      "path": "源代码/核心.t",
+      "bytes": 96226,
+      "sha256": "c2d0b3fb1003f52f17646063bfa9e1814a9fa59a2f8fa7bfc8bff66238819c8b"
+    },
+    {
+      "path": "源代码/滚动.t",
+      "bytes": 77922,
+      "sha256": "9b98dfcbaf0d6c3f8e0b99fc963eddd89b2b21dd561c37963faa34a241a64db8"
+    },
+    {
+      "path": "源代码/语义.t",
+      "bytes": 32440,
+      "sha256": "b1990b25b5e8a5374dc89333f51d181f42193873becac3e6a43087dd76128ca7"
+    },
+    {
+      "path": "源代码/输入.t",
+      "bytes": 92794,
+      "sha256": "856f7e3f443430962800289de82dcfd121a5298ce480e42b40a54e58573ef798"
+    },
+    {
+      "path": "源代码/选择.t",
+      "bytes": 53615,
+      "sha256": "d8045b3cb7f90e04a5c169c16858d54e3e670f694033f2424960a399075b3b5e"
+    },
+    {
+      "path": "组件元数据.json",
+      "bytes": 887710,
+      "sha256": "aaf912fb1a69bfeb2ab60bff9f0d15792fe7c16f9a2d9251639626dcb5328819"
+    },
+    {
+      "path": "组件目录.md",
+      "bytes": 5120,
+      "sha256": "782a4d56e84c9646b7658c59d52fcba2228db32426c7b9208f04781aa763c996"
+    }
+  ]
+}

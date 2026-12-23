@@ -1466,7 +1466,8 @@ void checkAnnotations(TLoweringContext& ctx,
                       const TEmbeddedInfo* embedded = nullptr,
                       const std::string& fieldInitText = "",
                       bool classLevel = false,
-                      bool fieldLevel = false);
+                      bool fieldLevel = false,
+                      bool propertyLevel = false);
 bool annSkipsDecl(const std::vector<TAnnotation>& anns);
 
 // --- annotation dispatch (T-ANNOTATION-TABLE.md) ---
@@ -1919,7 +1920,8 @@ void checkAnnotations(TLoweringContext& ctx,
                       const std::string& owner, const std::string& member,
                       const TEmbeddedInfo* embedded,
                       const std::string& fieldInitText,
-                      bool classLevel, bool fieldLevel) {
+                      bool classLevel, bool fieldLevel,
+                      bool propertyLevel) {
     // Flat view tables (energy4): the std::set/std::map
     // forms tree-probed with string compares per annotation.
     static const FlatStrMap<char> kDigested = [] {
@@ -2066,6 +2068,100 @@ void checkAnnotations(TLoweringContext& ctx,
             (void)huiThemeFamily(
                 a, owner + (member.empty() ? std::string()
                                            : "." + member));
+            continue;
+        }
+        if (a.name == "设计器元数据") {
+            // Stage G designer metadata: declared in the
+            // component class (class level: palette grouping /
+            // container / internal / abstract) or on a property
+            // declaration (group / unit / options / default /
+            // channel / designable). Digested here (no runtime
+            // code, zero APK bytes); `aster hui-metadata`
+            // exports it merged with the real property table.
+            // Unknown keys / wrong placement / non-literal
+            // values fail closed by name, never silently drop.
+            const std::string where = owner +
+                (member.empty() ? std::string()
+                                : "." + member);
+            if (!classLevel && !propertyLevel)
+                failSugg(a.pos,
+                         "@设计器元数据 on '" + where +
+                             "' is neither a class nor a "
+                             "property declaration",
+                         "把 @设计器元数据 写在组件类上（分组/"
+                         "容器/内部/抽象）或属性读声明上（分组/"
+                         "单位/可选值/默认值/通道/可设计）");
+            if (!a.chain.empty())
+                failSugg(a.pos,
+                         "@设计器元数据 on '" + where +
+                             "' takes no chained suffix",
+                         "写法：@设计器元数据(分组=[[布局]])");
+            std::set<std::string> seen;
+            for (const auto& arg : a.args) {
+                const bool textKey =
+                    arg.name == "分组" || arg.name == "说明" ||
+                    arg.name == "示例" ||
+                    (!classLevel &&
+                     (arg.name == "单位" ||
+                      arg.name == "可选值" ||
+                      arg.name == "默认值" ||
+                      arg.name == "通道"));
+                const bool boolKey =
+                    (classLevel &&
+                     (arg.name == "容器" ||
+                      arg.name == "内部" ||
+                      arg.name == "抽象")) ||
+                    (!classLevel && arg.name == "可设计");
+                if (arg.name.empty() || (!textKey && !boolKey))
+                    failSugg(arg.pos,
+                             "unknown argument '" + arg.name +
+                                 "' in @设计器元数据 on '" +
+                                 where + "'",
+                             classLevel
+                                 ? "类级命名参数只有分组/说明/"
+                                   "示例/容器/内部/抽象"
+                                 : "属性级命名参数只有分组/"
+                                   "说明/示例/单位/可选值/"
+                                   "默认值/通道/可设计");
+                if (!seen.insert(arg.name).second)
+                    failSugg(arg.pos,
+                             "@设计器元数据 argument '" +
+                                 arg.name + "' on '" + where +
+                                 "' is given twice",
+                             "只保留一处" + arg.name);
+                const bool literalOk =
+                    arg.value &&
+                    arg.value->kind == TExprKind::Literal &&
+                    (textKey
+                         ? (arg.value->literalKind ==
+                                TLiteralKind::String ||
+                            arg.value->literalKind ==
+                                TLiteralKind::LongString)
+                         : arg.value->literalKind ==
+                               TLiteralKind::Bool);
+                if (!literalOk)
+                    failSugg(arg.pos,
+                             "@设计器元数据 argument '" +
+                                 arg.name + "' on '" + where +
+                                 (textKey
+                                      ? "' must be a text literal"
+                                      : "' must be 真 or 假"),
+                             textKey
+                                 ? "写法：" + arg.name +
+                                       "=[[文本]]"
+                                 : "写法：" + arg.name + "=真");
+                if (arg.name == "通道") {
+                    const std::string& v =
+                        arg.value->literalValue;
+                    if (v != "自身" && v != "父")
+                        failSugg(arg.pos,
+                                 "@设计器元数据 通道 on '" +
+                                     where + "' is '" + v +
+                                     "', expected 自身 or 父",
+                                 "通道=[[自身]]（修饰/参数）或"
+                                 "通道=[[父]]（布局值）");
+                }
+            }
             continue;
         }
         if (kDigested.find(a.name)) continue;
@@ -12145,7 +12241,8 @@ void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
             if (annSkipsDecl(property.annotations)) continue;
             TEmbeddedInfo embedded = embeddedInfoOf(property);
             checkAnnotations(ctx, property.annotations, registryName,
-                             property.name, &embedded);
+                             property.name, &embedded, "", false,
+                             false, true);
             if (const TAnnotation* ext =
                     findAnn(property.annotations, "外部函数"))
                 fail(ext->pos, "@外部函数 on '" + registryName +

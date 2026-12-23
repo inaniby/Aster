@@ -3721,4 +3721,146 @@ PYEOF12
 echo "PASS F animation/binding/transform/scroll probe (20 assertions)"
 
 
+# G 设计器元数据 + 绳包分发: @设计器元数据 类内声明 +
+# hui-metadata 导出 JSON (设计器核心注册表字段) + --hui
+# 绳包发现/缺文件 fail-closed (照 Linux 十文件口径)。
+# 旧树无 @设计器元数据 注解/hui-metadata 子命令/--hui
+# 旗标/examples/hui-designer, 本段必 FAIL。
+build_verify designerprobe examples/hui-designer/main.t
+"$BIN" hui-metadata --hui -o "$TMP/hui-metadata.json" \
+    >"$TMP/hui-metadata.log" 2>&1 || {
+    echo "FAIL G hui-metadata export"; cat "$TMP/hui-metadata.log"; exit 1; }
+python3 - "$TMP/hui-metadata.json" <<'PYEOF13' || {
+import json, sys
+meta = json.load(open(sys.argv[1], encoding='utf-8'))
+assert meta['schema版本'] == 1, meta.get('schema版本')
+assert meta['组件数'] == 56, meta['组件数']
+assert meta['可拖放组件数'] == 48, meta['可拖放组件数']
+assert meta['配置表特殊键'] == ['父布局', '根布局', '标识', '语义标识']
+reg = {c['名']: c for c in meta['组件注册表']}
+assert len(reg) == 56
+for name in ['纵向布局', '按钮组件', '文本组件', '输入框',
+             '下拉选择', '组合框', '对话框组件', '树视图',
+             '日期选择', '虚拟列表', '底部抽屉', '菜单组件']:
+    assert reg[name]['可拖放'] and reg[name]['种类'] == '内置', name
+    assert reg[name]['分组'] and reg[name]['来源'], name
+assert reg['纵向布局']['容器'] is True
+assert reg['按钮组件']['容器'] is False
+assert reg['组件基类']['抽象'] is True
+assert reg['组件基类']['可拖放'] is False
+assert reg['HUI选项浮层']['内部'] is True
+assert reg['HUI选项浮层']['可拖放'] is False
+def prop(comp, name):
+    hits = [p for p in reg[comp]['属性schema'] if p['名'] == name]
+    assert len(hits) == 1, (comp, name, len(hits))
+    return hits[0]
+w = prop('按钮组件', '宽度')
+assert w['默认值'] == -2 and w['单位'] == 'dp', w
+assert w['通道'] == '自身' and w['可设计'] is True, w
+assert prop('按钮组件', '权重')['通道'] == '父'
+assert prop('按钮组件', '可见')['默认值'] is True
+assert prop('按钮组件', '不透明度')['默认值'] == 1.0
+style = prop('按钮组件', '样式')
+assert style['类型'] == '枚举' and style['默认值'] == 0, style
+assert [o['标签'] for o in style['可选值']] == \
+    ['主按钮', '次按钮', '文本按钮'], style
+align = prop('纵向布局', '主轴对齐')
+assert len(align['可选值']) == 6, align
+assert prop('文本组件', '文本对齐')['可选值'][1]['标签'] == '居中'
+assert prop('图片组件', '填充模式')['可选值'][2]['标签'] == '填充裁剪'
+assert prop('按钮组件', '主题家族')['可选值'][0]['值'] == '-1'
+# 只读属性不可设计; 内部字段不进 schema
+assert prop('按钮组件', '实际宽度')['可设计'] is False
+assert all(not p['名'].startswith('内部')
+           for c in reg.values() for p in c['属性schema'])
+# 事件集 + 默认属性派生
+assert '被单击' in [e['名'] for e in reg['按钮组件']['事件集']]
+assert reg['按钮组件']['默认属性']['样式'] == 0
+assert reg['按钮组件']['默认属性']['宽度'] == -2
+# 属性总数与信封一致, 每组件属性名唯一
+total = sum(len(c['属性schema']) for c in reg.values())
+assert total == meta['属性总数'], (total, meta['属性总数'])
+for c in reg.values():
+    names = [p['名'] for p in c['属性schema']]
+    assert len(names) == len(set(names)), c['名']
+print(f"metadata components={meta['组件数']} "
+      f"palette={meta['可拖放组件数']} props={total} "
+      f"events={meta['事件总数']}")
+PYEOF13
+    echo "FAIL G metadata assertions"; exit 1; }
+echo "PASS G designer metadata export (56 components, 48 palette)"
+#  shipped 三件套新鲜度: 组件元数据.json/组件目录.md/
+# 绳包.json 与绳包源码逐字节对账 (含逐文件 sha256)。
+python3 tools/update-hui-rope.py "$BIN" --check \
+    >"$TMP/hui-rope-check.log" 2>&1 || {
+    echo "FAIL G rope artifacts stale"; cat "$TMP/hui-rope-check.log"; exit 1; }
+echo "PASS G rope artifacts fresh (metadata/catalog/manifest)"
+# 绳包形态构建: 项目副本 绳包/HuxerUI基本库/源代码/
+# + --hui 发现 (cwd 先行), 双载体构建+校验, 不显式给
+# HUI 文件。安卓基本库仍显式 (旧形态兼容)。
+mkdir -p "$TMP/proj/绳包/HuxerUI基本库/源代码"
+cp stdlib-t-hui/*.t "$TMP/proj/绳包/HuxerUI基本库/源代码/"
+cp examples/hui-designer/main.t "$TMP/proj/main.t"
+# 安卓基本库 @外部依赖库 相对路径自首个输入文件目录解析:
+# 项目形态下依赖库在 绳包/依赖库/ (宿主工程同形), 链入。
+ln -s "$ROOT/依赖库" "$TMP/proj/绳包/依赖库"
+STDABS=$(find "$ROOT/stdlib-t" -name '*.t' | sort)
+for carrier in activity native; do
+    (cd "$TMP/proj" && "$BIN" build-t-apk --carrier "$carrier" \
+        --hui --placeholder-externals \
+        --runtime-dir "$ROOT/src/runtime" \
+        --package com.example.hui_g --label g --so-name g \
+        $STDABS main.t -o "$TMP/designer-rope-$carrier.apk") \
+        >"$TMP/designer-rope-$carrier.log" 2>&1 || {
+        echo "FAIL G rope-form $carrier build"
+        tail -5 "$TMP/designer-rope-$carrier.log"; exit 1; }
+    grep -q "绳包/HuxerUI基本库/源代码" \
+        "$TMP/designer-rope-$carrier.log" || {
+        echo "FAIL G rope-form $carrier did not use rope copy"
+        cat "$TMP/designer-rope-$carrier.log"; exit 1; }
+    "$BIN" verify-t-apk "$TMP/designer-rope-$carrier.apk" \
+        >/dev/null 2>&1 || {
+        echo "FAIL G rope-form $carrier verify"; exit 1; }
+    echo "PASS G rope-form designer $carrier $(wc -c <"$TMP/designer-rope-$carrier.apk") B"
+done
+# 缺文件 fail-closed 点名: 绳包副本少 选择.t 必失败且
+# 点名; 显式部分集 (只给核心.t) 同目录缺兄弟文件亦然。
+rm "$TMP/proj/绳包/HuxerUI基本库/源代码/选择.t"
+if (cd "$TMP/proj" && "$BIN" hui-metadata --hui \
+        -o "$TMP/should-not-exist.json") \
+        >"$TMP/hui-missing.log" 2>&1; then
+    echo "FAIL G missing rope file accepted"; exit 1
+fi
+grep -q "选择.t" "$TMP/hui-missing.log" || {
+    echo "FAIL G missing rope file not named"
+    cat "$TMP/hui-missing.log"; exit 1; }
+mkdir -p "$TMP/explicit/stdlib-t-hui"
+cp stdlib-t-hui/核心.t "$TMP/explicit/stdlib-t-hui/"
+if "$BIN" hui-metadata --hui \
+        "$TMP/explicit/stdlib-t-hui/核心.t" \
+        -o "$TMP/should-not-exist2.json" \
+        >"$TMP/hui-explicit-missing.log" 2>&1; then
+    echo "FAIL G explicit partial rope accepted"; exit 1
+fi
+grep -q "主题.t" "$TMP/hui-explicit-missing.log" || {
+    echo "FAIL G explicit missing sibling not named"
+    cat "$TMP/hui-explicit-missing.log"; exit 1; }
+echo "PASS G rope missing-file fail-closed named (discovery + explicit)"
+# @设计器元数据 未知键具名失败 (不静默丢弃)。
+cat >"$TMP/bad-meta.t" <<'TEOF'
+包名 示例.探针
+@声明式组件
+@设计器元数据(分组=[[通用]], 不存在=真)
+类 组件基类
+结束 类
+TEOF
+if "$BIN" lower-t --program "$TMP/bad-meta.t" \
+        >"$TMP/bad-meta.out" 2>"$TMP/bad-meta.err"; then
+    echo "FAIL G unknown metadata key accepted"; exit 1
+fi
+grep -q "不存在" "$TMP/bad-meta.err" || {
+    echo "FAIL G unknown metadata key not named"
+    cat "$TMP/bad-meta.err"; exit 1; }
+echo "PASS G unknown metadata key rejected by name"
+
 echo "check-hui-p1 PASS"
