@@ -3727,6 +3727,11 @@ echo "PASS F animation/binding/transform/scroll probe (20 assertions)"
 # 旧树无 @设计器元数据 注解/hui-metadata 子命令/--hui
 # 旗标/examples/hui-designer, 本段必 FAIL。
 build_verify designerprobe examples/hui-designer/main.t
+# device100 回归针: 探针页复选须有选中改变处理器回写
+# 状态标签 (旧探针页无此处理器, 状态恒复选=false)。
+grep -q "事件 复选实例:选中改变" examples/hui-designer/main.t || {
+    echo "FAIL G designer checkbox writeback handler missing"; exit 1; }
+echo "PASS G designer checkbox writeback handler (device100)"
 "$BIN" hui-metadata --hui -o "$TMP/hui-metadata.json" \
     >"$TMP/hui-metadata.log" 2>&1 || {
     echo "FAIL G hui-metadata export"; cat "$TMP/hui-metadata.log"; exit 1; }
