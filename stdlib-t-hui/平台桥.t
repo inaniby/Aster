@@ -248,13 +248,16 @@
 	结束 方法
 结束 类
 
-// 安卓窗口宿主（P1）：自有全屏 View（静态内部类，平台桥
-// 唯一 Java 面）接绘制/触摸/按键/输入法连接/无障碍虚拟
-// 节点，全部转发 .t 分发；组件本身纯 .t 自写，不借基本库
-// 输入框控件（HX-7）。只被安卓窗口分支实例化。
-类 HUI安卓宿主
+
+// 无障碍共享表 (B8/S4): 双载体同一节点表+角色映射+
+// 虚拟节点 provider。安卓窗口宿主 View 与原生最小
+// IME View 都只是宿主壳, 节点数据吃 HUI窗口.同步无障碍
+// 写入的同一语义帧过滤视图 (唯一真相源), 动作经
+// HUI窗口.静态无障碍动作 直发组件。原生载体绘制/触摸/
+// 布局仍全走原生表面, Java 面只扩虚拟节点 (照
+// HUIImeView 先例, 不称原生零 Java)。
+类 HUI无障碍表
 	@code
-	public static android.view.View huiHostView;
 	public static String[] huiSemLabels = new String[512];
 	public static String[] huiSemValues = new String[512];
 	public static int[] huiSemRoles = new int[512];
@@ -265,6 +268,260 @@
 	public static String[] huiSemHints = new String[512];
 	public static int[] huiSemSelection = new int[1024];
 	public static int huiSemCount = 0;
+	public static int huiSemFocused = -1;
+	// 角色->Android className 映射双载体共用一份
+	// (S4): 编号口径见 HUI语义, Java 侧只读编号。
+	public static String huiRoleClassName(int role) {
+		return role == 3 ? "android.widget.EditText"
+			: role == 4 ? "android.widget.CheckBox"
+			: role == 5 ? "android.widget.RadioButton"
+			: role == 6 ? "android.widget.Switch"
+			: role == 7 ? "android.widget.SeekBar"
+			: role == 8 ? "android.widget.ProgressBar"
+			: role == 9 ? "android.widget.ImageView"
+			: role == 10 ? "android.widget.ListView"
+			: role == 14 ? "android.widget.ScrollView"
+			: role == 15 ? "android.widget.Spinner"
+			: role == 2 || role == 11 || role == 17
+				|| role == 18 || role == 20 || role == 24
+				? "android.widget.TextView"
+			: role == 22 || role == 23 || role == 16
+				|| role == 26 || role == 13 || role == 25
+				? "android.view.ViewGroup"
+			: "android.widget.Button";
+	}
+	public static android.view.accessibility.AccessibilityNodeProvider
+			huiProvider(final android.view.View host) {
+		return new android.view.accessibility.AccessibilityNodeProvider() {
+			@Override public android.view.accessibility.AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
+				if (virtualViewId == HOST_VIEW_ID) {
+					android.view.accessibility.AccessibilityNodeInfo info =
+						android.view.accessibility.AccessibilityNodeInfo.obtain(host);
+					host.onInitializeAccessibilityNodeInfo(info);
+					for (int i = 0; i < huiSemCount; i++)
+						info.addChild(host, i);
+					return info;
+				}
+				if (virtualViewId < 0 || virtualViewId >= huiSemCount)
+					return null;
+				android.view.accessibility.AccessibilityNodeInfo info =
+					android.view.accessibility.AccessibilityNodeInfo.obtain();
+				// 虚拟节点身份 (device69): obtain() 空节点
+				// 无 source, 属性 dump 全 0; 补 setSource+
+				// setParent+包名+important 与 addChild 对账。
+				info.setSource(host, virtualViewId);
+				info.setParent(host, HOST_VIEW_ID);
+				info.setPackageName(host.getContext().getPackageName());
+				info.setImportantForAccessibility(true);
+				info.setContentDescription(huiSemLabels[virtualViewId]);
+				if (huiSemValues[virtualViewId] != null
+						&& huiSemValues[virtualViewId].length() > 0)
+					info.setText(huiSemValues[virtualViewId]);
+				int role = huiSemRoles[virtualViewId];
+				int state = huiSemStates[virtualViewId];
+				int actions = huiSemActions[virtualViewId];
+				info.setClassName(huiRoleClassName(role));
+				info.setEnabled((state & 2) != 0);
+				info.setFocusable((actions & 512) != 0);
+				info.setFocused((state & 4) != 0);
+				// 无障碍焦点与输入焦点同步 (B8): 焦点组件
+				// 节点报 accessibilityFocused, 变化时发布
+				// TYPE_VIEW_ACCESSIBILITY_FOCUSED 事件。
+				info.setAccessibilityFocused(
+					virtualViewId == huiSemFocused);
+				info.setCheckable(role == 4 || role == 5 || role == 6);
+				info.setChecked((state & 8) != 0);
+				info.setSelected((state & 8) != 0);
+				info.setScrollable((state & 32) != 0);
+				info.setPassword((state & 64) != 0);
+				boolean editable = (state & 128) != 0;
+				info.setEditable(editable);
+				if (editable && huiSemHints[virtualViewId] != null
+						&& huiSemHints[virtualViewId].length() > 0)
+					info.setHintText(huiSemHints[virtualViewId]);
+				if (editable && huiSemSelection[virtualViewId * 2] >= 0)
+					info.setTextSelection(
+						huiSemSelection[virtualViewId * 2],
+						huiSemSelection[virtualViewId * 2 + 1]);
+				boolean clickable = (actions & 1) != 0
+					|| (actions & 256) != 0 || editable;
+				info.setClickable(clickable);
+				info.setLongClickable((actions & 2) != 0);
+				// 动作面与组件目录对齐 (B8): 激活/长按/
+				// 设文本/增减/滚动/展开/收起/选定/焦点
+				// 全映射标准 AccessibilityAction。
+				if (clickable)
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK);
+				if ((actions & 2) != 0)
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_LONG_CLICK);
+				if ((actions & 32) != 0 || (actions & 8) != 0)
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+				if ((actions & 32) != 0 || (actions & 16) != 0)
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+				if ((actions & 4) != 0)
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT);
+				if ((actions & 64) != 0)
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_EXPAND);
+				if ((actions & 128) != 0)
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_COLLAPSE);
+				if ((actions & 256) != 0)
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SELECT);
+				if ((actions & 512) != 0) {
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
+					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS);
+				}
+				// boundsInParent=宿主内全矩形; boundsInScreen=
+				// 可见矩形+宿主屏位 (原生宿主为 1x1 View,
+				// 同步写入时已加内容区偏移), visibleToUser
+				// 按可见交集 (device70)。
+				int o = virtualViewId * 4;
+				info.setBoundsInParent(new android.graphics.Rect(
+					huiSemBounds[o], huiSemBounds[o + 1],
+					huiSemBounds[o + 2], huiSemBounds[o + 3]));
+				int[] loc = new int[2];
+				host.getLocationOnScreen(loc);
+				boolean visible = huiSemVisibleBounds[o + 2] > huiSemVisibleBounds[o]
+					&& huiSemVisibleBounds[o + 3] > huiSemVisibleBounds[o + 1];
+				info.setBoundsInScreen(new android.graphics.Rect(
+					loc[0] + huiSemVisibleBounds[o],
+					loc[1] + huiSemVisibleBounds[o + 1],
+					loc[0] + huiSemVisibleBounds[o + 2],
+					loc[1] + huiSemVisibleBounds[o + 3]));
+				info.setVisibleToUser(visible);
+				return info;
+			}
+			@Override public boolean performAction(int virtualViewId, int action, android.os.Bundle arguments) {
+				if (virtualViewId < 0 || virtualViewId >= huiSemCount)
+					return false;
+				int actions = huiSemActions[virtualViewId];
+				if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) {
+					#mem<HUI窗口.静态无障碍动作>(virtualViewId, 1, "");
+					return true;
+				}
+				if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_LONG_CLICK) {
+					#mem<HUI窗口.静态无障碍动作>(virtualViewId, 2, "");
+					return true;
+				}
+				if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
+					if ((actions & 8) != 0 && (actions & 32) == 0)
+						#mem<HUI窗口.静态无障碍动作>(virtualViewId, 8, "");
+					else
+						#mem<HUI窗口.静态无障碍动作>(virtualViewId, 32, "");
+					return true;
+				}
+				if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+					if ((actions & 16) != 0 && (actions & 32) == 0)
+						#mem<HUI窗口.静态无障碍动作>(virtualViewId, 16, "");
+					else
+						#mem<HUI窗口.静态无障碍动作>(virtualViewId, 32, "-100000");
+					return true;
+				}
+				if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT) {
+					CharSequence text = arguments == null ? null
+						: arguments.getCharSequence(
+							android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE);
+					#mem<HUI窗口.静态无障碍动作>(virtualViewId, 4,
+						text == null ? "" : text.toString());
+					return true;
+				}
+				if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_EXPAND) {
+					#mem<HUI窗口.静态无障碍动作>(virtualViewId, 64, "");
+					return true;
+				}
+				if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_COLLAPSE) {
+					#mem<HUI窗口.静态无障碍动作>(virtualViewId, 128, "");
+					return true;
+				}
+				if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SELECT) {
+					#mem<HUI窗口.静态无障碍动作>(virtualViewId, 256, "");
+					return true;
+				}
+				if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS) {
+					#mem<HUI窗口.静态无障碍动作>(virtualViewId, 512, "");
+					return true;
+				}
+				if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS) {
+					#mem<HUI窗口.静态无障碍动作>(virtualViewId, 512, "clear");
+					return true;
+				}
+				return false;
+			}
+		};
+	}
+	@end
+
+	@静态
+	方法 设置节点(索引 : 整数, 标签 : 文本, 值 : 文本, 角色 : 整数, 状态 : 整数, 动作掩码 : 整数, 左 : 整数, 上 : 整数, 右 : 整数, 下 : 整数, 提示 : 文本, 选区起 : 整数, 选区止 : 整数, 可见左 : 整数, 可见上 : 整数, 可见右 : 整数, 可见下 : 整数)
+		@code
+		if (#索引 >= 0 && #索引 < 512) {
+			huiSemLabels[#索引] = #标签;
+			huiSemValues[#索引] = #值;
+			huiSemRoles[#索引] = #角色;
+			huiSemStates[#索引] = #状态;
+			huiSemActions[#索引] = #动作掩码;
+			int o = #索引 * 4;
+			huiSemBounds[o] = #左;
+			huiSemBounds[o + 1] = #上;
+			huiSemBounds[o + 2] = #右;
+			huiSemBounds[o + 3] = #下;
+			huiSemVisibleBounds[o] = #可见左;
+			huiSemVisibleBounds[o + 1] = #可见上;
+			huiSemVisibleBounds[o + 2] = #可见右;
+			huiSemVisibleBounds[o + 3] = #可见下;
+			huiSemHints[#索引] = #提示;
+			huiSemSelection[#索引 * 2] = #选区起;
+			huiSemSelection[#索引 * 2 + 1] = #选区止;
+		}
+		@end
+	结束 方法
+
+	// 发布节点表: 数量/焦点索引写入后发内容变化事件;
+	// 焦点索引变化另发无障碍焦点事件 (模态打开初始
+	// 焦点/Tab 移动/TalkBack 同步, B8)。宿主 View 按
+	// 载体取 (安卓宿主全屏 View / 原生最小 IME View),
+	// 两者只在各自载体包内, 分支经 .t 调用方区分,
+	// 此处以载体编号选宿主避免跨载体引用拉入对方类。
+	@静态
+	方法 发布(载体 : 整数, 数量 : 整数, 焦点索引 : 整数)
+		@code
+		huiSemCount = #数量;
+		android.view.View host = #载体 == 1
+			? HUI原生输入法宿主.huiNativeImeView
+			: HUI安卓宿主.huiHostView;
+		android.util.Log.i("HUI", "hui a11y sync count=" + #数量
+			+ " focused=" + #焦点索引
+			+ " carrier=" + (#载体 == 1 ? "native" : "activity"));
+		if (host == null) { huiSemFocused = #焦点索引; return; }
+		host.sendAccessibilityEvent(
+			android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+		if (#焦点索引 != huiSemFocused && #焦点索引 >= 0) {
+			android.view.accessibility.AccessibilityEvent event =
+				android.view.accessibility.AccessibilityEvent.obtain(
+					android.view.accessibility.AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
+			event.setSource(host, #焦点索引);
+			event.setPackageName(host.getContext().getPackageName());
+			host.getParent().requestSendAccessibilityEvent(host, event);
+		}
+		huiSemFocused = #焦点索引;
+		@end
+	结束 方法
+
+	@静态
+	方法 记录语义同步(版本 : 整数, 数量 : 整数, 高dp : 小数)
+		@code
+		android.util.Log.i("HUI", "hui sem sync version=" + #版本
+			+ " count=" + #数量 + " h=" + #高dp);
+		@end
+	结束 方法
+结束 类
+
+// 安卓窗口宿主（P1）：自有全屏 View（静态内部类，平台桥
+// 唯一 Java 面）接绘制/触摸/按键/输入法连接/无障碍虚拟
+// 节点，全部转发 .t 分发；组件本身纯 .t 自写，不借基本库
+// 输入框控件（HX-7）。只被安卓窗口分支实例化。
+类 HUI安卓宿主
+	@code
+	public static android.view.View huiHostView;
 	public static String huiEditorText = "";
 	public static int huiEditorCursor = 0;
 	public static int huiImeGeneration = 0;
@@ -428,132 +685,7 @@
 			return conn;
 		}
 		@Override public android.view.accessibility.AccessibilityNodeProvider getAccessibilityNodeProvider() {
-			return new android.view.accessibility.AccessibilityNodeProvider() {
-				@Override public android.view.accessibility.AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
-					if (virtualViewId == HOST_VIEW_ID) {
-						android.view.accessibility.AccessibilityNodeInfo info =
-							android.view.accessibility.AccessibilityNodeInfo.obtain(HUIHostView.this);
-						onInitializeAccessibilityNodeInfo(info);
-						for (int i = 0; i < huiSemCount; i++) info.addChild(HUIHostView.this, i);
-						return info;
-					}
-					if (virtualViewId < 0 || virtualViewId >= huiSemCount) return null;
-					android.view.accessibility.AccessibilityNodeInfo info =
-						android.view.accessibility.AccessibilityNodeInfo.obtain();
-					// 虚拟节点身份（device69: dump 中 checkable/
-					// checked/password/scrollable 全 0，class/clickable
-					// 正常）：obtain() 空节点无 source，框架侧节点
-					// 身份不完整。按 AccessibilityNodeProvider 虚拟
-					// 视图标准形补 setSource(host, virtualViewId)+
-					// setParent(host, HOST_VIEW_ID)+包名+important，
-					// 与宿主 addChild(host, i) 对账。
-					info.setSource(HUIHostView.this, virtualViewId);
-					info.setParent(HUIHostView.this, HOST_VIEW_ID);
-					info.setPackageName(HUIHostView.this.getContext().getPackageName());
-					info.setImportantForAccessibility(true);
-					info.setContentDescription(huiSemLabels[virtualViewId]);
-					if (huiSemValues[virtualViewId] != null
-							&& huiSemValues[virtualViewId].length() > 0)
-						info.setText(huiSemValues[virtualViewId]);
-					int role = huiSemRoles[virtualViewId];
-					int state = huiSemStates[virtualViewId];
-					int actions = huiSemActions[virtualViewId];
-					info.setClassName(role == 3 ? "android.widget.EditText"
-						: role == 4 ? "android.widget.CheckBox"
-						: role == 5 ? "android.widget.RadioButton"
-						: role == 6 ? "android.widget.Switch"
-						: role == 7 ? "android.widget.SeekBar"
-						: role == 8 ? "android.widget.ProgressBar"
-						: role == 9 ? "android.widget.ImageView"
-						: role == 10 ? "android.widget.ListView"
-						: role == 14 ? "android.widget.ScrollView"
-						: role == 15 ? "android.widget.Spinner"
-						: role == 2 || role == 11 || role == 17
-							|| role == 18 || role == 20 || role == 24
-							? "android.widget.TextView"
-						: role == 22 || role == 23 || role == 16 || role == 26
-							? "android.view.ViewGroup"
-						: "android.widget.Button");
-					info.setEnabled((state & 2) != 0);
-					info.setFocusable((actions & 512) != 0);
-					info.setFocused((state & 4) != 0);
-					info.setCheckable(role == 4 || role == 5 || role == 6);
-					info.setChecked((state & 8) != 0);
-					info.setSelected((state & 8) != 0);
-					info.setScrollable((state & 32) != 0);
-					info.setPassword((state & 64) != 0);
-					// 标准编辑节点面 (device70 editable 在
-					// uiautomator dump 无此属性、未实证):
-					// setEditable + hint + textSelection +
-					// ACTION_SET_TEXT + clickable, 与真
-					// EditText 节点对齐, TalkBack 可读。
-					boolean editable = (state & 128) != 0;
-					info.setEditable(editable);
-					if (editable && huiSemHints[virtualViewId] != null
-							&& huiSemHints[virtualViewId].length() > 0)
-						info.setHintText(huiSemHints[virtualViewId]);
-					if (editable && huiSemSelection[virtualViewId * 2] >= 0)
-						info.setTextSelection(
-							huiSemSelection[virtualViewId * 2],
-							huiSemSelection[virtualViewId * 2 + 1]);
-					boolean clickable = (actions & 1) != 0 || (actions & 256) != 0
-						|| editable;
-					info.setClickable(clickable);
-					if (clickable)
-						info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK);
-					if ((actions & 32) != 0) {
-						info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
-						info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
-					}
-					if ((actions & 4) != 0)
-						info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT);
-					// boundsInParent = 宿主内全矩形 (父即宿主);
-					// boundsInScreen = 可见矩形 (祖先链/滚动
-					// 视口裁剪后) + 宿主屏位, visibleToUser
-					// 按可见交集非空 (device70: 旧实现全节点
-					// 恒 visible 且报全矩形, dump bounds 中心
-					// 可落在不可见区/与触摸命中不一致)。
-					int o = virtualViewId * 4;
-					info.setBoundsInParent(new android.graphics.Rect(
-						huiSemBounds[o], huiSemBounds[o + 1],
-						huiSemBounds[o + 2], huiSemBounds[o + 3]));
-					int[] loc = new int[2];
-					HUIHostView.this.getLocationOnScreen(loc);
-					boolean visible = huiSemVisibleBounds[o + 2] > huiSemVisibleBounds[o]
-						&& huiSemVisibleBounds[o + 3] > huiSemVisibleBounds[o + 1];
-					info.setBoundsInScreen(new android.graphics.Rect(
-						loc[0] + huiSemVisibleBounds[o], loc[1] + huiSemVisibleBounds[o + 1],
-						loc[0] + huiSemVisibleBounds[o + 2], loc[1] + huiSemVisibleBounds[o + 3]));
-					info.setVisibleToUser(visible);
-					return info;
-				}
-				@Override public boolean performAction(int virtualViewId, int action, android.os.Bundle arguments) {
-					if (virtualViewId < 0 || virtualViewId >= huiSemCount)
-						return false;
-					if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) {
-						#mem<HUI安卓宿主.静态语义动作>(virtualViewId, 1, "");
-						return true;
-					}
-					if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
-						#mem<HUI安卓宿主.静态语义动作>(virtualViewId, 32, "");
-						return true;
-					}
-					if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
-						#mem<HUI安卓宿主.静态语义动作>(virtualViewId, 32, "-100000");
-						return true;
-					}
-					if (action == android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT) {
-						CharSequence text = arguments == null ? null
-							: arguments.getCharSequence(
-								android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE);
-						#mem<HUI安卓宿主.静态语义动作>(virtualViewId, 4,
-							text == null ? "" : text.toString());
-						return true;
-					}
-					return false;
-				}
-
-			};
+			return HUI无障碍表.huiProvider(this);
 		}
 	}
 	@end
@@ -564,31 +696,6 @@
 	变量 所属窗口 : HUI窗口?
 	变量 适配器 : HUI安卓画布?
 	变量 已安装 : 逻辑型 = 假
-	变量 语义组件表 : 组件基类[]
-	变量 语义节点表 : HUI语义节点[]
-	变量 语义数量 : 整数 = 0
-	// 已同步语义帧版本 (device82): 同步在每帧绘制后
-	// 调用, 旧实现每帧重写节点表并发
-	// TYPE_WINDOW_CONTENT_CHANGED, 光标闪烁重绘也发
-	// 事件, uiautomator dump 等不到 idle 失败后判定
-	// 脚本读到旧 XML, bounds/focused 全是键盘前值。
-	// 帧版本不变 (生成帧无变化返回上帧) 即整段跳过,
-	// 不发事件; bounds/焦点/状态任一变化版本必递增。
-	变量 上次语义版本 : 整数 = -1
-	变量 上次语义高dp : 小数 = -1.0
-
-	// 语义同步判定日志 (device82): 内容高变化 (键盘
-	// 收缩/恢复) 后同步完成打一行版本/节点数/高,
-	// 判定据此证 bounds 已按收缩后排布重写。静态
-	// 纯 @code (同记录键盘避让)。
-	@静态
-	方法 记录语义同步(版本 : 整数, 数量 : 整数, 高dp : 小数)
-		@code
-		android.util.Log.i("HUI", "hui sem sync version=" + #版本
-			+ " count=" + #数量 + " h=" + #高dp);
-		@end
-	结束 方法
-
 	@静态
 	方法 刷新当前()
 		HUI安卓宿主.静态刷新()
@@ -812,41 +919,6 @@
 		@end
 	结束 方法
 
-	@静态
-	方法 设置语义数量(数量 : 整数)
-		@code
-		huiSemCount = #数量;
-		if (huiHostView != null)
-			huiHostView.sendAccessibilityEvent(
-				android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
-		@end
-	结束 方法
-
-	@静态
-	方法 设置语义节点(索引 : 整数, 标签 : 文本, 值 : 文本, 角色 : 整数, 状态 : 整数, 动作掩码 : 整数, 左 : 整数, 上 : 整数, 右 : 整数, 下 : 整数, 提示 : 文本, 选区起 : 整数, 选区止 : 整数, 可见左 : 整数, 可见上 : 整数, 可见右 : 整数, 可见下 : 整数)
-		@code
-		if (#索引 >= 0 && #索引 < 512) {
-			huiSemLabels[#索引] = #标签;
-			huiSemValues[#索引] = #值;
-			huiSemRoles[#索引] = #角色;
-			huiSemStates[#索引] = #状态;
-			huiSemActions[#索引] = #动作掩码;
-			int o = #索引 * 4;
-			huiSemBounds[o] = #左;
-			huiSemBounds[o + 1] = #上;
-			huiSemBounds[o + 2] = #右;
-			huiSemBounds[o + 3] = #下;
-			huiSemVisibleBounds[o] = #可见左;
-			huiSemVisibleBounds[o + 1] = #可见上;
-			huiSemVisibleBounds[o + 2] = #可见右;
-			huiSemVisibleBounds[o + 3] = #可见下;
-			huiSemHints[#索引] = #提示;
-			huiSemSelection[#索引 * 2] = #选区起;
-			huiSemSelection[#索引 * 2 + 1] = #选区止;
-		}
-		@end
-	结束 方法
-
 	// 读系统 uiMode 同步深色标记。必须静态（实例叶子
 	// peer 接收者伪 jobject 坑，2026-12-21）。
 	@静态
@@ -995,88 +1067,7 @@
 		当前适配器.设置目标(画布)
 		所属窗口.绘制根布局(适配器, 宽, 高)
 		画布.恢复()
-		同步语义树(密度, 宽, 高)
-	结束 方法
-
-	// 语义树同步（S1）：吃 HUI语义桥 生成的语义帧
-	// （唯一真相源），旧独立遍历已删。无障碍节点为帧
-	// 的过滤视图：容器/分割线/无角色且无标签的纯结构
-	// 节点不进虚拟节点树，其余（含按钮/文本/合成子项，
-	// 旧遍历漏报者）全进；上限 512（旧 128）。
-	方法 同步语义树(密度 : 小数, 宽dp : 小数, 高dp : 小数)
-		如果 所属窗口 == 空 则
-			返回()
-		结束 如果
-		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(所属窗口.取根布局(), 所属窗口.取浮层(), 密度, 宽dp, 高dp, 0)
-		如果 帧.版本 == 上次语义版本 则
-			返回()
-		结束 如果
-		上次语义版本 = 帧.版本
-		语义数量 = 0
-		如果 取数组长度(语义组件表) < 512 则
-			变量 新表 : 组件基类[512]
-			语义组件表 = 新表
-			变量 新节点表 : HUI语义节点[512]
-			语义节点表 = 新节点表
-		结束 如果
-		变量 表 : 组件基类[] = 语义组件表
-		变量 节点表 : HUI语义节点[] = 语义节点表
-		变量 i : 整数 = 0
-		循环(i < 帧.数量 且 语义数量 < 512)
-			变量 节点 : HUI语义节点 = 帧.取节点(i)
-			变量 进树 : 逻辑型 = 真
-			如果 节点.角色 == HUI语义.容器 或 节点.角色 == HUI语义.分割线 则
-				进树 = HUI文本.是否为空(节点.标签) == 假
-			结束 如果
-			如果 节点.角色 == HUI语义.无 且 HUI文本.是否为空(节点.标签) 则
-				进树 = 假
-			结束 如果
-			如果 进树 则
-				表[语义数量] = 节点.组件
-				节点表[语义数量] = 节点
-				HUI安卓宿主.设置语义节点(语义数量, 节点.标签, 节点.值, 节点.角色, 节点.状态, 节点.动作掩码, ((节点.左 * 密度) : 整数), ((节点.上 * 密度) : 整数), (((节点.左 + 节点.宽) * 密度) : 整数), (((节点.上 + 节点.高) * 密度) : 整数), 节点.提示, 节点.选区起, 节点.选区止, ((节点.可见左 * 密度) : 整数), ((节点.可见上 * 密度) : 整数), ((节点.可见右 * 密度) : 整数), ((节点.可见下 * 密度) : 整数))
-				语义数量 = 语义数量 + 1
-			结束 如果
-			i = i + 1
-		结束 循环
-		HUI安卓宿主.设置语义数量(语义数量)
-		如果 高dp != 上次语义高dp 则
-			上次语义高dp = 高dp
-			HUI安卓宿主.记录语义同步(帧.版本, 语义数量, 高dp)
-		结束 如果
-	结束 方法
-
-	@静态
-	方法 静态语义动作(索引 : 整数, 动作 : 整数, 参数 : 文本)
-		变量 宿主 : HUI安卓宿主 = 当前宿主
-		如果 宿主 != 空 则
-			宿主.语义动作(索引, 动作, 参数)
-		结束 如果
-	结束 方法
-
-	// 语义动作直发组件（合成子项带条目索引参数）；组件
-	// 未处理且为激活时回退 bounds 中心合成触摸。
-	方法 语义动作(索引 : 整数, 动作 : 整数, 参数 : 文本)
-		如果 索引 < 0 或 索引 >= 语义数量 或 所属窗口 == 空 则
-			返回()
-		结束 如果
-		变量 表 : 组件基类[] = 语义组件表
-		变量 节点表 : HUI语义节点[] = 语义节点表
-		变量 组件 : 组件基类 = 表[索引]
-		变量 节点 : HUI语义节点 = 节点表[索引]
-		变量 实际参数 : 文本 = 参数
-		如果 节点.子项索引 >= 0 则
-			实际参数 = 节点.动作参数
-		结束 如果
-		如果 组件.处理语义动作(动作, 实际参数) 则
-			返回()
-		结束 如果
-		如果 动作 == HUI语义动作.激活 则
-			变量 中横 : 小数 = 节点.左 + 节点.宽 / 2.0
-			变量 中纵 : 小数 = 节点.上 + 节点.高 / 2.0
-			所属窗口.处理触摸坐标(HUI触摸.按下, 中横, 中纵)
-			所属窗口.处理触摸坐标(HUI触摸.抬起, 中横, 中纵)
-		结束 如果
+		所属窗口.同步无障碍(密度, 宽, 高, 0, 0)
 	结束 方法
 
 	@静态
@@ -1205,6 +1196,17 @@
 	// 递增, 保留帧/底图/滚动帧路由不得跨高度复用
 	// 旧像素 (底栏移位残影)。
 	变量 上帧内容高dp : 小数 = -1.0
+	// 无障碍同步 (B8): 语义帧过滤视图的组件/节点表
+	// (索引与 Java 共享表对齐), 版本不变整段跳过
+	// (device82: 每帧发内容变化事件致 dump 等不到
+	// idle 读旧 XML)。静态窗口供 provider 动作分发。
+	变量 无障碍组件表 : 组件基类[]
+	变量 无障碍节点表 : HUI语义节点[]
+	变量 无障碍数量 : 整数 = 0
+	变量 上次无障碍版本 : 整数 = -1
+	变量 上次无障碍高dp : 小数 = -1.0
+	@静态
+	变量 无障碍窗口 : HUI窗口?
 
 	// 设置根布局：编译器展开 @组件配置 根布局=真 的 HUI 字段
 	// 时调用（在用户 创建完毕 之前），也可手动调用换根。
@@ -1480,6 +1482,165 @@
 		返回 浮层栈数
 	结束 方法
 
+	// 无障碍同步 (B8/S4): 吃语义帧 (唯一真相源) 写
+	// 共享表, 双载体同路——安卓窗口绘制后与原生帧
+	// 提交后各调用一次, 偏移为原生内容区左上 px
+	// (安卓宿主全屏 View 偏移 0)。过滤: 容器/分割线/
+	// 无角色无标签纯结构节点不进树; 模态浮层在栈顶
+	// 时根树节点不进树 (无障碍焦点陷阱与 Tab 陷阱
+	// 同口径, TalkBack 不得滑到遮罩后根组件), 浮层
+	// 与提示框节点保留。节点序按 焦点排序 稳定排序
+	// (默认全 0 即树序不变)。
+	方法 同步无障碍(密度 : 小数, 宽dp : 小数, 高dp : 小数, 偏移左px : 整数, 偏移上px : 整数)
+		如果 根组件 == 空 则
+			返回()
+		结束 如果
+		HUI窗口.无障碍窗口 = 本对象
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根组件, 取浮层(), 密度, 宽dp, 高dp, 0)
+		如果 帧.版本 == 上次无障碍版本 则
+			返回()
+		结束 如果
+		上次无障碍版本 = 帧.版本
+		变量 顶 : 组件基类 = 取浮层()
+		变量 模态 : 逻辑型 = 顶 != 空 且 顶.是否模态浮层()
+		无障碍数量 = 0
+		如果 取数组长度(无障碍组件表) < 512 则
+			变量 新表 : 组件基类[512]
+			无障碍组件表 = 新表
+			变量 新节点表 : HUI语义节点[512]
+			无障碍节点表 = 新节点表
+		结束 如果
+		变量 表 : 组件基类[] = 无障碍组件表
+		变量 节点表 : HUI语义节点[] = 无障碍节点表
+		变量 i : 整数 = 0
+		循环(i < 帧.数量 且 无障碍数量 < 512)
+			变量 节点 : HUI语义节点 = 帧.取节点(i)
+			变量 进树 : 逻辑型 = 真
+			如果 节点.角色 == HUI语义.容器 或 节点.角色 == HUI语义.分割线 则
+				进树 = HUI文本.是否为空(节点.标签) == 假
+			结束 如果
+			如果 节点.角色 == HUI语义.无 且 HUI文本.是否为空(节点.标签) 则
+				进树 = 假
+			结束 如果
+			如果 模态 且 HUI绘制工具.文本相同(HUI文本.截取(节点.结构路径, 0, 1), [[0]]) 则
+				进树 = 假
+			结束 如果
+			如果 进树 则
+				表[无障碍数量] = 节点.组件
+				节点表[无障碍数量] = 节点
+				无障碍数量 = 无障碍数量 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		// 焦点排序稳定插入排序 (合成子项同组件同键,
+		// 保持条目序)。
+		变量 a : 整数 = 1
+		循环(a < 无障碍数量)
+			变量 b : 整数 = a
+			循环(b > 0 且 表[b].焦点排序 < 表[b - 1].焦点排序)
+				变量 临时组件 : 组件基类 = 表[b]
+				表[b] = 表[b - 1]
+				表[b - 1] = 临时组件
+				变量 临时节点 : HUI语义节点 = 节点表[b]
+				节点表[b] = 节点表[b - 1]
+				节点表[b - 1] = 临时节点
+				b = b - 1
+			结束 循环
+			a = a + 1
+		结束 循环
+		变量 焦点索引 : 整数 = -1
+		变量 j : 整数 = 0
+		循环(j < 无障碍数量)
+			变量 节点 : HUI语义节点 = 节点表[j]
+			HUI无障碍表.设置节点(j, 节点.标签, 节点.值, 节点.角色, 节点.状态, 节点.动作掩码, 偏移左px + ((节点.左 * 密度) : 整数), 偏移上px + ((节点.上 * 密度) : 整数), 偏移左px + (((节点.左 + 节点.宽) * 密度) : 整数), 偏移上px + (((节点.上 + 节点.高) * 密度) : 整数), 节点.提示, 节点.选区起, 节点.选区止, 偏移左px + ((节点.可见左 * 密度) : 整数), 偏移上px + ((节点.可见上 * 密度) : 整数), 偏移左px + ((节点.可见右 * 密度) : 整数), 偏移上px + ((节点.可见下 * 密度) : 整数))
+			如果 焦点索引 < 0 且 节点.子项索引 < 0 且 表[j] == 焦点组件 则
+				焦点索引 = j
+			结束 如果
+			j = j + 1
+		结束 循环
+		如果 原生表面是否启用() 则
+			HUI无障碍表.发布(1, 无障碍数量, 焦点索引)
+		否则
+			HUI无障碍表.发布(0, 无障碍数量, 焦点索引)
+		结束 如果
+		如果 高dp != 上次无障碍高dp 则
+			上次无障碍高dp = 高dp
+			HUI无障碍表.记录语义同步(帧.版本, 无障碍数量, 高dp)
+		结束 如果
+	结束 方法
+
+	方法 取无障碍节点数() : 整数
+		返回 无障碍数量
+	结束 方法
+
+	@静态
+	方法 静态无障碍动作(索引 : 整数, 动作 : 整数, 参数 : 文本)
+		变量 窗口 : HUI窗口 = HUI窗口.无障碍窗口
+		如果 窗口 == 空 则
+			窗口 = 组件基类.当前窗口
+		结束 如果
+		如果 窗口 != 空 则
+			窗口.无障碍动作(索引, 动作, 参数)
+		结束 如果
+	结束 方法
+
+	// 无障碍动作直发组件 (合成子项带条目索引参数);
+	// 清除无障碍焦点只清同组件输入焦点; 组件未处理
+	// 且为激活时回退 bounds 中心合成触摸。
+	方法 无障碍动作(索引 : 整数, 动作 : 整数, 参数 : 文本)
+		如果 索引 < 0 或 索引 >= 无障碍数量 则
+			返回()
+		结束 如果
+		变量 表 : 组件基类[] = 无障碍组件表
+		变量 节点表 : HUI语义节点[] = 无障碍节点表
+		变量 组件 : 组件基类 = 表[索引]
+		变量 节点 : HUI语义节点 = 节点表[索引]
+		如果 动作 == HUI语义动作.焦点 且 HUI绘制工具.文本相同(参数, [[clear]]) 则
+			如果 焦点组件 == 组件 则
+				设置焦点(空)
+			结束 如果
+			返回()
+		结束 如果
+		变量 实际参数 : 文本 = 参数
+		如果 节点.子项索引 >= 0 则
+			实际参数 = 节点.动作参数
+		结束 如果
+		如果 组件.处理语义动作(动作, 实际参数) 则
+			请求刷新显示()
+			返回()
+		结束 如果
+		如果 动作 == HUI语义动作.激活 则
+			变量 中横 : 小数 = 节点.左 + 节点.宽 / 2.0
+			变量 中纵 : 小数 = 节点.上 + 节点.高 / 2.0
+			处理触摸坐标(HUI触摸.按下, 中横, 中纵)
+			处理触摸坐标(HUI触摸.抬起, 中横, 中纵)
+		结束 如果
+	结束 方法
+
+	// 可聚焦顺序标签 (B8 探针/判定证据): Tab 遍历序
+	// (同父 焦点排序 稳定序, 模态时只浮层内) 的
+	// 语义标签竖线拼接。
+	方法 取可聚焦顺序标签() : 文本
+		变量 顶 : 组件基类 = 取浮层()
+		焦点收集数 = 0
+		如果 顶 != 空 且 顶.是否模态浮层() 则
+			收集可聚焦(顶)
+		否则 根组件 != 空
+			收集可聚焦(根组件)
+		结束 如果
+		变量 结果 : 文本 = [[]]
+		变量 表 : 组件基类[] = 焦点收集表
+		变量 i : 整数 = 0
+		循环(i < 焦点收集数)
+			如果 i > 0 则
+				结果 = 结果 + [[|]]
+			结束 如果
+			结果 = 结果 + 表[i].取语义标签()
+			i = i + 1
+		结束 循环
+		返回 结果
+	结束 方法
+
 	方法 浮层索引(浮层 : 组件基类) : 整数
 		变量 i : 整数 = 0
 		循环(i < 浮层栈数)
@@ -1533,9 +1694,29 @@
 	// 递归收集子树内可聚焦组件 (先序, 可见/可用门控,
 	// 不含根自身; 模态陷阱与初始焦点共用)。
 	方法 收集可聚焦(组件 : 组件基类)
+		// 同父兄弟按 焦点排序 稳定序遍历 (B8, 默认
+		// 全 0 即树序); 递归仍先序, 子树跟随父项。
+		变量 子数 : 整数 = 组件.取子组件数量()
+		变量 序 : 整数[子数]
+		变量 k : 整数 = 0
+		循环(k < 子数)
+			序[k] = k
+			k = k + 1
+		结束 循环
+		变量 a : 整数 = 1
+		循环(a < 子数)
+			变量 b : 整数 = a
+			循环(b > 0 且 组件.取子组件(序[b]) != 空 且 组件.取子组件(序[b - 1]) != 空 且 组件.取子组件(序[b]).焦点排序 < 组件.取子组件(序[b - 1]).焦点排序)
+				变量 临时 : 整数 = 序[b]
+				序[b] = 序[b - 1]
+				序[b - 1] = 临时
+				b = b - 1
+			结束 循环
+			a = a + 1
+		结束 循环
 		变量 i : 整数 = 0
-		循环(i < 组件.取子组件数量())
-			变量 子 : 组件基类 = 组件.取子组件(i)
+		循环(i < 子数)
+			变量 子 : 组件基类 = 组件.取子组件(序[i])
 			如果 子 != 空 且 子.可见 且 子.可用 则
 				// device87: 浮层自定义内容未测量/绘制过,
 				// 可聚焦懒初始化未补, 初始焦点落浮层本身。
@@ -2194,6 +2375,7 @@
 			返回()
 		结束 如果
 		光栅.记录呈现帧(有浮层呈现())
+		同步无障碍(密度, 内容宽dp, 内容高dp, 有效内容左(), 有效内容上())
 		上帧滚动代次 = 组件基类.滚动代次
 		上帧全绘代次 = 组件基类.全绘代次
 		上帧子滚动代次 = 组件基类.子滚动代次
@@ -2280,8 +2462,13 @@
 			setFocusable(true);
 			setFocusableInTouchMode(true);
 			setVisibility(android.view.View.VISIBLE);
-			setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+			setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES);
 			setAlpha(0f);
+		}
+		// 无障碍虚拟节点 (B8/S4): 与安卓窗口同表同
+		// provider, 只接节点/动作, 绘制/触摸仍原生表面。
+		@Override public android.view.accessibility.AccessibilityNodeProvider getAccessibilityNodeProvider() {
+			return HUI无障碍表.huiProvider(this);
 		}
 		@Override public boolean onCheckIsTextEditor() { return true; }
 		@Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {

@@ -254,6 +254,54 @@ if grep -q "子组件数量 >= 64\|焦点收集数 < 64\|注册数量 < 64" \
 fi
 echo "PASS B7 source needles (dynamic tables, registry, insets, config)"
 
+# B8 无障碍补齐探针: 原生载体虚拟节点通道 (HUIImeView
+# provider 吃共享表) + 动作面 (长按/展开/收起/选定/
+# 无障碍焦点) + 焦点排序/模态陷阱。旧树无
+# examples/hui-accessibility 且原生 dex 无
+# getAccessibilityNodeProvider/hui a11y sync, 必 FAIL;
+# 双载体 dex 同针, 原生仍无 HUIHostView/drawText,
+# 安卓仍无 HUIImeView (裁剪不回归)。
+build_verify a11yprobe examples/hui-accessibility/main.t
+if command -v strings >/dev/null 2>&1; then
+    for carrier in activity native; do
+        unzip -p "$TMP/a11yprobe-$carrier.apk" classes.dex >"$TMP/a11y-$carrier.dex" 2>/dev/null || true
+        for needle in getAccessibilityNodeProvider "hui a11y sync" \
+            ACTION_LONG_CLICK ACTION_EXPAND ACTION_COLLAPSE \
+            ACTION_SELECT ACTION_ACCESSIBILITY_FOCUS \
+            setAccessibilityFocused TYPE_VIEW_ACCESSIBILITY_FOCUSED; do
+            grep -aq "$needle" "$TMP/a11y-$carrier.dex" || {
+                echo "FAIL B8 $carrier dex missing $needle"; exit 1; }
+        done
+    done
+    if grep -aq "HUIHostView" "$TMP/a11y-native.dex"; then
+        echo "FAIL B8 native dex contains HUIHostView"; exit 1
+    fi
+    if grep -aq "HUIImeView" "$TMP/a11y-activity.dex"; then
+        echo "FAIL B8 activity dex contains HUIImeView"; exit 1
+    fi
+    unzip -p "$TMP/a11yprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/a11y.so" 2>/dev/null || true
+    for needle in 无障碍 节点 焦点序 第二; do
+        grep -aq "$needle" "$TMP/a11y.so" || {
+            echo "FAIL B8 native so missing $needle"; exit 1; }
+    done
+    echo "PASS B8 accessibility probe + native provider needles"
+fi
+# B8 源码针: 共享表/provider、模态过滤、焦点排序、
+# 长按动作齐全; 原生 IME View 不再 important=NO。
+for spec in "类 HUI无障碍表|stdlib-t-hui/平台桥.t" \
+    "huiRoleClassName|stdlib-t-hui/平台桥.t" \
+    "方法 同步无障碍|stdlib-t-hui/平台桥.t" \
+    "方法 取可聚焦顺序标签|stdlib-t-hui/平台桥.t" \
+    "属性读 焦点排序|stdlib-t-hui/核心.t" \
+    "内部启用长按 则|stdlib-t-hui/核心.t"; do
+    needle=${spec%%|*}; file=${spec##*|}
+    grep -q "$needle" "$file" || { echo "FAIL B8 missing $needle in $file"; exit 1; }
+done
+if grep -q "IMPORTANT_FOR_ACCESSIBILITY_NO" stdlib-t-hui/平台桥.t; then
+    echo "FAIL B8 native ime view still accessibility NO"; exit 1
+fi
+echo "PASS B8 source needles (shared table, modal filter, focus order)"
+
 # 输入法/无障碍桥在安卓窗口包内（DEX 字符串独立检查）
 if command -v strings >/dev/null 2>&1; then
     unzip -p "$TMP/settings-activity.apk" classes.dex >"$TMP/classes.dex" 2>/dev/null || true
@@ -1208,7 +1256,7 @@ grep -q "setVisibleToUser(visible)" stdlib-t-hui/平台桥.t || {
 # device82 bounds 跟随收缩: 同步每帧发 content-changed
 # 事件 (光标闪烁亦发) 致 uiautomator dump 等不到 idle
 # 读旧 XML; 帧版本不变跳过同步+事件。旧树无此字段 FAIL。
-grep -q "上次语义版本" stdlib-t-hui/平台桥.t || {
+grep -q "上次无障碍版本" stdlib-t-hui/平台桥.t || {
     echo "FAIL a11y sync not version-deduped (device82)"; exit 1; }
 grep -q "方法 取语义提示" stdlib-t-hui/核心.t || {
     echo "FAIL semantic hint/selection surface missing (device70)"; exit 1; }
