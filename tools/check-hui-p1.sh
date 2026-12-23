@@ -2278,6 +2278,10 @@ grep -q "settings.dialog\]\]" examples/hui-settings/main.t || {
     echo "FAIL settings dialog identifier missing (S5)"; exit 1; }
 grep -q "settings.snackbar\]\]" examples/hui-settings/main.t || {
     echo "FAIL settings snackbar identifier missing (S5)"; exit 1; }
+# device104: 同步执行等待须推进动画时钟 (旧树场景
+# 无等待覆写, waitGone 对退出动画空转超时必 FAIL)。
+grep -q "HUI动画时钟.推进(毫秒 : 小数)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL semantic wait animation advance missing (device104)"; exit 1; }
 python3 - <<'PYEOF' || {
 import ast, hashlib, json, re
 base = "tools/hui-semantic-judge/"

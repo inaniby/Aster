@@ -35,17 +35,17 @@ stop_rec = threading.Event()
 control = None
 display_id = None
 PKGS = [
- ("hui-settings-bridge-activity-0c872cf9.apk",
-  "com.example.hui_settings", "0c872cf9e1448b7defb62cec202266c99360159d18dc00958b1aaab535168627",
+ ("hui-settings-bridge-activity-a5dd7508.apk",
+  "com.example.hui_settings", "a5dd7508b8d9af02904d6ce41c9576c7bb966f33d721c870910f4f606945050a",
   "settings-bridge-activity"),
- ("hui-settings-bridge-native-6d878883.apk",
-  "com.example.hui_settings", "6d8788836188220faf12ff169857a1789e46ae74fe3ceae9d8c49dfda260a968",
+ ("hui-settings-bridge-native-0fc40ba0.apk",
+  "com.example.hui_settings", "0fc40ba07e516e7ded410ab153cbe2fab984e4042b4227566046ec5093748ced",
   "settings-bridge-native"),
- ("hui-settings-formal-activity-d5e034ff.apk",
-  "com.example.hui_settings", "d5e034ffe9f9d1c5183423f93ea4f8ec671742b79c5f572a7a1c16f3f51fe306",
+ ("hui-settings-formal-activity-d0a33415.apk",
+  "com.example.hui_settings", "d0a33415e5c5f259308c4fb3bb2618b64a8482b6f74f998d37a7350d83c1de07",
   "settings-formal-activity"),
- ("hui-settings-formal-native-d5887c54.apk",
-  "com.example.hui_settings", "d5887c544283bf2daf61b6149e715e33d5de29464d2a18cce55d9fb39149d04d",
+ ("hui-settings-formal-native-4950072a.apk",
+  "com.example.hui_settings", "4950072aa3ef0fda0a5e4afa2118bd27e2305e42be2534827ab46663e667f052",
   "settings-formal-native"),
 ]
 ADBD_ORIG = None
@@ -154,14 +154,18 @@ def launch(pkg):
 
 
 def close_ime_if_shown(tag):
+    # device104 first round: blind BACK on the virtual
+    # display exited the app to the launcher when the
+    # shown IME belonged to the main screen (global
+    # mInputShown), so every legacy dump read the
+    # launcher package. Never send BACK here; legacy
+    # taps use dump bounds under whatever inset applies.
     if "mInputShown=true" in adb("dumpsys input_method"):
-        print("IME_SHOWN_CLOSE", tag, flush=True)
-        adb(f"input -d {display_id} keyevent 4")
-        time.sleep(1.0)
+        print("IME_SHOWN_KEEP", tag, flush=True)
 
 
 def dump_nodes(tag, pkg):
-    for attempt in range(6):
+    for attempt in range(10):
         adb("rm -f /sdcard/wd104.xml")
         out = adb(f"uiautomator dump --display {display_id} "
                   "/sdcard/wd104.xml")
