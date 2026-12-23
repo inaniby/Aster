@@ -254,13 +254,15 @@ if grep -q "子组件数量 >= 64\|焦点收集数 < 64\|注册数量 < 64" \
 fi
 echo "PASS B7 source needles (dynamic tables, registry, insets, config)"
 
-# B8 无障碍补齐探针: 原生载体虚拟节点通道 (HUIImeView
-# provider 吃共享表) + 动作面 (长按/展开/收起/选定/
-# 无障碍焦点) + 焦点排序/模态陷阱。旧树无
-# examples/hui-accessibility 且原生 dex 无
-# getAccessibilityNodeProvider/hui a11y sync, 必 FAIL;
-# 双载体 dex 同针, 原生仍无 HUIHostView/drawText,
-# 安卓仍无 HUIImeView (裁剪不回归)。
+# B8 无障碍补齐探针: 原生载体虚拟节点通道 (全屏透明
+# HUIA11yView provider 吃共享表; device93 旧形挂 1x1
+# alpha0 IME View 不进无障碍树、dump 恒 4 节点 FAIL)
+# + 动作面 (长按/展开/收起/选定/无障碍焦点) + 焦点
+# 排序/模态陷阱。旧树无 examples/hui-accessibility
+# 且原生 dex 无 getAccessibilityNodeProvider/
+# hui a11y sync/HUIA11yView, 必 FAIL; 双载体 dex
+# 同针, 原生仍无 HUIHostView/drawText, 安卓仍无
+# HUIImeView/HUIA11yView (裁剪不回归)。
 build_verify a11yprobe examples/hui-accessibility/main.t
 if command -v strings >/dev/null 2>&1; then
     for carrier in activity native; do
@@ -279,6 +281,16 @@ if command -v strings >/dev/null 2>&1; then
     if grep -aq "HUIImeView" "$TMP/a11y-activity.dex"; then
         echo "FAIL B8 activity dex contains HUIImeView"; exit 1
     fi
+    # device93: 原生 dex 须含全屏 a11y host 类与安装
+    # 日志 (旧包无 HUIA11yView 即旧 FAIL), 安卓不得带。
+    for needle in HUIA11yView "native a11y host installed" \
+        MATCH_PARENT setWillNotDraw; do
+        grep -aq "$needle" "$TMP/a11y-native.dex" || {
+            echo "FAIL B8 native dex missing $needle (device93)"; exit 1; }
+    done
+    if grep -aq "HUIA11yView" "$TMP/a11y-activity.dex"; then
+        echo "FAIL B8 activity dex contains HUIA11yView"; exit 1
+    fi
     unzip -p "$TMP/a11yprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/a11y.so" 2>/dev/null || true
     for needle in 无障碍 节点 焦点序 第二; do
         grep -aq "$needle" "$TMP/a11y.so" || {
@@ -287,19 +299,20 @@ if command -v strings >/dev/null 2>&1; then
     echo "PASS B8 accessibility probe + native provider needles"
 fi
 # B8 源码针: 共享表/provider、模态过滤、焦点排序、
-# 长按动作齐全; 原生 IME View 不再 important=NO。
+# 长按动作齐全; device93 后原生 provider 须挂全屏
+# HUIA11yView (MATCH_PARENT), IME View important=NO
+# 只接输入法 (旧树无 HUIA11yView 即旧 FAIL)。
 for spec in "类 HUI无障碍表|stdlib-t-hui/平台桥.t" \
     "huiRoleClassName|stdlib-t-hui/平台桥.t" \
     "方法 同步无障碍|stdlib-t-hui/平台桥.t" \
     "方法 取可聚焦顺序标签|stdlib-t-hui/平台桥.t" \
+    "class HUIA11yView|stdlib-t-hui/平台桥.t" \
+    "huiNativeA11yView|stdlib-t-hui/平台桥.t" \
     "属性读 焦点排序|stdlib-t-hui/核心.t" \
     "内部启用长按 则|stdlib-t-hui/核心.t"; do
     needle=${spec%%|*}; file=${spec##*|}
     grep -q "$needle" "$file" || { echo "FAIL B8 missing $needle in $file"; exit 1; }
 done
-if grep -q "IMPORTANT_FOR_ACCESSIBILITY_NO" stdlib-t-hui/平台桥.t; then
-    echo "FAIL B8 native ime view still accessibility NO"; exit 1
-fi
 echo "PASS B8 source needles (shared table, modal filter, focus order)"
 
 # 输入法/无障碍桥在安卓窗口包内（DEX 字符串独立检查）

@@ -250,8 +250,9 @@
 
 
 // 无障碍共享表 (B8/S4): 双载体同一节点表+角色映射+
-// 虚拟节点 provider。安卓窗口宿主 View 与原生最小
-// IME View 都只是宿主壳, 节点数据吃 HUI窗口.同步无障碍
+// 虚拟节点 provider。安卓窗口宿主 View 与原生全屏
+// 透明无障碍宿主 View (HUIA11yView) 都只是宿主壳,
+// 节点数据吃 HUI窗口.同步无障碍
 // 写入的同一语义帧过滤视图 (唯一真相源), 动作经
 // HUI窗口.静态无障碍动作 直发组件。原生载体绘制/触摸/
 // 布局仍全走原生表面, Java 面只扩虚拟节点 (照
@@ -371,9 +372,9 @@
 					info.addAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS);
 				}
 				// boundsInParent=宿主内全矩形; boundsInScreen=
-				// 可见矩形+宿主屏位 (原生宿主为 1x1 View,
-				// 同步写入时已加内容区偏移), visibleToUser
-				// 按可见交集 (device70)。
+				// 可见矩形+宿主屏位 (原生宿主为全屏 View
+				// 屏位 0,0, 同步写入时已加内容区偏移),
+				// visibleToUser 按可见交集 (device70)。
 				int o = virtualViewId * 4;
 				info.setBoundsInParent(new android.graphics.Rect(
 					huiSemBounds[o], huiSemBounds[o + 1],
@@ -478,15 +479,19 @@
 	// 发布节点表: 数量/焦点索引写入后发内容变化事件;
 	// 焦点索引变化另发无障碍焦点事件 (模态打开初始
 	// 焦点/Tab 移动/TalkBack 同步, B8)。宿主 View 按
-	// 载体取 (安卓宿主全屏 View / 原生最小 IME View),
-	// 两者只在各自载体包内, 分支经 .t 调用方区分,
-	// 此处以载体编号选宿主避免跨载体引用拉入对方类。
+	// 载体取 (安卓宿主全屏 View / 原生全屏透明无障碍
+	// 宿主 View, device93: 1x1 alpha0 的 IME View 不进
+	// 无障碍树, provider 挂其上够不着), 两者只在各自
+	// 载体包内, 分支经 .t 调用方区分, 此处以载体编号
+	// 选宿主避免跨载体引用拉入对方类。
 	@静态
 	方法 发布(载体 : 整数, 数量 : 整数, 焦点索引 : 整数)
 		@code
 		huiSemCount = #数量;
 		android.view.View host = #载体 == 1
-			? HUI原生输入法宿主.huiNativeImeView
+			? (HUI原生输入法宿主.huiNativeA11yView != null
+				? HUI原生输入法宿主.huiNativeA11yView
+				: HUI原生输入法宿主.huiNativeImeView)
 			: HUI安卓宿主.huiHostView;
 		android.util.Log.i("HUI", "hui a11y sync count=" + #数量
 			+ " focused=" + #焦点索引
@@ -2399,6 +2404,7 @@
 类 HUI原生输入法宿主
 	@code
 	public static android.view.View huiNativeImeView;
+	public static android.view.View huiNativeA11yView;
 	public static String huiNativeEditorText = "";
 	public static int huiNativeEditorCursor = 0;
 	public static int huiNativeImeGeneration = 0;
@@ -2456,19 +2462,47 @@
 			+ quad[1] + " navBottom=" + quad[7]
 			+ " cutoutTop=" + quad[9] + " carrier=native");
 	}
+	// 原生无障碍宿主 (device93 修复): 全屏透明 View
+	// 挂虚拟节点 provider。旧形把 provider 挂 1x1
+	// alpha0 的 HUIImeView, 该 View 不进无障碍树
+	// (不可见子节点被跳过), uiautomator/TalkBack
+	// 恒 dump 4 节点、虚拟子节点全缺席。本宿主
+	// MATCH_PARENT + VISIBLE + alpha1 + 无背景 +
+	// willNotDraw, 与安卓窗口全屏宿主同可见口径;
+	// 不可聚焦/不可点/触摸不消费, 且在 decor 最底层
+	// 内容之下, 不抢焦点不挡触摸; 绘制/触摸/布局
+	// 仍全走原生表面, Java 面只扩 a11y host。IME
+	// View 几何不动 (device60 亲测收口不冒险)。
+	public static class HUIA11yView extends android.view.View {
+		public HUIA11yView(android.content.Context c) {
+			super(c);
+			setFocusable(false);
+			setFocusableInTouchMode(false);
+			setClickable(false);
+			setLongClickable(false);
+			setVisibility(android.view.View.VISIBLE);
+			setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+			setWillNotDraw(true);
+		}
+		@Override public boolean onTouchEvent(android.view.MotionEvent e) {
+			return false;
+		}
+		// 无障碍虚拟节点 (B8/S4): 与安卓窗口同表同
+		// provider, 只接节点/动作, 绘制/触摸仍原生表面。
+		@Override public android.view.accessibility.AccessibilityNodeProvider getAccessibilityNodeProvider() {
+			return HUI无障碍表.huiProvider(this);
+		}
+	}
 	public static class HUIImeView extends android.view.View {
 		public HUIImeView(android.content.Context c) {
 			super(c);
 			setFocusable(true);
 			setFocusableInTouchMode(true);
 			setVisibility(android.view.View.VISIBLE);
-			setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+			// 只接输入法, 不进无障碍树 (device93:
+			// 虚拟节点改挂全屏 HUIA11yView)。
+			setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
 			setAlpha(0f);
-		}
-		// 无障碍虚拟节点 (B8/S4): 与安卓窗口同表同
-		// provider, 只接节点/动作, 绘制/触摸仍原生表面。
-		@Override public android.view.accessibility.AccessibilityNodeProvider getAccessibilityNodeProvider() {
-			return HUI无障碍表.huiProvider(this);
 		}
 		@Override public boolean onCheckIsTextEditor() { return true; }
 		@Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
@@ -2561,6 +2595,19 @@
 		// z 序影响。监听返回 insets 不消费, 内容照常收。
 		decor.addView(imeView, 0, params);
 		huiNativeImeView = imeView;
+		// 无障碍宿主 (device93): 全屏透明插 decor 最
+		// 底层 (内容与 IME View 之下), 触摸先到内容,
+		// 本 View 不消费不聚焦; insets 分发不消费
+		// (无监听默认原样返回), IME View 照常收。
+		HUIA11yView a11yView = new HUIA11yView(act);
+		android.widget.FrameLayout.LayoutParams a11yParams =
+			new android.widget.FrameLayout.LayoutParams(
+				android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+				android.widget.FrameLayout.LayoutParams.MATCH_PARENT);
+		decor.addView(a11yView, 0, a11yParams);
+		huiNativeA11yView = a11yView;
+		android.util.Log.i("HUI", "native a11y host installed attached="
+			+ a11yView.isAttachedToWindow());
 		// 监听形同安卓窗口 (TieDirect 先例); 稳定值
 		// 去抖 80ms, 收起回 0 立即恢复; API<30 inset
 		// 恒 0, 旧 adjustResize 收缩不双扣。
