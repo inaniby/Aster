@@ -1,0 +1,3871 @@
+#!/bin/sh
+# HUI P1: 输入/选择/展示/滚动/导航组件族 + 输入法/无障碍
+# 桥 + 设置页全目录双载体构建+校验, 计数器不回归。
+# Usage: sh tools/check-hui-p1.sh [aster-binary]
+set -eu
+BIN="${1:-build/aster}"
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/check-hui-p1.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+cd "$ROOT"
+BIN=$(CDPATH= cd -- "$(dirname -- "$BIN")" && pwd)/$(basename -- "$BIN")
+STD=$(find stdlib-t -name '*.t' | sort)
+HUI=$(find stdlib-t-hui -name '*.t' | sort)
+
+build_verify() {
+    name=$1; src=$2
+    for carrier in activity native; do
+        "$BIN" build-t-apk --carrier "$carrier" \
+            --placeholder-externals --runtime-dir src/runtime \
+            --package com.example.hui_p1 --label p1 --so-name p1 \
+            $STD $HUI "$src" -o "$TMP/$name-$carrier.apk" \
+            >"$TMP/$name-$carrier.log" 2>&1 || {
+            echo "FAIL $name $carrier build"; tail -5 "$TMP/$name-$carrier.log"; exit 1; }
+        "$BIN" verify-t-apk "$TMP/$name-$carrier.apk" >/dev/null 2>&1 || {
+            echo "FAIL $name $carrier verify"; exit 1; }
+        # 绳包内不得有未解析占位（旧败: 可空字段接收者静默占位）
+        # 组件基类[64] 注记为旧定长形残留豁免（B7 已动态化）
+        if grep "stdlib-t-hui/.*placeholder lowered" "$TMP/$name-$carrier.log" | grep -qv "组件基类\[64\]"; then
+            echo "FAIL $name $carrier unresolved placeholder in rope"
+            grep "stdlib-t-hui/.*placeholder lowered" "$TMP/$name-$carrier.log" | grep -v "组件基类\[64\]"
+            exit 1
+        fi
+        echo "PASS $name $carrier $(wc -c <"$TMP/$name-$carrier.apk") B"
+    done
+}
+
+# 设置页全目录 + 计数器不回归
+build_verify settings examples/hui-settings/main.t
+build_verify counter examples/hui-counter/main.t
+# B1 文本补洞探针: 换行/省略/字距/字体缩放双载体
+build_verify textprobe examples/hui-text/main.t
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/textprobe-activity.apk" classes.dex >"$TMP/text.dex" 2>/dev/null || true
+    grep -aq "fontScale" "$TMP/text.dex" || {
+        echo "FAIL B1 activity dex missing fontScale sync"; exit 1; }
+    unzip -p "$TMP/textprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/text.so" 2>/dev/null || true
+    grep -aq "…" "$TMP/text.so" || {
+        echo "FAIL B1 native so missing ellipsis"; exit 1; }
+    # device77: native fontScale only via IME view context, never
+    # installed on input-less pages -> silent 1000. Fix falls back
+    # to Application context and logs source=app/ime; old dex has
+    # no source= string (old FAIL).
+    unzip -p "$TMP/textprobe-native.apk" classes.dex >"$TMP/text-native.dex" 2>/dev/null || true
+    grep -aq "source=" "$TMP/text-native.dex" || {
+        echo "FAIL B1 native dex missing fontScale source fallback"; exit 1; }
+    grep -aq "source=app" "$TMP/text.dex" || {
+        echo "FAIL B1 activity dex missing fontScale source log"; exit 1; }
+    echo "PASS B1 text ellipsis + fontScale sync needles"
+fi
+
+# B2 输入补洞探针: 选区/剪贴板/闪烁/多行纵滚/校验
+build_verify inputprobe examples/hui-input/main.t
+if command -v strings >/dev/null 2>&1; then
+    for carrier in activity native; do
+        unzip -p "$TMP/inputprobe-$carrier.apk" classes.dex >"$TMP/input-$carrier.dex" 2>/dev/null || true
+        # device80 键盘避让未实证: 虚拟屏无键盘像素、聚焦后
+        # dump 不可用。避让排布后打 hui kb avoid 日志直证
+        # (旧包 dex 无此串即旧 FAIL)。
+        # device81 键盘避让未成立: targetSdk 35 edge-to-edge
+        # 下 adjustResize 不再收缩, 双载体 0/2 收缩。修复:
+        # 宿主/IME View 接 IME insets 稳定值扣内容高。旧包
+        # (device81) 双载体 dex 无 setOnApplyWindowInsetsListener
+        # 与 hui ime inset 串即旧 FAIL, 新包有即新 PASS。
+        # 监听须安装方法内具名变量形 (TieDirect 先例);
+        # 构造器匿名类/重写 onApplyWindowInsets/两层
+        # 匿名类引用外层静态字段均被前端静默丢弃或
+        # 占位 (dex 无串/宿主整类被裁实证), 延迟应用
+        # 转交静态方法一层匿名形。
+        for needle in ClipboardManager setPrimaryClip getPrimaryClip \
+            SOFT_INPUT_ADJUST_RESIZE "hui kb avoid" \
+            setOnApplyWindowInsetsListener "hui ime inset"; do
+            grep -aq "$needle" "$TMP/input-$carrier.dex" || {
+                echo "FAIL B2 $carrier dex missing $needle"; exit 1; }
+        done
+    done
+    # device82: 语义同步日志只安卓窗口宿主 (原生无无障碍
+    # 通道、宿主类被裁), 只查 activity dex。
+    grep -aq "hui sem sync" "$TMP/input-activity.dex" || {
+        echo "FAIL B2 activity dex missing hui sem sync"; exit 1; }
+    unzip -p "$TMP/inputprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/input.so" 2>/dev/null || true
+    for needle in 复制 剪切 粘贴 全选 邮箱格式不正确; do
+        grep -aq "$needle" "$TMP/input.so" || {
+            echo "FAIL B2 native so missing $needle"; exit 1; }
+    done
+    echo "PASS B2 clipboard/adjustResize/selection-menu needles"
+fi
+# device79 ANR 回归针: 选词类别不同须退出循环; 跳过循环
+# (continue) 不推进下标死循环。旧树输入.t 含 2 处即 FAIL。
+if grep -qE "^[[:space:]]*跳过循环" stdlib-t-hui/输入.t; then
+    echo "FAIL B2 select-word uses continue instead of break (device79 ANR)"; exit 1
+fi
+echo "PASS B2 select-word break needle (device79 ANR)"
+
+# B3 选项探针: 选项数组含竖线/禁用项/长列表浮层滚动/
+# 底部锚点翻转双载体。旧树无 examples/hui-options 且
+# 文本数组元素赋值编译拒绝 (expected ptr, got string),
+# 旧 FAIL; 新树 PASS。
+build_verify optionsprobe examples/hui-options/main.t
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/optionsprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/options.so" 2>/dev/null || true
+    for needle in "甲|乙" "红|蓝" 禁用城市 条目20; do
+        grep -aq "$needle" "$TMP/options.so" || {
+            echo "FAIL B3 native so missing $needle"; exit 1; }
+    done
+    echo "PASS B3 options array/disabled needles"
+fi
+
+# B4 呈现探针: 菜单/弹出层/底部抽屉/对话框多行+自定义
+# 内容/提示框/提示条计时双载体。旧树无 examples/
+# hui-presentation 且无菜单/弹出层/抽屉/HUI提示类, 构建
+# 必 FAIL; 计时日志串 hui toast/snackbar timer 旧包 dex
+# 无此串即旧 FAIL, 新包双载体 dex 均有。
+build_verify presentationprobe examples/hui-presentation/main.t
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/presentationprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/presentation.so" 2>/dev/null || true
+    for needle in 禁用菜单项 弹出层自定义内容 抽屉自定义内容 \
+        多行对话框 提示框内容 提示条内容; do
+        grep -aq "$needle" "$TMP/presentation.so" || {
+            echo "FAIL B4 native so missing $needle"; exit 1; }
+    done
+    for carrier in activity native; do
+        unzip -p "$TMP/presentationprobe-$carrier.apk" classes.dex >"$TMP/presentation-$carrier.dex" 2>/dev/null || true
+        for needle in "hui toast timer" "hui snackbar timer"; do
+            grep -aq "$needle" "$TMP/presentation-$carrier.dex" || {
+                echo "FAIL B4 $carrier dex missing $needle"; exit 1; }
+        done
+    done
+    echo "PASS B4 presentation probe + timer log needles"
+fi
+
+# B5 手势探针: 滚动内按钮/长按/连点/拖动/嵌套内层
+# 列表双载体。旧树无 examples/hui-gesture 且无
+# HUI手势识别器/启用长按, 构建必 FAIL; 长按计时日志
+# 串 hui gesture timer 旧包 dex 无此串即旧 FAIL。
+build_verify gestureprobe examples/hui-gesture/main.t
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/gestureprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/gesture.so" 2>/dev/null || true
+    for needle in 长按触发 连点触发 拖动结束 条目按钮12 内层列表; do
+        grep -aq "$needle" "$TMP/gesture.so" || {
+            echo "FAIL B5 native so missing $needle"; exit 1; }
+    done
+    for carrier in activity native; do
+        unzip -p "$TMP/gestureprobe-$carrier.apk" classes.dex >"$TMP/gesture-$carrier.dex" 2>/dev/null || true
+        grep -aq "hui gesture timer" "$TMP/gesture-$carrier.dex" || {
+            echo "FAIL B5 $carrier dex missing hui gesture timer"; exit 1; }
+    done
+    echo "PASS B5 gesture probe + timer log needles"
+fi
+
+# B6 图片图标探针: 内嵌 PNG/BMP 解码显示/圆角/cover-
+# contain/矢量图标行双载体。旧树无 examples/hui-image
+# 且无画图片图元/解码/图标库, 构建必 FAIL; 安卓窗口 dex
+# 须有 drawBitmap/clipPath/drawPath (旧包无), 原生 dex
+# 须无 (原生不拉 Java 绘制通道)。
+build_verify imageprobe examples/hui-image/main.t
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/imageprobe-activity.apk" classes.dex >"$TMP/image-activity.dex" 2>/dev/null || true
+    for needle in drawBitmap clipPath createBitmap drawPath; do
+        grep -aq "$needle" "$TMP/image-activity.dex" || {
+            echo "FAIL B6 activity dex missing $needle"; exit 1; }
+    done
+    unzip -p "$TMP/imageprobe-native.apk" classes.dex >"$TMP/image-native.dex" 2>/dev/null || true
+    for banned in drawBitmap clipPath createBitmap drawPath; do
+        if grep -aq "$banned" "$TMP/image-native.dex"; then
+            echo "FAIL B6 native dex contains $banned"; exit 1
+        fi
+    done
+    unzip -p "$TMP/imageprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/image.so" 2>/dev/null || true
+    for needle in 解码通过 图标：搜索 填充裁剪 PNG; do
+        grep -aq "$needle" "$TMP/image.so" || {
+            echo "FAIL B6 native so missing $needle"; exit 1; }
+    done
+    echo "PASS B6 image/icon probe + bitmap/path needles"
+fi
+# B6 源码针: 图元/解码/图标/填充模式齐全, 旧步进抽样已删
+# (旧树展示.t 含步进横即 FAIL)。
+for spec in "方法 画图片|stdlib-t-hui/核心.t" \
+    "方法 画图片|stdlib-t-hui/光栅.t" \
+    "方法 画图片|stdlib-t-hui/平台桥.t" \
+    "方法 画折线|stdlib-t-hui/光栅.t" \
+    "方法 画多边形|stdlib-t-hui/平台桥.t" \
+    "方法 解码PNG|stdlib-t-hui/图片.t" \
+    "方法 解码BMP|stdlib-t-hui/图片.t" \
+    "方法 解码PPM|stdlib-t-hui/图片.t" \
+    "类 HUI图标库|stdlib-t-hui/图标.t" \
+    "图标名|stdlib-t-hui/按钮.t" \
+    "返回图标名|stdlib-t-hui/导航.t" \
+    "图标名数组|stdlib-t-hui/导航.t" \
+    "填充模式|stdlib-t-hui/展示.t" \
+    "从字节加载|stdlib-t-hui/展示.t"; do
+    needle=${spec%%|*}; file=${spec##*|}
+    grep -q "$needle" "$file" || { echo "FAIL B6 missing $needle in $file"; exit 1; }
+done
+if grep -q "步进横\|步进抽样" stdlib-t-hui/展示.t; then
+    echo "FAIL B6 old nearest-step sampling still in 展示.t"; exit 1
+fi
+echo "PASS B6 source needles (primitives/decode/icons, no step sampling)"
+# device90 旧败: BMP BGR 自下而上左上为蓝, 探针期望曾写红
+grep -q "BMP像素表\[0\] == -16776961" examples/hui-image/main.t || {
+    echo "FAIL B6 BMP probe expectation (BGR bottom-up top-left blue)"; exit 1; }
+echo "PASS B6 BMP probe expectation needle (device90)"
+
+# B7 平台细节探针: inset 令牌/深色跟随/多窗口路由/
+# 子组件动态扩容双载体。旧树无 examples/hui-platform
+# 且无 HUI平台/登记窗口, 构建必 FAIL; 双载体 dex 须有
+# hui insets + hui config changed + 分型 inset 名
+# (旧包 dex 无即旧 FAIL), 原生 dex 同针 (IME View 路)。
+build_verify platformprobe examples/hui-platform/main.t
+if command -v strings >/dev/null 2>&1; then
+    for carrier in activity native; do
+        unzip -p "$TMP/platformprobe-$carrier.apk" classes.dex >"$TMP/platform-$carrier.dex" 2>/dev/null || true
+        for needle in "hui insets" "hui config changed" \
+            statusBars navigationBars displayCutout \
+            onConfigurationChanged; do
+            grep -aq "$needle" "$TMP/platform-$carrier.dex" || {
+                echo "FAIL B7 $carrier dex missing $needle"; exit 1; }
+        done
+    done
+    unzip -p "$TMP/platformprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/platform.so" 2>/dev/null || true
+    for needle in 状态栏 子组件 路由 平台细节探针; do
+        grep -aq "$needle" "$TMP/platform.so" || {
+            echo "FAIL B7 native so missing $needle"; exit 1; }
+    done
+    echo "PASS B7 platform probe + inset/config needles"
+fi
+# B7 源码针: 动态子组件/焦点表、注册表、inset 令牌、
+# 配置变化回调齐全; 旧 64 上限形已删 (旧树含即 FAIL)。
+for spec in "类 HUI平台|stdlib-t-hui/核心.t" \
+    "方法 登记窗口|stdlib-t-hui/核心.t" \
+    "方法 取所属窗口|stdlib-t-hui/核心.t" \
+    "变量 子组件表 : 组件基类\[\]|stdlib-t-hui/核心.t" \
+    "变量 焦点收集表 : 组件基类\[\]|stdlib-t-hui/平台桥.t" \
+    "onConfigurationChanged|stdlib-t-hui/平台桥.t" \
+    "huiPublishInsets|stdlib-t-hui/平台桥.t" \
+    "huiNativePublishInsets|stdlib-t-hui/平台桥.t" \
+    "属性读 系统深色|stdlib-t-hui/主题.t" \
+    "注册数量 < 1024|stdlib-t-hui/选择.t"; do
+    needle=${spec%%|*}; file=${spec##*|}
+    grep -q "$needle" "$file" || { echo "FAIL B7 missing $needle in $file"; exit 1; }
+done
+if grep -q "子组件数量 >= 64\|焦点收集数 < 64\|注册数量 < 64" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/平台桥.t stdlib-t-hui/选择.t; then
+    echo "FAIL B7 old 64 caps remain"; exit 1
+fi
+echo "PASS B7 source needles (dynamic tables, registry, insets, config)"
+
+# B8 无障碍补齐探针: 原生载体虚拟节点通道 (全屏透明
+# HUIA11yView provider 吃共享表; device93 旧形挂 1x1
+# alpha0 IME View 不进无障碍树、dump 恒 4 节点 FAIL)
+# + 动作面 (长按/展开/收起/选定/无障碍焦点) + 焦点
+# 排序/模态陷阱。旧树无 examples/hui-accessibility
+# 且原生 dex 无 getAccessibilityNodeProvider/
+# hui a11y sync/HUIA11yView, 必 FAIL; 双载体 dex
+# 同针, 原生仍无 HUIHostView/drawText, 安卓仍无
+# HUIImeView/HUIA11yView (裁剪不回归)。
+build_verify a11yprobe examples/hui-accessibility/main.t
+if command -v strings >/dev/null 2>&1; then
+    for carrier in activity native; do
+        unzip -p "$TMP/a11yprobe-$carrier.apk" classes.dex >"$TMP/a11y-$carrier.dex" 2>/dev/null || true
+        for needle in getAccessibilityNodeProvider "hui a11y sync" \
+            ACTION_LONG_CLICK ACTION_EXPAND ACTION_COLLAPSE \
+            ACTION_SELECT ACTION_ACCESSIBILITY_FOCUS \
+            setAccessibilityFocused TYPE_VIEW_ACCESSIBILITY_FOCUSED; do
+            grep -aq "$needle" "$TMP/a11y-$carrier.dex" || {
+                echo "FAIL B8 $carrier dex missing $needle"; exit 1; }
+        done
+    done
+    if grep -aq "HUIHostView" "$TMP/a11y-native.dex"; then
+        echo "FAIL B8 native dex contains HUIHostView"; exit 1
+    fi
+    if grep -aq "HUIImeView" "$TMP/a11y-activity.dex"; then
+        echo "FAIL B8 activity dex contains HUIImeView"; exit 1
+    fi
+    # device93: 原生 dex 须含全屏 a11y host 类与安装
+    # 日志 (旧包无 HUIA11yView 即旧 FAIL), 安卓不得带。
+    for needle in HUIA11yView "native a11y host installed" \
+        MATCH_PARENT setWillNotDraw; do
+        grep -aq "$needle" "$TMP/a11y-native.dex" || {
+            echo "FAIL B8 native dex missing $needle (device93)"; exit 1; }
+    done
+    if grep -aq "HUIA11yView" "$TMP/a11y-activity.dex"; then
+        echo "FAIL B8 activity dex contains HUIA11yView"; exit 1
+    fi
+    unzip -p "$TMP/a11yprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/a11y.so" 2>/dev/null || true
+    for needle in 无障碍 节点 焦点序 第二; do
+        grep -aq "$needle" "$TMP/a11y.so" || {
+            echo "FAIL B8 native so missing $needle"; exit 1; }
+    done
+    echo "PASS B8 accessibility probe + native provider needles"
+fi
+# B8 源码针: 共享表/provider、模态过滤、焦点排序、
+# 长按动作齐全; device93 后原生 provider 须挂全屏
+# HUIA11yView (MATCH_PARENT), IME View important=NO
+# 只接输入法 (旧树无 HUIA11yView 即旧 FAIL)。
+for spec in "类 HUI无障碍表|stdlib-t-hui/平台桥.t" \
+    "huiRoleClassName|stdlib-t-hui/平台桥.t" \
+    "方法 同步无障碍|stdlib-t-hui/平台桥.t" \
+    "方法 取可聚焦顺序标签|stdlib-t-hui/平台桥.t" \
+    "class HUIA11yView|stdlib-t-hui/平台桥.t" \
+    "huiNativeA11yView|stdlib-t-hui/平台桥.t" \
+    "属性读 焦点排序|stdlib-t-hui/核心.t" \
+    "内部启用长按 则|stdlib-t-hui/核心.t"; do
+    needle=${spec%%|*}; file=${spec##*|}
+    grep -q "$needle" "$file" || { echo "FAIL B8 missing $needle in $file"; exit 1; }
+done
+echo "PASS B8 source needles (shared table, modal filter, focus order)"
+
+# 输入法/无障碍桥在安卓窗口包内（DEX 字符串独立检查）
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/settings-activity.apk" classes.dex >"$TMP/classes.dex" 2>/dev/null || true
+    if [ -s "$TMP/classes.dex" ]; then
+        for needle in HUIHostView onCreateInputConnection \
+            getAccessibilityNodeProvider commitText \
+            finishComposingText performEditorAction \
+            onKeyMultiple restartInput getEditable initialSelStart; do
+            grep -aq "$needle" "$TMP/classes.dex" || {
+                echo "FAIL ime/a11y bridge missing $needle"; exit 1; }
+        done
+        echo "PASS ime/a11y bridge present in activity dex"
+    fi
+    # 原生包绘制/触摸不进 Java 通道: 无 drawText/drawRoundRect
+    unzip -p "$TMP/settings-native.apk" classes.dex >"$TMP/native.dex" 2>/dev/null || true
+    if [ -s "$TMP/native.dex" ]; then
+        for banned in drawText drawRoundRect HUIHostView; do
+            if grep -aq "$banned" "$TMP/native.dex"; then
+                echo "FAIL native dex contains $banned"; exit 1
+            fi
+        done
+        echo "PASS native dex free of Java draw/host channel"
+    fi
+    # A1 FRAMELOG (device75): td_hui_frame_stats_log 是诊断日志,
+    # release 包按 R10 日志剥离整段删调用 (旧判定包 0 行根因),
+    # --debug-log 判定包才发射。旧 FAIL: release 判定包抓不到;
+    # 新 PASS: release 无统计串、debug-log 有。
+    unzip -p "$TMP/settings-native.apk" "lib/arm64-v8a/libp1.so" \
+        >"$TMP/native.so" 2>/dev/null || true
+    if [ -s "$TMP/native.so" ] && grep -aq "hui frame stats" "$TMP/native.so"; then
+        echo "FAIL release native contains frame stats log (strip regressed)"
+        exit 1
+    fi
+    "$BIN" build-t-apk --carrier native --debug-log \
+        --placeholder-externals --runtime-dir src/runtime \
+        --package com.example.hui_p1 --label p1 --so-name p1 \
+        $STD $HUI examples/hui-settings/main.t \
+        -o "$TMP/settings-native-debuglog.apk" \
+        >"$TMP/settings-native-debuglog.log" 2>&1 || {
+        echo "FAIL settings native debug-log build"
+        tail -5 "$TMP/settings-native-debuglog.log"; exit 1; }
+    unzip -p "$TMP/settings-native-debuglog.apk" "lib/arm64-v8a/libp1.so" \
+        >"$TMP/native-debuglog.so" 2>/dev/null || true
+    grep -aq "hui frame stats" "$TMP/native-debuglog.so" || {
+        echo "FAIL debug-log native missing frame stats log (A1)"
+        exit 1; }
+    echo "PASS frame stats log stripped in release, present with --debug-log"
+fi
+# 回归 (device23, 2026-12-21): linker pair-fusion 把
+# __aster_init 第 33 个闭包槽 sp+512 的相邻 str 融成
+# stp [sp,#-512]（STP imm7 有符号缩放，X 形上限 504），
+# 安卓窗口启动 blr 0 崩溃。独立解码（ARM imm7 语义）：
+# __aster_init 内 sp 基 pair 存取 imm7 不得为负（其帧槽
+# 全 >=0）；旧包 FAIL（33 个 pair、1 个 imm7=-64），
+# 新包 PASS。mapping 定位函数范围，不与发射器共用表。
+python3 - "$TMP/settings-activity.apk" \
+    "$TMP/settings-activity.apk.mapping" <<'PYEOF' || {
+import re, struct, sys, zipfile
+apk, mapping = sys.argv[1], sys.argv[2]
+text_vaddr = None; init = None
+for line in open(mapping, encoding='utf-8', errors='replace'):
+    m = re.match(r'section \.text vaddr=([0-9a-f]+)', line)
+    if m: text_vaddr = int(m.group(1), 16)
+    m = re.match(r'function __aster_init final=([0-9a-f]+) size=([0-9a-f]+)', line)
+    if m: init = (int(m.group(1), 16), int(m.group(2), 16))
+assert text_vaddr is not None and init, 'mapping lacks .text/__aster_init'
+z = zipfile.ZipFile(apk)
+so = [n for n in z.namelist() if n.endswith('.so')][0]
+data = z.read(so)
+start = text_vaddr + init[0]; end = start + init[1]
+pairs = 0; bad = []
+for off in range(start, end, 4):
+    w = struct.unpack_from('<I', data, off)[0]
+    if (w & 0xffc00000) in (0xa9000000, 0xa9400000, 0xa8000000, 0xa8400000,
+                            0x29000000, 0x29400000, 0x28000000, 0x28400000):
+        rn = (w >> 5) & 31; imm7 = (w >> 15) & 0x7f
+        if imm7 & 0x40: imm7 -= 0x80
+        if rn == 31:
+            pairs += 1
+            if imm7 < 0: bad.append((hex(off), hex(w), imm7))
+print('__aster_init sp pair ops', pairs, 'negative-imm7', bad)
+sys.exit(1 if bad or pairs == 0 else 0)
+PYEOF
+    echo "FAIL __aster_init pair-fusion imm7 overflow (device23 regression)"
+    exit 1; }
+echo "PASS __aster_init pair stores within imm7 range"
+
+# 回归 (device28/29, 2026-12-21): 中文组字上屏查证——
+# 旧包点输入框键盘不出（SHOW_IMPLICIT 单发被抑制，
+# mBoundToMethod=false）、finishComposingText 清组字丢
+# 文本、deleteSurroundingText 忽略 afterLength、同组件
+# 再点不重弹。源码断言旧树必 FAIL（无 静态结束组字/
+# restartInput/SHOW_FORCED），新树 PASS；真机旧败新过
+# 见 hui-p1 REPORT device28-31。
+for needle in 静态结束组字 处理结束组字 restartInput SHOW_FORCED; do
+    grep -q "$needle" stdlib-t-hui/平台桥.t || {
+        echo "FAIL ime bridge missing $needle (device28/29 regression)"
+        exit 1; }
+done
+grep -q "方法 结束组字" stdlib-t-hui/输入.t || {
+    echo "FAIL 输入框 missing 结束组字 (device28/29 regression)"; exit 1; }
+if grep -A2 "finishComposingText" stdlib-t-hui/平台桥.t | \
+        grep -q '静态上屏>("", true)'; then
+    echo "FAIL finishComposingText discards composing text"
+    exit 1
+fi
+echo "PASS ime composing bridge (device28/29 regression)"
+
+# 回归 (2026-12-21 真机截图): 输入框光标与文字错行——
+# 基本库 画文字 基线 = 上 + 文本高, 字形下移一个下降量;
+# 适配器须按行盒顶语义走画文字基线 (基线 = 上 - 上升)。
+# 下拉选择点按弹输入法——旧焦点逻辑按语义角色把下拉算
+# 需要输入; 须按组件 需要输入法() (下拉假/输入真/组合框
+# 按区域)。源码断言旧树必 FAIL, 新树 PASS。
+grep -q "画文字基线" stdlib-t-hui/平台桥.t || {
+    echo "FAIL android text not baseline-aligned (cursor row regression)"; exit 1; }
+grep -q "方法 需要输入法" stdlib-t-hui/动画.t stdlib-t-hui/核心.t || {
+    echo "FAIL component lacks 需要输入法 (dropdown IME regression)"; exit 1; }
+if grep -q "语义角色 == HUI语义.下拉" stdlib-t-hui/平台桥.t; then
+    echo "FAIL dropdown still counted as needing IME"; exit 1
+fi
+grep -q "内部需要输入法 = 假" stdlib-t-hui/输入.t || {
+    echo "FAIL combo dropdown button still raises IME"; exit 1; }
+echo "PASS cursor alignment + dropdown IME (2026-12-21 regression)"
+
+# 回归 (device52/53, 2026-12-21): 组合框编辑区弹键盘
+# 两轮不一致。旧序窗口先按组合框上一区域旧标记设置
+# 焦点显隐、组件处理触摸再翻转标记重发，一次点按两次
+# restartInput/显隐翻转；延迟 SHOW_FORCED 又以 ime
+# inset 可见跳过，旧窗口 inset 残留时误判已显示、随后
+# 键盘被系统收掉。须组件先处理按下再补设焦点，延迟
+# 强制显示无条件且只认最新显隐代次。源码断言旧树必
+# FAIL（无 huiImeGeneration、inset 跳过、窗口先设焦点）。
+grep -q "huiImeGeneration" stdlib-t-hui/平台桥.t || {
+    echo "FAIL ime show generation guard missing (device52/53 regression)"; exit 1; }
+# device81 后 Type.ime 为键盘避让 inset 监听合法用途;
+# 旧病形是延迟强制显示以 isVisible(Type.ime) 跳过。
+if grep -q "isVisible(android.view.WindowInsets.Type.ime" \
+        stdlib-t-hui/平台桥.t; then
+    echo "FAIL ime forced show still skipped on stale inset"; exit 1
+fi
+grep -q "方法 取键盘高px" stdlib-t-hui/平台桥.t || {
+    echo "FAIL ime inset height not fed to content (device81)"; exit 1; }
+python3 - <<'PYEOF' || {
+import pathlib, sys
+s = pathlib.Path('stdlib-t-hui/平台桥.t').read_text()
+body = s[s.index('方法 处理触摸坐标'):]
+touch = body.index('触摸捕获.处理触摸(动作, 触摸捕获.变换触摸横(横, 纵)')
+focus = body.index('设置焦点(触摸捕获)')
+sys.exit(0 if touch < focus else 1)
+PYEOF
+    echo "FAIL touch dispatch sets focus before component region (device52/53 regression)"
+    exit 1; }
+echo "PASS combo edit IME timing (device52/53 regression)"
+
+# 回归 (2026-12-21 真机截图三处):
+# 1) 载体标题栏遮挡 HUI 顶栏——标题栏高度不在页面布局
+#    内。HUI 入口默认无标题栏窗口主题（用户自定主题优先），
+#    双载体清单须含 NoActionBar；旧包无此主题 FAIL。
+# 2) 触摸点选获焦画矩形焦点环贴不住单选/开关/滑杆形状。
+#    焦点环只在键盘获焦显示（focus-visible），触摸抑制。
+# 3) 打开对话框按钮以下内容看不到——权重子项旧分配取
+#    自然高（滚动容器钳到整页高）再加剩余，底栏推出屏外、
+#    滚动视口超高、末尾内容滚不到。权重须紧分配剩余。
+for carrier in activity native; do
+    unzip -p "$TMP/settings-$carrier.apk" AndroidManifest.xml \
+        >"$TMP/manifest-$carrier.xml" 2>/dev/null || true
+    # AXML android:theme 是类型化引用，查平台 style id
+    # Theme.Material.Light.NoActionBar = 0x01030241 小端字节。
+    python3 - "$TMP/manifest-$carrier.xml" <<'PYEOF' || {
+import struct, sys
+data = open(sys.argv[1], 'rb').read()
+sys.exit(0 if struct.pack('<I', 0x01030241) in data else 1)
+PYEOF
+        echo "FAIL settings $carrier manifest lacks NoActionBar (title bar occlusion regression)"
+        exit 1; }
+done
+echo "PASS HUI no carrier title bar (2026-12-21 regression)"
+grep -q "显示焦点环" stdlib-t-hui/动画.t stdlib-t-hui/核心.t || {
+    echo "FAIL no focus-visible state (touch focus ring regression)"; exit 1; }
+grep -q "组件.显示焦点环 == 假" stdlib-t-hui/选择.t || {
+    echo "FAIL focus ring still drawn on touch focus"; exit 1; }
+grep -q "触摸获焦待定" stdlib-t-hui/平台桥.t || {
+    echo "FAIL touch focus modality not tracked"; exit 1; }
+echo "PASS touch focus ring suppressed (2026-12-21 regression)"
+grep -q "权重剩余 \* 子.权重 / 总权重" stdlib-t-hui/布局.t || {
+    echo "FAIL weight not tight-allocated (bottom content regression)"; exit 1; }
+if grep -q "子主轴 = 子主轴 + 剩余" stdlib-t-hui/布局.t; then
+    echo "FAIL weight still stacks on natural size"; exit 1
+fi
+echo "PASS weight tight allocation (2026-12-21 regression)"
+
+# 无头几何探针（同上三处）：顶栏56 + 权重滚动区 + 底栏64
+# 排布 411x914，滚动区须上=56 高=794、底栏上=850 高=64
+# （旧权重分配底栏上=970 屏外）；滚到底内容下沿=850 与
+# 底栏上沿齐平（末尾内容可达）；单选框触摸获焦不画环、
+# 键盘获焦画环（记录画布矩形数差 1）。
+cat >"$TMP/hui-geo-stub.t" <<'TEOF'
+包名 探针.几何桩
+
+@全局类
+类 几何记录
+	@静态
+	变量 矩形数 : 整数 = 0
+结束 类
+
+@全局类
+类 HUI安卓测量
+	@静态
+	方法 测量宽度(文本内容 : 文本, 字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 文本内容.长度 * 字号 * 0.6
+	结束 方法
+	@静态
+	方法 测量高度(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 字号 * 1.2
+	结束 方法
+	@静态
+	方法 测量上升(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 -字号 * 0.94
+	结束 方法
+结束 类
+
+类 HUI窗口
+	变量 下一登记窗口 : HUI窗口?
+	变量 刷新请求数 : 整数 = 0
+	方法 完成关闭浮层(浮层 : 组件基类)
+	结束 方法
+	方法 请求刷新显示()
+		刷新请求数 = 刷新请求数 + 1
+	结束 方法
+	方法 取根布局() : 组件基类
+		返回 空
+	结束 方法
+	方法 浮层索引(组件 : 组件基类) : 整数
+		返回 -1
+	结束 方法
+	方法 设置焦点(组件 : 组件基类)
+	结束 方法
+	方法 显示工具提示(文本内容 : 文本, 横 : 小数, 纵 : 小数)
+	结束 方法
+结束 类
+
+类 记录画布 : HUI画布
+	方法 画矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 画笔 : HUI画笔)
+		几何记录.矩形数 = 几何记录.矩形数 + 1
+	结束 方法
+	方法 画圆角矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 横半径 : 小数, 纵半径 : 小数, 画笔 : HUI画笔)
+		几何记录.矩形数 = 几何记录.矩形数 + 1
+	结束 方法
+	方法 画圆(横 : 小数, 纵 : 小数, 半径 : 小数, 画笔 : HUI画笔)
+		几何记录.矩形数 = 几何记录.矩形数 + 1
+	结束 方法
+	方法 画线(起横 : 小数, 起纵 : 小数, 终横 : 小数, 终纵 : 小数, 画笔 : HUI画笔)
+		几何记录.矩形数 = 几何记录.矩形数 + 1
+	结束 方法
+	方法 画弧(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 起始角度 : 小数, 扫描角度 : 小数, 画笔 : HUI画笔)
+		几何记录.矩形数 = 几何记录.矩形数 + 1
+	结束 方法
+结束 类
+TEOF
+cat >"$TMP/hui-geo.t" <<'TEOF'
+包名 探针.几何
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 根 : 纵向布局 = 创建 纵向布局
+		变量 顶 : 间隔 = 创建 间隔
+		顶.高度 = 56.0
+		顶.背景色 = HUI颜色.修改透明度(0XFF336699, 128)
+		变量 滚 : 滚动容器 = 创建 滚动容器
+		滚.权重 = 1.0
+		变量 内容 : 间隔 = 创建 间隔
+		内容.高度 = 2000.0
+		滚.添加组件(内容)
+		变量 底 : 间隔 = 创建 间隔
+		底.高度 = 64.0
+		根.添加组件(顶)
+		根.添加组件(滚)
+		根.添加组件(底)
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+		打印整数([[顶上]], (顶.上 : 整数))
+		打印整数([[滚上]], (滚.上 : 整数))
+		打印整数([[滚高]], (滚.实际高度 : 整数))
+		打印整数([[底上]], (底.上 : 整数))
+		打印整数([[底高]], (底.实际高度 : 整数))
+		滚.滚动到底部()
+		根.排布(0.0, 0.0, 411.0, 914.0)
+		打印整数([[内容下]], ((内容.上 + 内容.实际高度) : 整数))
+		变量 单选 : 单选框组件 = 创建 单选框组件
+		单选.文本 = [[浅色]]
+		单选.测量(411.0, 100.0)
+		单选.排布(0.0, 0.0, 120.0, 40.0)
+		单选.获得焦点()
+		单选.设置焦点环可见(假)
+		变量 画布 : 记录画布 = 创建 记录画布
+		几何记录.矩形数 = 0
+		单选.绘制(画布)
+		打印整数([[触摸环矩形数]], 几何记录.矩形数)
+		单选.设置焦点环可见(真)
+		几何记录.矩形数 = 0
+		单选.绘制(画布)
+		打印整数([[键盘环矩形数]], 几何记录.矩形数)
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-geo-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-geo.t" \
+    -o "$TMP/hui-geo" >"$TMP/hui-geo.build.log" 2>&1 || {
+    echo "FAIL geometry probe build"; tail -5 "$TMP/hui-geo.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-geo" >"$TMP/hui-geo.out" 2>&1 || {
+    echo "FAIL geometry probe run"; cat "$TMP/hui-geo.out"; exit 1; }
+for want in "顶上=0" "滚上=56" "滚高=794" "底上=850" "底高=64" "内容下=850"; do
+    grep -q "^$want\$" "$TMP/hui-geo.out" || {
+        echo "FAIL geometry probe missing: $want"; cat "$TMP/hui-geo.out"; exit 1; }
+done
+python3 - "$TMP/hui-geo.out" <<'PYEOF' || {
+import re, sys
+vals = dict(re.findall(r'^(\S+)=(-?\d+)$', open(sys.argv[1]).read(), re.M))
+sys.exit(0 if int(vals['键盘环矩形数']) == int(vals['触摸环矩形数']) + 1 else 1)
+PYEOF
+    echo "FAIL focus ring count touch vs keyboard"; cat "$TMP/hui-geo.out"; exit 1; }
+echo "PASS geometry probe top/scroll/bottom + focus ring (2026-12-21 regression)"
+
+# 回归 (2026-12-21 用户亲手测原生载体): 软键盘弹不出
+# (showSoftInput flags 传 0, 既非 IMPLICIT 也非 FORCED) +
+# 滚动严重卡顿 (每 MOVE 同步整帧重绘、present 逐字节、
+# 字形逐像素除法裁剪、惯性一帧走完)。源码断言旧树必
+# FAIL, 新树 PASS; 真机判定见 hui-p1 REPORT。
+grep -q "flags = 2" src/runtime/td_runtime_r5.ast || {
+    echo "FAIL native ime not FORCED (2026-12-21 regression)"; exit 1; }
+for needle in td_hui_flush_move AChoreographer_postFrameCallback64 \
+    AKeyEvent_getUnicodeChar td_hui_native_request_frame; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL native frame/input missing $needle"; exit 1; }
+done
+grep -q "方法 原生帧" stdlib-t-hui/平台桥.t || {
+    echo "FAIL HUI窗口 missing 原生帧 vsync hook"; exit 1; }
+grep -q "原生请求帧" stdlib-t-hui/平台桥.t || {
+    echo "FAIL HUI窗口 refresh not vsync-coalesced"; exit 1; }
+if grep -q "循环(内部惯性速度 != 0.0)" stdlib-t-hui/滚动.t; then
+    echo "FAIL native inertia still synchronous to rest"; exit 1
+fi
+grep -q "预裁剪" stdlib-t-hui/光栅.t || {
+    echo "FAIL glyph blend not pre-clipped"; exit 1; }
+echo "PASS native ime forced + frame coalescing regression needles"
+
+# 回归 (device56, 2026-12-21): FORCED 后原生键盘仍不弹。
+# ANativeActivity_showSoftInput 转 NativeActivity.showIme ->
+# IMM.showSoftInput(mNativeContentView, mode); 该 View 是普通
+# View、从未 setFocusable, 永不获焦/永不成为 IMM served
+# view, IMM 直接 return false (AOSP InputMethodManager
+# hasServedByInputMethodLocked), 与 flags 无关。修复须经
+# JNI 把真 View (content child/decor) 设可聚焦+requestFocus
+# +restartInput 再 showSoftInput(FORCED)。独立检查: 原生
+# .so 须含这些 JNI 方法名串 (旧包 device56 .so 全无, 必
+# FAIL), 安卓窗口 .so 须被裁掉 (不含 getDecorView)。
+for needle in getDecorView setFocusableInTouchMode restartInput \
+    hideSoftInputFromWindow td_hui_ime_show_on_view; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL native ime served-view fix missing $needle"; exit 1; }
+done
+# device58 后 (2026-12-22 用户亲测): 键盘能弹但英文/中文
+# 候选不上屏。NativeContentView 非文本编辑器, IMM 给
+# dummy InputConnection, 百度 commitText 全落 dummy。
+# 修复: 原生最小 IME 专用 View (HUIImeView, 1x1 透明,
+# 只接 InputConnection, 绘制/触摸仍原生)。独立检查:
+# 原生 DEX 须含 HUIImeView/onCreateInputConnection/
+# commitText (旧包 device58 全无必 FAIL), 安卓窗口 DEX
+# 须裁掉 HUIImeView; 原生 DEX 仍无 drawText (上已查)。
+# device59 后 (2026-12-22 用户亲测): 原生连键盘都不弹。
+# 显示输入法旧实现 .t 懒安装序与 @code 显隐段混在同一
+# 方法, 混合段未降级成 DEX 叶子、静默占位, 原生 DEX/.so
+# 无 showSoftInput/restartInput/postDelayed。修复拆纯
+# @code 执行显示输入法 + 设置根布局预安装 + 无条件强制
+# 显示。独立检查: 原生 DEX 须含三串 (旧包 device59 全无
+# 必 FAIL), 不靠源码针。
+python3 - "$TMP/settings-native.apk" "$TMP/settings-activity.apk" <<'PYEOF' || {
+import sys, zipfile
+def dex(apk):
+    z = zipfile.ZipFile(apk)
+    return b''.join(z.read(n) for n in z.namelist() if n.endswith('.dex'))
+native, activity = dex(sys.argv[1]), dex(sys.argv[2])
+need = [b'HUIImeView', b'onCreateInputConnection', b'commitText',
+        b'setComposingText', b'finishComposingText',
+        b'showSoftInput', b'restartInput', b'postDelayed']
+missing = [n for n in need if n not in native]
+print('native ime view dex strings missing:', missing)
+sys.exit(1 if missing or b'HUIImeView' in activity else 0)
+PYEOF
+    echo "FAIL native ime view dex strings (device58 commit regression)"
+    exit 1; }
+echo "PASS native ime-only view in native dex, pruned in activity (device58 regression)"
+# device58 后 present 深压: 帧缓冲 RGBA 字节序 present
+# memcpy + 滚动平移运行时 memmove。源码针旧树必 FAIL。
+for needle in td_hui_native_blit "memcpy(bits, pixels" \
+    getInputMethodWindowVisibleHeight td_hui_cb_window_focus; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL present/ime-focus missing $needle"; exit 1; }
+done
+grep -q "方法 交换红蓝" stdlib-t-hui/光栅.t || {
+    echo "FAIL framebuffer not RGBA byte order"; exit 1; }
+grep -q "原生像素平移" stdlib-t-hui/光栅.t || {
+    echo "FAIL scroll blit not runtime memmove"; exit 1; }
+echo "PASS present memcpy + blit memmove + ime focus needles"
+# 回归 (device60 后, 2026-12-22 滚动重影+对话框卡顿):
+# alpha 跨度/字形混合逐像素 SDIV、浮层整帧重绘。修复:
+# 运行时 alpha/字形批量混合 + 浮层底帧快照 + 脏归属
+# 拆分。源码针旧树必 FAIL。
+for needle in td_hui_native_alpha_span td_hui_native_glyph \
+    td_hui_native_copy; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL alpha/glyph/copy primitive missing $needle"; exit 1; }
+done
+for needle in "原生alpha跨度" "原生字形混合" "保存底图" "恢复底图"; do
+    grep -q "$needle" stdlib-t-hui/光栅.t || {
+        echo "FAIL raster fast path missing $needle"; exit 1; }
+done
+grep -q "浮层代次" stdlib-t-hui/动画.t stdlib-t-hui/核心.t || {
+    echo "FAIL overlay dirty routing missing"; exit 1; }
+grep -q "底图代次对齐" stdlib-t-hui/平台桥.t || {
+    echo "FAIL overlay snapshot frame routing missing"; exit 1; }
+echo "PASS alpha/glyph batch + overlay snapshot needles"
+# 回归 (2026-12-22 重影审计深修 + device62 亲测回退):
+# 帧率投票+RGBX 不透明、原生不透明填充、物理 dt 真实
+# 执行时刻差保留; 局部脏区重绘致严重残影, 已整路回退
+# (登记/对账/根小脏区帧全删, 保留帧恢复代次全等)。
+# 源码针: 50b6016 旧树含脏区登记/对账必 FAIL, 新树
+# PASS; 行为探针在下 (标脏后保留帧必须不可用)。
+for needle in ANativeWindow_setFrameRate td_hui_native_fill_rect \
+    td_now_monotonic g_td_hui_frame_exec_ns; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL ghost deep-fix missing $needle"; exit 1; }
+done
+grep -q "f(window, 0, 0, 2)" src/runtime/td_runtime_r5.ast || {
+    echo "FAIL surface geometry not RGBX_8888"; exit 1; }
+for needle in "原生填充矩形" "记录呈现帧" "保留帧复合"; do
+    grep -q "$needle" stdlib-t-hui/光栅.t || {
+        echo "FAIL raster deep-fix missing $needle"; exit 1; }
+done
+grep -q "保留帧已禁用 : 逻辑型 = 假" stdlib-t-hui/光栅.t || {
+    echo "FAIL retained frame not re-enabled (compositing fix)"; exit 1; }
+for needle in "滚动容器登记" "滚动视口宽" "绘制已排布根" "排布根主体"; do
+    grep -rq "$needle" stdlib-t-hui/ || {
+        echo "FAIL scroll-frame compositing missing $needle"; exit 1; }
+done
+if grep -q "保留帧填充色 == 颜色 则" stdlib-t-hui/光栅.t; then
+    echo "FAIL fill skip still present (alpha accumulation ghost)"; exit 1
+fi
+if grep -R -q "方法 对账脏矩形\|方法 登记脏矩形\|脏矩形数\|脏矩形表\|脏区可局部" stdlib-t-hui/; then
+    echo "FAIL dirty-rect partial repaint still present (device62 ghost rollback)"
+    grep -R -n "方法 对账脏矩形\|方法 登记脏矩形\|脏矩形数\|脏矩形表\|脏区可局部" stdlib-t-hui/
+    exit 1
+fi
+grep -q "td_hui_native_fill_rect" src/ir/t_lowering.cpp || {
+    echo "FAIL fill rect primitive not lowered"; exit 1; }
+echo "PASS ghost deep-fix needles (frame vote/RGBX/fill/dt, dirty-rect rolled back)"
+# 回归 (device64 亲测): 保留帧全禁用+每帧全量重绘残影
+# 仍在, 视频帧像素干净、滚动生产约 20-36fps, 定性呈现
+# 节拍不匀: 120 投票 8.3ms 回调网格 + 25-35ms 帧成本,
+# 显示时长 25/33ms 交替。修复: 投票改 60 + pacing 网格
+# (帧成本超 16.7ms 时 33.3ms 均匀节拍, 早到回调重投)
+# + 帧耗时统计日志。旧树含 120 投票、无 pacing 针必 FAIL。
+for needle in g_td_hui_next_slot_ns td_hui_post_frame_cb \
+    "hui frame stats" g_td_hui_stat_paced_skips; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL frame pacing missing $needle (device64 ghost)"; exit 1; }
+done
+# device67 亲测视频逐帧: 滚动内容每 8.3ms 录制帧都在
+# 平移 (滚动帧合成后 draw 已进 120Hz 单槽), 60 投票与
+# 120Hz 面板打架致显示时长交替、叠影仍在。修复: 投票
+# 回 120 + 自适应节拍 (实测 vsync 周期 min 跟踪, 节拍
+# = 覆盖上帧成本的整刷新数 1..4, 贵帧仍均匀多刷新)
+# + 滚动帧区域提交 (只拷视口行)。旧树 60 投票/固定
+# 16.7-33.3 网格/无区域提交必 FAIL。
+grep -q "vote(window, f32(120.0), 0)" src/runtime/td_runtime_r5.ast || {
+    echo "FAIL frame rate vote not 120 (device67 ghost)"; exit 1; }
+if grep -q "vote(window, f32(60.0), 0)" src/runtime/td_runtime_r5.ast; then
+    echo "FAIL frame rate vote still 60 (device67 ghost)"; exit 1
+fi
+for needle in g_td_hui_vsync_ns g_td_hui_period_ns \
+    td_hui_native_present_region "vsync_us="; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL adaptive pacing missing $needle (device67 ghost)"; exit 1; }
+done
+grep -q "td_hui_native_present_region" src/ir/t_lowering.cpp || {
+    echo "FAIL region present primitive not lowered (device67 ghost)"; exit 1; }
+grep -q "原生表面提交区域" stdlib-t-hui/平台桥.t || {
+    echo "FAIL scroll frame region present missing (device67 ghost)"; exit 1; }
+echo "PASS adaptive pacing 120 vote + vsync grid + region present (device67 ghost)"
+
+# 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
+# 帧成本大头是逐行 .t 调用——圆角矩形逐行跨度、alpha
+# 状态层逐行跨度、弧固定 72 步盖圆。修复: 圆角内区/
+# 描边侧带整块批量矩形、原生alpha矩形原语整块混合、
+# 弧步数按弧长钳 8..72。旧树无批量针必 FAIL; 像素
+# 等价靠批量回退逐行跨度同公式 + 真机帧图判定。
+for needle in "方法 批量矩形" "原生alpha矩形" "内区行"; do
+    grep -q "$needle" stdlib-t-hui/光栅.t || {
+        echo "FAIL batch rect missing $needle (60fps)"; exit 1; }
+done
+grep -q "td_hui_native_alpha_rect" src/runtime/td_runtime_r5.ast || {
+    echo "FAIL alpha rect runtime missing (60fps)"; exit 1; }
+grep -q "td_hui_native_alpha_rect" src/ir/t_lowering.cpp || {
+    echo "FAIL alpha rect primitive not lowered (60fps)"; exit 1; }
+if grep -q "变量 步数 : 整数 = 72" stdlib-t-hui/光栅.t; then
+    echo "FAIL arc still fixed 72 steps (60fps)"; exit 1
+fi
+echo "PASS batch rect + alpha rect + arc steps (60fps)"
+
+
+# 回归 (device56 后续, 2026-12-21 原生滚动深修): 整帧全屏
+# 填充+整树重测约四遍+离屏组件全绘制+96 槽字形缓存抖动
+# 重光栅。修复: 保留帧平移只重绘露出带、测量双槽缓存、
+# 文本宽缓存、1024 槽字形哈希缓存、cmap 二分、视口剔除。
+# 源码针旧树必 FAIL; 平移帧与全量重绘像素差探针 (qemu)
+# 阈值 2000/2592000 (AA 边缘), 旧树无平移路径针先 FAIL。
+for needle in "方法 滚动平移" "保留帧有效" "测量缓存查询" \
+    "绘制视口有效" "宽缓存表"; do
+    grep -rq "$needle" stdlib-t-hui/ || {
+        echo "FAIL scroll perf missing $needle"; exit 1; }
+done
+# 阶段 D: 字形缓存 1024 直映射扩 2048 二路组相联 LRU,
+# 旧树只有 [1024] 本针必 FAIL。
+grep -q "HUI字形位图\[2048\]" stdlib-t-hui/字形.t || {
+    echo "FAIL glyph cache not 2048-slot 2-way (stage D)"; exit 1; }
+if grep -q "HUI字形位图\[96\]" stdlib-t-hui/字形.t; then
+    echo "FAIL glyph cache still 96-slot thrash"; exit 1
+fi
+cat >"$TMP/hui-blit-stub.t" <<'TEOF'
+包名 探针.平移桩
+
+@全局类
+类 HUI安卓测量
+	@静态
+	方法 测量宽度(文本内容 : 文本, 字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 HUI字形.测量宽度(文本内容, 字号, 粗体)
+	结束 方法
+	@静态
+	方法 测量高度(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 字号 * 1.2
+	结束 方法
+	@静态
+	方法 测量上升(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 -字号 * 0.94
+	结束 方法
+结束 类
+
+类 HUI窗口
+	@静态
+	变量 光标闪烁可见 : 逻辑型 = 真
+	变量 浮层 : 组件基类?
+	变量 下一登记窗口 : HUI窗口?
+	变量 刷新请求数 : 整数 = 0
+	方法 完成关闭浮层(浮层 : 组件基类)
+	结束 方法
+	方法 请求刷新显示()
+		刷新请求数 = 刷新请求数 + 1
+	结束 方法
+	方法 取根布局() : 组件基类
+		返回 空
+	结束 方法
+	方法 浮层索引(组件 : 组件基类) : 整数
+		如果 浮层 != 空 且 浮层 == 组件 则
+			返回 0
+		结束 如果
+		返回 -1
+	结束 方法
+	方法 显示浮层(组件 : 组件基类)
+		浮层 = 组件
+	结束 方法
+	方法 关闭浮层()
+		浮层 = 空
+	结束 方法
+	方法 取浮层() : 组件基类
+		返回 浮层
+	结束 方法
+	方法 设置焦点(组件 : 组件基类)
+	结束 方法
+	方法 显示工具提示(文本内容 : 文本, 横 : 小数, 纵 : 小数)
+	结束 方法
+结束 类
+
+// B2 输入.t 平台引用桩（Linux 语义探针无平台桥）：
+// 剪贴板内存实现，长按/时间空转。
+@全局类
+类 HUI安卓宿主
+	@静态
+	变量 剪贴板内容 : 文本 = [[]]
+	@静态
+	方法 写剪贴板(文本内容 : 文本)
+		剪贴板内容 = 文本内容
+	结束 方法
+	@静态
+	方法 读剪贴板() : 文本
+		返回 剪贴板内容
+	结束 方法
+	@静态
+	方法 延迟长按(代次 : 整数)
+	结束 方法
+结束 类
+
+@全局类
+类 HUI原生输入法宿主
+	@静态
+	方法 写剪贴板(文本内容 : 文本)
+		HUI安卓宿主.写剪贴板(文本内容)
+	结束 方法
+	@静态
+	方法 读剪贴板() : 文本
+		返回 HUI安卓宿主.读剪贴板()
+	结束 方法
+	@静态
+	方法 延迟长按(代次 : 整数)
+	结束 方法
+结束 类
+
+TEOF
+cat >"$TMP/hui-blit.t" <<'TEOF'
+包名 探针.平移
+
+类 启动类
+	@静态
+	变量 根 : 纵向布局?
+	@静态
+	变量 滚 : 滚动容器?
+
+	@静态
+	方法 画一帧(画布 : HUI光栅画布)
+		画布.填充(主题.背景色)
+		根.测量(411.428, 914.285)
+		根.排布(0.0, 0.0, 411.428, 914.285)
+		根.绘制(画布)
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		根 = 创建 纵向布局
+		变量 顶 : 间隔 = 创建 间隔
+		顶.高度 = 56.0
+		滚 = 创建 滚动容器
+		滚.权重 = 1.0
+		变量 内容 : 纵向布局 = 创建 纵向布局
+		内容.间距 = 14.0
+		内容.内边距 = 20.0
+		变量 i : 整数 = 0
+		循环(i < 24)
+			变量 钮 : 按钮组件 = 创建 按钮组件
+			钮.文本 = [[设置条目]] + i.到文本()
+			钮.宽度 = -1.0
+			内容.添加组件(钮)
+			i = i + 1
+		结束 循环
+		滚.添加组件(内容)
+		变量 底 : 间隔 = 创建 间隔
+		底.高度 = 64.0
+		根.添加组件(顶)
+		根.添加组件(滚)
+		根.添加组件(底)
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(1080, 2400, 2.625, 0, 0)
+		变量 最大差异 : 整数 = 0
+		变量 轮 : 整数 = 0
+		循环(轮 < 3)
+			变量 起偏移 : 小数 = 100.0 + 轮 * 137.0
+			变量 止偏移 : 小数 = 起偏移 + 63.0
+			如果 轮 == 1 则
+				止偏移 = 起偏移 - 47.0
+			结束 如果
+			滚.滚动偏移 = 起偏移
+			根.标记绘制脏()
+			画一帧(画布)
+			画布.记录呈现帧(假)
+			滚.滚动偏移 = 止偏移
+			根.测量(411.428, 914.285)
+			组件基类.滚动容器数 = 0
+			根.排布(0.0, 0.0, 411.428, 914.285)
+			画布.保存状态()
+			画布.裁剪矩形(组件基类.滚动视口左, 组件基类.滚动视口上, 组件基类.滚动视口宽, 组件基类.滚动视口高)
+			组件基类.滚动容器登记.绘制(画布)
+			画布.恢复状态()
+			画布.记录呈现帧(假)
+			变量 数据 : 整数[] = 画布.取像素()
+			变量 副本 : 整数[1080 * 2400]
+			i = 0
+			循环(i < 1080 * 2400)
+				副本[i] = 数据[i]
+				i = i + 1
+			结束 循环
+			根.标记绘制脏()
+			画一帧(画布)
+			变量 差异 : 整数 = 0
+			i = 0
+			循环(i < 1080 * 2400)
+				如果 数据[i] != 副本[i] 则
+					差异 = 差异 + 1
+				结束 如果
+				i = i + 1
+			结束 循环
+			控制台.输出行([[平移差异]] + 轮.到文本() + [[=]] + 差异.到文本())
+			如果 差异 > 最大差异 则
+				最大差异 = 差异
+			结束 如果
+			轮 = 轮 + 1
+		结束 循环
+		控制台.输出行([[平移差异最大值=]] + 最大差异.到文本())
+		如果 最大差异 > 2000 则
+			返回 1
+		结束 如果
+		// 合成修复: 保留帧恢复, 滚动帧只绘滚动容器子树
+		// (裁剪视口平移+露出带), 视口外 alpha 顶栏多帧
+		// 不叠加; 滚动帧与全量重绘像素等价 (AA 阈值)。
+		// 旧树保留帧禁用/填充跳过整树重绘必 FAIL。
+		滚.滚动偏移 = 200.0
+		根.标记绘制脏()
+		画一帧(画布)
+		画布.记录呈现帧(假)
+		如果 画布.保留帧可用() == 假 则
+			控制台.输出行([[保留帧未恢复=呈现后不可用]])
+			返回 1
+		结束 如果
+		如果 画布.保存底图() == 假 或 画布.恢复底图() == 假 则
+			控制台.输出行([[保留帧未恢复=底图不可用]])
+			返回 1
+		结束 如果
+		变量 数据顶 : 整数[] = 画布.取像素()
+		变量 顶像素 : 整数 = 数据顶[20 * 1080 + 100]
+		变量 滚动差异 : 整数 = 0
+		变量 帧 : 整数 = 0
+		循环(帧 < 5)
+			滚.滚动偏移 = 200.0 + (帧 + 1) * 37.0
+			根.测量(411.428, 914.285)
+			组件基类.滚动容器数 = 0
+			根.排布(0.0, 0.0, 411.428, 914.285)
+			画布.保存状态()
+			画布.裁剪矩形(组件基类.滚动视口左, 组件基类.滚动视口上, 组件基类.滚动视口宽, 组件基类.滚动视口高)
+			组件基类.滚动容器登记.绘制(画布)
+			画布.恢复状态()
+			画布.记录呈现帧(假)
+			帧 = 帧 + 1
+		结束 循环
+		如果 数据顶[20 * 1080 + 100] != 顶像素 则
+			控制台.输出行([[顶栏alpha叠加=]] + 顶像素.到文本() + [[/]] + 数据顶[20 * 1080 + 100].到文本())
+			返回 1
+		结束 如果
+		变量 副本滚 : 整数[1080 * 2400]
+		i = 0
+		循环(i < 1080 * 2400)
+			副本滚[i] = 数据顶[i]
+			i = i + 1
+		结束 循环
+		根.标记绘制脏()
+		画一帧(画布)
+		i = 0
+		循环(i < 1080 * 2400)
+			如果 数据顶[i] != 副本滚[i] 则
+				滚动差异 = 滚动差异 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		控制台.输出行([[滚动帧差异=]] + 滚动差异.到文本())
+		如果 滚动差异 > 2000 则
+			返回 1
+		结束 如果
+		控制台.输出行([[保留帧禁用=通过]])
+		变量 遮罩笔 : HUI画笔 = HUI绘制工具.配置画笔(HUI颜色.修改透明度(0XFF000000, 128), 16.0, 假)
+		画布.画矩形(0.0, 0.0, 411.428, 914.285, 遮罩笔)
+		变量 数据二 : 整数[] = 画布.取像素()
+		变量 角一 : 整数 = 数据二[1000]
+		画布.填充(主题.背景色)
+		画布.画矩形(0.0, 0.0, 411.428, 914.285, 遮罩笔)
+		变量 角二 : 整数 = 数据二[1000]
+		控制台.输出行([[遮罩角=]] + 角一.到文本() + [[/]] + 角二.到文本())
+		如果 角一 != 角二 则
+			返回 1
+		结束 如果
+		// 脏归属: 根树标脏增全绘、浮层树只增浮层、
+		// 游离不增全绘。
+		组件基类.根组件登记 = 根
+		变量 浮层钮 : 按钮组件 = 创建 按钮组件
+		组件基类.浮层根组件 = 浮层钮
+		变量 全绘前 : 整数 = 组件基类.全绘代次
+		变量 浮层前 : 整数 = 组件基类.浮层代次
+		浮层钮.标记绘制脏()
+		如果 组件基类.全绘代次 != 全绘前 或 组件基类.浮层代次 != 浮层前 + 1 则
+			控制台.输出行([[浮层脏归属失败]])
+			返回 1
+		结束 如果
+		变量 游离钮 : 按钮组件 = 创建 按钮组件
+		游离钮.标记绘制脏()
+		如果 组件基类.全绘代次 != 全绘前 则
+			控制台.输出行([[游离脏归属失败]])
+			返回 1
+		结束 如果
+		根.标记绘制脏()
+		如果 组件基类.全绘代次 != 全绘前 + 1 则
+			控制台.输出行([[根脏归属失败]])
+			返回 1
+		结束 如果
+		// 脏区回退 (device62 亲测严重残影): 根树标脏后
+		// 保留帧必须不可用, 下一帧全量重绘; 50b6016
+		// 旧路标脏后保留帧仍可用走局部对账, 本探针必
+		// FAIL。呈现登记不得追认代次吞掉标脏。
+		组件基类.浮层根组件 = 空
+		根.标记绘制脏()
+		画一帧(画布)
+		画布.记录呈现帧(假)
+		如果 画布.保留帧可用() == 假 则
+			控制台.输出行([[保留帧未恢复=全量帧后不可用]])
+			返回 1
+		结束 如果
+		变量 内容二 : 组件基类 = 滚.取子组件(0)
+		变量 钮一 : 按钮组件 = 内容二.取子组件(0)
+		变量 钮二 : 按钮组件 = 内容二.取子组件(1)
+		钮一.文本 = [[全量条目]]
+		钮二.标记绘制脏()
+		如果 画布.保留帧可用() 则
+			控制台.输出行([[脏区残影回归=标脏后保留帧仍可用]])
+			返回 1
+		结束 如果
+		画一帧(画布)
+		画布.记录呈现帧(假)
+		变量 数据三 : 整数[] = 画布.取像素()
+		变量 副本二 : 整数[1080 * 2400]
+		i = 0
+		循环(i < 1080 * 2400)
+			副本二[i] = 数据三[i]
+			i = i + 1
+		结束 循环
+		根.标记绘制脏()
+		画一帧(画布)
+		变量 全量差异 : 整数 = 0
+		i = 0
+		循环(i < 1080 * 2400)
+			如果 数据三[i] != 副本二[i] 则
+				全量差异 = 全量差异 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		控制台.输出行([[全量差异=]] + 全量差异.到文本())
+		如果 全量差异 > 10 则
+			返回 1
+		结束 如果
+		// 不透明填充像素 (原生原语/主机回退同值)。
+		画布.填充(0XFF112233)
+		如果 数据三[0] != 画布.交换红蓝(0XFF112233) 或 数据三[1080 * 2400 - 1] != 画布.交换红蓝(0XFF112233) 则
+			控制台.输出行([[填充像素失败]])
+			返回 1
+		结束 如果
+		变量 红笔 : HUI画笔 = HUI绘制工具.配置画笔(0XFFFF0000, 16.0, 假)
+		画布.画矩形(10.0, 10.0, 100.0, 50.0, 红笔)
+		如果 数据三[40 * 1080 + 100] != 画布.交换红蓝(0XFFFF0000) 则
+			控制台.输出行([[矩形填充像素失败]])
+			返回 1
+		结束 如果
+		控制台.输出行([[保留帧禁用探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-blit-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/滚动.t stdlib-t-hui/按钮.t stdlib-t-hui/文本.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-blit.t" \
+    -o "$TMP/hui-blit" >"$TMP/hui-blit.build.log" 2>&1 || {
+    echo "FAIL blit probe build"; tail -5 "$TMP/hui-blit.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-blit" >"$TMP/hui-blit.out" 2>&1 || {
+    echo "FAIL blit probe pixel diff"; cat "$TMP/hui-blit.out"; exit 1; }
+grep -q "平移差异最大值=" "$TMP/hui-blit.out" || {
+    echo "FAIL blit probe no diff report"; cat "$TMP/hui-blit.out"; exit 1; }
+grep -q "全量差异=" "$TMP/hui-blit.out" || {
+    echo "FAIL dirty-rect rollback probe"; cat "$TMP/hui-blit.out"; exit 1; }
+grep -q "保留帧禁用探针=通过" "$TMP/hui-blit.out" || {
+    echo "FAIL retained-frame disabled/dirty routing probe"; cat "$TMP/hui-blit.out"; exit 1; }
+echo "PASS scroll-frame compositing + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 滚动帧差异 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 全量差异 "$TMP/hui-blit.out")"
+
+# 语义桥 S0/S1 (2026-12-22): schema/角色动作表扩、组件
+# 基类语义标识+值/状态/动作虚拟、编译器字段路径注入+
+# 标识参数校验、新语义.t 帧生成+快照JSON+diff、安卓
+# 无障碍改吃帧。源码针旧树必 FAIL（无 语义.t/取语义值/
+# 生成帧/标识校验），新树 PASS；行为靠无头探针 JSON
+# 对账（python 解析快照/diff 独立断言）。
+for needle in "类 HUI语义桥" "方法 生成帧" "方法 快照JSON" "方法 差分JSON"; do
+    grep -q "$needle" stdlib-t-hui/语义.t || {
+        echo "FAIL semantic frame missing $needle (S0/S1)"; exit 1; }
+done
+for needle in "方法 取语义值" "方法 取语义状态" "方法 取语义动作" \
+    "方法 处理语义动作" "属性读 语义标识" "常量 容器 : 整数 = 16"; do
+    grep -q "$needle" stdlib-t-hui/动画.t stdlib-t-hui/核心.t || {
+        echo "FAIL semantic base missing $needle (S0)"; exit 1; }
+done
+grep -q "HUI语义桥.生成帧" stdlib-t-hui/平台桥.t || {
+    echo "FAIL a11y not eating semantic frame (S1)"; exit 1; }
+if grep -q "方法 收集语义" stdlib-t-hui/平台桥.t; then
+    echo "FAIL old a11y traversal still present (S1)"; exit 1
+fi
+# device71 回归: 420dpi 虚拟屏上宿主 Resources 仍报
+# 320dpi (density=2.0), bounds 行距 108px 按 2.625 仅
+# 41.1dp、bounds 中心点按命中上方行。密度须取宿主所在
+# Display metrics, 清单须声明 supports-screens
+# anyDensity 关兼容缩放; 旧树/旧包无 getDisplay/
+# supports-screens 必 FAIL, 新包 PASS。
+grep -q "huiHostView.getDisplay()" stdlib-t-hui/平台桥.t || {
+    echo "FAIL density not from host display (device71)"; exit 1; }
+grep -q "display.getMetrics(compat)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL density not from display metrics (device71)"; exit 1; }
+# device72 回归: getMetrics 是应用兼容口径 (仍 320dpi),
+# 密度须取 getRealMetrics; 且 component.property 片段
+# (浏览框组件 configChanges) 曾覆盖 carrier 0x1F90 为
+# 0x6A0 丢 density 位致兼容缩放, manifest 合并须并集
+# (0x1F90|0x6A0=0x1FB0)。旧树/旧包无 getRealMetrics、
+# 清单 configChanges=0x6A0 必 FAIL, 新包 PASS。
+grep -q "display.getRealMetrics(metrics)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL density not from real display metrics (device72)"; exit 1; }
+grep -q "applyComponentProp" src/manifest/manifest.cpp || {
+    echo "FAIL configChanges union merge missing (device72)"; exit 1; }
+# device73 回归: ':' 转换优先级 10 高于 '*' 9,
+# (节点.左 * 密度 : 整数) 先把密度 2.625 截成 2 再乘,
+# bounds 行距恒 108px。乘积须先括号再转换; 旧树无
+# ((节点.左 * 密度) : 整数) 必 FAIL, 新树 PASS。
+grep -q "((节点.左 \* 密度) : 整数)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL bounds cast truncates density first (device73)"; exit 1; }
+grep -q "((组件基类.滚动视口左 \* 密度) : 整数)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL scroll region cast truncates density first (device73)"; exit 1; }
+if grep -rqE '\* 密度 : 整数' stdlib-t-hui/; then
+    echo "FAIL unparenthesised density cast remains (device73)"; exit 1
+fi
+grep -q 'supports-screens android:anyDensity="true"' \
+    stdlib-t-hui/平台桥.t || {
+    echo "FAIL manifest lacks supports-screens anyDensity (device71)"; exit 1; }
+for carrier in activity native; do
+    unzip -p "$TMP/settings-$carrier.apk" AndroidManifest.xml \
+        >"$TMP/manifest-$carrier.xml" 2>/dev/null || true
+    grep -aq "supports-screens" "$TMP/manifest-$carrier.xml" || {
+        echo "FAIL settings $carrier manifest lacks supports-screens (device71)"
+        exit 1; }
+    grep -aq "anyDensity" "$TMP/manifest-$carrier.xml" || {
+        echo "FAIL settings $carrier manifest lacks anyDensity (device71)"
+        exit 1; }
+    # configChanges 并集值 0x1FB0 小端入 AXML typed value;
+    # 旧包为覆盖值 0x6A0。
+    python3 - "$TMP/manifest-$carrier.xml" <<'PYEOF' || {
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+sys.exit(0 if struct.pack("<I", 0x1FB0) in data else 1)
+PYEOF
+        echo "FAIL settings $carrier configChanges not union 0x1FB0 (device72)"
+        exit 1; }
+done
+echo "PASS density from host display + anyDensity (device71 regression)"
+grep -q "setVisibleToUser(visible)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL a11y visibleToUser not from clipped bounds (device70)"; exit 1; }
+# device82 bounds 跟随收缩: 同步每帧发 content-changed
+# 事件 (光标闪烁亦发) 致 uiautomator dump 等不到 idle
+# 读旧 XML; 帧版本不变跳过同步+事件。旧树无此字段 FAIL。
+grep -q "上次无障碍版本" stdlib-t-hui/平台桥.t || {
+    echo "FAIL a11y sync not version-deduped (device82)"; exit 1; }
+grep -q "方法 取语义提示" stdlib-t-hui/动画.t stdlib-t-hui/核心.t || {
+    echo "FAIL semantic hint/selection surface missing (device70)"; exit 1; }
+grep -q "duplicate semantic identifier" src/ir/t_lowering.cpp || {
+    echo "FAIL compiler identifier uniqueness missing (S0)"; exit 1; }
+grep -q "语义字段路径" src/ir/t_lowering.cpp || {
+    echo "FAIL compiler field-path injection missing (S0)"; exit 1; }
+if command -v strings >/dev/null 2>&1 && [ -s "$TMP/classes.dex" ]; then
+    # device69 回归: 虚拟节点无 source 身份, dump 中
+    # checkable/checked/password/scrollable 全 0; 旧包 DEX
+    # 无 setSource/setBoundsInScreen 必 FAIL, 新包 PASS。
+    # device70 回归: bounds 恒 visible+全矩形、密度取
+    # Application (主屏口径)、editable 无 hint/selection
+    # 标准面; 旧包 DEX 无 setHintText/setTextSelection/
+    # huiSemVisibleBounds 必 FAIL, 新包 PASS。
+    # device71 回归: 密度取 Resources 报 320dpi 而非
+    # 虚拟屏 420dpi; 旧包 DEX 无 getMetrics 必 FAIL
+    # (getDisplay 是 getDisplayMetrics 子串, 不作针),
+    # 新包 PASS。
+    for needle in huiSemValues setCheckable setPassword setEditable \
+        setSource setBoundsInScreen setHintText setTextSelection \
+        huiSemVisibleBounds huiSemHints getMetrics getRealMetrics; do
+        grep -aq "$needle" "$TMP/classes.dex" || {
+            echo "FAIL a11y frame node fields missing $needle"; exit 1; }
+    done
+    echo "PASS a11y eats frame (value/state/action in activity dex)"
+fi
+cat >"$TMP/hui-sem-stub.t" <<'TEOF'
+包名 探针.语义桩
+
+@全局类
+类 探针记录
+	@静态
+	变量 开关事件 : 整数 = 0
+	@静态
+	变量 按钮事件 : 整数 = 0
+	@静态
+	变量 姓名事件 : 整数 = 0
+	@静态
+	变量 滑杆事件 : 整数 = 0
+	@静态
+	变量 下拉事件 : 整数 = 0
+	@静态
+	变量 列表事件 : 整数 = 0
+结束 类
+
+@全局类
+类 HUI安卓测量
+	@静态
+	方法 测量宽度(文本内容 : 文本, 字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 文本内容.长度 * 字号 * 0.6
+	结束 方法
+	@静态
+	方法 测量高度(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 字号 * 1.2
+	结束 方法
+	@静态
+	方法 测量上升(字号 : 小数, 粗体 : 逻辑型) : 小数
+		返回 -字号 * 0.94
+	结束 方法
+结束 类
+
+类 HUI窗口
+	@静态
+	变量 光标闪烁可见 : 逻辑型 = 真
+	变量 根布局 : 组件基类?
+	变量 浮层栈 : 组件基类[8]
+	变量 浮层栈数 : 整数 = 0
+	变量 焦点组件 : 组件基类?
+	变量 计时次数 : 整数 = 0
+	变量 末计时种类 : 整数 = 0
+	变量 末计时代次 : 整数 = 0
+	变量 末计时毫秒 : 整数 = 0
+	变量 刷新请求数 : 整数 = 0
+	变量 下一登记窗口 : HUI窗口?
+	方法 完成关闭浮层(浮层 : 组件基类)
+	结束 方法
+	方法 请求刷新显示()
+		刷新请求数 = 刷新请求数 + 1
+	结束 方法
+	方法 显示工具提示(文本内容 : 文本, 横 : 小数, 纵 : 小数)
+	结束 方法
+	方法 设置根布局(根 : 组件基类)
+		根布局 = 根
+		组件基类.登记窗口(本对象)
+		组件基类.根组件登记 = 根
+	结束 方法
+	方法 登记根布局(根 : 组件基类)
+		根布局 = 根
+		组件基类.登记窗口(本对象)
+	结束 方法
+	方法 浮层索引(组件 : 组件基类) : 整数
+		变量 i : 整数 = 0
+		循环(i < 浮层栈数)
+			变量 槽 : 组件基类 = 浮层栈[i]
+			如果 槽 == 组件 则
+				返回 i
+			结束 如果
+			i = i + 1
+		结束 循环
+		返回 -1
+	结束 方法
+	方法 取根布局() : 组件基类
+		返回 根布局
+	结束 方法
+	方法 显示浮层(组件 : 组件基类)
+		变量 i : 整数 = 0
+		循环(i < 浮层栈数)
+			如果 浮层栈[i] == 组件 则
+				返回()
+			结束 如果
+			i = i + 1
+		结束 循环
+		如果 浮层栈数 < 8 则
+			浮层栈[浮层栈数] = 组件
+			浮层栈数 = 浮层栈数 + 1
+			组件基类.浮层根组件 = 组件
+		结束 如果
+	结束 方法
+	方法 关闭浮层()
+		如果 浮层栈数 > 0 则
+			关闭指定浮层(浮层栈[浮层栈数 - 1])
+		结束 如果
+	结束 方法
+	方法 关闭指定浮层(组件 : 组件基类)
+		变量 i : 整数 = 0
+		循环(i < 浮层栈数)
+			如果 浮层栈[i] == 组件 则
+				变量 j : 整数 = i
+				循环(j < 浮层栈数 - 1)
+					浮层栈[j] = 浮层栈[j + 1]
+					j = j + 1
+				结束 循环
+				浮层栈数 = 浮层栈数 - 1
+				浮层栈[浮层栈数] = 空
+				组件基类.浮层根组件 = 取浮层()
+				组件.浮层已关闭()
+				返回()
+			结束 如果
+			i = i + 1
+		结束 循环
+	结束 方法
+	方法 取浮层() : 组件基类
+		如果 浮层栈数 <= 0 则
+			返回 空
+		结束 如果
+		返回 浮层栈[浮层栈数 - 1]
+	结束 方法
+	方法 取浮层数量() : 整数
+		返回 浮层栈数
+	结束 方法
+	方法 设置焦点(组件 : 组件基类)
+		焦点组件 = 组件
+	结束 方法
+	方法 取焦点组件() : 组件基类
+		返回 焦点组件
+	结束 方法
+	方法 排呈现计时(种类 : 整数, 代次 : 整数, 毫秒 : 整数)
+		计时次数 = 计时次数 + 1
+		末计时种类 = 种类
+		末计时代次 = 代次
+		末计时毫秒 = 毫秒
+	结束 方法
+结束 类
+
+// B2 输入.t 平台引用桩（Linux 语义探针无平台桥）。
+@全局类
+类 HUI安卓宿主
+	@静态
+	变量 剪贴板内容 : 文本 = [[]]
+	@静态
+	方法 写剪贴板(文本内容 : 文本)
+		剪贴板内容 = 文本内容
+	结束 方法
+	@静态
+	方法 读剪贴板() : 文本
+		返回 剪贴板内容
+	结束 方法
+	@静态
+	方法 延迟长按(代次 : 整数)
+	结束 方法
+结束 类
+
+@全局类
+类 HUI原生输入法宿主
+	@静态
+	方法 写剪贴板(文本内容 : 文本)
+		HUI安卓宿主.写剪贴板(文本内容)
+	结束 方法
+	@静态
+	方法 读剪贴板() : 文本
+		返回 HUI安卓宿主.读剪贴板()
+	结束 方法
+	@静态
+	方法 延迟长按(代次 : 整数)
+	结束 方法
+结束 类
+TEOF
+cat >"$TMP/hui-sem.t" <<'TEOF'
+包名 探针.语义
+
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[settings.root]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+	@组件配置({标题=[[HUI 设置]], 显示返回=真, 标识=[[settings.topbar]]}, 父布局=主布局)
+	变量 顶栏组件 : 顶栏
+	@组件配置({权重=1, 标识=[[settings.scroll]]}, 父布局=主布局)
+	变量 滚动区 : 滚动容器
+	@组件配置({间距=14, 内边距=20, 标识=[[settings.content]]}, 父布局=滚动区)
+	变量 内容布局 : 纵向布局
+	@组件配置({文本=[[就绪]], 字号=14, 标识=[[settings.status]]}, 父布局=内容布局)
+	变量 状态文本 : 文本组件
+	@组件配置({标签=[[姓名]], 提示文本=[[请输入姓名]], 文本=[[结绳]], 标识=[[settings.name]]}, 父布局=内容布局)
+	变量 姓名输入 : 输入框
+	@组件配置({标签=[[密码]], 提示文本=[[请输入密码]], 密码=真, 文本=[[secret123]], 标识=[[settings.password]]}, 父布局=内容布局)
+	变量 密码输入 : 输入框
+	@组件配置({标签=[[主题]], 选项=[[MD亮|MD暗|HUI亮|HUI暗]], 选中索引=0, 标识=[[settings.theme]]}, 父布局=内容布局)
+	变量 主题下拉 : 下拉选择
+	@组件配置({文本=[[深色模式]], 标识=[[settings.dark]]}, 父布局=内容布局)
+	变量 深色开关 : 开关组件
+	@组件配置({最小值=0, 最大值=100, 值=60, 宽度=-1, 标识=[[settings.volume]]}, 父布局=内容布局)
+	变量 音量滑杆 : 滑杆
+	@组件配置({标题文本=[[条目一|条目二|条目三|条目四|条目五|条目六|条目七|条目八]], 项目数量=100, 高度=224, 宽度=-1, 标识=[[settings.items]]}, 父布局=内容布局)
+	变量 条目列表 : 虚拟列表
+	@组件配置({文本=[[打开对话框]], 宽度=-1, 标识=[[settings.dialog.open]]}, 父布局=内容布局)
+	变量 对话框按钮 : 按钮组件
+	@组件配置({选项文本=[[首页|发现|我的]], 选中索引=0, 标识=[[settings.bottom]]}, 父布局=主布局)
+	变量 底部栏 : 底栏
+
+	事件 深色开关:选中改变()
+		探针记录.开关事件 = 探针记录.开关事件 + 1
+	结束 事件
+	事件 对话框按钮:被单击()
+		探针记录.按钮事件 = 探针记录.按钮事件 + 1
+	结束 事件
+	事件 姓名输入:文本改变()
+		探针记录.姓名事件 = 探针记录.姓名事件 + 1
+	结束 事件
+	事件 音量滑杆:值改变()
+		探针记录.滑杆事件 = 探针记录.滑杆事件 + 1
+	结束 事件
+	事件 主题下拉:选中改变()
+		探针记录.下拉事件 = 探针记录.下拉事件 + 1
+	结束 事件
+	事件 条目列表:选中改变()
+		探针记录.列表事件 = 探针记录.列表事件 + 1
+	结束 事件
+结束 类
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口 : 启动窗口 = 创建 启动窗口
+		变量 游离 : 文本组件 = 创建 文本组件
+		游离.文本 = [[游离文本]]
+		窗口.内容布局.添加组件(游离)
+		变量 长文本 : 文本组件 = 创建 文本组件
+		变量 长串 : 文本 = [[]]
+		变量 i : 整数 = 0
+		循环(i < 300)
+			长串 = 长串 + [[a]]
+			i = i + 1
+		结束 循环
+		长文本.文本 = 长串
+		窗口.内容布局.添加组件(长文本)
+		变量 根 : 组件基类 = 窗口.取根布局()
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+		变量 帧一 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1000)
+		控制台.输出行([[SNAPSHOT=]] + HUI语义桥.快照JSON(帧一))
+		打印整数([[节点数]], 帧一.数量)
+		打印整数([[版本一]], 帧一.版本)
+		变量 无障碍数 : 整数 = 0
+		i = 0
+		循环(i < 帧一.数量)
+			变量 节点 : HUI语义节点 = 帧一.取节点(i)
+			变量 进树 : 逻辑型 = 真
+			如果 节点.角色 == HUI语义.容器 或 节点.角色 == HUI语义.分割线 则
+				进树 = HUI文本.是否为空(节点.标签) == 假
+			结束 如果
+			如果 节点.角色 == HUI语义.无 且 HUI文本.是否为空(节点.标签) 则
+				进树 = 假
+			结束 如果
+			如果 进树 则
+				无障碍数 = 无障碍数 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		打印整数([[无障碍数]], 无障碍数)
+		变量 帧同 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1010)
+		打印整数([[同帧版本]], 帧同.版本)
+		控制台.输出行([[DIFF0=]] + HUI语义桥.差分JSON(帧一, 帧同))
+		如果 窗口.深色开关.处理语义动作(HUI语义动作.激活, [[]]) == 假 则
+			控制台.输出行([[开关动作失败]])
+			返回 1
+		结束 如果
+		变量 帧二 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1100)
+		打印整数([[版本二]], 帧二.版本)
+		控制台.输出行([[DIFF1=]] + HUI语义桥.差分JSON(帧一, 帧二))
+		打印整数([[开关事件]], 探针记录.开关事件)
+		变量 特殊 : 文本 = [[李]] + HUI文本.码点文本(34) + HUI文本.码点文本(92) + HUI文本.码点文本(10) + [[四]]
+		如果 窗口.姓名输入.处理语义动作(HUI语义动作.设文本, 特殊) == 假 则
+			控制台.输出行([[设文本失败]])
+			返回 1
+		结束 如果
+		窗口.对话框按钮.处理语义动作(HUI语义动作.激活, [[]])
+		窗口.音量滑杆.处理语义动作(HUI语义动作.增加, [[]])
+		窗口.主题下拉.处理语义动作(HUI语义动作.选定, [[2]])
+		变量 条目节点 : HUI语义节点 = 帧二.查找([[settings.items#2]])
+		如果 条目节点 == 空 则
+			控制台.输出行([[条目节点缺失]])
+			返回 1
+		结束 如果
+		条目节点.组件.处理语义动作(HUI语义动作.选定, 条目节点.动作参数)
+		打印整数([[按钮事件]], 探针记录.按钮事件)
+		打印整数([[姓名事件]], 探针记录.姓名事件)
+		打印整数([[滑杆事件]], 探针记录.滑杆事件)
+		打印整数([[下拉事件]], 探针记录.下拉事件)
+		打印整数([[列表事件]], 探针记录.列表事件)
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+		变量 帧三 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1200)
+		控制台.输出行([[SNAPSHOT2=]] + HUI语义桥.快照JSON(帧三))
+		// device82 bounds 跟随键盘收缩: 内容高 914->503.62
+		// 重排布+祖先滚动滚入后, 语义帧 bounds 须报收缩
+		// 后位置 (旧判定 dump bounds 键盘前后同值)。
+		变量 收缩前节点 : HUI语义节点 = 帧三.查找([[settings.dialog.open]])
+		打印整数([[收缩前上]], (收缩前节点.上 : 整数))
+		根.测量(411.0, 503.62)
+		根.排布(0.0, 0.0, 411.0, 503.62)
+		窗口.滚动区.确保子组件可见(窗口.对话框按钮)
+		根.测量(411.0, 503.62)
+		根.排布(0.0, 0.0, 411.0, 503.62)
+		变量 帧缩 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 503.62, 1300)
+		变量 收缩后节点 : HUI语义节点 = 帧缩.查找([[settings.dialog.open]])
+		打印整数([[收缩后上]], (收缩后节点.上 : 整数))
+		打印整数([[收缩后下]], ((收缩后节点.上 + 收缩后节点.高) : 整数))
+		打印整数([[收缩版本]], 帧缩.版本)
+		打印整数([[收缩前版本]], 帧三.版本)
+		HUI语义桥.标记待生成(2000)
+		如果 HUI语义桥.是否静默(2000, 50) 则
+			控制台.输出行([[静默判定失败=待生成仍静默]])
+			返回 1
+		结束 如果
+		变量 帧四 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 2100)
+		如果 HUI语义桥.是否静默(2200, 50) == 假 则
+			控制台.输出行([[静默判定失败=窗口后未静默]])
+			返回 1
+		结束 如果
+		控制台.输出行([[静默判定=通过]])
+		变量 大根 : 纵向布局 = 创建 纵向布局
+		变量 组 : 整数 = 0
+		循环(组 < 4)
+			变量 子布局 : 纵向布局 = 创建 纵向布局
+			i = 0
+			循环(i < 40)
+				变量 项 : 文本组件 = 创建 文本组件
+				项.文本 = [[项]] + i.到文本()
+				子布局.添加组件(项)
+				i = i + 1
+			结束 循环
+			大根.添加组件(子布局)
+			组 = 组 + 1
+		结束 循环
+		大根.测量(411.0, 914.0)
+		大根.排布(0.0, 0.0, 411.0, 914.0)
+		变量 大帧 : HUI语义帧 = HUI语义桥.生成帧(大根, 空, 1.0, 411.0, 914.0, 3000)
+		打印整数([[大帧节点数]], 大帧.数量)
+		控制台.输出行([[语义探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/图标.t "$TMP/hui-sem.t" \
+    -o "$TMP/hui-sem" >"$TMP/hui-sem.build.log" 2>&1 || {
+    echo "FAIL semantic probe build"; tail -5 "$TMP/hui-sem.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-sem" >"$TMP/hui-sem.out" 2>&1 || {
+    echo "FAIL semantic probe run"; cat "$TMP/hui-sem.out"; exit 1; }
+python3 - "$TMP/hui-sem.out" <<'PYEOF' || {
+import json, sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+kv = {}
+snap = snap2 = diff0 = diff1 = None
+for line in lines:
+    if line.startswith('SNAPSHOT2='): snap2 = json.loads(line[10:])
+    elif line.startswith('SNAPSHOT='): snap = json.loads(line[9:])
+    elif line.startswith('DIFF0='): diff0 = json.loads(line[6:])
+    elif line.startswith('DIFF1='): diff1 = json.loads(line[6:])
+    elif '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+assert snap and snap2 and diff0 is not None and diff1, 'missing probe lines'
+nodes = {n['id']: n for n in snap['nodes']}
+assert len(nodes) == len(snap['nodes']) == int(kv['节点数']), 'id not unique'
+assert snap['treeVersion'] == 1 and int(kv['同帧版本']) == 1
+assert diff0['ops'] == [], diff0
+# 字段路径注入 + identifier 身份三层
+dark = nodes['settings.dark']
+assert dark['fieldPath'] == '主布局/滚动区/内容布局/深色开关', dark
+assert dark['idStability'] == 'identifier' and not dark['fragile']
+assert dark['parent'] == 'settings.content' and dark['role'] == 'switch'
+assert nodes['settings.root']['role'] == 'container'
+assert nodes['settings.topbar']['role'] == 'toolbar'
+assert nodes['settings.scroll']['role'] == 'scroll'
+assert 'scrollable' in nodes['settings.scroll']['state']
+assert nodes['settings.status']['role'] == 'text'
+assert nodes['settings.dialog.open']['role'] == 'button'
+assert 'tap' in nodes['settings.dialog.open']['actions']
+# 密码脱敏: value 恒空 + password 状态, 快照无明文
+pw = nodes['settings.password']
+assert pw['value'] == '' and 'password' in pw['state'], pw
+assert 'secret123' not in json.dumps(snap), 'password leaked'
+# 虚拟列表只报可见项 + 总数/首可见
+items = nodes['settings.items']
+assert items['role'] == 'list' and items['itemTotal'] == 100
+assert items['firstVisible'] == 0
+synthetic = [n for n in snap['nodes'] if n['id'].startswith('settings.items#')]
+assert len(synthetic) == 5, len(synthetic)
+assert all(n['role'] == 'listitem' for n in synthetic)
+# 结构路径 fragile + 截断标记
+fragile = [n for n in snap['nodes'] if n['fragile']]
+assert len(fragile) == 2 and all(n['idStability'] == 'fragile' for n in fragile)
+trunc = [n for n in snap['nodes'] if n.get('truncated')]
+assert len(trunc) == 1 and len(trunc[0]['label'].encode()) == 256
+# diff: 切开关只出一条 update
+assert diff1['base'] == 1 and diff1['treeVersion'] == 2
+assert len(diff1['ops']) == 1, diff1
+op = diff1['ops'][0]
+assert op['op'] == 'update' and op['id'] == 'settings.dark'
+assert op['fields']['value'] == 'true'
+assert 'checked' in op['fields']['state']
+assert int(kv['开关事件']) == 1
+# 动作直发: 设文本转义/按钮/滑杆增/下拉选定/列表选定
+n2 = {n['id']: n for n in snap2['nodes']}
+assert n2['settings.name']['value'] == '李"\\\n四', n2['settings.name']
+assert n2['settings.volume']['value'] == '65'
+assert n2['settings.theme']['value'] == 'HUI亮'
+assert n2['settings.items']['value'] == '条目三'
+for k in ('按钮事件', '姓名事件', '滑杆事件', '下拉事件', '列表事件'):
+    assert int(kv[k]) == 1, (k, kv.get(k))
+# device70 bounds/editable: 行序与间距 (boundsDp 绝对
+# 排布坐标), 可见矩形祖先裁剪, hint/selection 标准面
+tops = {k: nodes[k]['boundsDp'][1] for k in
+        ('settings.name','settings.password','settings.theme','settings.dark')}
+assert tops['settings.name'] < tops['settings.password'] < tops['settings.theme'] < tops['settings.dark'], tops
+assert tops['settings.dark'] - tops['settings.name'] > 100, tops
+dv = dark['visibleBoundsDp']; db = dark['boundsDp']
+assert abs(dv[0]-db[0]) < 0.01 and abs(dv[1]-db[1]) < 0.01, (dv, db)
+assert abs(dv[2]-(db[0]+db[2])) < 0.01 and abs(dv[3]-(db[1]+db[3])) < 0.01, (dv, db)
+clipped = [n for n in snap['nodes']
+           if n['visibleBoundsDp'][2] <= n['visibleBoundsDp'][0]
+           or n['visibleBoundsDp'][3] <= n['visibleBoundsDp'][1]
+           or n['visibleBoundsDp'][3] < n['boundsDp'][1] + n['boundsDp'][3] - 0.01]
+assert clipped, 'no ancestor-clipped node (scroll viewport)'
+name = nodes['settings.name']
+assert name.get('hint') == '请输入姓名', name
+assert 'editable' in name['state'] and 'settext' in name['actions'], name
+sel = name.get('selection'); assert sel and sel[0] == sel[1] and 0 <= sel[0] <= 2, name
+assert pw.get('hint') == '请输入密码' and 'selection' not in pw, pw
+# device82 bounds 跟随收缩: 上移入收缩后视口且版本递增
+assert int(kv['收缩后上']) < int(kv['收缩前上']) - 50, kv
+assert int(kv['收缩后下']) <= 512, kv
+assert int(kv['收缩版本']) > int(kv['收缩前版本']), kv
+assert kv.get('静默判定') == '通过'
+assert int(kv['大帧节点数']) == 165, kv['大帧节点数']
+# 无障碍过滤视图与帧一致
+def in_a11y(n):
+    if n['role'] in ('container', 'separator'):
+        return bool(n['label'])
+    if n['role'] == 'none' and not n['label']:
+        return False
+    return True
+assert sum(1 for n in snap['nodes'] if in_a11y(n)) == int(kv['无障碍数'])
+snap_bytes = len([l for l in lines if l.startswith('SNAPSHOT=')][0].encode())
+diff_bytes = len([l for l in lines if l.startswith('DIFF1=')][0].encode())
+print(f"semantic probe nodes={len(snap['nodes'])} snapshot={snap_bytes}B diff1={diff_bytes}B a11y={kv['无障碍数']}")
+PYEOF
+    echo "FAIL semantic probe assertions"; cat "$TMP/hui-sem.out"; exit 1; }
+echo "PASS semantic frame snapshot/diff/actions probe (S0/S1)"
+# B3 选项形态行为探针 (Linux+qemu): 模型拆拼/复制隔离/
+# 禁用清理/顺序无关、浮层翻转几何/滚动钳制/语义子项。
+# 旧树: 文本数组元素赋值 type mismatch 编译失败即旧
+# FAIL (2026-12-22 探针 a/b/c 三形态同错), 新树 PASS。
+# device84 三项偏差同源: 数组接收者成员查找剥 [] 落到
+# 元素类, 文本[] 元素读被安卓基本库 文本.[] (charAt)
+# 劫持, 选项全变空串 (子项标签/选中文本空、组合框点
+# 选落 #0); Linux 基本库 文本无 [] 故主机探针当时绿。
+# 探针内自带 [] 运算符的类复现: 旧树 表[1] 类型被劫
+# 持为整数、编译失败即旧 FAIL, 新树元素值=42。
+cat >"$TMP/hui-options.t" <<'TEOF'
+包名 探针.选项
+
+类 劫持盒子
+	变量 值 : 整数 = 7
+	@运算符重载
+	方法 [](索引 : 整数) : 整数
+		返回 999
+	结束 方法
+结束 类
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		// 数组元素读不得被元素类 [] 运算符劫持 (device84)
+		变量 盒表 : 劫持盒子[] = {创建 劫持盒子, 创建 劫持盒子}
+		盒表[1].值 = 42
+		打印整数([[元素值]], 盒表[1].值)
+		// 禁用项先于选项数组设置 (顺序无关), 重复去重
+		变量 下拉 : 下拉选择 = 创建 下拉选择
+		下拉.禁用项 = {1, 1, 99}
+		变量 表 : 文本[] = {[[甲|乙]], [[丙]], [[丁]]}
+		下拉.选项数组 = 表
+		表[0] = [[被改]]
+		下拉.选中索引 = 0
+		控制台.输出行([[选中文本=]] + 下拉.选中文本)
+		控制台.输出行([[旧读回=]] + 下拉.选项)
+		变量 读回 : 文本[] = 下拉.选项数组
+		读回[1] = [[被改]]
+		控制台.输出行([[复制隔离=]] + 下拉.选项数组[1])
+		打印整数([[禁用数]], 取数组长度(下拉.禁用项))
+		下拉.选中索引 = 1
+		打印整数([[禁用选中]], 下拉.选中索引)
+		打印逻辑([[语义选禁用]], 下拉.处理语义动作(HUI语义动作.选定, [[1]]))
+		打印逻辑([[语义选可用]], 下拉.处理语义动作(HUI语义动作.选定, [[2]]))
+		下拉.处理按键(21, 0)
+		打印整数([[左键跳禁用]], 下拉.选中索引)
+		下拉.处理按键(22, 0)
+		打印整数([[右键跳禁用]], 下拉.选中索引)
+		// 旧文本形态仍可写, 空数组零长
+		下拉.选项 = [[一|二]]
+		控制台.输出行([[旧形态=]] + 下拉.选项数组[1])
+		下拉.选项数组 = {}
+		下拉.禁用项 = {}
+		打印整数([[空选项长]], 取数组长度(下拉.选项数组))
+		打印整数([[空禁用长]], 取数组长度(下拉.禁用项))
+		// 组合框: 含竖线文本命中可用项, 禁用文本不报选中
+		变量 组合 : 组合框 = 创建 组合框
+		组合.选项数组 = {[[红|蓝]], [[禁用色]], [[绿色]]}
+		组合.禁用项 = {1}
+		组合.文本 = [[红|蓝]]
+		打印整数([[组合选中]], 组合.选中索引)
+		组合.文本 = [[禁用色]]
+		打印整数([[组合禁用选中]], 组合.选中索引)
+		打印逻辑([[组合语义选禁用]], 组合.处理语义动作(HUI语义动作.选定, [[1]]))
+		组合.应用选中(2)
+		控制台.输出行([[组合点绿=]] + 组合.选中文本 + [[ #]] + 组合.选中索引.到文本())
+		// 浮层: 24 项底部锚点向上翻转 + 限高滚动
+		变量 长表 : 文本[24]
+		变量 i : 整数 = 0
+		循环(i < 24)
+			长表[i] = [[项]] + (100 + i).到文本()
+			i = i + 1
+		结束 循环
+		变量 模型 : HUI选项模型 = 创建 HUI选项模型
+		模型.设置选项数组(长表)
+		模型.设置禁用项({0, 23})
+		变量 浮层 : HUI选项浮层 = 创建 HUI选项浮层
+		浮层.选项模型 = 模型
+		浮层.当前索引 = 18
+		浮层.高亮索引 = 18
+		浮层.锚左 = 20.0
+		浮层.锚上 = 800.0
+		浮层.锚宽 = 371.0
+		浮层.锚高 = 56.0
+		浮层.排布(0.0, 0.0, 411.0, 914.0)
+		打印逻辑([[底部向上]], 浮层.是否向上展开)
+		打印整数([[底部列表上]], (浮层.列表上() : 整数))
+		打印整数([[底部列表高]], (浮层.列表高() : 整数))
+		打印整数([[最大滚动]], (浮层.最大滚动偏移() : 整数))
+		浮层.设置滚动偏移(99999.0)
+		打印整数([[钳制偏移]], (浮层.滚动偏移 : 整数))
+		打印整数([[首可见]], 浮层.取语义子项首可见())
+		打印整数([[可见数]], 浮层.取语义子项可见数量())
+		打印整数([[子项总数]], 浮层.取语义子项总数())
+		打印逻辑([[禁用子项可用]], 浮层.取语义子项可用(23))
+		打印逻辑([[浮层语义选禁用]], 浮层.处理语义动作(HUI语义动作.选定, [[23]]))
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(浮层, 空, 1.0, 411.0, 914.0, 1000)
+		控制台.输出行([[OPTSNAP=]] + HUI语义桥.快照JSON(帧))
+		// 顶部锚点向下展开, 高度限到下方可用
+		变量 顶浮层 : HUI选项浮层 = 创建 HUI选项浮层
+		顶浮层.选项模型 = 模型
+		顶浮层.当前索引 = 2
+		顶浮层.高亮索引 = 2
+		顶浮层.锚左 = 20.0
+		顶浮层.锚上 = 100.0
+		顶浮层.锚宽 = 371.0
+		顶浮层.锚高 = 56.0
+		顶浮层.排布(0.0, 0.0, 411.0, 914.0)
+		打印逻辑([[顶部向上]], 顶浮层.是否向上展开)
+		打印整数([[顶部列表高]], (顶浮层.列表高() : 整数))
+		控制台.输出行([[选项探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-options.t" \
+    -o "$TMP/hui-options" >"$TMP/hui-options.build.log" 2>&1 || {
+    echo "FAIL B3 options probe build"; tail -5 "$TMP/hui-options.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-options" >"$TMP/hui-options.out" 2>&1 || {
+    echo "FAIL B3 options probe run"; cat "$TMP/hui-options.out"; exit 1; }
+python3 - "$TMP/hui-options.out" <<'PYEOF2' || {
+import json, sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+kv = {}; snap = None
+for line in lines:
+    if line.startswith('OPTSNAP='): snap = json.loads(line[8:])
+    elif '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+assert kv['元素值'] == '42', kv
+assert kv['选中文本'] == '甲|乙', kv
+assert kv['旧读回'] == '甲|乙|丙|丁', kv
+assert kv['复制隔离'] == '丙', kv
+assert kv['禁用数'] == '2', kv
+assert kv['禁用选中'] == '-1' and kv['语义选禁用'] == '0', kv
+assert kv['语义选可用'] == '1', kv
+assert kv['左键跳禁用'] == '0' and kv['右键跳禁用'] == '2', kv
+assert kv['旧形态'] == '二', kv
+assert kv['空选项长'] == '0' and kv['空禁用长'] == '0', kv
+assert kv['组合选中'] == '0' and kv['组合禁用选中'] == '-1', kv
+assert kv['组合语义选禁用'] == '0', kv
+assert kv['组合点绿'] == '绿色 #2', kv
+assert kv['底部向上'] == '1', kv
+assert int(kv['底部列表上']) + int(kv['底部列表高']) <= 800, kv
+assert int(kv['最大滚动']) > 0 and kv['钳制偏移'] == kv['最大滚动'], kv
+assert int(kv['首可见']) > 0 and 0 < int(kv['可见数']) < 24, kv
+assert kv['子项总数'] == '24', kv
+assert kv['禁用子项可用'] == '0' and kv['浮层语义选禁用'] == '0', kv
+assert kv['顶部向上'] == '0' and int(kv['顶部列表高']) == 746, kv
+assert kv.get('选项探针') == '通过', kv
+assert snap, 'missing overlay snapshot'
+labels = [n['label'] for n in snap['nodes']]
+assert '项123' in labels and '项100' not in labels, labels
+disabled = [n for n in snap['nodes'] if n['label'] == '项123'][0]
+assert 'enabled' not in disabled['state'], disabled
+assert not disabled['actions'], disabled
+print(f"B3 options probe first={kv['首可见']} visible={kv['可见数']} maxscroll={kv['最大滚动']}")
+PYEOF2
+    echo "FAIL B3 options probe assertions"; cat "$TMP/hui-options.out"; exit 1; }
+echo "PASS B3 options array/disabled/overlay probe"
+
+
+# B4 呈现逻辑探针 (qemu): 锚定翻转/钳制/限高、菜单禁用
+# 拒选+键盘跳禁用、弹出层翻转+外点关、抽屉限高+遮罩/
+# 把手拖关、对话框多行高度+点遮罩可配+返回取消、提示框
+# 多条独立+代次到时、提示条单条替换+旧计时不误关、浮层
+# 栈关闭指定不误关上层 (桩窗口栈口径同平台桥)。旧树无
+# 呈现.t/新类, 构建必 FAIL。
+cat >"$TMP/hui-presentation.t" <<'TEOF'
+包名 探针.呈现
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口 : HUI窗口 = 创建 HUI窗口
+		变量 根 : 纵向布局 = 创建 纵向布局
+		窗口.设置根布局(根)
+		// 锚定: 下方放得下
+		HUI锚定.计算(20.0, 100.0, 100.0, 40.0, 180.0, 200.0, 411.0, 914.0, 0, 0, 4.0, 8.0)
+		打印整数([[锚定下上]], (HUI锚定.结果上 : 整数))
+		打印逻辑([[锚定下向上]], HUI锚定.结果向上)
+		// 锚定: 底部锚点翻转向上
+		HUI锚定.计算(20.0, 800.0, 100.0, 40.0, 180.0, 200.0, 411.0, 914.0, 0, 0, 4.0, 8.0)
+		打印逻辑([[锚定翻向上]], HUI锚定.结果向上)
+		打印整数([[锚定翻上]], (HUI锚定.结果上 : 整数))
+		// 锚定: 横向钳制 (始对齐右溢出)
+		HUI锚定.计算(350.0, 100.0, 50.0, 40.0, 180.0, 200.0, 411.0, 914.0, 0, 0, 4.0, 8.0)
+		打印整数([[锚定钳左]], (HUI锚定.结果左 : 整数))
+		// 锚定: 中对齐
+		HUI锚定.计算(0.0, 100.0, 411.0, 40.0, 180.0, 200.0, 411.0, 914.0, 0, 1, 4.0, 8.0)
+		打印整数([[锚定中左]], (HUI锚定.结果左 : 整数))
+		// 锚定: 两侧放不下取大侧限高
+		HUI锚定.计算(20.0, 400.0, 100.0, 40.0, 180.0, 900.0, 411.0, 914.0, 0, 0, 4.0, 8.0)
+		打印整数([[锚定限高]], (HUI锚定.结果高 : 整数))
+		打印逻辑([[锚定限向上]], HUI锚定.结果向上)
+		// 锚定: 首选上放不下翻下
+		HUI锚定.计算(20.0, 50.0, 100.0, 40.0, 180.0, 200.0, 411.0, 914.0, 1, 0, 4.0, 8.0)
+		打印逻辑([[锚定首上翻向上]], HUI锚定.结果向上)
+		// 菜单: 禁用/分隔线拒选, 点选关闭
+		变量 菜单 : 菜单组件 = 创建 菜单组件
+		菜单.选项数组 = {[[复制]], [[禁用项]], [[-]], [[粘贴]]}
+		菜单.禁用项 = {1}
+		菜单.显示于矩形(20.0, 100.0, 100.0, 40.0)
+		菜单.排布(0.0, 0.0, 411.0, 914.0)
+		打印整数([[菜单栈数]], 窗口.取浮层数量())
+		打印逻辑([[菜单禁用可用]], 菜单.取语义子项可用(1))
+		打印逻辑([[菜单语义选禁用]], 菜单.处理语义动作(HUI语义动作.选定, [[1]]))
+		打印整数([[菜单禁用后栈数]], 窗口.取浮层数量())
+		变量 禁用纵 : 小数 = 菜单.取语义子项上(1) + 22.0
+		菜单.处理触摸(HUI触摸.按下, 60.0, 禁用纵)
+		菜单.处理触摸(HUI触摸.抬起, 60.0, 禁用纵)
+		打印整数([[菜单点禁用栈数]], 窗口.取浮层数量())
+		打印整数([[菜单点禁用选中]], 菜单.选中索引)
+		变量 粘贴纵 : 小数 = 菜单.取语义子项上(3) + 22.0
+		菜单.处理触摸(HUI触摸.按下, 60.0, 粘贴纵)
+		菜单.处理触摸(HUI触摸.抬起, 60.0, 粘贴纵)
+		打印整数([[菜单点选选中]], 菜单.选中索引)
+		打印整数([[菜单点选栈数]], 窗口.取浮层数量())
+		// 菜单键盘: 下跳过禁用与分隔线, 回车确认; ESC 关闭
+		菜单.选中索引 = -1
+		菜单.显示于矩形(20.0, 100.0, 100.0, 40.0)
+		菜单.排布(0.0, 0.0, 411.0, 914.0)
+		菜单.处理按键(20, 0)
+		菜单.处理按键(66, 0)
+		打印整数([[菜单键盘选中]], 菜单.选中索引)
+		菜单.显示于矩形(20.0, 100.0, 100.0, 40.0)
+		菜单.处理按键(111, 0)
+		打印整数([[菜单ESC栈数]], 窗口.取浮层数量())
+		// 弹出层: 底部锚点翻转 + 外点关闭
+		变量 弹出 : 弹出层 = 创建 弹出层
+		变量 弹出文本 : 文本组件 = 创建 文本组件
+		弹出文本.文本 = [[弹出内容]]
+		弹出.内容组件 = 弹出文本
+		弹出.显示于矩形(20.0, 850.0, 100.0, 40.0)
+		弹出.排布(0.0, 0.0, 411.0, 914.0)
+		打印逻辑([[弹出翻转]], 弹出文本.上 < 850.0)
+		弹出.处理触摸(HUI触摸.按下, 400.0, 100.0)
+		弹出.处理触摸(HUI触摸.抬起, 400.0, 100.0)
+		打印整数([[弹出外点栈数]], 窗口.取浮层数量())
+		// 浮层栈: 关闭指定不误关上层
+		菜单.显示于矩形(20.0, 100.0, 100.0, 40.0)
+		弹出.显示于矩形(20.0, 200.0, 100.0, 40.0)
+		打印整数([[栈双层数]], 窗口.取浮层数量())
+		菜单.关闭自身()
+		打印整数([[栈关下层数]], 窗口.取浮层数量())
+		打印逻辑([[栈顶仍弹出]], 窗口.取浮层() == 弹出)
+		弹出.关闭自身()
+		// 底部抽屉: 限高 85% + 遮罩关闭 + 把手拖关
+		变量 抽屉 : 底部抽屉 = 创建 底部抽屉
+		抽屉.标题 = [[抽屉]]
+		变量 抽屉按钮 : 按钮组件 = 创建 按钮组件
+		抽屉按钮.文本 = [[抽屉按钮]]
+		抽屉.内容组件 = 抽屉按钮
+		抽屉.高度比例 = 0.95
+		抽屉.显示()
+		抽屉.排布(0.0, 0.0, 411.0, 914.0)
+		打印整数([[抽屉限高]], (抽屉.表面高 : 整数))
+		抽屉.处理触摸(HUI触摸.按下, 200.0, 50.0)
+		抽屉.处理触摸(HUI触摸.抬起, 200.0, 50.0)
+		打印整数([[抽屉遮罩栈数]], 窗口.取浮层数量())
+		抽屉.显示()
+		抽屉.排布(0.0, 0.0, 411.0, 914.0)
+		变量 把手纵 : 小数 = 抽屉.表面上 + 10.0
+		抽屉.处理触摸(HUI触摸.按下, 200.0, 把手纵)
+		抽屉.处理触摸(HUI触摸.移动, 200.0, 把手纵 + 100.0)
+		抽屉.处理触摸(HUI触摸.抬起, 200.0, 把手纵 + 100.0)
+		打印整数([[抽屉拖关栈数]], 窗口.取浮层数量())
+		// 对话框: 多行高度 + 自定义内容子节点 + 点遮罩可配
+		变量 单行框 : 对话框组件 = 创建 对话框组件
+		单行框.标题 = [[标题]]
+		单行框.内容 = [[短]]
+		单行框.排布(0.0, 0.0, 411.0, 914.0)
+		打印整数([[对话框单行高]], (单行框.卡片高度() : 整数))
+		变量 对话框 : 对话框组件 = 创建 对话框组件
+		对话框.标题 = [[标题]]
+		对话框.内容 = [[这是一段较长的对话框内容文本用于验证多行换行排版内容应当在卡片宽度内自动换行卡片高度随行数增长而不是单行裁剪继续补充文字确保多行]]
+		变量 输入 : 输入框 = 创建 输入框
+		输入.标签 = [[备注]]
+		对话框.内容组件 = 输入
+		对话框.排布(0.0, 0.0, 411.0, 914.0)
+		打印整数([[对话框多行高]], (对话框.卡片高度() : 整数))
+		打印整数([[对话框子数]], 对话框.取子组件数量())
+		对话框.点遮罩关闭 = 假
+		对话框.显示()
+		对话框.排布(0.0, 0.0, 411.0, 914.0)
+		对话框.处理触摸(HUI触摸.按下, 10.0, 10.0)
+		对话框.处理触摸(HUI触摸.抬起, 10.0, 10.0)
+		打印整数([[对话框遮罩不关栈数]], 窗口.取浮层数量())
+		打印逻辑([[对话框返回处理]], 对话框.处理浮层返回())
+		打印整数([[对话框返回栈数]], 窗口.取浮层数量())
+		// 提示框: 多条独立 + 代次到时 + 关闭全部
+		HUI提示.显示([[甲提示]])
+		变量 甲代次 : 整数 = 窗口.末计时代次
+		打印整数([[提示计时种类]], 窗口.末计时种类)
+		打印整数([[提示计时毫秒]], 窗口.末计时毫秒)
+		HUI提示.显示([[乙提示]])
+		打印整数([[提示双条数]], HUI提示.取数量())
+		HUI提示.到时(甲代次)
+		打印整数([[提示到时后数]], HUI提示.取数量())
+		HUI提示.关闭全部()
+		打印整数([[提示关闭全部数]], HUI提示.取数量())
+		// 提示条: 单条替换 + 旧计时不误关 + 到时关闭
+		变量 条一 : 提示条 = 创建 提示条
+		条一.文本 = [[条一]]
+		条一.显示()
+		变量 条一代次 : 整数 = 窗口.末计时代次
+		打印整数([[提示条计时种类]], 窗口.末计时种类)
+		打印整数([[提示条计时毫秒]], 窗口.末计时毫秒)
+		变量 条二 : 提示条 = 创建 提示条
+		条二.文本 = [[条二]]
+		条二.显示()
+		变量 条二代次 : 整数 = 窗口.末计时代次
+		打印整数([[提示条替换栈数]], 窗口.取浮层数量())
+		打印逻辑([[提示条当前条二]], 提示条.当前提示条 == 条二)
+		提示条.静态到时(条一代次)
+		打印整数([[提示条旧计时栈数]], 窗口.取浮层数量())
+		提示条.静态到时(条二代次)
+		打印整数([[提示条到时栈数]], 窗口.取浮层数量())
+		// device87 偏差回归: 对话框确认/取消与提示条
+		// 动作须有语义子项; 自定义输入框未测量/绘制
+		// 显示后可聚焦须已补 (初始焦点根因)。旧树子项
+		// 总数恒 0、新鲜输入框可聚焦恒假, 本段必 FAIL。
+		变量 焦点框 : 对话框组件 = 创建 对话框组件
+		焦点框.标题 = [[焦点框]]
+		焦点框.内容 = [[内容]]
+		变量 焦点输入 : 输入框 = 创建 输入框
+		焦点输入.标签 = [[备注]]
+		焦点框.内容组件 = 焦点输入
+		打印逻辑([[焦点输入显示前可聚焦]], 焦点输入.可聚焦)
+		焦点框.显示()
+		打印逻辑([[焦点输入显示后可聚焦]], 焦点输入.可聚焦)
+		焦点框.排布(0.0, 0.0, 411.0, 914.0)
+		打印整数([[对话框语义子项数]], 焦点框.取语义子项总数())
+		打印逻辑([[对话框子项零取消]], HUI绘制工具.文本相同(焦点框.取语义子项标签(0), [[取消]]))
+		打印逻辑([[对话框子项一确定]], HUI绘制工具.文本相同(焦点框.取语义子项标签(1), [[确定]]))
+		打印整数([[对话框子项角色]], 焦点框.取语义子项角色(1))
+		打印逻辑([[对话框子项视觉序]], 焦点框.取语义子项左(0) < 焦点框.取语义子项左(1))
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根, 焦点框, 2.625, 411.0, 914.0, 5000)
+		变量 按钮节点数 : 整数 = 0
+		变量 fi : 整数 = 0
+		循环(fi < 帧.数量)
+			变量 节点 : HUI语义节点 = 帧.取节点(fi)
+			如果 节点.角色 == HUI语义.按钮 且 (HUI绘制工具.文本相同(节点.标签, [[确定]]) 或 HUI绘制工具.文本相同(节点.标签, [[取消]])) 则
+				按钮节点数 = 按钮节点数 + 1
+			结束 如果
+			fi = fi + 1
+		结束 循环
+		打印整数([[对话框帧按钮节点数]], 按钮节点数)
+		打印逻辑([[对话框语义选越界]], 焦点框.处理语义动作(HUI语义动作.选定, [[5]]))
+		打印整数([[对话框选越界栈数]], 窗口.取浮层数量())
+		打印逻辑([[对话框语义选取消]], 焦点框.处理语义动作(HUI语义动作.选定, [[0]]))
+		打印整数([[对话框选取消栈数]], 窗口.取浮层数量())
+		焦点框.显示()
+		打印逻辑([[对话框语义选确定]], 焦点框.处理语义动作(HUI语义动作.选定, [[1]]))
+		打印整数([[对话框选确定栈数]], 窗口.取浮层数量())
+		焦点框.取消文本 = [[]]
+		打印整数([[对话框无取消子项数]], 焦点框.取语义子项总数())
+		打印逻辑([[对话框无取消子项确定]], HUI绘制工具.文本相同(焦点框.取语义子项标签(0), [[确定]]))
+		变量 动作条 : 提示条 = 创建 提示条
+		动作条.文本 = [[已删除]]
+		动作条.动作文本 = [[撤销]]
+		动作条.显示()
+		动作条.排布(0.0, 0.0, 411.0, 914.0)
+		打印整数([[提示条语义子项数]], 动作条.取语义子项总数())
+		打印逻辑([[提示条子项撤销]], HUI绘制工具.文本相同(动作条.取语义子项标签(0), [[撤销]]))
+		打印整数([[提示条子项角色]], 动作条.取语义子项角色(0))
+		变量 条帧 : HUI语义帧 = HUI语义桥.生成帧(根, 动作条, 2.625, 411.0, 914.0, 5100)
+		变量 撤销节点数 : 整数 = 0
+		变量 ti : 整数 = 0
+		循环(ti < 条帧.数量)
+			变量 条节点 : HUI语义节点 = 条帧.取节点(ti)
+			如果 条节点.角色 == HUI语义.按钮 且 HUI绘制工具.文本相同(条节点.标签, [[撤销]]) 则
+				撤销节点数 = 撤销节点数 + 1
+			结束 如果
+			ti = ti + 1
+		结束 循环
+		打印整数([[提示条帧撤销节点数]], 撤销节点数)
+		打印逻辑([[提示条语义选动作]], 动作条.处理语义动作(HUI语义动作.选定, [[0]]))
+		打印整数([[提示条选动作栈数]], 窗口.取浮层数量())
+		控制台.输出行([[呈现探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-presentation.t" \
+    -o "$TMP/hui-presentation" >"$TMP/hui-presentation.build.log" 2>&1 || {
+    echo "FAIL B4 presentation probe build"; tail -5 "$TMP/hui-presentation.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-presentation" >"$TMP/hui-presentation.out" 2>&1 || {
+    echo "FAIL B4 presentation probe run"; cat "$TMP/hui-presentation.out"; exit 1; }
+python3 - "$TMP/hui-presentation.out" <<'PYEOF4' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {
+ '锚定下上':'144','锚定下向上':'0','锚定翻向上':'1','锚定翻上':'596',
+ '锚定钳左':'223','锚定中左':'115','锚定限高':'462','锚定限向上':'0',
+ '锚定首上翻向上':'0','菜单栈数':'1','菜单禁用可用':'0',
+ '菜单语义选禁用':'0','菜单禁用后栈数':'1','菜单点禁用栈数':'1',
+ '菜单点禁用选中':'-1','菜单点选选中':'3','菜单点选栈数':'0',
+ '菜单键盘选中':'3','菜单ESC栈数':'0','弹出翻转':'1',
+ '弹出外点栈数':'0','栈双层数':'2','栈关下层数':'1','栈顶仍弹出':'1',
+ '抽屉限高':'776','抽屉遮罩栈数':'0','抽屉拖关栈数':'0',
+ '对话框子数':'2','对话框遮罩不关栈数':'1','对话框返回处理':'1',
+ '对话框返回栈数':'0','提示计时种类':'1','提示计时毫秒':'2000',
+ '提示双条数':'2','提示到时后数':'1','提示关闭全部数':'0',
+ '提示条计时种类':'2','提示条计时毫秒':'4000','提示条替换栈数':'1',
+ '提示条当前条二':'1','提示条旧计时栈数':'1','提示条到时栈数':'0',
+ '焦点输入显示前可聚焦':'0','焦点输入显示后可聚焦':'1',
+ '对话框语义子项数':'2','对话框子项零取消':'1',
+ '对话框子项一确定':'1','对话框子项角色':'1',
+ '对话框子项视觉序':'1','对话框帧按钮节点数':'2',
+ '对话框语义选越界':'0','对话框选越界栈数':'1',
+ '对话框语义选取消':'1','对话框选取消栈数':'0',
+ '对话框语义选确定':'1','对话框选确定栈数':'0',
+ '对话框无取消子项数':'1','对话框无取消子项确定':'1',
+ '提示条语义子项数':'1','提示条子项撤销':'1',
+ '提示条子项角色':'1','提示条帧撤销节点数':'1',
+ '提示条语义选动作':'1','提示条选动作栈数':'0',
+ '呈现探针':'通过'}
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+assert int(kv['对话框多行高']) > int(kv['对话框单行高']) + 60, kv
+print(f"B4 probe dialog single={kv['对话框单行高']} multi={kv['对话框多行高']}")
+PYEOF4
+    echo "FAIL B4 presentation probe assertions"; cat "$TMP/hui-presentation.out"; exit 1; }
+echo "PASS B4 presentation anchor/menu/popup/drawer/dialog/toast/snackbar probe"
+
+# B5 手势逻辑探针 (qemu): 识别器长按/连点/拖动状态机、
+# 滚动仲裁祖先查找 (顶/中/横/嵌套内层到界接力)、停
+# 惯性、独占拖动 (滑杆横/输入获焦)、分页横向。旧树
+# 无 HUI手势识别器/寻找可滚动祖先, 构建必 FAIL。
+cat >"$TMP/hui-gesture.t" <<'TEOF'
+包名 探针.手势
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		// 识别器: 长按到时/移动超容差取消/只触发一次
+		变量 识别器 : HUI手势识别器 = 创建 HUI手势识别器
+		识别器.按下(100.0, 100.0, 1000)
+		打印逻辑([[长按未到时]], 识别器.长按到时(1400))
+		打印逻辑([[长按到时]], 识别器.长按到时(1500))
+		打印逻辑([[长按只一次]], 识别器.长按到时(1600))
+		打印整数([[长按后抬起]], 识别器.抬起(100.0, 100.0, 1600))
+		识别器.按下(100.0, 100.0, 2000)
+		识别器.移动(120.0, 100.0)
+		打印逻辑([[移动后长按]], 识别器.长按到时(2600))
+		打印整数([[拖动抬起]], 识别器.抬起(120.0, 100.0, 2600))
+		// 连点: 间隔内触发, 超间隔不触发, 触发后重置
+		识别器.按下(50.0, 50.0, 3000)
+		打印整数([[首点]], 识别器.抬起(50.0, 50.0, 3050))
+		识别器.按下(55.0, 52.0, 3200)
+		打印整数([[连点]], 识别器.抬起(55.0, 52.0, 3250))
+		识别器.按下(55.0, 52.0, 3350)
+		打印整数([[连点重置后首点]], 识别器.抬起(55.0, 52.0, 3400))
+		识别器.按下(55.0, 52.0, 3900)
+		打印整数([[超间隔点]], 识别器.抬起(55.0, 52.0, 3950))
+		识别器.按下(200.0, 200.0, 4000)
+		打印整数([[超距点]], 识别器.抬起(200.0, 200.0, 4050))
+		// 拖动: 开始/改变/结束位移
+		识别器.按下(10.0, 10.0, 5000)
+		打印整数([[小移]], 识别器.移动(13.0, 12.0))
+		打印整数([[拖动开始]], 识别器.移动(30.0, 10.0))
+		打印整数([[拖动改变]], 识别器.移动(40.0, 25.0))
+		打印整数([[拖动位移横]], (识别器.位移横() : 整数))
+		打印整数([[拖动位移纵]], (识别器.位移纵() : 整数))
+		打印整数([[拖动结束]], 识别器.抬起(40.0, 25.0, 5100))
+		// 滚动仲裁查找: 外层滚动 > 按钮
+		变量 外层 : 滚动容器 = 创建 滚动容器
+		变量 按钮甲 : 按钮组件 = 创建 按钮组件
+		按钮甲.文本 = [[甲]]
+		按钮甲.高度 = 100.0
+		变量 按钮乙 : 按钮组件 = 创建 按钮组件
+		按钮乙.文本 = [[乙]]
+		按钮乙.高度 = 100.0
+		变量 按钮丙 : 按钮组件 = 创建 按钮组件
+		按钮丙.文本 = [[丙]]
+		按钮丙.高度 = 100.0
+		变量 按钮丁 : 按钮组件 = 创建 按钮组件
+		按钮丁.文本 = [[丁]]
+		按钮丁.高度 = 100.0
+		变量 按钮戊 : 按钮组件 = 创建 按钮组件
+		按钮戊.文本 = [[戊]]
+		按钮戊.高度 = 100.0
+		外层.添加组件(按钮甲)
+		外层.添加组件(按钮乙)
+		外层.添加组件(按钮丙)
+		外层.添加组件(按钮丁)
+		外层.添加组件(按钮戊)
+		外层.排布(0.0, 0.0, 400.0, 200.0)
+		打印逻辑([[顶上拖找外层]], 按钮甲.寻找可滚动祖先(0, 1, 假) == 外层)
+		打印逻辑([[顶下拖无祖先]], 按钮甲.寻找可滚动祖先(0, -1, 假) == 空)
+		外层.滚动偏移 = 100.0
+		外层.排布(0.0, 0.0, 400.0, 200.0)
+		打印逻辑([[中下拖找外层]], 按钮甲.寻找可滚动祖先(0, -1, 假) == 外层)
+		打印逻辑([[横拖无祖先]], 按钮甲.寻找可滚动祖先(1, 1, 假) == 空)
+		// 嵌套: 内层列表在外层内, 内层顶下拖外层接力,
+		// 内层可上拖自身优先, 内层到底上拖外层接力
+		变量 内层 : 虚拟列表 = 创建 虚拟列表
+		内层.项目数量 = 20
+		内层.项目高度 = 44.0
+		内层.高度 = 176.0
+		外层.添加组件(内层)
+		外层.排布(0.0, 0.0, 400.0, 200.0)
+		内层.排布(0.0, 0.0, 400.0, 176.0)
+		打印逻辑([[内层顶下拖外层]], 内层.寻找可滚动祖先(0, -1, 真) == 外层)
+		打印逻辑([[内层上拖自身]], 内层.寻找可滚动祖先(0, 1, 真) == 内层)
+		内层.滚动偏移 = 10000.0
+		打印逻辑([[内层到底上拖外层]], 内层.寻找可滚动祖先(0, 1, 真) == 外层)
+		// 停惯性: 内层甩动后按钮停祖先惯性
+		内层.滚动偏移 = 0.0
+		内层.处理触摸(HUI触摸.按下, 100.0, 150.0)
+		内层.处理触摸(HUI触摸.移动, 100.0, 100.0)
+		内层.处理触摸(HUI触摸.抬起, 100.0, 100.0)
+		打印逻辑([[甩动惯性中]], 内层.是否惯性滚动中())
+		打印逻辑([[停祖先惯性]], 内层.停止祖先惯性())
+		打印逻辑([[停后无惯性]], 内层.是否惯性滚动中() == 假)
+		打印逻辑([[再停无惯性]], 内层.停止祖先惯性() == 假)
+		// 独占拖动: 滑杆横向/输入框获焦
+		变量 滑杆实例 : 滑杆 = 创建 滑杆
+		打印逻辑([[滑杆横独占]], 滑杆实例.是否独占拖动(1))
+		打印逻辑([[滑杆纵不独占]], 滑杆实例.是否独占拖动(0) == 假)
+		变量 输入实例 : 输入框 = 创建 输入框
+		打印逻辑([[输入未获焦不独占]], 输入实例.是否独占拖动(0) == 假)
+		输入实例.获得焦点()
+		打印逻辑([[输入获焦独占]], 输入实例.是否独占拖动(0))
+		// 分页横向仲裁
+		变量 分页 : 分页容器 = 创建 分页容器
+		变量 页一 : 纵向布局 = 创建 纵向布局
+		变量 页二 : 纵向布局 = 创建 纵向布局
+		变量 页按钮 : 按钮组件 = 创建 按钮组件
+		页按钮.文本 = [[页内]]
+		页一.添加组件(页按钮)
+		分页.添加组件(页一)
+		分页.添加组件(页二)
+		分页.排布(0.0, 0.0, 400.0, 300.0)
+		打印逻辑([[分页左拖找分页]], 页按钮.寻找可滚动祖先(1, 1, 假) == 分页)
+		打印逻辑([[分页右拖无祖先]], 页按钮.寻找可滚动祖先(1, -1, 假) == 空)
+		控制台.输出行([[手势探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t "$TMP/hui-gesture.t" \
+    -o "$TMP/hui-gesture" >"$TMP/hui-gesture.build.log" 2>&1 || {
+    echo "FAIL B5 gesture probe build"; tail -5 "$TMP/hui-gesture.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-gesture" >"$TMP/hui-gesture.out" 2>&1 || {
+    echo "FAIL B5 gesture probe run"; cat "$TMP/hui-gesture.out"; exit 1; }
+python3 - "$TMP/hui-gesture.out" <<'PYEOF5' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {
+ '长按未到时':'0','长按到时':'1','长按只一次':'0',
+ '长按后抬起':'0','移动后长按':'0','拖动抬起':'4',
+ '首点':'16','连点':'24','连点重置后首点':'16',
+ '超间隔点':'16','超距点':'16','小移':'0',
+ '拖动开始':'3','拖动改变':'2','拖动位移横':'30',
+ '拖动位移纵':'15','拖动结束':'4',
+ '顶上拖找外层':'1','顶下拖无祖先':'1','中下拖找外层':'1',
+ '横拖无祖先':'1','内层顶下拖外层':'1','内层上拖自身':'1',
+ '内层到底上拖外层':'1','甩动惯性中':'1','停祖先惯性':'1',
+ '停后无惯性':'1','再停无惯性':'1','滑杆横独占':'1',
+ '滑杆纵不独占':'1','输入未获焦不独占':'1','输入获焦独占':'1',
+ '分页左拖找分页':'1','分页右拖无祖先':'1','手势探针':'通过'}
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+PYEOF5
+    echo "FAIL B5 gesture probe assertions"; cat "$TMP/hui-gesture.out"; exit 1; }
+echo "PASS B5 gesture recognizer/arbitration/inertia probe"
+
+# B6 图片图标逻辑探针 (qemu): python 独立生成已知像素
+# PNG (五过滤/dynamic/stored/fixed/调色板+tRNS/灰度/
+# 灰度+透明) /BMP24/32/PPM 样本与期望 ARGB, .t 解码逐值
+# 断言; 双线性中点值、圆角外像素不变、填充模式源矩形、
+# 内置图标全解析/绘制落像素、组件字节加载失败保留。
+# 旧树无图片.t/图标.t 与画图片图元, 构建必 FAIL。
+python3 - "$TMP/hui-image.t" <<'PYEOF6'
+import struct, sys, zlib
+def chunk(t,d):
+    return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+def png(w,h,ctype,raw,extra=b'',level=6,strategy=0):
+    ihdr=struct.pack('>IIBBBBB',w,h,8,ctype,0,0,0)
+    co=zlib.compressobj(level,zlib.DEFLATED,15,8,strategy)
+    return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',ihdr)+extra+chunk(b'IDAT',co.compress(raw)+co.flush())+chunk(b'IEND',b'')
+def argb(a,r,g,b): return (a<<24)|(r<<16)|(g<<8)|b
+samples={}
+px=[[(x*40+y*7)%256,(x*13+y*50)%256,(200-x*30-y*11)%256] for y in range(5) for x in range(4)]
+rows=[[c for p in px[y*4:(y+1)*4] for c in p] for y in range(5)]
+def filt(row,prev,bpp,f):
+    out=[]
+    for i,v in enumerate(row):
+        a=row[i-bpp] if i>=bpp else 0; b=prev[i] if prev else 0
+        c=prev[i-bpp] if prev and i>=bpp else 0
+        if f==0: p=0
+        elif f==1: p=a
+        elif f==2: p=b
+        elif f==3: p=(a+b)//2
+        else:
+            pp=a+b-c; pa,pb,pc=abs(pp-a),abs(pp-b),abs(pp-c)
+            p=a if (pa<=pb and pa<=pc) else (b if pb<=pc else c)
+        out.append((v-p)&255)
+    return bytes([f]+out)
+raw=b''.join(filt(rows[y],rows[y-1] if y else None,3,y) for y in range(5))
+samples['png_rgb']=(png(4,5,2,raw),4,5,[argb(255,*p) for p in px])
+import random
+rnd=random.Random(42)
+px2=[(rnd.randrange(256),rnd.randrange(256),rnd.randrange(256),rnd.randrange(256)) for _ in range(256)]
+raw2=b''.join(b'\x00'+bytes(c for p in px2[y*16:(y+1)*16] for c in p) for y in range(16))
+samples['png_rgba_dyn']=(png(16,16,6,raw2,level=9),16,16,[argb(p[3],p[0],p[1],p[2]) for p in px2])
+px3=[(255,0,0),(0,255,0),(0,0,255),(255,255,0)]
+samples['png_stored']=(png(2,2,2,b'\x00'+bytes(px3[0]+px3[1])+b'\x00'+bytes(px3[2]+px3[3]),level=0),2,2,[argb(255,*p) for p in px3])
+samples['png_fixed']=(png(4,2,2,b'\x00'+bytes([10,20,30]*4)+b'\x00'+bytes([10,20,30]*4),strategy=zlib.Z_FIXED),4,2,[argb(255,10,20,30)]*8)
+plte=chunk(b'PLTE',bytes([255,0,0,0,255,0,0,0,255,9,8,7])); trns=chunk(b'tRNS',bytes([128,255,0]))
+samples['png_pal']=(png(2,2,3,b'\x00\x00\x01\x00\x02\x03',extra=plte+trns),2,2,[argb(128,255,0,0),argb(255,0,255,0),argb(0,0,0,255),argb(255,9,8,7)])
+samples['png_gray']=(png(3,1,0,b'\x00\x0a\x80\xff',extra=chunk(b'tRNS',struct.pack('>H',128))),3,1,[argb(255,10,10,10),argb(0,128,128,128),argb(255,255,255,255)])
+samples['png_graya']=(png(2,1,4,b'\x00\x40\x80\xc0\xff'),2,1,[argb(128,64,64,64),argb(255,192,192,192)])
+def bmp(w,h,bpp,pixels,topdown=False):
+    stride=((bpp*w+31)//32)*4; rows=[]
+    for y in (range(h) if topdown else range(h-1,-1,-1)):
+        row=b''
+        for x in range(w):
+            p=pixels[y*w+x]; row+=bytes([p[2],p[1],p[0]]+([p[3]] if bpp==32 else []))
+        rows.append(row+b'\x00'*(stride-len(row)))
+    data=b''.join(rows)
+    return b'BM'+struct.pack('<IHHI',54+len(data),0,0,54)+struct.pack('<IiiHHIIiiII',40,w,-h if topdown else h,1,bpp,0,len(data),2835,2835,0,0)+data
+pxb=[(255,0,0),(0,255,0),(0,0,255),(1,2,3),(4,5,6),(7,8,9)]
+samples['bmp24']=(bmp(3,2,24,pxb),3,2,[argb(255,*p) for p in pxb])
+samples['bmp32']=(bmp(2,1,32,[(10,20,30,40),(50,60,70,0)],topdown=True),2,1,[argb(40,10,20,30),argb(0,50,60,70)])
+samples['bmp32_zero']=(bmp(2,1,32,[(10,20,30,0),(50,60,70,0)]),2,1,[argb(255,10,20,30),argb(255,50,60,70)])
+samples['ppm6']=(b'P6\n# c\n2 1\n255\n'+bytes([255,0,0,0,128,255]),2,1,[argb(255,255,0,0),argb(255,0,128,255)])
+samples['ppm3']=(b'P3 2 1 100 100 0 50 0 100 25',2,1,[argb(255,255,0,127),argb(255,0,255,63)])
+samples['pgm5']=(b'P5 3 1 255\n'+bytes([0,127,255]),3,1,[argb(255,0,0,0),argb(255,127,127,127),argb(255,255,255,255)])
+samples['jpeg']=(b'\xff\xd8\xff\xe0\x00\x10JFIF\x00',0,0,[])
+def signed(v): return v-2**32 if v>=2**31 else v
+def chunked(name,typ,vals,lines):
+    chunks=[vals[i:i+200] for i in range(0,len(vals),200)] or [[0]]
+    for j,c in enumerate(chunks):
+        lines.append('\t\t变量 %s段%d : %s[] = {%s}'%(name,j,typ,','.join(str(v) for v in c)))
+    expr='%s段0'%name; fn='拼接字节' if typ=='字节' else '拼接整数'
+    for j in range(1,len(chunks)): expr='%s(%s, %s段%d)'%(fn,expr,name,j)
+    lines.append('\t\t变量 %s : %s[] = %s'%(name,typ,expr))
+L=['包名 探针.图片图标','类 启动类']
+for fn,typ in [('拼接字节','字节'),('拼接整数','整数')]:
+    L+=['\t@静态','\t方法 %s(甲 : %s[], 乙 : %s[]) : %s[]'%(fn,typ,typ,typ),
+    '\t\t变量 结果 : %s[取数组长度(甲) + 取数组长度(乙)]'%typ,'\t\t变量 i : 整数 = 0',
+    '\t\t循环(i < 取数组长度(甲))','\t\t\t结果[i] = 甲[i]','\t\t\ti = i + 1','\t\t结束 循环',
+    '\t\t变量 j : 整数 = 0','\t\t循环(j < 取数组长度(乙))',
+    '\t\t\t结果[取数组长度(甲) + j] = 乙[j]','\t\t\tj = j + 1','\t\t结束 循环',
+    '\t\t返回 结果','\t结束 方法']
+L+=['\t@静态','\t方法 打印逻辑(名称 : 文本, 值 : 逻辑型)',
+'\t\t如果 值 则','\t\t\t控制台.输出行(名称 + [[=1]])','\t\t否则',
+'\t\t\t控制台.输出行(名称 + [[=0]])','\t\t结束 如果','\t结束 方法',
+'\t@静态','\t方法 校验(名称 : 文本, 数据 : 字节[], 宽 : 整数, 高 : 整数, 期望 : 整数[])',
+'\t\t变量 结果 : HUI图片数据 = HUI图片解码.解码(数据)',
+'\t\t如果 结果.是否成功() == 假 则','\t\t\t控制台.输出行(名称 + [[=失败:]] + 结果.错误)','\t\t\t返回()','\t\t结束 如果',
+'\t\t变量 不符 : 整数 = 0','\t\t如果 结果.宽 != 宽 或 结果.高 != 高 则','\t\t\t不符 = 不符 + 1000','\t\t结束 如果',
+'\t\t变量 像素表 : 整数[] = 结果.像素','\t\t变量 i : 整数 = 0','\t\t循环(i < 取数组长度(期望))',
+'\t\t\t如果 像素表[i] != 期望[i] 则','\t\t\t\t不符 = 不符 + 1','\t\t\t结束 如果','\t\t\ti = i + 1','\t\t结束 循环',
+'\t\t控制台.输出行(名称 + [[=]] + 不符.到文本())','\t结束 方法',
+'\t@静态','\t方法 启动方法() : 整数']
+for name,(data,w,h,exp) in samples.items():
+    chunked(name+'数据','字节',list(data),L)
+    if name=='jpeg':
+        L.append('\t\t变量 jpeg结果 : HUI图片数据 = HUI图片解码.解码(jpeg数据)')
+        L.append('\t\t控制台.输出行([[jpeg错误=]] + jpeg结果.错误)')
+        continue
+    chunked(name+'期望','整数',[signed(v) for v in exp],L)
+    L.append('\t\t校验([[%s]], %s数据, %d, %d, %s期望)'%(name,name,w,h,name))
+L+=r'''
+		// 双线性中点: 黑白 2 像素拉到 4 宽
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(20, 20, 1.0, 0, 0)
+		画布.填充(-1)
+		变量 双像素 : 整数[] = {-16777216, -1}
+		画布.画图片(0.0, 0.0, 4.0, 1.0, 双像素, 2, 1, 0.0, 0.0, 2.0, 1.0, 0.0)
+		变量 帧 : 整数[] = 画布.取像素()
+		控制台.输出行([[双线性0=]] + (帧[0] & 255).到文本())
+		控制台.输出行([[双线性1=]] + (帧[1] & 255).到文本())
+		控制台.输出行([[双线性2=]] + (帧[2] & 255).到文本())
+		控制台.输出行([[双线性3=]] + (帧[3] & 255).到文本())
+		// 圆角外像素不变, 中心/边中为图片色
+		画布.填充(-16711936)
+		变量 红像素 : 整数[] = {-65536}
+		画布.画图片(0.0, 0.0, 20.0, 20.0, 红像素, 1, 1, 0.0, 0.0, 1.0, 1.0, 10.0)
+		帧 = 画布.取像素()
+		打印逻辑([[圆角外不变]], 帧[0] == -16711936)
+		打印逻辑([[圆角中心]], 帧[210] == -16776961)
+		打印逻辑([[圆角边中]], 帧[10] == -16776961)
+		// 填充模式源/目标矩形 (目标 150x100, 像素 8x8)
+		变量 覆盖矩形 : HUI图片矩形 = HUI图片填充.计算(HUI图片填充.填充裁剪, 150.0, 100.0, 8, 8)
+		控制台.输出行([[cover源高千=]] + (((覆盖矩形.源高 * 1000.0) + 0.5) : 整数).到文本())
+		控制台.输出行([[cover源上千=]] + (((覆盖矩形.源上 * 1000.0) + 0.5) : 整数).到文本())
+		变量 适配矩形 : HUI图片矩形 = HUI图片填充.计算(HUI图片填充.适配, 150.0, 100.0, 8, 8)
+		控制台.输出行([[contain目标宽=]] + (适配矩形.目标宽 : 整数).到文本())
+		控制台.输出行([[contain目标左=]] + (适配矩形.目标左 : 整数).到文本())
+		变量 原始矩形 : HUI图片矩形 = HUI图片填充.计算(HUI图片填充.原始尺寸, 150.0, 100.0, 8, 8)
+		控制台.输出行([[原始目标左=]] + (原始矩形.目标左 : 整数).到文本())
+		变量 拉伸矩形 : HUI图片矩形 = HUI图片填充.计算(HUI图片填充.拉伸, 150.0, 100.0, 8, 8)
+		控制台.输出行([[拉伸源宽=]] + (拉伸矩形.源宽 : 整数).到文本())
+		// 图标内置全解析
+		控制台.输出行([[图标数量=]] + HUI图标库.内置数量().到文本())
+		变量 图标全好 : 逻辑型 = 真
+		变量 图标索引 : 整数 = 0
+		循环(图标索引 < HUI图标库.内置数量())
+			变量 图标名值 : 文本 = HUI图标库.取内置名(图标索引)
+			如果 HUI图标库.是否内置(图标名值) == 假 或 HUI图标库.取路径数(图标名值) <= 0 则
+				图标全好 = 假
+			结束 如果
+			图标索引 = 图标索引 + 1
+		结束 循环
+		打印逻辑([[图标全解析]], 图标全好)
+		打印逻辑([[图标未知]], HUI图标库.是否内置([[不存在]]) == 假 且 HUI图标库.取路径数([[不存在]]) == -1)
+		// 图标绘制落像素 (描边搜索 + 填充星标)
+		画布.设置表面(48, 48, 1.0, 0, 0)
+		画布.填充(-1)
+		打印逻辑([[搜索绘制]], HUI图标库.绘制(画布, [[搜索]], 0.0, 0.0, 48.0, -16777216, 0.0))
+		帧 = 画布.取像素()
+		变量 非白 : 整数 = 0
+		变量 像索引 : 整数 = 0
+		循环(像索引 < 48 * 48)
+			如果 帧[像索引] != -1 则
+				非白 = 非白 + 1
+			结束 如果
+			像索引 = 像索引 + 1
+		结束 循环
+		打印逻辑([[搜索像素]], 非白 > 50)
+		画布.填充(-1)
+		打印逻辑([[星标绘制]], HUI图标库.绘制(画布, [[星标]], 0.0, 0.0, 48.0, -16777216, 0.0))
+		帧 = 画布.取像素()
+		打印逻辑([[星标中心]], 帧[24 * 48 + 24] == -16777216)
+		// 组件字节加载 + 失败保留旧像素
+		变量 图片实例 : 图片组件 = 创建 图片组件
+		打印逻辑([[组件加载]], 图片实例.从字节加载(ppm6数据))
+		控制台.输出行([[组件像素宽=]] + 图片实例.像素宽.到文本())
+		变量 坏字节 : 字节[] = {1, 2, 3}
+		打印逻辑([[组件坏加载]], 图片实例.从字节加载(坏字节) == 假)
+		控制台.输出行([[组件保留宽=]] + 图片实例.像素宽.到文本())
+		打印逻辑([[组件错误非空]], HUI文本.是否为空(图片实例.解码错误) == 假)
+		// 底栏图标名数组进出复制 + 数量回退
+		变量 底栏实例 : 底栏 = 创建 底栏
+		变量 名表 : 文本[] = {[[主页]], [[搜索]], [[通知]]}
+		底栏实例.图标名数组 = 名表
+		名表[0] = [[关闭]]
+		变量 读回表 : 文本[] = 底栏实例.图标名数组
+		打印逻辑([[底栏名表复制]], HUI图标库.文本相等(读回表[0], [[主页]]))
+		控制台.输出行([[底栏数量=]] + 底栏实例.取选项数量().到文本())
+		控制台.输出行([[图片图标探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+'''.splitlines()
+open(sys.argv[1],'w').write('\n'.join(L)+'\n')
+PYEOF6
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    "$TMP/hui-image.t" \
+    -o "$TMP/hui-image" >"$TMP/hui-image.build.log" 2>&1 || {
+    echo "FAIL B6 image probe build"; tail -5 "$TMP/hui-image.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-image" >"$TMP/hui-image.out" 2>&1 || {
+    echo "FAIL B6 image probe run"; cat "$TMP/hui-image.out"; exit 1; }
+python3 - "$TMP/hui-image.out" <<'PYEOF7' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {
+ 'png_rgb':'0','png_rgba_dyn':'0','png_stored':'0',
+ 'png_fixed':'0','png_pal':'0','png_gray':'0',
+ 'png_graya':'0','bmp24':'0','bmp32':'0','bmp32_zero':'0',
+ 'ppm6':'0','ppm3':'0','pgm5':'0',
+ 'jpeg错误':'JPEG 解码未支持',
+ '双线性0':'0','双线性1':'64','双线性2':'191','双线性3':'255',
+ '圆角外不变':'1','圆角中心':'1','圆角边中':'1',
+ 'cover源高千':'5333','cover源上千':'1333',
+ 'contain目标宽':'100','contain目标左':'25',
+ '原始目标左':'71','拉伸源宽':'8',
+ '图标数量':'17','图标全解析':'1','图标未知':'1',
+ '搜索绘制':'1','搜索像素':'1','星标绘制':'1','星标中心':'1',
+ '组件加载':'1','组件像素宽':'2','组件坏加载':'1',
+ '组件保留宽':'2','组件错误非空':'1',
+ '底栏名表复制':'1','底栏数量':'3','图片图标探针':'通过'}
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+PYEOF7
+    echo "FAIL B6 image probe assertions"; cat "$TMP/hui-image.out"; exit 1; }
+echo "PASS B6 decode/bilinear/rounded/fit/icon probe"
+
+
+# B7 平台逻辑探针 (Linux/qemu): 200 子组件动态扩容+
+# 布局/语义计数、双窗口刷新路由不串、inset 令牌
+# 设置/同值空转、系统深色跟随家族。旧树无 HUI平台/
+# 登记窗口/动态表, 编译或断言必 FAIL。
+cat >"$TMP/hui-platform.t" <<'TEOF'
+包名 探针.平台
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口甲 : HUI窗口 = 创建 HUI窗口
+		变量 根甲 : 纵向布局 = 创建 纵向布局
+		窗口甲.设置根布局(根甲)
+		// 子组件动态扩容: 200 项全在场 (旧上限 64)
+		变量 内容 : 纵向布局 = 创建 纵向布局
+		根甲.添加组件(内容)
+		变量 i : 整数 = 0
+		循环(i < 200)
+			变量 项 : 文本组件 = 创建 文本组件
+			项.文本 = [[子项]] + i.到文本()
+			项.字号 = 12.0
+			内容.添加组件(项)
+			i = i + 1
+		结束 循环
+		打印整数([[子组件数]], 内容.取子组件数量())
+		打印逻辑([[末项在场]], 内容.取子组件(199) != 空)
+		打印逻辑([[首项在场]], 内容.取子组件(0) != 空)
+		// 布局: 200 项排布后末项有位置 (高>0 逐项累加)
+		根甲.排布(0.0, 0.0, 411.0, 914.0)
+		变量 末项 : 组件基类 = 内容.取子组件(199)
+		打印逻辑([[末项已排布]], 末项.实际高度 > 0.0)
+		打印逻辑([[末项在首项下]], 末项.上 > 内容.取子组件(0).上)
+		// 语义计数: 帧含 200 子项节点
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根甲, 空, 1.0, 411.0, 914.0, 0)
+		打印整数([[语义节点数]], 帧.数量)
+		// 移除/清空后扩容表仍可用
+		内容.移除组件(内容.取子组件(0))
+		打印整数([[移除后数]], 内容.取子组件数量())
+		// 双窗口路由: 乙窗子项标脏只刷乙
+		变量 窗口乙 : HUI窗口 = 创建 HUI窗口
+		变量 根乙 : 纵向布局 = 创建 纵向布局
+		变量 子乙 : 文本组件 = 创建 文本组件
+		子乙.文本 = [[乙项]]
+		根乙.添加组件(子乙)
+		窗口乙.登记根布局(根乙)
+		打印整数([[窗口数]], 组件基类.取窗口数量())
+		打印逻辑([[子乙归属乙]], 子乙.取所属窗口() == 窗口乙)
+		打印逻辑([[内容归属甲]], 内容.取所属窗口() == 窗口甲)
+		变量 甲前 : 整数 = 窗口甲.刷新请求数
+		变量 乙前 : 整数 = 窗口乙.刷新请求数
+		子乙.文本 = [[乙项改]]
+		打印整数([[乙差]], 窗口乙.刷新请求数 - 乙前)
+		打印整数([[甲差]], 窗口甲.刷新请求数 - 甲前)
+		变量 甲前二 : 整数 = 窗口甲.刷新请求数
+		变量 乙前二 : 整数 = 窗口乙.刷新请求数
+		内容.间距 = 4.0
+		打印整数([[甲差二]], 窗口甲.刷新请求数 - 甲前二)
+		打印整数([[乙差二]], 窗口乙.刷新请求数 - 乙前二)
+		// 注销乙后回退最近活动 (甲), 窗口数回 1
+		组件基类.注销窗口(窗口乙)
+		打印整数([[注销后窗口数]], 组件基类.取窗口数量())
+		打印逻辑([[当前回甲]], 组件基类.当前窗口 == 窗口甲)
+		// inset 令牌: px 写入换算 dp, 同值空转不刷新
+		HUI平台.设置边距px(HUI平台.边距_状态栏, 0, 63, 0, 0, 2.625)
+		打印整数([[状态栏高]], (HUI平台.状态栏高 : 整数))
+		HUI平台.设置边距px(HUI平台.边距_导航栏, 0, 0, 0, 42, 2.625)
+		打印整数([[导航栏高]], (HUI平台.导航栏高 : 整数))
+		HUI平台.设置边距px(HUI平台.边距_挖孔, 0, 84, 0, 0, 2.625)
+		打印整数([[挖孔上]], (HUI平台.挖孔上边距 : 整数))
+		HUI平台.设置边距px(HUI平台.边距_键盘, 0, 0, 0, 840, 2.625)
+		打印整数([[键盘高]], (HUI平台.键盘高 : 整数))
+		变量 甲前三 : 整数 = 窗口甲.刷新请求数
+		HUI平台.设置边距px(HUI平台.边距_键盘, 0, 0, 0, 840, 2.625)
+		打印整数([[同值空转差]], 窗口甲.刷新请求数 - 甲前三)
+		// 深色跟随: 跟随系统家族随系统标记解析
+		主题.设置家族(主题.跟随系统)
+		主题.设置系统深色(真)
+		打印逻辑([[系统深色]], 主题.系统深色)
+		打印整数([[深色家族]], 主题.当前家族)
+		打印逻辑([[是否深色]], 主题.是否深色)
+		主题.设置系统深色(假)
+		打印整数([[亮色家族]], 主题.当前家族)
+		// 单选注册扩容: 100 个同组单选全登记互斥
+		变量 单选表 : 单选框组件[100]
+		变量 j : 整数 = 0
+		循环(j < 100)
+			变量 单 : 单选框组件 = 创建 单选框组件
+			单.组名 = [[探针组]]
+			单.确保初始化()
+			单选表[j] = 单
+			j = j + 1
+		结束 循环
+		变量 首单 : 单选框组件 = 单选表[0]
+		变量 末单 : 单选框组件 = 单选表[99]
+		首单.激活()
+		末单.激活()
+		打印逻辑([[单选末选中]], 末单.选中)
+		打印逻辑([[单选首互斥]], 首单.选中 == 假)
+		控制台.输出行([[平台探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    "$TMP/hui-platform.t" \
+    -o "$TMP/hui-platform" >"$TMP/hui-platform.build.log" 2>&1 || {
+    echo "FAIL B7 platform probe build"; tail -5 "$TMP/hui-platform.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-platform" >"$TMP/hui-platform.out" 2>&1 || {
+    echo "FAIL B7 platform probe run"; cat "$TMP/hui-platform.out"; exit 1; }
+python3 - "$TMP/hui-platform.out" <<'PYEOF8' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {
+ '子组件数':'200','末项在场':'1','首项在场':'1',
+ '末项已排布':'1','末项在首项下':'1','移除后数':'199',
+ '窗口数':'2','子乙归属乙':'1','内容归属甲':'1',
+ '乙差':'1','甲差':'0','甲差二':'1','乙差二':'0',
+ '注销后窗口数':'1','当前回甲':'1',
+ '状态栏高':'24','导航栏高':'16','挖孔上':'32','键盘高':'320',
+ '同值空转差':'0','系统深色':'1','深色家族':'1','是否深色':'1',
+ '亮色家族':'0','单选末选中':'1','单选首互斥':'1',
+ '平台探针':'通过'}
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+assert int(kv.get('语义节点数','0')) >= 200, kv
+PYEOF8
+    echo "FAIL B7 platform probe assertions"; cat "$TMP/hui-platform.out"; exit 1; }
+echo "PASS B7 platform probe (200 children, dual-window routing, insets, dark follow)"
+
+# 标识编译期校验: 重复/非法标识具名报错 (旧编译器无此
+# 校验、构建成功必 FAIL 本针)
+cat >"$TMP/hui-sem-dup.t" <<'TEOF'
+包名 探针.重复标识
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[a.root]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+	@组件配置({文本=[[一]], 标识=[[a.same]]}, 父布局=主布局)
+	变量 甲 : 文本组件
+	@组件配置({文本=[[二]], 标识=[[a.same]]}, 父布局=主布局)
+	变量 乙 : 文本组件
+结束 类
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		返回 0
+	结束 方法
+结束 类
+TEOF
+cat >"$TMP/hui-sem-bad.t" <<'TEOF'
+包名 探针.非法标识
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[设置.主题]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+结束 类
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		返回 0
+	结束 方法
+结束 类
+TEOF
+for leg in dup bad; do
+    if "$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+        stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+        stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+        stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+        stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+        "$TMP/hui-sem-$leg.t" -o "$TMP/hui-sem-$leg" \
+        >"$TMP/hui-sem-$leg.log" 2>&1; then
+        echo "FAIL $leg identifier accepted (S0)"; exit 1
+    fi
+done
+grep -q "duplicate semantic identifier" "$TMP/hui-sem-dup.log" || {
+    echo "FAIL duplicate identifier not named"; cat "$TMP/hui-sem-dup.log"; exit 1; }
+grep -q "not a valid semantic identifier" "$TMP/hui-sem-bad.log" || {
+    echo "FAIL invalid identifier not named"; cat "$TMP/hui-sem-bad.log"; exit 1; }
+echo "PASS identifier compile-time validation (S0)"
+
+# 阶段 C 主题完整化: 四家族探针双载体 + 状态栏避让
+# dex 针 (旧树无 status_bar_height/statusOffset 必
+# FAIL) + qemu 令牌/嵌套/种子/整型替换断言 (旧树无
+# 样式.t/生效家族/进入子树, 编译必 FAIL)。
+build_verify themeprobe examples/hui-theme/main.t
+if command -v strings >/dev/null 2>&1; then
+    for carrier in activity native; do
+        unzip -p "$TMP/themeprobe-$carrier.apk" classes.dex >"$TMP/theme-$carrier.dex" 2>/dev/null || true
+        for needle in status_bar_height getInsetsIgnoringVisibility statusOffset; do
+            grep -aq "$needle" "$TMP/theme-$carrier.dex" || {
+                echo "FAIL C $carrier dex missing $needle"; exit 1; }
+        done
+    done
+    echo "PASS C status-bar offset needles both carriers"
+fi
+cat >"$TMP/hui-theme.t" <<'TEOF'
+包名 探针.主题
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		主题.设置家族(主题.MD亮)
+		打印逻辑([[MD亮主色]], (主题.主色 & 16777215) == 0X6750A4)
+		打印逻辑([[MD亮背景]], (主题.背景色 & 16777215) == 0XFFFBFE)
+		打印逻辑([[MD亮正文]], 主题.正文大字号 == 16.0)
+		打印逻辑([[MD亮禁用]], 主题.禁用透明度 == 0.38)
+		打印逻辑([[MD涟漪]], 主题.涟漪启用)
+		主题.设置家族(主题.MD暗)
+		打印逻辑([[MD暗主色]], (主题.主色 & 16777215) == 0XD0BCFF)
+		打印逻辑([[MD暗遮罩]], (主题.遮罩色 & 16777215) == 0)
+		主题.设置家族(主题.HUI亮)
+		打印逻辑([[HUI亮主色]], (主题.主色 & 16777215) == 0X1763EB)
+		打印逻辑([[HUI亮正文]], 主题.正文大字号 == 15.0)
+		打印逻辑([[HUI亮字重]], 主题.标题字重 == 600)
+		打印逻辑([[HUI亮阴影]], 主题.阴影高 == 24.0)
+		打印逻辑([[玻璃模糊]], 主题.玻璃模糊栏 == 10.0 且 主题.玻璃模糊可用 == 假)
+		主题.设置家族(主题.HUI暗)
+		打印逻辑([[HUI暗主色]], (主题.主色 & 16777215) == 0X326FDC)
+		打印逻辑([[HUI暗轮廓]], 主题.轮廓色 == 0X38CCDDFF)
+		// 子树嵌套压栈/恢复 + 逐令牌覆盖
+		主题.设置家族(主题.MD亮)
+		变量 嵌套 : 纵向布局 = 创建 纵向布局
+		嵌套.主题家族 = 3
+		变量 已进入 : 逻辑型 = 主题.进入子树(嵌套)
+		打印逻辑([[嵌套生效]], 已进入 且 主题.生效家族 == 3 且 (主题.主色 & 16777215) == 0X326FDC)
+		主题.退出子树(嵌套, 已进入)
+		打印逻辑([[嵌套恢复]], 主题.生效家族 == 0 且 (主题.主色 & 16777215) == 0X6750A4)
+		变量 覆盖 : 纵向布局 = 创建 纵向布局
+		覆盖.主题主色 = 0XFFB3261E
+		变量 已进入二 : 逻辑型 = 主题.进入子树(覆盖)
+		打印逻辑([[逐令牌覆盖]], 已进入二 且 (主题.主色 & 16777215) == 0XB3261E 且 (主题.背景色 & 16777215) == 0XFFFBFE)
+		主题.退出子树(覆盖, 已进入二)
+		// 种子色只覆盖主色
+		主题.设置主题色(0XFF00696D)
+		打印逻辑([[种子主色]], (主题.主色 & 16777215) == 0X00696D 且 (主题.主容器色 & 16777215) == 0XEADDFF)
+		主题.设置主题色(0)
+		打印逻辑([[种子清除]], (主题.主色 & 16777215) == 0X6750A4)
+		// 样式整型替换无字段合并 + 家族派生
+		变量 自定义 : 按钮样式 = 创建 按钮样式
+		自定义.填充色 = 0XFFB3261E
+		主题样式.设置按钮样式(自定义)
+		打印逻辑([[整型替换]], 主题样式.取按钮样式().圆角 == 0.0)
+		主题样式.清除全部覆盖()
+		打印逻辑([[MD按钮派生]], 主题样式.取按钮样式().圆角 == 20.0)
+		打印逻辑([[MD输入派生]], 主题样式.取输入框样式().最小高 == 56.0)
+		主题.设置家族(主题.HUI亮)
+		打印逻辑([[HUI按钮派生]], 主题样式.取按钮样式().圆角 == 10.0)
+		打印逻辑([[HUI输入派生]], 主题样式.取输入框样式().最小高 == 40.0)
+		打印逻辑([[HUI下拉派生]], 主题样式.取下拉选择样式().最小项高 == 38.0)
+		控制台.输出行([[主题探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    "$TMP/hui-theme.t" -o "$TMP/hui-theme" \
+    >"$TMP/hui-theme.build.log" 2>&1 || {
+    echo "FAIL C theme probe build"; tail -5 "$TMP/hui-theme.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-theme" >"$TMP/hui-theme.out" 2>&1 || {
+    echo "FAIL C theme probe run"; cat "$TMP/hui-theme.out"; exit 1; }
+python3 - "$TMP/hui-theme.out" <<'PYEOF9' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {k:'1' for k in ['MD亮主色','MD亮背景','MD亮正文','MD亮禁用','MD涟漪',
+ 'MD暗主色','MD暗遮罩','HUI亮主色','HUI亮正文','HUI亮字重','HUI亮阴影',
+ '玻璃模糊','HUI暗主色','HUI暗轮廓','嵌套生效','嵌套恢复','逐令牌覆盖',
+ '种子主色','种子清除','整型替换','MD按钮派生','MD输入派生','HUI按钮派生',
+ 'HUI输入派生','HUI下拉派生']}
+exp['主题探针'] = '通过'
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+PYEOF9
+    echo "FAIL C theme probe assertions"; cat "$TMP/hui-theme.out"; exit 1; }
+echo "PASS C theme tokens/nested/seed/style probe (25 assertions)"
+
+
+# 阶段 D 性能体积: perf 探针双载体 (旧树无 examples/
+# hui-perf 且无预估/缓存范围/回收 API, 构建必 FAIL) +
+# 字体 mmap 针 (旧原生 so 无 mmap/munmap, 安卓窗口 so
+# 恒无) + 体积预算线 + 计数器裁剪针 + qemu 缓存/虚拟
+# 公式/脏矩形像素等价探针 (旧树无新 API 编译必 FAIL)。
+build_verify perfprobe examples/hui-perf/main.t
+# 体积预算线 (阶段 D 定线, 超线 FAIL): 基线 device95
+# 计数器 70309/101105、设置 131721/156783; D 轮实测
+# 计数器 70661/101954、设置 132786/158370、perf
+# 93541/116607。预算留约 2% 头寸, 涨幅须逐轮报增量
+# 并改线说明, 不许静默超线。阶段 F 改线: 动画时钟/
+# 补间/呈现变换双后端/涟漪/浮层进出自核心可达进
+# 所有包, F 轮实测计数器 80349/109917、设置
+# 142205/169540、perf 100879/124645 (对 E 增量
+# 约 +8~10KB, 报告逐项), 预算留约 2% 头寸。
+for spec in "counter-activity 82000" "counter-native 112000" \
+    "settings-activity 145000" "settings-native 173000" \
+    "perfprobe-activity 103000" "perfprobe-native 127000"; do
+    set -- $spec
+    size=$(wc -c <"$TMP/$1.apk")
+    if [ "$size" -gt "$2" ]; then
+        echo "FAIL D budget $1 $size > $2"; exit 1
+    fi
+    echo "PASS D budget $1 $size <= $2"
+done
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/perfprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/perf.so" 2>/dev/null || true
+    for needle in 性能探针 跳到500 "回收=" mmap munmap; do
+        grep -aq "$needle" "$TMP/perf.so" || {
+            echo "FAIL D perf native so missing $needle"; exit 1; }
+    done
+    unzip -p "$TMP/perfprobe-activity.apk" "lib/arm64-v8a/libp1.so" >"$TMP/perf-activity.so" 2>/dev/null || true
+    for banned in mmap munmap HYZhengYuan; do
+        if grep -aq "$banned" "$TMP/perf-activity.so"; then
+            echo "FAIL D perf activity so contains $banned"; exit 1
+        fi
+    done
+    # 裁剪粒度: 计数器只用布局/文本/按钮, 未用组件/
+    # 图片解码/图标/呈现字符串不得进包 (so+dex 双查)。
+    for carrier in activity native; do
+        unzip -p "$TMP/counter-$carrier.apk" "lib/arm64-v8a/libp1.so" >"$TMP/counter-$carrier.so" 2>/dev/null || true
+        unzip -p "$TMP/counter-$carrier.apk" classes.dex >"$TMP/counter-$carrier.dex" 2>/dev/null || true
+        for banned in PNG 图片 图标 虚拟列表 对话框 下拉 输入框 抽屉 解码 进度 滑杆 复选 标签页 分页 drawBitmap createBitmap; do
+            if grep -aq "$banned" "$TMP/counter-$carrier.so" || grep -aq "$banned" "$TMP/counter-$carrier.dex"; then
+                echo "FAIL D counter $carrier contains unused $banned"; exit 1
+            fi
+        done
+    done
+    grep -aq mmap "$TMP/counter-native.so" || {
+        echo "FAIL D counter native so missing mmap font path"; exit 1; }
+    if grep -aq mmap "$TMP/counter-activity.so"; then
+        echo "FAIL D counter activity so contains mmap"; exit 1
+    fi
+    echo "PASS D perf/mmap/trimming needles"
+fi
+cat >"$TMP/hui-perf.t" <<'TEOF'
+包名 探针.性能
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 画笔(颜色 : 整数, 字号 : 小数) : HUI画笔
+		变量 笔 : HUI画笔 = 创建 HUI画笔
+		笔.颜色值 = 颜色
+		笔.文字大小 = 字号
+		笔.类型 = HUI画笔.类型_填充
+		笔.宽度 = 1.0
+		返回 笔
+	结束 方法
+
+	// 场景: alpha 圆角 + 不透明矩形 + 文字, 横坐标参数化。
+	@静态
+	方法 绘场景(画布 : HUI光栅画布, 横 : 小数)
+		画布.画圆角矩形(横, 10.0, 60.0, 40.0, 8.0, 8.0, 画笔(HUI颜色.修改透明度(0XFF1763EB, 128), 16.0))
+		画布.画矩形(横 + 8.0, 56.0, 30.0, 12.0, 画笔(0XFFB3261E, 16.0))
+		画布.画文字(横 + 8.0, 16.0, [[HUI]], 画笔(0XFF1C1B1F, 16.0))
+	结束 方法
+
+	@静态
+	方法 像素相同(甲 : HUI光栅画布, 乙 : HUI光栅画布) : 逻辑型
+		变量 甲像素 : 整数[] = 甲.取像素()
+		变量 乙像素 : 整数[] = 乙.取像素()
+		变量 i : 整数 = 0
+		循环(i < 120 * 80)
+			如果 甲像素[i] != 乙像素[i] 则
+				返回 假
+			结束 如果
+			i = i + 1
+		结束 循环
+		返回 真
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		// 文本宽缓存: 同键二次命中, 主题变化代次失效,
+		// 600 异文本填满 512 条目后有淘汰。
+		变量 宽一 : 小数 = HUI绘制工具.测量文本宽度([[性能探针文本]], 16.0, 假)
+		变量 命中前 : 整数 = HUI绘制工具.宽缓存命中
+		变量 宽二 : 小数 = HUI绘制工具.测量文本宽度([[性能探针文本]], 16.0, 假)
+		打印逻辑([[宽缓存命中]], 宽一 == 宽二 且 HUI绘制工具.宽缓存命中 == 命中前 + 1)
+		主题.设置家族(主题.MD暗)
+		变量 未命中前 : 整数 = HUI绘制工具.宽缓存未命中
+		变量 宽三 : 小数 = HUI绘制工具.测量文本宽度([[性能探针文本]], 16.0, 假)
+		打印逻辑([[宽缓存代次失效]], 宽三 == 宽一 且 HUI绘制工具.宽缓存未命中 == 未命中前 + 1)
+		主题.设置家族(主题.MD亮)
+		变量 i : 整数 = 0
+		循环(i < 600)
+			变量 宽 : 小数 = HUI绘制工具.测量文本宽度([[条目]] + i.到文本(), 14.0, 假)
+			如果 宽 < 0.0 则
+				宽 = 0.0
+			结束 如果
+			i = i + 1
+		结束 循环
+		打印逻辑([[宽缓存淘汰]], HUI绘制工具.宽缓存淘汰 > 0)
+		// 测量四槽: 四组约束轮换后首组仍命中 (旧双槽
+		// 第三组写入即踢首组)。
+		变量 文本一 : 文本组件 = 创建 文本组件
+		文本一.文本 = [[测量缓存]]
+		文本一.测量(360.0, 0.0)
+		文本一.测量(320.0, 0.0)
+		文本一.测量(280.0, 0.0)
+		文本一.测量(240.0, 0.0)
+		变量 测命中前 : 整数 = 组件基类.测量缓存命中
+		文本一.测量(360.0, 0.0)
+		打印逻辑([[测量四槽]], 组件基类.测量缓存命中 == 测命中前 + 1)
+		// 虚拟列表公式 (视口 560/项高 56/缓存 280)。
+		变量 列表 : 虚拟列表 = 创建 虚拟列表
+		列表.项目数量 = 1000
+		列表.排布(0.0, 0.0, 360.0, 560.0)
+		打印逻辑([[列表初始缓存]], 列表.缓存首索引 == 0 且 列表.缓存末索引 == 15)
+		列表.滚动偏移 = 5620.0
+		打印逻辑([[列表可见]], 列表.锚点索引 == 100 且 列表.可见首索引 == 100 且 列表.可见末索引 == 110)
+		打印逻辑([[列表缓存区]], 列表.缓存首索引 == 95 且 列表.缓存末索引 == 115)
+		打印逻辑([[列表回收]], 列表.回收计数 == 16)
+		列表.预估项目高度 = 72.0
+		打印逻辑([[列表锚定]], 列表.锚点索引 == 100 且 列表.滚动偏移 == 7220.0)
+		列表.滚动到项目(500, 1)
+		打印逻辑([[列表对齐居中]], 列表.滚动偏移 == 35756.0 且 列表.可见首索引 <= 500 且 列表.可见末索引 >= 500)
+		列表.缓存范围 = 0.0
+		打印逻辑([[列表零缓存]], 列表.缓存首索引 == 列表.可见首索引)
+		// 虚拟网格锚定/预估行高。
+		变量 网格 : 虚拟网格 = 创建 虚拟网格
+		网格.列数 = 3
+		网格.项目数量 = 300
+		网格.项目高度 = 64.0
+		网格.项目间距 = 8.0
+		网格.排布(0.0, 0.0, 360.0, 360.0)
+		网格.滚动到项目(99, 0)
+		打印逻辑([[网格锚点]], 网格.锚点索引 == 99 且 网格.可见首索引 == 99)
+		网格.预估行高 = 80.0
+		打印逻辑([[网格预估锚定]], 网格.锚点索引 == 99)
+		网格.列数 = 2
+		打印逻辑([[网格列数锚定]], 网格.可见首索引 <= 99 且 网格.可见末索引 >= 99)
+		// 脏矩形像素等价 (D2 探针, 不启用产品路径):
+		// 甲全量新场景; 乙旧场景+脏区恢复底重绘;
+		// 丙负例不恢复底 alpha 叠绘必不等。
+		变量 甲 : HUI光栅画布 = 创建 HUI光栅画布
+		甲.设置表面(120, 80, 1.0, 0, 0)
+		甲.填充(0XFFFFFFFF)
+		绘场景(甲, 30.0)
+		变量 乙 : HUI光栅画布 = 创建 HUI光栅画布
+		乙.设置表面(120, 80, 1.0, 0, 0)
+		乙.填充(0XFFFFFFFF)
+		绘场景(乙, 10.0)
+		乙.保存状态()
+		乙.裁剪矩形(8.0, 8.0, 84.0, 62.0)
+		乙.画矩形(8.0, 8.0, 84.0, 62.0, 画笔(0XFFFFFFFF, 16.0))
+		绘场景(乙, 30.0)
+		乙.恢复状态()
+		打印逻辑([[脏区等价]], 像素相同(甲, 乙))
+		变量 丙 : HUI光栅画布 = 创建 HUI光栅画布
+		丙.设置表面(120, 80, 1.0, 0, 0)
+		丙.填充(0XFFFFFFFF)
+		绘场景(丙, 10.0)
+		丙.保存状态()
+		丙.裁剪矩形(8.0, 8.0, 84.0, 62.0)
+		绘场景(丙, 30.0)
+		丙.恢复状态()
+		打印逻辑([[脏区负例不等]], 像素相同(甲, 丙) == 假)
+		控制台.输出行([[性能探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    "$TMP/hui-perf.t" -o "$TMP/hui-perf" \
+    >"$TMP/hui-perf.build.log" 2>&1 || {
+    echo "FAIL D perf probe build"; tail -5 "$TMP/hui-perf.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-perf" >"$TMP/hui-perf.out" 2>&1 || {
+    echo "FAIL D perf probe run"; cat "$TMP/hui-perf.out"; exit 1; }
+python3 - "$TMP/hui-perf.out" <<'PYEOF10' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {k:'1' for k in ['宽缓存命中','宽缓存代次失效','宽缓存淘汰',
+ '测量四槽','列表初始缓存','列表可见','列表缓存区','列表回收',
+ '列表锚定','列表对齐居中','列表零缓存','网格锚点','网格预估锚定',
+ '网格列数锚定','脏区等价','脏区负例不等']}
+exp['性能探针'] = '通过'
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+PYEOF10
+    echo "FAIL D perf probe assertions"; cat "$TMP/hui-perf.out"; exit 1; }
+echo "PASS D cache/virtual/dirty-rect probe (16 assertions)"
+
+
+# 阶段 E P2 组件: p2 探针双载体 (旧树无 examples/hui-p2
+# 且无扩展.t 组件, 构建必 FAIL) + 源码针 (15 件组件类/
+# 槽位/工具提示长按仲裁) + qemu 逻辑探针 (旧树无新 API
+# 编译必 FAIL)。
+build_verify p2probe examples/hui-p2/main.t
+# F 轮改线: p2 实测 128704/156398 (动画核心可达增量)。
+for spec in "p2probe-activity 131000" "p2probe-native 160000"; do
+    set -- $spec
+    size=$(wc -c <"$TMP/$1.apk")
+    if [ "$size" -gt "$2" ]; then
+        echo "FAIL E budget $1 $size > $2"; exit 1
+    fi
+    echo "PASS E budget $1 $size <= $2"
+done
+for needle in "类 流式布局" "类 范围滑杆" "类 数字步进框" \
+    "类 日期选择" "类 时间选择" "类 树视图" "类 面包屑" \
+    "类 分栏布局" "类 停靠布局" "类 导航面板" "类 抽屉布局" \
+    "类 文本选择区" "类 下拉刷新" "类 索引页"; do
+    grep -q "$needle" stdlib-t-hui/扩展.t || {
+        echo "FAIL E missing $needle (stage E)"; exit 1; }
+done
+grep -q "属性写 槽位" stdlib-t-hui/动画.t stdlib-t-hui/核心.t || {
+    echo "FAIL E missing slot property (stage E)"; exit 1; }
+grep -q "属性写 工具提示" stdlib-t-hui/动画.t stdlib-t-hui/核心.t || {
+    echo "FAIL E missing tooltip property (stage E)"; exit 1; }
+grep -q "长按仲裁 (阶段 E)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL E missing tooltip long-press arbitration (stage E)"; exit 1; }
+if command -v strings >/dev/null 2>&1; then
+    for carrier in activity native; do
+        unzip -p "$TMP/p2probe-$carrier.apk" "lib/arm64-v8a/libp1.so" >"$TMP/p2-$carrier.so" 2>/dev/null || true
+        for needle in 长按我看提示 停靠左 索引页第一页 下拉刷新区第一行; do
+            grep -aq "$needle" "$TMP/p2-$carrier.so" || {
+                echo "FAIL E p2 $carrier so missing $needle"; exit 1; }
+        done
+        # 裁剪: 计数器不含 P2 组件字符串。
+        for banned in 流式行 范围滑杆 数字步进 日期选择 树视图 面包屑 分栏 停靠 导航面板 抽屉 文本选择 下拉刷新 索引页; do
+            if grep -aq "$banned" "$TMP/counter-$carrier.so" || grep -aq "$banned" "$TMP/counter-$carrier.dex"; then
+                echo "FAIL E counter $carrier contains unused $banned"; exit 1
+            fi
+        done
+    done
+    echo "PASS E p2 needles + counter trimming"
+fi
+cat >"$TMP/hui-p2.t" <<'TEOF'
+包名 探针.P2
+
+类 启动类
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			控制台.输出行(名 + [[=1]])
+		否则
+			控制台.输出行(名 + [[=0]])
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 流 : 流式布局 = 创建 流式布局
+		流.间距 = 8.0
+		变量 甲 : 文本组件 = 创建 文本组件
+		甲.文本 = [[甲]]
+		甲.宽度 = 100.0
+		甲.高度 = 30.0
+		流.添加组件(甲)
+		变量 乙 : 文本组件 = 创建 文本组件
+		乙.文本 = [[乙]]
+		乙.宽度 = 100.0
+		乙.高度 = 30.0
+		流.添加组件(乙)
+		变量 丙 : 文本组件 = 创建 文本组件
+		丙.文本 = [[丙]]
+		丙.宽度 = 100.0
+		丙.高度 = 30.0
+		流.添加组件(丙)
+		流.排布(0.0, 0.0, 220.0, 200.0)
+		打印逻辑([[流式换行]], 流.行数 == 2 且 丙.上 > 甲.上 且 乙.左 == 108.0)
+		变量 范 : 范围滑杆 = 创建 范围滑杆
+		范.最小间隔 = 10.0
+		范.起始值 = 95.0
+		打印逻辑([[范围间隔]], 范.结束值 - 范.起始值 >= 10.0 且 范.取语义子项总数() == 2)
+		变量 步 : 数字步进框 = 创建 数字步进框
+		步.最小值 = 0.0
+		步.最大值 = 10.0
+		步.值 = 10.0
+		步.回绕 = 真
+		步.步进调整(1.0)
+		打印逻辑([[步进回绕]], 步.值 == 0.0 且 P2工具.格式化定点(3.14159, 2) == [[3.14]] 且 P2工具.格式化定点(3.146, 2) == [[3.15]])
+		打印逻辑([[日期星期]], P2工具.星期(2026, 12, 23) == 3 且 P2工具.当月天数(2024, 2) == 29)
+		变量 日选 : 日期选择 = 创建 日期选择
+		日选.年 = 2026
+		日选.月 = 12
+		日选.日 = 31
+		日选.移日(1)
+		打印逻辑([[日期跨年]], 日选.年 == 2027 且 日选.月 == 1 且 日选.日 == 1 且 日选.取语义子项总数() == 31)
+		变量 时选 : 时间选择 = 创建 时间选择
+		时选.时 = 23
+		时选.分 = 55
+		时选.分钟步进 = 5
+		时选.步进列(1, 1)
+		打印逻辑([[时间回绕]], 时选.分 == 0 且 时选.取时间文本() == [[23:00]])
+		变量 树探 : 树视图 = 创建 树视图
+		变量 根 : 树节点 = 树探.添加根节点([[根]])
+		变量 子一 : 树节点 = 根.添加子节点([[子一]])
+		根.添加子节点([[子二]])
+		子一.添加子节点([[孙]])
+		变量 树前 : 逻辑型 = 树探.可见行数 == 1
+		根.展开 = 真
+		子一.展开 = 真
+		打印逻辑([[树展开]], 树前 且 树探.可见行数 == 4 且 树探.取语义子项角色(0) == HUI语义.树项)
+		变量 包屑 : 面包屑 = 创建 面包屑
+		包屑.选项 = [[一|二|三|四|五]]
+		包屑.最大可见项 = 3
+		打印逻辑([[面包屑折叠]], 包屑.显示数量() == 3 且 包屑.显示索引(1) == -2 且 包屑.显示索引(2) == 4)
+		变量 栏 : 分栏布局 = 创建 分栏布局
+		变量 栏左 : 文本组件 = 创建 文本组件
+		栏左.文本 = [[左]]
+		栏.添加组件(栏左)
+		变量 栏右 : 文本组件 = 创建 文本组件
+		栏右.文本 = [[右]]
+		栏.添加组件(栏右)
+		栏.第一栏尺寸 = 1000.0
+		栏.排布(0.0, 0.0, 360.0, 140.0)
+		打印逻辑([[分栏钳制]], 栏.第一栏实际尺寸 == 300.0 且 栏右.左 == 312.0)
+		变量 停 : 停靠布局 = 创建 停靠布局
+		变量 停左 : 文本组件 = 创建 文本组件
+		停左.文本 = [[停左]]
+		停.停靠(停左, HUI停靠位置.左, 80.0)
+		变量 停填 : 文本组件 = 创建 文本组件
+		停填.文本 = [[填充]]
+		停.停靠(停填, HUI停靠位置.填充, 0.0)
+		停.排布(0.0, 0.0, 360.0, 140.0)
+		打印逻辑([[停靠切边]], 停左.实际宽度 == 80.0 且 停填.左 == 80.0 且 停填.实际宽度 == 280.0)
+		控制台.输出行([[P2探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+cat >"$TMP/hui-p2b.t" <<'TEOF'
+包名 探针.P2
+
+类 启动类
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			控制台.输出行(名 + [[=1]])
+		否则
+			控制台.输出行(名 + [[=0]])
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 导航 : 导航面板 = 创建 导航面板
+		导航.选项 = [[首页|文件|设置]]
+		导航.展开 = 假
+		变量 导航宽 : 逻辑型 = 导航.测量内容宽度(0.0) == 80.0 且 导航.取语义子项总数() == 3
+		导航.展开 = 真
+		导航.排布(0.0, 0.0, 260.0, 224.0)
+		导航.处理触摸(HUI触摸.按下, 130.0, 84.0)
+		导航.处理触摸(HUI触摸.抬起, 130.0, 84.0)
+		变量 导航选一 : 逻辑型 = 导航.选中索引 == 1
+		导航.处理触摸(HUI触摸.按下, 130.0, 140.0)
+		导航.处理触摸(HUI触摸.抬起, 130.0, 140.0)
+		打印逻辑([[导航面板]], 导航宽 且 导航选一 且 导航.选中索引 == 2)
+		变量 抽屉 : 抽屉布局 = 创建 抽屉布局
+		变量 内容 : 文本组件 = 创建 文本组件
+		内容.文本 = [[内容]]
+		内容.槽位 = 0
+		抽屉.添加组件(内容)
+		变量 屉 : 文本组件 = 创建 文本组件
+		屉.文本 = [[抽屉]]
+		屉.槽位 = 1
+		抽屉.添加组件(屉)
+		抽屉.排布(0.0, 0.0, 360.0, 600.0)
+		变量 抽屉关 : 逻辑型 = 屉.可见 == 假
+		抽屉.打开 = 真
+		抽屉.排布(0.0, 0.0, 360.0, 600.0)
+		打印逻辑([[抽屉槽位]], 抽屉关 且 屉.可见 且 屉.实际宽度 == 280.0)
+		变量 选区 : 文本选择区 = 创建 文本选择区
+		选区.文本 = [[hello world]]
+		选区.选词(7)
+		打印逻辑([[选择区选词]], 选区.选中文本 == [[world]] 且 选区.取语义选区起() == 6)
+		变量 刷 : 下拉刷新 = 创建 下拉刷新
+		刷.触发刷新()
+		变量 刷中 : 逻辑型 = 刷.刷新中
+		刷.刷新中 = 假
+		打印逻辑([[下拉刷新]], 刷中 且 刷.刷新中 == 假 且 刷.可否滚动方向(0, -1))
+		变量 页探 : 索引页 = 创建 索引页
+		变量 页一 : 文本组件 = 创建 文本组件
+		页一.文本 = [[一]]
+		页探.添加组件(页一)
+		变量 页二 : 文本组件 = 创建 文本组件
+		页二.文本 = [[二]]
+		页探.添加组件(页二)
+		页探.排布(0.0, 0.0, 360.0, 80.0)
+		变量 页前 : 逻辑型 = 页一.可见 且 页二.可见 == 假
+		页探.选中索引 = 1
+		页探.排布(0.0, 0.0, 360.0, 80.0)
+		打印逻辑([[索引页]], 页前 且 页二.可见 且 页一.可见 == 假)
+		变量 提示按钮 : 按钮组件 = 创建 按钮组件
+		提示按钮.文本 = [[按钮]]
+		提示按钮.工具提示 = [[提示文本]]
+		打印逻辑([[工具提示语义]], 提示按钮.取语义提示() == [[提示文本]] 且 (提示按钮.取语义动作() & HUI语义动作.长按) != 0)
+		控制台.输出行([[P2探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-p2.t" -o "$TMP/hui-p2" \
+    >"$TMP/hui-p2.build.log" 2>&1 || {
+    echo "FAIL E p2 probe build"; tail -5 "$TMP/hui-p2.build.log"; exit 1; }
+# 探针拆两二进制 (阶段 F): 单二进制 .data+.bss 跨页
+# 边界时 qemu 用户态映射缺页段错误 (si_addr 恰页界,
+# 真机 Android linker 不受此限), 拆分后各自不跨界。
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-p2b.t" -o "$TMP/hui-p2b" \
+    >"$TMP/hui-p2b.build.log" 2>&1 || {
+    echo "FAIL E p2b probe build"; tail -5 "$TMP/hui-p2b.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-p2" >"$TMP/hui-p2.out" 2>&1 || {
+    echo "FAIL E p2 probe run"; cat "$TMP/hui-p2.out"; exit 1; }
+qemu-aarch64 "$TMP/hui-p2b" >>"$TMP/hui-p2.out" 2>&1 || {
+    echo "FAIL E p2b probe run"; cat "$TMP/hui-p2.out"; exit 1; }
+python3 - "$TMP/hui-p2.out" <<'PYEOF11' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {k:'1' for k in ['流式换行','范围间隔','步进回绕','日期星期',
+ '日期跨年','时间回绕','树展开','面包屑折叠','分栏钳制','停靠切边',
+ '导航面板','抽屉槽位','选择区选词','下拉刷新','索引页','工具提示语义']}
+exp['P2探针'] = '通过'
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+PYEOF11
+    echo "FAIL E p2 probe assertions"; cat "$TMP/hui-p2.out"; exit 1; }
+echo "PASS E p2 components probe (16 assertions)"
+
+# 阶段 F 动画与状态绑定: 动画探针双载体 (旧树无
+# examples/hui-animation 且无 动画.t, 构建必 FAIL) +
+# 源码针 (时钟/补间/呈现变换/绑定/涟漪/浮层进出/
+# 缺字图标/滚动清底/区域提交停用) + qemu 虚拟时钟
+# 时序+绑定+变换像素+滚动大步进等价探针 (旧树无新
+# API 编译必 FAIL; 滚动清底旧路差异 11515 必 FAIL)。
+build_verify animprobe examples/hui-animation/main.t
+for spec in "animprobe-activity 112000" "animprobe-native 142000"; do
+    set -- $spec
+    size=$(wc -c <"$TMP/$1.apk")
+    if [ "$size" -gt "$2" ]; then
+        echo "FAIL F budget $1 $size > $2"; exit 1
+    fi
+    echo "PASS F budget $1 $size <= $2"
+done
+for needle in "类 HUI动画时钟" "类 HUI补间控制器" "类 HUI缓动" \
+    "方法 弹簧到" "类 HUI整数状态" "方法 绑定到文本" \
+    "方法 绑定到可见" "方法 绑定到进度"; do
+    grep -q "$needle" stdlib-t-hui/动画.t || {
+        echo "FAIL F missing $needle in 动画.t"; exit 1; }
+done
+for spec in "方法 绘制呈现|stdlib-t-hui/核心.t" \
+    "方法 命中呈现|stdlib-t-hui/核心.t" \
+    "方法 动画到不透明度|stdlib-t-hui/核心.t" \
+    "方法 开始呈现变换|stdlib-t-hui/核心.t" \
+    "方法 开始呈现变换|stdlib-t-hui/光栅.t" \
+    "方法 合成图层|stdlib-t-hui/光栅.t" \
+    "方法 开始呈现变换|stdlib-t-hui/平台桥.t" \
+    "方法 完成关闭浮层|stdlib-t-hui/平台桥.t" \
+    "HUI动画时钟.帧推进|stdlib-t-hui/平台桥.t" \
+    "方法 启动状态层动画|stdlib-t-hui/按钮.t" \
+    "同步相位|stdlib-t-hui/展示.t" \
+    "播放浮层进入|stdlib-t-hui/导航.t" \
+    "播放浮层退出|stdlib-t-hui/呈现.t" \
+    "登记([[减少]]|stdlib-t-hui/图标.t" \
+    "非平移路|stdlib-t-hui/滚动.t" \
+    "区域提交停用|stdlib-t-hui/平台桥.t"; do
+    needle=${spec%%|*}; file=${spec##*|}
+    grep -qF "$needle" "$file" || {
+        echo "FAIL F missing $needle in $file"; exit 1; }
+done
+# 缺字方框不得回归: 步进/时间不得再用缺字字形字符。
+if grep -qF "[[−]]" stdlib-t-hui/扩展.t || grep -qF "[[⌃]]" stdlib-t-hui/扩展.t || grep -qF "[[⌄]]" stdlib-t-hui/扩展.t; then
+    echo "FAIL F missing-glyph chars back in 扩展.t"; exit 1
+fi
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/animprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/anim.so" 2>/dev/null || true
+    for needle in 动画与绑定探针 绑定计数 淡入上滑进入; do
+        grep -aq "$needle" "$TMP/anim.so" || {
+            echo "FAIL F anim native so missing $needle"; exit 1; }
+    done
+    # 裁剪: 动画探针专属字符串不进计数器包。
+    for carrier in activity native; do
+        unzip -p "$TMP/counter-$carrier.apk" "lib/arm64-v8a/libp1.so" >"$TMP/counter-f-$carrier.so" 2>/dev/null || true
+        if grep -aq "动画与绑定探针" "$TMP/counter-f-$carrier.so"; then
+            echo "FAIL F counter $carrier contains anim probe string"; exit 1
+        fi
+    done
+fi
+echo "PASS F animation/binding needles + counter trimming"
+cat >"$TMP/hui-anim.t" <<'TEOF'
+包名 探针.动画
+
+类 启动类
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			控制台.输出行(名 + [[=1]])
+		否则
+			控制台.输出行(名 + [[=0]])
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 近似(甲 : 小数, 乙 : 小数) : 逻辑型
+		变量 差 : 小数 = 甲 - 乙
+		如果 差 < 0.0 则
+			差 = 0.0 - 差
+		结束 如果
+		返回 差 < 0.01
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		HUI动画时钟.设置虚拟模式(真)
+		打印逻辑([[缓动端点]], HUI缓动.求值(HUI缓动.缓出, 0.0, 0.0, 0.0, 1.0, 1.0) == 0.0 且 HUI缓动.求值(HUI缓动.缓出, 1.0, 0.0, 0.0, 1.0, 1.0) == 1.0)
+		打印逻辑([[缓动单调]], HUI缓动.求值(HUI缓动.缓入缓出, 0.25, 0.0, 0.0, 1.0, 1.0) < 0.5 且 HUI缓动.求值(HUI缓动.缓入缓出, 0.75, 0.0, 0.0, 1.0, 1.0) > 0.5)
+		打印逻辑([[贝塞尔中点]], 近似(HUI缓动.求值(HUI缓动.贝塞尔, 0.5, 0.42, 0.0, 0.58, 1.0), 0.5))
+		变量 钮 : 按钮组件 = 创建 按钮组件
+		变量 控制器 : HUI补间控制器 = 钮.取动画控制器(HUI动画属性.不透明度)
+		控制器.设置值(0.0)
+		钮.不透明度 = 0.0
+		控制器.动画到规格(1.0, 200.0, HUI缓动.线性, 0.0, 1, HUI重复.重启)
+		HUI动画时钟.推进(100.0)
+		变量 中点 : 逻辑型 = 近似(钮.不透明度, 0.5)
+		HUI动画时钟.推进(100.0)
+		打印逻辑([[补间中点终点]], 中点 且 近似(钮.不透明度, 1.0) 且 控制器.是否完成)
+		控制器.动画到规格(0.0, 200.0, HUI缓动.线性, 0.0, 1, HUI重复.重启)
+		HUI动画时钟.推进(100.0)
+		变量 中途 : 小数 = 钮.不透明度
+		控制器.动画到规格(1.0, 200.0, HUI缓动.线性, 0.0, 1, HUI重复.重启)
+		变量 重定向 : 逻辑型 = 近似(钮.不透明度, 中途)
+		HUI动画时钟.推进(200.0)
+		打印逻辑([[重定向续跑]], 重定向 且 近似(钮.不透明度, 1.0))
+		控制器.动画到规格(0.0, 200.0, HUI缓动.线性, 0.0, 1, HUI重复.重启)
+		HUI动画时钟.推进(50.0)
+		变量 取消值 : 小数 = 钮.不透明度
+		控制器.取消()
+		HUI动画时钟.推进(200.0)
+		打印逻辑([[取消停值]], 近似(钮.不透明度, 取消值) 且 控制器.是否取消)
+		控制器.设置值(0.0)
+		钮.不透明度 = 0.0
+		控制器.动画到规格(1.0, 100.0, HUI缓动.线性, 100.0, 1, HUI重复.重启)
+		HUI动画时钟.推进(50.0)
+		变量 延迟中 : 逻辑型 = 近似(钮.不透明度, 0.0)
+		HUI动画时钟.推进(150.0)
+		打印逻辑([[延迟]], 延迟中 且 近似(钮.不透明度, 1.0))
+		控制器.设置值(0.0)
+		钮.不透明度 = 0.0
+		控制器.动画到规格(1.0, 100.0, HUI缓动.线性, 0.0, 2, HUI重复.往返)
+		HUI动画时钟.推进(150.0)
+		变量 往返中 : 逻辑型 = 近似(钮.不透明度, 0.5)
+		HUI动画时钟.推进(50.0)
+		打印逻辑([[重复往返]], 往返中 且 近似(钮.不透明度, 0.0) 且 控制器.是否完成)
+		变量 缩放钮 : 按钮组件 = 创建 按钮组件
+		缩放钮.弹簧到缩放(1.5, 320.0, 0.82)
+		变量 步 : 整数 = 0
+		循环(步 < 240)
+			HUI动画时钟.推进(16.667)
+			步 = 步 + 1
+		结束 循环
+		打印逻辑([[弹簧收敛]], 近似(缩放钮.缩放, 1.5))
+		主题.设置减少动效(真)
+		钮.不透明度 = 0.0
+		控制器.设置值(0.0)
+		控制器.动画到(1.0, 200.0)
+		打印逻辑([[减少动效终态]], 近似(钮.不透明度, 1.0) 且 控制器.是否完成)
+		主题.设置减少动效(假)
+		变量 命中钮 : 按钮组件 = 创建 按钮组件
+		命中钮.排布(0.0, 0.0, 100.0, 48.0)
+		命中钮.偏移横 = 50.0
+		打印逻辑([[命中逆变换]], 命中钮.命中呈现(120.0, 24.0) == 命中钮 且 命中钮.命中呈现(20.0, 24.0) == 空 且 近似(命中钮.变换触摸横(120.0, 24.0), 70.0))
+		变量 格 : HUI整数状态 = 创建 HUI整数状态
+		格.值 = 3
+		变量 绑文本 : 文本组件 = 创建 文本组件
+		变量 绑定 : HUI绑定 = 格.绑定到文本(绑文本)
+		变量 绑定初 : 逻辑型 = HUI绘制工具.文本相同(绑文本.文本, [[3]])
+		格.值 = 4
+		变量 绑定变 : 逻辑型 = HUI绘制工具.文本相同(绑文本.文本, [[4]]) 且 格.通知次数 == 2
+		格.值 = 4
+		变量 同值 : 逻辑型 = 格.通知次数 == 2
+		绑定.解绑()
+		格.值 = 5
+		打印逻辑([[绑定文本]], 绑定初 且 绑定变 且 同值 且 HUI绘制工具.文本相同(绑文本.文本, [[4]]))
+		变量 逻辑格 : HUI逻辑状态 = 创建 HUI逻辑状态
+		逻辑格.值 = 真
+		变量 可见钮 : 按钮组件 = 创建 按钮组件
+		逻辑格.绑定到可见(可见钮)
+		逻辑格.值 = 假
+		打印逻辑([[绑定可见]], 可见钮.可见 == 假)
+		变量 小数格 : HUI小数状态 = 创建 HUI小数状态
+		小数格.值 = 0.25
+		变量 进度探 : 进度条组件 = 创建 进度条组件
+		小数格.绑定到进度(进度探)
+		变量 进度初 : 逻辑型 = 近似(进度探.进度, 0.25)
+		小数格.值 = 0.75
+		打印逻辑([[绑定进度]], 进度初 且 近似(进度探.进度, 0.75))
+		HUI动画时钟.取消全部()
+		HUI动画时钟.设置虚拟模式(假)
+		// 呈现变换像素: 偏移/不透明度/缩放/旋转光栅路。
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(400, 400, 1.0, 0, 0)
+		变量 目标 : 按钮组件 = 创建 按钮组件
+		目标.文本 = [[目标]]
+		目标.排布(100.0, 100.0, 100.0, 48.0)
+		画布.填充(主题.背景色)
+		目标.绘制呈现(画布)
+		变量 数据 : 整数[] = 画布.取像素()
+		变量 中心色 : 整数 = 数据[124 * 400 + 150]
+		变量 背景色 : 整数 = 数据[10 * 400 + 10]
+		目标.偏移横 = 50.0
+		画布.填充(主题.背景色)
+		目标.绘制呈现(画布)
+		打印逻辑([[变换偏移像素]], 数据[124 * 400 + 200] == 中心色 且 数据[124 * 400 + 110] == 背景色)
+		目标.偏移横 = 0.0
+		目标.不透明度 = 0.5
+		画布.填充(主题.背景色)
+		目标.绘制呈现(画布)
+		打印逻辑([[变换不透明像素]], 数据[124 * 400 + 150] != 中心色 且 数据[124 * 400 + 150] != 背景色)
+		目标.不透明度 = 1.0
+		目标.缩放 = 2.0
+		画布.填充(主题.背景色)
+		目标.绘制呈现(画布)
+		打印逻辑([[变换缩放像素]], 数据[124 * 400 + 230] == 中心色 且 数据[124 * 400 + 390] == 背景色)
+		目标.缩放 = 1.0
+		目标.旋转 = 90.0
+		画布.填充(主题.背景色)
+		目标.绘制呈现(画布)
+		打印逻辑([[变换旋转像素]], 数据[84 * 400 + 150] == 中心色 且 数据[124 * 400 + 190] == 背景色)
+		目标.旋转 = 0.0
+		// 滚动大步进等价: 非平移路清底后滚动帧与全量
+		// 重绘逐像素同 (旧路不清底差异 11515 重影)。
+		变量 根 : 纵向布局 = 创建 纵向布局
+		变量 顶 : 间隔 = 创建 间隔
+		顶.高度 = 56.0
+		变量 滚 : 滚动容器 = 创建 滚动容器
+		滚.权重 = 1.0
+		变量 内容 : 纵向布局 = 创建 纵向布局
+		内容.间距 = 12.0
+		内容.内边距 = 16.0
+		变量 i : 整数 = 0
+		循环(i < 30)
+			变量 条钮 : 按钮组件 = 创建 按钮组件
+			条钮.文本 = [[条目]] + i.到文本()
+			条钮.宽度 = -1.0
+			内容.添加组件(条钮)
+			i = i + 1
+		结束 循环
+		滚.添加组件(内容)
+		变量 底 : 间隔 = 创建 间隔
+		底.高度 = 64.0
+		根.添加组件(顶)
+		根.添加组件(滚)
+		根.添加组件(底)
+		变量 大画布 : HUI光栅画布 = 创建 HUI光栅画布
+		大画布.设置表面(1080, 2400, 2.625, 0, 0)
+		滚.滚动偏移 = 0.0
+		根.标记绘制脏()
+		大画布.填充(主题.背景色)
+		根.测量(411.428, 914.285)
+		组件基类.滚动容器数 = 0
+		根.排布(0.0, 0.0, 411.428, 914.285)
+		根.绘制呈现(大画布)
+		大画布.记录呈现帧(假)
+		滚.滚动偏移 = 900.0
+		根.测量(411.428, 914.285)
+		组件基类.滚动容器数 = 0
+		根.排布(0.0, 0.0, 411.428, 914.285)
+		大画布.保存状态()
+		大画布.裁剪矩形(组件基类.滚动视口左, 组件基类.滚动视口上, 组件基类.滚动视口宽, 组件基类.滚动视口高)
+		组件基类.滚动容器登记.绘制呈现(大画布)
+		大画布.恢复状态()
+		大画布.记录呈现帧(假)
+		变量 大数据 : 整数[] = 大画布.取像素()
+		变量 副本 : 整数[1080 * 2400]
+		i = 0
+		循环(i < 1080 * 2400)
+			副本[i] = 大数据[i]
+			i = i + 1
+		结束 循环
+		变量 非背景 : 整数 = 0
+		变量 背景存储 : 整数 = 大画布.交换红蓝(主题.背景色)
+		i = 0
+		循环(i < 1080 * 2400)
+			如果 大数据[i] != 背景存储 则
+				非背景 = 非背景 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		根.标记绘制脏()
+		大画布.填充(主题.背景色)
+		根.测量(411.428, 914.285)
+		组件基类.滚动容器数 = 0
+		根.排布(0.0, 0.0, 411.428, 914.285)
+		根.绘制呈现(大画布)
+		变量 差异 : 整数 = 0
+		i = 0
+		循环(i < 1080 * 2400)
+			如果 大数据[i] != 副本[i] 则
+				差异 = 差异 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		控制台.输出行([[滚动大步进差异=]] + 差异.到文本())
+		打印逻辑([[滚动大步进等价]], 差异 == 0)
+		打印逻辑([[滚动后非空白]], 非背景 > 100000)
+		控制台.输出行([[动画探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    "$TMP/hui-anim.t" -o "$TMP/hui-anim" \
+    >"$TMP/hui-anim.build.log" 2>&1 || {
+    echo "FAIL F anim probe build"; tail -5 "$TMP/hui-anim.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-anim" >"$TMP/hui-anim.out" 2>&1 || {
+    echo "FAIL F anim probe run"; cat "$TMP/hui-anim.out"; exit 1; }
+python3 - "$TMP/hui-anim.out" <<'PYEOF12' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {k:'1' for k in ['缓动端点','缓动单调','贝塞尔中点','补间中点终点',
+ '重定向续跑','取消停值','延迟','重复往返','弹簧收敛','减少动效终态',
+ '命中逆变换','绑定文本','绑定可见','绑定进度','变换偏移像素',
+ '变换不透明像素','变换缩放像素','变换旋转像素','滚动大步进等价',
+ '滚动后非空白']}
+exp['动画探针'] = '通过'
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+PYEOF12
+    echo "FAIL F anim probe assertions"; cat "$TMP/hui-anim.out"; exit 1; }
+echo "PASS F animation/binding/transform/scroll probe (20 assertions)"
+
+
+# G 设计器元数据 + 绳包分发: @设计器元数据 类内声明 +
+# hui-metadata 导出 JSON (设计器核心注册表字段) + --hui
+# 绳包发现/缺文件 fail-closed (照 Linux 十文件口径)。
+# 旧树无 @设计器元数据 注解/hui-metadata 子命令/--hui
+# 旗标/examples/hui-designer, 本段必 FAIL。
+build_verify designerprobe examples/hui-designer/main.t
+# device100 回归针: 探针页复选须有选中改变处理器回写
+# 状态标签 (旧探针页无此处理器, 状态恒复选=false)。
+grep -q "事件 复选实例:选中改变" examples/hui-designer/main.t || {
+    echo "FAIL G designer checkbox writeback handler missing"; exit 1; }
+echo "PASS G designer checkbox writeback handler (device100)"
+"$BIN" hui-metadata --hui -o "$TMP/hui-metadata.json" \
+    >"$TMP/hui-metadata.log" 2>&1 || {
+    echo "FAIL G hui-metadata export"; cat "$TMP/hui-metadata.log"; exit 1; }
+python3 - "$TMP/hui-metadata.json" <<'PYEOF13' || {
+import json, sys
+meta = json.load(open(sys.argv[1], encoding='utf-8'))
+assert meta['schema版本'] == 1, meta.get('schema版本')
+assert meta['组件数'] == 56, meta['组件数']
+assert meta['可拖放组件数'] == 48, meta['可拖放组件数']
+assert meta['配置表特殊键'] == ['父布局', '根布局', '标识', '语义标识']
+reg = {c['名']: c for c in meta['组件注册表']}
+assert len(reg) == 56
+for name in ['纵向布局', '按钮组件', '文本组件', '输入框',
+             '下拉选择', '组合框', '对话框组件', '树视图',
+             '日期选择', '虚拟列表', '底部抽屉', '菜单组件']:
+    assert reg[name]['可拖放'] and reg[name]['种类'] == '内置', name
+    assert reg[name]['分组'] and reg[name]['来源'], name
+assert reg['纵向布局']['容器'] is True
+assert reg['按钮组件']['容器'] is False
+assert reg['组件基类']['抽象'] is True
+assert reg['组件基类']['可拖放'] is False
+assert reg['HUI选项浮层']['内部'] is True
+assert reg['HUI选项浮层']['可拖放'] is False
+def prop(comp, name):
+    hits = [p for p in reg[comp]['属性schema'] if p['名'] == name]
+    assert len(hits) == 1, (comp, name, len(hits))
+    return hits[0]
+w = prop('按钮组件', '宽度')
+assert w['默认值'] == -2 and w['单位'] == 'dp', w
+assert w['通道'] == '自身' and w['可设计'] is True, w
+assert prop('按钮组件', '权重')['通道'] == '父'
+assert prop('按钮组件', '可见')['默认值'] is True
+assert prop('按钮组件', '不透明度')['默认值'] == 1.0
+style = prop('按钮组件', '样式')
+assert style['类型'] == '枚举' and style['默认值'] == 0, style
+assert [o['标签'] for o in style['可选值']] == \
+    ['主按钮', '次按钮', '文本按钮'], style
+align = prop('纵向布局', '主轴对齐')
+assert len(align['可选值']) == 6, align
+assert prop('文本组件', '文本对齐')['可选值'][1]['标签'] == '居中'
+assert prop('图片组件', '填充模式')['可选值'][2]['标签'] == '填充裁剪'
+assert prop('按钮组件', '主题家族')['可选值'][0]['值'] == '-1'
+# 只读属性不可设计; 内部字段不进 schema
+assert prop('按钮组件', '实际宽度')['可设计'] is False
+assert all(not p['名'].startswith('内部')
+           for c in reg.values() for p in c['属性schema'])
+# 事件集 + 默认属性派生
+assert '被单击' in [e['名'] for e in reg['按钮组件']['事件集']]
+assert reg['按钮组件']['默认属性']['样式'] == 0
+assert reg['按钮组件']['默认属性']['宽度'] == -2
+# 属性总数与信封一致, 每组件属性名唯一
+total = sum(len(c['属性schema']) for c in reg.values())
+assert total == meta['属性总数'], (total, meta['属性总数'])
+for c in reg.values():
+    names = [p['名'] for p in c['属性schema']]
+    assert len(names) == len(set(names)), c['名']
+print(f"metadata components={meta['组件数']} "
+      f"palette={meta['可拖放组件数']} props={total} "
+      f"events={meta['事件总数']}")
+PYEOF13
+    echo "FAIL G metadata assertions"; exit 1; }
+echo "PASS G designer metadata export (56 components, 48 palette)"
+#  shipped 三件套新鲜度: 组件元数据.json/组件目录.md/
+# 绳包.json 与绳包源码逐字节对账 (含逐文件 sha256)。
+python3 tools/update-hui-rope.py "$BIN" --check \
+    >"$TMP/hui-rope-check.log" 2>&1 || {
+    echo "FAIL G rope artifacts stale"; cat "$TMP/hui-rope-check.log"; exit 1; }
+echo "PASS G rope artifacts fresh (metadata/catalog/manifest)"
+# 绳包形态构建: 项目副本 绳包/HuxerUI基本库/源代码/
+# + --hui 发现 (cwd 先行), 双载体构建+校验, 不显式给
+# HUI 文件。安卓基本库仍显式 (旧形态兼容)。
+mkdir -p "$TMP/proj/绳包/HuxerUI基本库/源代码"
+cp stdlib-t-hui/*.t "$TMP/proj/绳包/HuxerUI基本库/源代码/"
+cp examples/hui-designer/main.t "$TMP/proj/main.t"
+# 安卓基本库 @外部依赖库 相对路径自首个输入文件目录解析:
+# 项目形态下依赖库在 绳包/依赖库/ (宿主工程同形), 链入。
+ln -s "$ROOT/依赖库" "$TMP/proj/绳包/依赖库"
+STDABS=$(find "$ROOT/stdlib-t" -name '*.t' | sort)
+for carrier in activity native; do
+    (cd "$TMP/proj" && "$BIN" build-t-apk --carrier "$carrier" \
+        --hui --placeholder-externals \
+        --runtime-dir "$ROOT/src/runtime" \
+        --package com.example.hui_g --label g --so-name g \
+        $STDABS main.t -o "$TMP/designer-rope-$carrier.apk") \
+        >"$TMP/designer-rope-$carrier.log" 2>&1 || {
+        echo "FAIL G rope-form $carrier build"
+        tail -5 "$TMP/designer-rope-$carrier.log"; exit 1; }
+    grep -q "绳包/HuxerUI基本库/源代码" \
+        "$TMP/designer-rope-$carrier.log" || {
+        echo "FAIL G rope-form $carrier did not use rope copy"
+        cat "$TMP/designer-rope-$carrier.log"; exit 1; }
+    "$BIN" verify-t-apk "$TMP/designer-rope-$carrier.apk" \
+        >/dev/null 2>&1 || {
+        echo "FAIL G rope-form $carrier verify"; exit 1; }
+    echo "PASS G rope-form designer $carrier $(wc -c <"$TMP/designer-rope-$carrier.apk") B"
+done
+# 缺文件 fail-closed 点名: 绳包副本少 选择.t 必失败且
+# 点名; 显式部分集 (只给核心.t) 同目录缺兄弟文件亦然。
+rm "$TMP/proj/绳包/HuxerUI基本库/源代码/选择.t"
+if (cd "$TMP/proj" && "$BIN" hui-metadata --hui \
+        -o "$TMP/should-not-exist.json") \
+        >"$TMP/hui-missing.log" 2>&1; then
+    echo "FAIL G missing rope file accepted"; exit 1
+fi
+grep -q "选择.t" "$TMP/hui-missing.log" || {
+    echo "FAIL G missing rope file not named"
+    cat "$TMP/hui-missing.log"; exit 1; }
+mkdir -p "$TMP/explicit/stdlib-t-hui"
+cp stdlib-t-hui/核心.t "$TMP/explicit/stdlib-t-hui/"
+if "$BIN" hui-metadata --hui \
+        "$TMP/explicit/stdlib-t-hui/核心.t" \
+        -o "$TMP/should-not-exist2.json" \
+        >"$TMP/hui-explicit-missing.log" 2>&1; then
+    echo "FAIL G explicit partial rope accepted"; exit 1
+fi
+grep -q "主题.t" "$TMP/hui-explicit-missing.log" || {
+    echo "FAIL G explicit missing sibling not named"
+    cat "$TMP/hui-explicit-missing.log"; exit 1; }
+echo "PASS G rope missing-file fail-closed named (discovery + explicit)"
+# @设计器元数据 未知键具名失败 (不静默丢弃)。
+cat >"$TMP/bad-meta.t" <<'TEOF'
+包名 示例.探针
+@声明式组件
+@设计器元数据(分组=[[通用]], 不存在=真)
+类 组件基类
+结束 类
+TEOF
+if "$BIN" lower-t --program "$TMP/bad-meta.t" \
+        >"$TMP/bad-meta.out" 2>"$TMP/bad-meta.err"; then
+    echo "FAIL G unknown metadata key accepted"; exit 1
+fi
+grep -q "不存在" "$TMP/bad-meta.err" || {
+    echo "FAIL G unknown metadata key not named"
+    cat "$TMP/bad-meta.err"; exit 1; }
+echo "PASS G unknown metadata key rejected by name"
+
+echo "check-hui-p1 PASS"

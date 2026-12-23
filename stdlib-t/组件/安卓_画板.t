@@ -712,6 +712,16 @@
 		code return #this.descent() - #this.ascent();
 	结束 属性
 
+	// 基线相对上升（负值）/下降（正值），供按行盒顶
+	// 对齐文字与光标（HUI 2026-12-21 光标错行修复）。
+	属性读 文字上升() : 单精度小数
+		code return #this.ascent();
+	结束 属性
+
+	属性读 文字下降() : 单精度小数
+		code return #this.descent();
+	结束 属性
+
 	属性读 抗锯齿() : 逻辑型
 		code return #this.isAntiAlias();
 	结束 属性

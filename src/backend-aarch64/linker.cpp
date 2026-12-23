@@ -4969,7 +4969,17 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                     const uint32_t rn=(w>>5)&31u;
                     // Unsigned-immediate load/store, V=0:
                     // size[31:30] 111 0 01 opc[23:22] imm12 rn rt.
-                    if((w&0x3b000000u)==0x39000000u){
+                    // The mask must include the V bit (26): with
+                    // 0x3b000000 an FP str d0,[sp,#8] matched the
+                    // GP form and the pair fusion below rewrote
+                    // str x0,[sp]; str d0,[sp,#8] as stp x0,x0,
+                    // overwriting the first double argument slot
+                    // with the self pointer (HUI P0 device15
+                    // 2026-12-21: root measure width 0, child
+                    // rect (0,0,0,48), components invisible;
+                    // Linux static PIE never runs this linker
+                    // path, so headless probes stayed green).
+                    if((w&0x3f000000u)==0x39000000u){
                         const uint32_t size=w>>30;
                         const uint32_t opc=(w>>22)&3u;
                         const uint64_t slot=
@@ -5014,7 +5024,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                     }
                     if(w==0xd503201fu)continue; // NOP
                     // LDR literal (GP): writes rt.
-                    if((w&0x3b000000u)==0x18000000u){
+                    if((w&0x3f000000u)==0x18000000u){
                         clearReg(rd);
                         continue;
                     }
@@ -5115,7 +5125,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                        (p&0x1fe00000u)==0x1ac00000u)return true;
                     // Unsigned-immediate loads, zero-extending
                     // forms only (size<3, opc=01: ldrb/h/w).
-                    if((p&0x3b000000u)==0x39000000u){
+                    if((p&0x3f000000u)==0x39000000u){
                         const uint32_t size=p>>30,opc=(p>>22)&3u;
                         if(opc==1&&size<3)return true;
                         // Sign-extending W forms: ldrsb/ldrsh
@@ -5124,7 +5134,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                         return false;
                     }
                     // LDR literal W form (opc=00).
-                    if((p&0x3b000000u)==0x18000000u&&(p>>30)==0)
+                    if((p&0x3f000000u)==0x18000000u&&(p>>30)==0)
                         return true;
                     return false;
                 };
@@ -5152,7 +5162,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                             const uint32_t base=form?0x29000000u
                                                     :0xa9000000u;
                             auto isStrSp=[&](uint32_t x){
-                                return (x&0x3b000000u)==0x39000000u&&
+                                return (x&0x3f000000u)==0x39000000u&&
                                     (x>>30)==size&&
                                     ((x>>22)&3u)==0&&
                                     ((x>>5)&31u)==31u;
@@ -5163,7 +5173,21 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                             const uint32_t lo=std::min(offA,offB);
                             if((offA>offB?offA-offB:offB-offA)!=scale)
                                 continue;
-                            if(lo>(form?2044u:4088u))continue;
+                            // STP imm7 is SIGNED and scaled
+                            // (ARM ARM: imm7 in -64..63, byte
+                            // offset imm7*scale): the X form
+                            // names lo<=504, the W form lo<=252.
+                            // The old 4088/2044 bound (imm12
+                            // thinking) fused e.g. the
+                            // __aster_init closure slot at
+                            // sp+512 into stp [sp,#-512], so the
+                            // pair landed below SP and the
+                            // following loads read uninitialized
+                            // stack -- settings activity died at
+                            // startup blr'ing 0 (device23,
+                            // 2026-12-21). Past the imm7 range
+                            // the two plain stores stay.
+                            if(lo>(form?252u:504u))continue;
                             const uint32_t rt1=offB>offA?(w&31u)
                                                         :(b&31u);
                             const uint32_t rt2=offB>offA?(b&31u)
@@ -5176,7 +5200,7 @@ size_t writeSharedObjectDyn(const std::string& path,std::vector<uint8_t>& text,
                         }
                         // (2) ldrsw fusion.
                         if(!fused&&
-                           (w&0x3b000000u)==0x39000000u&&
+                           (w&0x3f000000u)==0x39000000u&&
                            (w>>30)==2&&((w>>22)&3u)==1){
                             const uint32_t rt=w&31u;
                             if(rt!=31&&

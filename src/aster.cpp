@@ -13882,7 +13882,13 @@ static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
         for(auto& ann:program.packageAnnotations)
             merged.packageAnnotations.push_back(std::move(ann));
         for(auto& cls:program.classes)merged.classes.push_back(std::move(cls));
+        for(auto& w:program.warnings)
+            merged.warnings.push_back(std::move(w));
     }
+    // Parse warnings (TD-W-101 cast precedence) ride the
+    // notes channel: text warnings by default, structured
+    // warning entries under --diagnostics-json.
+    diagEmitNotes(merged.warnings,"aster: warning: ");
     tDefinesAppend(merged);
     return merged;
 }
@@ -14036,6 +14042,780 @@ struct P7DegradeSummary {
 static P7DegradeSummary p7DegradeSummary(
         const aster::TProgram& program,
         const aster::TLoweringResult& result);
+// ---------------------------------------------------------------------------
+// Stage G designer metadata + HUI rope-package distribution.
+//
+// @设计器元数据 is declared in the component class (class level:
+// 分组/说明/示例/容器/内部/抽象) and on property declarations
+// (分组/说明/示例/单位/可选值/默认值/通道/可设计); lowering
+// validates + digests it (zero runtime bytes). `aster
+// hui-metadata` exports JSON for the designer core registry
+// (tiedirect-designer-core DESIGN §3.1/§3.2 field names: 种/名/
+// 种类/属性schema/事件集/默认属性/示例属性/来源; property: 名/
+// 类型/通道/默认值/适用/单位/可设计), deriving the property
+// table from the real 属性读/属性写 declarations (never a
+// hand-maintained second list) and defaults from the backing
+// 内部<名> field initializer unless the annotation overrides.
+// A standalone command (not a build-t-apk side artifact) so the
+// designer/host can refresh the registry without building an
+// APK and formal packages carry no metadata bytes.
+//
+// Rope distribution shape (Linux 十文件口径): project copy
+// 绳包/HuxerUI基本库/源代码/*.t or compiler tree stdlib-t-hui/,
+// searched upward from the cwd, then each input file's
+// directory, then the compiler directory (cwd first because
+// build-t-apk inputs include 安卓基本库 files whose directories
+// would otherwise shadow the project rope copy); the nearest
+// ancestor wins and the rope copy wins at the same level.
+// Fail closed when no library is found or a found/explicit
+// library directory is missing a file (named). Explicit HUI
+// files are never duplicated; missing siblings are filled in
+// from the same directory, and a missing sibling there is a
+// named error (stricter than --linux, which tolerates a partial
+// explicit set: a partial HUI rope builds a silently broken UI
+// surface, so stage G refuses it).
+// ---------------------------------------------------------------------------
+static const char* kHuiLibFiles[] = {
+    "主题.t", "光栅.t", "动画.t", "呈现.t", "图标.t",
+    "图片.t", "字形.t", "导航.t", "展示.t", "布局.t",
+    "平台桥.t", "扩展.t", "按钮.t", "文本.t", "样式.t",
+    "核心.t", "滚动.t", "语义.t", "输入.t", "选择.t"};
+
+static std::vector<std::string> huiRopeLibFiles(
+        const std::vector<std::string>& files, const char* cmd) {
+    auto baseNameOf = [](const std::string& path) {
+        size_t slash = path.rfind('/');
+        return slash == std::string::npos ? path
+                                          : path.substr(slash + 1);
+    };
+    auto dirNameOf = [](const std::string& path) {
+        size_t slash = path.rfind('/');
+        if (slash == std::string::npos) return std::string(".");
+        if (slash == 0) return std::string("/");
+        return path.substr(0, slash);
+    };
+    auto isDir = [](const std::string& path) {
+        struct stat st;
+        return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    };
+    auto isFile = [](const std::string& path) {
+        struct stat st;
+        return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    };
+    auto absoluteOf = [](const std::string& path) {
+        std::error_code ec;
+        std::filesystem::path abs =
+            std::filesystem::absolute(path, ec);
+        return ec ? path : abs.lexically_normal().string();
+    };
+    std::set<std::string> explicitLib;
+    std::string explicitDir;
+    for (const auto& f : files) {
+        std::string base = baseNameOf(f);
+        bool known = false;
+        for (const char* name : kHuiLibFiles)
+            if (base == name) known = true;
+        if (!known) continue;
+        bool shaped =
+            f.find("stdlib-t-hui/") != std::string::npos ||
+            f.find("绳包/HuxerUI基本库/源代码/") !=
+                std::string::npos;
+        if (!shaped) continue;
+        explicitLib.insert(base);
+        if (explicitDir.empty()) explicitDir = dirNameOf(f);
+    }
+    std::vector<std::string> libFiles;
+    std::string libDir;
+    if (!explicitLib.empty()) {
+        libDir = explicitDir;
+        for (const char* name : kHuiLibFiles) {
+            if (explicitLib.count(name)) continue;
+            std::string cand = explicitDir + "/" + name;
+            if (!isFile(cand))
+                throw Error(std::string(cmd) +
+                            ": HUI 基本库 file missing: " + cand +
+                            " (explicit HUI rope files given; "
+                            "the full 20-file set must sit in "
+                            "the same directory)");
+            libFiles.push_back(cand);
+        }
+    } else {
+        std::vector<std::string> starts;
+        char cwdBuf[4096];
+        if (::getcwd(cwdBuf, sizeof cwdBuf))
+            starts.push_back(cwdBuf);
+        for (const auto& f : files) {
+            std::string dir = absoluteOf(dirNameOf(f));
+            if (std::find(starts.begin(), starts.end(), dir) ==
+                starts.end())
+                starts.push_back(dir);
+        }
+        std::string exe = daemonExePath();
+        if (!exe.empty()) {
+            size_t slash = exe.rfind('/');
+            if (slash != std::string::npos)
+                starts.push_back(exe.substr(0, slash));
+        }
+        for (std::string start : starts) {
+            std::string dir = start;
+            for (int up = 0; up < 10 && libDir.empty(); ++up) {
+                std::string rope =
+                    dir + "/绳包/HuxerUI基本库/源代码";
+                std::string plain = dir + "/stdlib-t-hui";
+                if (isDir(rope)) libDir = rope;
+                else if (isDir(plain)) libDir = plain;
+                size_t slash = dir.rfind('/');
+                if (slash == std::string::npos || slash == 0)
+                    break;
+                dir = dir.substr(0, slash);
+            }
+            if (!libDir.empty()) break;
+        }
+        if (libDir.empty())
+            throw Error(std::string(cmd) +
+                        ": HUI 基本库 not found "
+                        "(绳包/HuxerUI基本库/源代码/ or "
+                        "stdlib-t-hui/) from cwd, entry file "
+                        "directory or compiler directory upward");
+        for (const char* name : kHuiLibFiles) {
+            std::string cand = libDir + "/" + name;
+            if (!isFile(cand))
+                throw Error(std::string(cmd) +
+                            ": HUI 基本库 file missing: " + cand);
+            libFiles.push_back(cand);
+        }
+    }
+    if (!libFiles.empty()) {
+        std::string names;
+        for (const char* name : kHuiLibFiles) {
+            if (!names.empty()) names += ", ";
+            names += name;
+        }
+        std::cerr << "aster " << cmd << ": note: HUI 基本库 "
+                  << libDir << " (" << names << ")\n";
+    }
+    return libFiles;
+}
+
+static std::string huiJsonEscape(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof buf, "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+    return out;
+}
+static std::string huiJsonStr(const std::string& s) {
+    return "\"" + huiJsonEscape(s) + "\"";
+}
+
+// Render a .t type reference the way source writes it.
+static std::string huiRenderType(const aster::TTypeRef& t) {
+    std::string out = t.name;
+    if (!t.genericArgs.empty()) {
+        out += "<";
+        for (size_t i = 0; i < t.genericArgs.size(); ++i) {
+            if (i) out += ", ";
+            out += huiRenderType(t.genericArgs[i]);
+        }
+        out += ">";
+    }
+    for (const auto& dim : t.arrayDims) {
+        out += "[";
+        if (dim.hasSize && dim.size &&
+            dim.size->kind == aster::TExprKind::Literal)
+            out += dim.size->literalText;
+        out += "]";
+    }
+    if (t.nullable) out += "?";
+    return out;
+}
+
+// Render a literal-ish default expression as JSON. Returns ""
+// when the expression is not a plain literal (the exporter then
+// reports 默认值 null = 未指定, never a guessed value).
+static std::string huiDefaultJson(const aster::TExprPtr& e) {
+    if (!e) return "";
+    using namespace aster;
+    if (e->kind == TExprKind::Unary && e->op == "-" && e->object) {
+        std::string inner = huiDefaultJson(e->object);
+        if (!inner.empty() && inner[0] != '"' &&
+            inner != "true" && inner != "false")
+            return "-" + inner;
+        return "";
+    }
+    if (e->kind == TExprKind::ArrayLiteral) {
+        std::string out = "[";
+        for (size_t i = 0; i < e->elements.size(); ++i) {
+            std::string item = huiDefaultJson(e->elements[i]);
+            if (item.empty()) return "";
+            if (i) out += ", ";
+            out += item;
+        }
+        return out + "]";
+    }
+    if (e->kind != TExprKind::Literal) return "";
+    switch (e->literalKind) {
+        case TLiteralKind::String:
+        case TLiteralKind::LongString:
+        case TLiteralKind::Char:
+            return huiJsonStr(e->literalValue);
+        case TLiteralKind::Bool:
+            return (e->literalValue == "真" ||
+                    e->literalValue == "true")
+                       ? "true"
+                       : "false";
+        case TLiteralKind::Null:
+            return "null";
+        default:
+            return e->literalText;
+    }
+}
+
+// Parse a @设计器元数据 annotation into key -> text/bool value,
+// validating the same whitelist lowering enforces (the exporter
+// must not silently accept what a build would reject).
+struct HuiMetaAnn {
+    std::map<std::string, std::string> text;
+    std::map<std::string, bool> flag;
+};
+static HuiMetaAnn huiParseMetaAnn(const aster::TAnnotation& a,
+                                  bool classLevel,
+                                  const std::string& where) {
+    HuiMetaAnn out;
+    if (!a.chain.empty())
+        throw Error("hui-metadata: @设计器元数据 on '" + where +
+                    "' takes no chained suffix");
+    for (const auto& arg : a.args) {
+        const bool textKey =
+            arg.name == "分组" || arg.name == "说明" ||
+            arg.name == "示例" ||
+            (!classLevel &&
+             (arg.name == "单位" || arg.name == "可选值" ||
+              arg.name == "默认值" || arg.name == "通道"));
+        const bool boolKey =
+            (classLevel &&
+             (arg.name == "容器" || arg.name == "内部" ||
+              arg.name == "抽象")) ||
+            (!classLevel && arg.name == "可设计");
+        if (arg.name.empty() || (!textKey && !boolKey))
+            throw Error("hui-metadata: unknown argument '" +
+                        arg.name + "' in @设计器元数据 on '" +
+                        where + "'");
+        if (out.text.count(arg.name) || out.flag.count(arg.name))
+            throw Error("hui-metadata: @设计器元数据 argument '" +
+                        arg.name + "' on '" + where +
+                        "' is given twice");
+        if (!arg.value ||
+            arg.value->kind != aster::TExprKind::Literal)
+            throw Error("hui-metadata: @设计器元数据 argument '" +
+                        arg.name + "' on '" + where +
+                        "' must be a literal");
+        if (textKey) {
+            if (arg.value->literalKind !=
+                    aster::TLiteralKind::String &&
+                arg.value->literalKind !=
+                    aster::TLiteralKind::LongString)
+                throw Error("hui-metadata: @设计器元数据 "
+                            "argument '" +
+                            arg.name + "' on '" + where +
+                            "' must be a text literal");
+            out.text[arg.name] = arg.value->literalValue;
+        } else {
+            if (arg.value->literalKind !=
+                aster::TLiteralKind::Bool)
+                throw Error("hui-metadata: @设计器元数据 "
+                            "argument '" +
+                            arg.name + "' on '" + where +
+                            "' must be 真 or 假");
+            out.flag[arg.name] =
+                arg.value->literalValue == "真" ||
+                arg.value->literalValue == "true";
+        }
+    }
+    if (out.text.count("通道")) {
+        const std::string& v = out.text["通道"];
+        if (v != "自身" && v != "父")
+            throw Error("hui-metadata: @设计器元数据 通道 on '" +
+                        where + "' is '" + v +
+                        "', expected 自身 or 父");
+    }
+    return out;
+}
+
+static int runHuiMetadata(int argc, char** argv) {
+    bool hui = false;
+    std::vector<std::string> files;
+    std::string output;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-h" || a == "--help") {
+            std::cout
+                << "aster hui-metadata: export @组件配置 "
+                   "property metadata JSON for the designer "
+                   "core registry (stage G).\nusage: aster "
+                   "hui-metadata [--hui] <file.t>... "
+                   "[-o <metadata.json>]\n  --hui  prepend the "
+                   "HUI 基本库 rope package "
+                   "(绳包/HuxerUI基本库/源代码/ or "
+                   "stdlib-t-hui/, fail-closed on a missing "
+                   "file, named)\n  Without -o the JSON goes "
+                   "to stdout. Component classes are the "
+                   "@声明式组件-marked base and its "
+                   "subclasses; properties come from the real "
+                   "属性读/属性写 table merged with "
+                   "@设计器元数据 declarations.\n";
+            return 0;
+        } else if (a == "--hui") {
+            hui = true;
+        } else if (a == "-o") {
+            if (i + 1 >= argc) {
+                std::cerr << "aster hui-metadata: -o requires "
+                             "a path\n";
+                return 2;
+            }
+            output = argv[++i];
+        } else if (a.rfind("--", 0) == 0) {
+            std::cerr << "aster hui-metadata: usage: aster "
+                         "hui-metadata [--hui] <file.t>... "
+                         "[-o <metadata.json>]\n";
+            return 2;
+        } else {
+            files.push_back(a);
+        }
+    }
+    if (files.empty() && !hui) {
+        std::cerr << "aster hui-metadata: usage: aster "
+                     "hui-metadata [--hui] <file.t>... "
+                     "[-o <metadata.json>]\n";
+        return 2;
+    }
+    if (hui) {
+        std::vector<std::string> lib =
+            huiRopeLibFiles(files, "hui-metadata");
+        files.insert(files.begin(), lib.begin(), lib.end());
+    }
+    aster::TProgram merged =
+        mergeTProgramFiles(files, "hui-metadata");
+    using namespace aster;
+    std::map<std::string, const TClassDecl*> byName;
+    for (const auto& cls : merged.classes)
+        if (!byName.count(cls.name)) byName[cls.name] = &cls;
+    auto hasAnn = [](const std::vector<TAnnotation>& anns,
+                     const char* name) {
+        for (const auto& a : anns)
+            if (a.name == name) return &a;
+        return static_cast<const TAnnotation*>(nullptr);
+    };
+    // Ancestry chain, root first, cycle-safe.
+    auto chainOf = [&](const TClassDecl* cls) {
+        std::vector<const TClassDecl*> chain;
+        std::set<std::string> seen;
+        const TClassDecl* cur = cls;
+        while (cur && seen.insert(cur->name).second) {
+            chain.push_back(cur);
+            if (!cur->hasBase) break;
+            auto it = byName.find(cur->base.name);
+            cur = it == byName.end() ? nullptr : it->second;
+        }
+        std::reverse(chain.begin(), chain.end());
+        return chain;
+    };
+    struct Prop {
+        std::string name, type, owner, group, unit, options,
+            note, example, channel, defaultJson;
+        bool readable = false, writable = false;
+        bool designable = true, hasDefault = false;
+    };
+    struct Comp {
+        const TClassDecl* decl = nullptr;
+        HuiMetaAnn meta;
+        std::vector<Prop> props;
+        std::vector<std::pair<std::string, std::string>> events;
+        bool container = false;
+    };
+    std::vector<Comp> comps;
+    for (const auto& cls : merged.classes) {
+        std::vector<const TClassDecl*> chain = chainOf(&cls);
+        bool declarative = false;
+        for (const TClassDecl* c : chain)
+            if (hasAnn(c->annotations, "声明式组件"))
+                declarative = true;
+        if (!declarative) continue;
+        Comp comp;
+        comp.decl = &cls;
+        if (const TAnnotation* a =
+                hasAnn(cls.annotations, "设计器元数据"))
+            comp.meta = huiParseMetaAnn(*a, true, cls.name);
+        // Property table: base first, declaration order; a
+        // subclass redeclaration replaces in place (schema
+        // order stays stable for the designer).
+        std::map<std::string, size_t> propIndex;
+        std::map<std::string, std::string> eventIndex;
+        for (const TClassDecl* c : chain) {
+            // Backing-field defaults of this class.
+            std::map<std::string, std::string> fieldDefault;
+            for (const auto& m : c->members) {
+                if (m.kind != TMemberKind::Field) continue;
+                if (hasAnn(m.field.annotations, "静态"))
+                    continue;
+                if (!m.field.hasInit) continue;
+                std::string d = huiDefaultJson(m.field.init);
+                if (!d.empty())
+                    fieldDefault[m.field.name] = d;
+            }
+            for (const auto& m : c->members) {
+                if (m.kind == TMemberKind::Method &&
+                    m.method.name == "添加组件")
+                    comp.container = true;
+                if (m.kind == TMemberKind::EventDecl) {
+                    std::string sig = "(";
+                    for (size_t i = 0; i < m.eventDecl.params.size();
+                         ++i) {
+                        if (i) sig += ", ";
+                        const TParam& p = m.eventDecl.params[i];
+                        sig += p.name;
+                        if (p.hasType)
+                            sig += " : " + huiRenderType(p.type);
+                    }
+                    sig += ")";
+                    if (!eventIndex.count(m.eventDecl.name)) {
+                        eventIndex[m.eventDecl.name] = sig;
+                        comp.events.push_back(
+                            {m.eventDecl.name, sig});
+                    }
+                    continue;
+                }
+                if (m.kind != TMemberKind::Property) continue;
+                const TPropertyDecl& pd = m.property;
+                if (hasAnn(pd.annotations, "静态")) continue;
+                Prop* prop;
+                auto it = propIndex.find(pd.name);
+                if (it == propIndex.end()) {
+                    propIndex[pd.name] = comp.props.size();
+                    comp.props.push_back(Prop());
+                    prop = &comp.props.back();
+                    prop->name = pd.name;
+                } else {
+                    prop = &comp.props[it->second];
+                }
+                prop->owner = c->name;
+                if (pd.kind == TPropertyKind::Read) {
+                    prop->readable = true;
+                    if (pd.hasReturnType)
+                        prop->type = huiRenderType(pd.returnType);
+                } else {
+                    prop->writable = true;
+                    if (!pd.params.empty() &&
+                        pd.params[0].hasType && prop->type.empty())
+                        prop->type =
+                            huiRenderType(pd.params[0].type);
+                }
+                // Default: annotation override wins, else the
+                // backing 内部<名> initializer of the declaring
+                // class. Unresolvable stays 未指定 (null).
+                if (const TAnnotation* a =
+                        hasAnn(pd.annotations, "设计器元数据")) {
+                    HuiMetaAnn meta = huiParseMetaAnn(
+                        *a, false, c->name + "." + pd.name);
+                    if (meta.text.count("分组"))
+                        prop->group = meta.text["分组"];
+                    if (meta.text.count("单位"))
+                        prop->unit = meta.text["单位"];
+                    if (meta.text.count("可选值"))
+                        prop->options = meta.text["可选值"];
+                    if (meta.text.count("说明"))
+                        prop->note = meta.text["说明"];
+                    if (meta.text.count("示例"))
+                        prop->example = meta.text["示例"];
+                    if (meta.text.count("通道"))
+                        prop->channel = meta.text["通道"];
+                    if (meta.flag.count("可设计"))
+                        prop->designable = meta.flag["可设计"];
+                    if (meta.text.count("默认值")) {
+                        // Annotation default is written as .t
+                        // literal text; quote bare text values
+                        // for 文本 properties, pass numbers /
+                        // 真假 through as JSON.
+                        const std::string& v =
+                            meta.text["默认值"];
+                        if (v == "真" || v == "true")
+                            prop->defaultJson = "true";
+                        else if (v == "假" || v == "false")
+                            prop->defaultJson = "false";
+                        else if (!v.empty() &&
+                                 (std::isdigit(
+                                      static_cast<unsigned char>(
+                                          v[0])) ||
+                                  v[0] == '-'))
+                            prop->defaultJson = v;
+                        else
+                            prop->defaultJson = huiJsonStr(v);
+                        prop->hasDefault = true;
+                    }
+                }
+                if (!prop->hasDefault) {
+                    auto fd = fieldDefault.find("内部" + pd.name);
+                    if (fd != fieldDefault.end()) {
+                        prop->defaultJson = fd->second;
+                        prop->hasDefault = true;
+                    }
+                }
+            }
+        }
+        comps.push_back(std::move(comp));
+    }
+    if (comps.empty())
+        throw Error("hui-metadata: no declarative component "
+                    "class found (no @声明式组件-marked base "
+                    "or subclass in the inputs); refusing to "
+                    "export an empty registry");
+    // Deterministic registry order: palette group, then name.
+    auto groupOf = [](const Comp& c) {
+        auto it = c.meta.text.find("分组");
+        return it == c.meta.text.end() ? std::string("未分组")
+                                       : it->second;
+    };
+    std::sort(comps.begin(), comps.end(),
+              [&](const Comp& a, const Comp& b) {
+                  if (groupOf(a) != groupOf(b))
+                      return groupOf(a) < groupOf(b);
+                  return a.decl->name < b.decl->name;
+              });
+    size_t palette = 0, propTotal = 0, eventTotal = 0;
+    for (const auto& c : comps) {
+        const bool internal =
+            c.meta.flag.count("内部") && c.meta.flag.at("内部");
+        const bool abstract_ =
+            c.meta.flag.count("抽象") && c.meta.flag.at("抽象");
+        if (!internal && !abstract_) ++palette;
+        propTotal += c.props.size();
+        eventTotal += c.events.size();
+    }
+    std::string json;
+    json += "{\n";
+    json += "  \"schema版本\": 1,\n";
+    json += "  \"来源\": \"aster hui-metadata (@设计器元数据 "
+            "声明 + 属性读/属性写真实属性表)\",\n";
+    json += "  \"组件数\": " + std::to_string(comps.size()) +
+            ",\n";
+    json += "  \"可拖放组件数\": " + std::to_string(palette) +
+            ",\n";
+    json += "  \"属性总数\": " + std::to_string(propTotal) +
+            ",\n";
+    json += "  \"事件总数\": " + std::to_string(eventTotal) +
+            ",\n";
+    json += "  \"配置表特殊键\": [\"父布局\", \"根布局\", "
+            "\"标识\", \"语义标识\"],\n";
+    json += "  \"组件注册表\": [\n";
+    for (size_t ci = 0; ci < comps.size(); ++ci) {
+        const Comp& c = comps[ci];
+        const TClassDecl& cls = *c.decl;
+        const bool internal =
+            c.meta.flag.count("内部") && c.meta.flag.at("内部");
+        const bool abstract_ =
+            c.meta.flag.count("抽象") && c.meta.flag.at("抽象");
+        const bool container =
+            c.meta.flag.count("容器") ? c.meta.flag.at("容器")
+                                      : c.container;
+        const bool builtin =
+            cls.sourceFile.find("stdlib-t-hui/") !=
+                std::string::npos ||
+            cls.sourceFile.find("绳包/HuxerUI基本库/") !=
+                std::string::npos;
+        json += "    {\n";
+        json += "      \"种\": " + huiJsonStr(cls.name) + ",\n";
+        json += "      \"名\": " + huiJsonStr(cls.name) + ",\n";
+        json += "      \"种类\": " +
+                huiJsonStr(builtin ? "内置" : "自定义") + ",\n";
+        json += "      \"分组\": " + huiJsonStr(groupOf(c)) +
+                ",\n";
+        json += "      \"父类\": " +
+                huiJsonStr(cls.hasBase ? cls.base.name : "") +
+                ",\n";
+        json += std::string("      \"容器\": ") +
+                (container ? "true" : "false") + ",\n";
+        json += std::string("      \"抽象\": ") +
+                (abstract_ ? "true" : "false") + ",\n";
+        json += std::string("      \"内部\": ") +
+                (internal ? "true" : "false") + ",\n";
+        json += std::string("      \"可拖放\": ") +
+                (!internal && !abstract_ ? "true" : "false") +
+                ",\n";
+        if (c.meta.text.count("说明"))
+            json += "      \"说明\": " +
+                    huiJsonStr(c.meta.text.at("说明")) + ",\n";
+        {
+            // Normalise the source path so the shipped
+            // registry is byte-identical across machines
+            // (discovery yields absolute paths; the rope
+            // artifact freshness check compares bytes).
+            std::string src = cls.sourceFile;
+            size_t ropePos = src.find("绳包/HuxerUI基本库/");
+            size_t plainPos = src.find("stdlib-t-hui/");
+            if (ropePos != std::string::npos)
+                src = src.substr(ropePos);
+            else if (plainPos != std::string::npos)
+                src = src.substr(plainPos);
+            json += "      \"来源\": " +
+                    huiJsonStr(src + ":" +
+                               std::to_string(cls.pos.line)) +
+                    ",\n";
+        }
+        json += "      \"属性schema\": [\n";
+        for (size_t pi = 0; pi < c.props.size(); ++pi) {
+            const Prop& p = c.props[pi];
+            // Designer type/unit heuristics, annotation wins:
+            // colour-named integers are ARGB; size-named
+            // decimals are dp (字号 sp).
+            std::string dtype = p.type;
+            std::string unit = p.unit;
+            if (!p.options.empty())
+                dtype = "枚举";
+            else if (p.type == "整数" &&
+                     p.name.find("色") != std::string::npos) {
+                dtype = "颜色";
+                if (unit.empty()) unit = "ARGB";
+            }
+            if (unit.empty() && p.type == "小数") {
+                static const char* kDp[] = {
+                    "宽度", "高度", "内边距", "间距", "圆角",
+                    "偏移", "左", "上", "右", "下", "尺寸",
+                    "行高", "字距", "线宽", "直径", "半径"};
+                for (const char* k : kDp)
+                    if (p.name.find(k) != std::string::npos)
+                        unit = "dp";
+                if (p.name.find("字号") != std::string::npos)
+                    unit = "sp";
+            }
+            const std::string channel =
+                !p.channel.empty()
+                    ? p.channel
+                    : (p.name == "权重" || p.name == "槽位")
+                          ? "父"
+                          : "自身";
+            const bool designable =
+                p.designable && p.writable;
+            json += "        {\"名\": " + huiJsonStr(p.name) +
+                    ", \"类型\": " + huiJsonStr(dtype) +
+                    ", \"原始类型\": " + huiJsonStr(p.type) +
+                    ", \"通道\": " + huiJsonStr(channel) +
+                    ", \"默认值\": " +
+                    (p.hasDefault ? p.defaultJson
+                                  : std::string("null")) +
+                    ", \"单位\": " + huiJsonStr(unit) +
+                    ", \"分组\": " +
+                    huiJsonStr(p.group.empty()
+                                   ? (p.owner == cls.name
+                                          ? groupOf(c)
+                                          : std::string("通用"))
+                                   : p.group) +
+                    ", \"可设计\": " +
+                    (designable ? "true" : "false") +
+                    ", \"可读\": " +
+                    (p.readable ? "true" : "false") +
+                    ", \"可写\": " +
+                    (p.writable ? "true" : "false") +
+                    ", \"适用\": [" + huiJsonStr(cls.name) +
+                    "], \"声明于\": " + huiJsonStr(p.owner);
+            if (!p.options.empty()) {
+                json += ", \"可选值\": [";
+                std::string cur;
+                bool first = true;
+                auto flush = [&]() {
+                    if (cur.empty()) return;
+                    size_t colon = cur.find(':');
+                    std::string value =
+                        colon == std::string::npos
+                            ? cur
+                            : cur.substr(0, colon);
+                    std::string label =
+                        colon == std::string::npos
+                            ? cur
+                            : cur.substr(colon + 1);
+                    if (!first) json += ", ";
+                    first = false;
+                    json += "{\"值\": " + huiJsonStr(value) +
+                            ", \"标签\": " + huiJsonStr(label) +
+                            "}";
+                    cur.clear();
+                };
+                for (char ch : p.options) {
+                    if (ch == '|') flush();
+                    else cur += ch;
+                }
+                flush();
+                json += "]";
+            }
+            if (!p.note.empty())
+                json += ", \"说明\": " + huiJsonStr(p.note);
+            if (!p.example.empty())
+                json += ", \"示例\": " + huiJsonStr(p.example);
+            json += "}";
+            json += pi + 1 < c.props.size() ? ",\n" : "\n";
+        }
+        json += "      ],\n";
+        json += "      \"事件集\": [";
+        for (size_t ei = 0; ei < c.events.size(); ++ei) {
+            if (ei) json += ", ";
+            json += "{\"名\": " +
+                    huiJsonStr(c.events[ei].first) +
+                    ", \"签名\": " +
+                    huiJsonStr(c.events[ei].first +
+                               c.events[ei].second) +
+                    "}";
+        }
+        json += "],\n";
+        json += "      \"默认属性\": {";
+        bool firstDefault = true;
+        for (const auto& p : c.props) {
+            if (!p.hasDefault || !p.writable) continue;
+            if (!firstDefault) json += ", ";
+            firstDefault = false;
+            json += huiJsonStr(p.name) + ": " + p.defaultJson;
+        }
+        json += "},\n";
+        json += "      \"示例属性\": {";
+        if (c.meta.text.count("示例"))
+            json += huiJsonStr("说明") + ": " +
+                    huiJsonStr(c.meta.text.at("示例"));
+        json += "}\n";
+        json += "    }";
+        json += ci + 1 < comps.size() ? ",\n" : "\n";
+    }
+    json += "  ]\n}\n";
+    if (output.empty()) {
+        std::cout << json;
+    } else {
+        std::ofstream out(output, std::ios::binary);
+        if (!out)
+            throw Error("hui-metadata: cannot write " + output);
+        out << json;
+        if (!out)
+            throw Error("hui-metadata: cannot write " + output);
+        std::cout << "Aster v" << kVersion
+                  << ": hui-metadata components=" << comps.size()
+                  << " palette=" << palette
+                  << " properties=" << propTotal
+                  << " events=" << eventTotal << " -> "
+                  << output << " (" << json.size()
+                  << " bytes)\n";
+    }
+    return 0;
+}
 static int runLowerT(int argc,char**argv){
     bool dump=false,program=false;std::vector<std::string> files;
     for(int i=2;i<argc;++i){std::string a=argv[i];
@@ -22223,6 +23003,7 @@ static void cacheSer(CacheWriter& w,
                      const aster::TRegisterSnapshot& v) {
     w.boolean(v.valid);
     w.boolean(v.strictUnresolved);
+    w.boolean(v.nativeSurface);
     cacheSer(w, v.classes);
     cacheSer(w, v.classOrderAdds);
     cacheSer(w, v.instantiationQueueAdds);
@@ -22288,6 +23069,7 @@ static void cacheDeser(CacheReader& r,
                        aster::TRegisterSnapshot& v) {
     v.valid = r.boolean();
     v.strictUnresolved = r.boolean();
+    v.nativeSurface = r.boolean();
     cacheDeser(r, v.classes);
     cacheDeser(r, v.classOrderAdds);
     cacheDeser(r, v.instantiationQueueAdds);
@@ -23700,10 +24482,61 @@ static void p7SerAnnFull(
         }
     }
 }
+// Native-surface opt-in detection (HUI 原生无 Java 通道): the
+// entry window inherits an @原生表面 class (HUI窗口). Entry
+// shape mirrors the bootstrap: a 创建完毕 event block / method,
+// or a @组件配置 根布局 field (lowering synthesizes the entry
+// handler for the root-layout form). The annotated base class
+// alone (rope package included but unused) does not opt in, so
+// ordinary native packages keep takeSurface(null) and their
+// exact bytes. Only consulted on the native carrier.
+static bool tProgramNativeSurface(const aster::TProgram& program) {
+    std::map<std::string, const aster::TClassDecl*> byName;
+    for (const auto& cls : program.classes) byName[cls.name] = &cls;
+    auto hasAnn = [](const aster::TClassDecl& cls, const char* name) {
+        for (const auto& ann : cls.annotations)
+            if (ann.name == name) return true;
+        return false;
+    };
+    for (const auto& cls : program.classes) {
+        // Ancestry must reach an @原生表面 class above cls
+        // itself (cls is the user entry window, the annotated
+        // class is its HUI窗口 base).
+        bool inherits = false;
+        std::set<std::string> seen;
+        const aster::TClassDecl* cur = &cls;
+        while (cur && cur->hasBase && seen.insert(cur->name).second) {
+            auto it = byName.find(cur->base.name);
+            if (it == byName.end()) break;
+            cur = it->second;
+            if (hasAnn(*cur, "原生表面")) { inherits = true; break; }
+        }
+        if (!inherits) continue;
+        for (const auto& member : cls.members) {
+            if (member.kind == aster::TMemberKind::EventBlock &&
+                member.eventBlock.eventName == "创建完毕")
+                return true;
+            if (member.kind == aster::TMemberKind::Method &&
+                member.method.name == "创建完毕")
+                return true;
+            if (member.kind == aster::TMemberKind::Field)
+                for (const auto& ann : member.field.annotations)
+                    if (ann.name == "组件配置")
+                        for (const auto& arg : ann.args)
+                            if (arg.name == "根布局") return true;
+        }
+    }
+    return false;
+}
 static std::string lowerSignatureFingerprint(
-        const aster::TProgram& program) {
+        const aster::TProgram& program, bool nativeSurface) {
     CacheWriter w;
     w.startHash();
+    // Carrier channel is a lowering input （原生表面是否启用
+    // branch pruning): the same source built for 安卓窗口 and
+    // 安卓原生窗口 must never share lower segments/register
+    // snapshots. Cache-key material only, no package byte.
+    w.boolean(nativeSurface);
     w.str(p7ProgramSignatureFingerprint(program));
     for (const auto& cls : program.classes) {
         w.str(cls.sourceFile);
@@ -28012,6 +28845,129 @@ static std::vector<P7Peer> p7DerivePeers(
     for (size_t i = 0; i < degrade.leaves.size(); i++)
         if (degrade.results[i].ok)
             leavesByOwner[degrade.leaves[i].owner].push_back(i);
+    // Strong-reference closure (2026-12-21 HUI counter tap
+    // crash): a degraded leaf/member body that ships with a
+    // selected peer can fixup-reference another .t class's peer
+    // binary without that class ever being selected -- e.g.
+    // #mem<触摸手势.单击> sget on a constants-only class with no
+    // leaf and no injected member, or #mem<主题.设置系统深色>
+    // invoke-static on a pure-.t class. The peer DexClass then
+    // does not exist at all (not a dex-gc prune: absent even
+    // with --no-dex-gc) and the first execution dies with
+    // NoClassDefFoundError. Close the selection over the strong
+    // fixup references (Field/Method owner, Type descriptor,
+    // plus the class types inside those descriptors) of every
+    // body that ships with a selected peer, to a fixpoint: a
+    // newly selected class's own leaves/member bodies ship too
+    // and are scanned in turn. Referenced members are recorded
+    // in forcedMembers so reachMember below generates them even
+    // when the reach-front never saw the reference (otherwise
+    // the crash would only move to NoSuchField/MethodError).
+    // Reverse mapping: a non-proxy class's peer binary is its
+    // tClassBinary; a @指代类 proxy's tClassBinary is the Java
+    // class itself (never select for that -- the Java class
+    // needs no peer) and only its holderBinary names a peer.
+    // New selections append after the pre-existing selection
+    // (base pull-in included) so existing peer order, and with
+    // it glue naming, is unchanged for programs that never hit
+    // this; joint dex-gc still prunes whatever the referencing
+    // body does not keep alive.
+    std::map<std::string, std::set<std::string>> forcedMembers;
+    {
+        std::map<std::string, std::string> peerBinaryToName;
+        for (const auto& cls : program.classes) {
+            std::string binary;
+            if (degrade.proxyTarget.count(cls.name)) {
+                auto hit = degrade.holderBinary.find(cls.name);
+                if (hit != degrade.holderBinary.end())
+                    binary = hit->second;
+            } else {
+                auto bit = degrade.tClassBinary.find(cls.name);
+                if (bit != degrade.tClassBinary.end())
+                    binary = bit->second;
+            }
+            if (!binary.empty())
+                peerBinaryToName.emplace(binary, cls.name);
+        }
+        auto selectBinary = [&](const std::string& binary,
+                                const std::string* member) {
+            auto it = peerBinaryToName.find(binary);
+            if (it == peerBinaryToName.end()) return;
+            select(it->second);
+            if (member && !member->empty())
+                forcedMembers[it->second].insert(*member);
+        };
+        auto selectDescTypes = [&](const std::string& desc) {
+            for (size_t at = desc.find('L');
+                 at != std::string::npos;
+                 at = desc.find('L', at + 1)) {
+                size_t semi = desc.find(';', at + 1);
+                if (semi == std::string::npos) break;
+                selectBinary(
+                    desc.substr(at + 1, semi - at - 1), nullptr);
+            }
+        };
+        std::function<void(const aster::dex::DexMethod&)>
+            scanMethod = [&](const aster::dex::DexMethod& method) {
+            for (const auto& fix : method.fixups) {
+                using Kind = aster::dex::DexRefFixup::Kind;
+                if (fix.kind == Kind::Field ||
+                    fix.kind == Kind::Method) {
+                    // Owner is a class descriptor L<binary>;
+                    // (array owners [L<binary>; strip the dims).
+                    std::string owner = fix.owner;
+                    size_t dims = owner.find_first_not_of('[');
+                    if (dims != std::string::npos && dims > 0)
+                        owner = owner.substr(dims);
+                    if (owner.size() >= 3 && owner.front() == 'L' &&
+                        owner.back() == ';')
+                        owner = owner.substr(1, owner.size() - 2);
+                    selectBinary(owner, &fix.name);
+                    selectDescTypes(fix.descriptor);
+                } else if (fix.kind == Kind::Type) {
+                    selectDescTypes(fix.descriptor);
+                }
+            }
+        };
+        auto scanClass = [&](const aster::dex::DexClass& cls) {
+            // Structural strong refs: the generated class cannot
+            // load without its superclass/interfaces, and a
+            // field's type is resolved with the field.
+            if (!cls.superName.empty())
+                selectBinary(cls.superName, nullptr);
+            for (const auto& iface : cls.interfaces)
+                selectBinary(iface, nullptr);
+            for (const auto& field : cls.fields)
+                selectDescTypes(field.type);
+            for (const auto& method : cls.methods)
+                scanMethod(method);
+        };
+        std::set<std::string> scanned;
+        for (size_t i = 0; i < selected.size(); i++) {
+            const std::string tName = selected[i];
+            if (!scanned.insert(tName).second) continue;
+            // .t base of a newly selected class (the pre-pass
+            // above covered the initial selection).
+            const aster::TClassDecl* decl = byName[tName];
+            if (decl->hasBase && byName.count(decl->base.name) &&
+                !degrade.proxyTarget.count(decl->base.name))
+                select(decl->base.name);
+            for (size_t leafIdx : leavesByOwner[tName]) {
+                scanMethod(degrade.results[leafIdx].method);
+                for (const auto& generated :
+                     degrade.results[leafIdx].generatedClasses)
+                    scanClass(generated);
+            }
+            auto memberIt = degrade.memberResults.find(tName);
+            if (memberIt != degrade.memberResults.end()) {
+                for (const auto& method : memberIt->second.methods)
+                    scanMethod(method);
+                for (const auto& generated :
+                     memberIt->second.generatedClasses)
+                    scanClass(generated);
+            }
+        }
+    }
     int glueIndex = 0;
     static const std::map<std::string, std::string> emptyNested;
     for (const std::string& tName : selected) {
@@ -28112,9 +29068,25 @@ static std::vector<P7Peer> p7DerivePeers(
         // supertype/interface method always forwards (the
         // framework may dispatch it), as do virtual/event/
         // default-event roots (already live in the reach set).
+        // A member strong-referenced by a shipping degraded
+        // body (forcedMembers, collected above) always
+        // generates: the reach-front does not see #mem-style
+        // DEX references, and skipping it would ship a sget /
+        // invoke against a missing member. The fixup names the
+        // DEX name, so also match the @输出名 form and the
+        // nativeGet/nativeSet accessor names a plain .t field
+        // is reached through.
+        auto forcedIt = forcedMembers.find(tName);
         auto reachMember = [&](const std::string& memberName) {
-            return !reach || !reach->active || isExplicit ||
-                   reach->memberLive(tName, memberName);
+            if (!reach || !reach->active || isExplicit ||
+                reach->memberLive(tName, memberName))
+                return true;
+            if (forcedIt == forcedMembers.end()) return false;
+            const std::set<std::string>& forced = forcedIt->second;
+            return forced.count(memberName) > 0 ||
+                   forced.count(outputNameFor(memberName)) > 0 ||
+                   forced.count("nativeGet" + memberName) > 0 ||
+                   forced.count("nativeSet" + memberName) > 0;
         };
         auto isJavaOverride = [&](const std::string& dexName,
                                   const std::string& descriptor) {
@@ -31878,7 +32850,8 @@ static std::string p7PeerBootstrap(
         std::string* registerOut = nullptr,
         const std::set<std::string>* keptGlueFilter = nullptr,
         const std::vector<P7ProxyNew>* proxyNews = nullptr,
-        bool textListUsed = true) {
+        bool textListUsed = true,
+        const std::set<std::string>* keptCreateFilter = nullptr) {
     std::string out;
     std::string reg;
     // Generated glue for hundreds of peers: reserve once
@@ -32474,8 +33447,12 @@ fn p7_leaf_receiver(env: ptr, self: ptr, create_fn: ptr,
     let z: ptr = 0;
     let receiver: ptr = p7_ref_of_native(self);
     if (receiver == z && self != z) {
-        let create: fn(ptr, ptr) : ptr = create_fn;
-        receiver = create(env, self);
+        // Lazy-bind by the native half's concrete class, not
+        // by this leaf's defining owner: binding a base-class
+        // peer first (base attribute/parameter first touch)
+        // made a later subclass leaf call its method ID on a
+        // base instance (HUI counter SIGSEGV 2026-12-21).
+        receiver = p7_create_for_native(env, self, create_fn);
     }
     if (receiver == z) {
         p7_leaf_fail_log(fail_name,
@@ -33047,6 +34024,104 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                    "}\n";
     }
 
+    // Concrete-class lazy-bind dispatch (2026-12-21): the Java
+    // half of a native-created peer object must be an instance
+    // of the native half's concrete class, but the lazy-bind
+    // sites only know the leaf owner / parameter descriptor
+    // class. First touch through a base-class leaf or parameter
+    // bound a base peer, and a later subclass leaf then called
+    // its method ID on that base instance (CallVoidMethodA
+    // SIGSEGV, HUI counter). The table maps vptr (first field
+    // of every native class object, written by init_class to
+    // the concrete class vtable) to that class's p7_create_<i>;
+    // p7_create_for_native consults it and falls back to the
+    // caller's owner/descriptor create when no entry matches.
+    // Only peers with a peer ancestor need an entry: with no
+    // peer ancestor the owner fallback already names the
+    // concrete class. The table lives in the register TU and
+    // the main bootstrap references it weakly, so the joint
+    // fixpoint runs with today's reachability (table dead,
+    // fallback taken); after convergence the register TU is
+    // regenerated with entries only for kept p7_create_<i>
+    // (keptCreateFilter) and the relink roots the table, so a
+    // pruned peer is never resurrected by its entry.
+    {
+        std::unordered_map<std::string, size_t> peerByBinary;
+        for (size_t pi = 0; pi < peers.size(); ++pi)
+            peerByBinary.emplace(peers[pi].binaryName, pi);
+        auto hasPeerAncestor = [&](const P7Peer& peer) {
+            std::string cur = peer.superBinary;
+            for (size_t depth = 0; depth < peers.size() + 1;
+                 ++depth) {
+                auto it = peerByBinary.find(cur);
+                if (it == peerByBinary.end()) return false;
+                if (!peers[it->second].isHolder) return true;
+                cur = peers[it->second].superBinary;
+            }
+            return false;
+        };
+        std::string& tableOut = registerOut ? reg : out;
+        std::string fields = "count: i64";
+        std::string init;
+        size_t entryCount = 0;
+        for (size_t pi = 0; pi < peers.size(); ++pi) {
+            const P7Peer& peer = peers[pi];
+            if (peer.isHolder || peer.isAbstract ||
+                peer.newSymbol.empty() || !hasPeerAncestor(peer))
+                continue;
+            std::string idx = std::to_string(pi);
+            if (keptCreateFilter &&
+                !keptCreateFilter->count("p7_create_" + idx))
+                continue;
+            std::string vtable =
+                "__aster_cn_class_vtable_value_" +
+                aster::cnMangleSymbolPart(peer.tName);
+            // Array-typed extern: the bare name in a ptr field
+            // is the address constant (ptr(&global) is not a
+            // struct-initializer constant in .ast).
+            tableOut += "extern let " + vtable + ": u8[8];\n";
+            if (registerOut)
+                tableOut += "extern fn p7_create_" + idx +
+                            "(env: ptr, native_in: ptr) : ptr;\n";
+            fields += ", v" + std::to_string(entryCount) +
+                      ": ptr, c" + std::to_string(entryCount) +
+                      ": ptr";
+            init += ", " + vtable + ", p7_create_" + idx;
+            entryCount++;
+        }
+        tableOut += "struct P7DispatchTable { " + fields + " }\n";
+        tableOut += "let g_p7_dispatch_table: P7DispatchTable = "
+                    "P7DispatchTable { " +
+                    std::to_string(entryCount) + init + " };\n";
+        if (registerOut)
+            out += "extern let g_p7_dispatch_table: i64;\n";
+        out +=
+            "fn p7_create_for_native(env: ptr, native: ptr, "
+            "fallback: ptr) : ptr {\n"
+            "    let z: ptr = 0;\n"
+            "    if (native != z) {\n"
+            "        let table: ptr = "
+            "ptr(&g_p7_dispatch_table);\n"
+            "        if (table != z) {\n"
+            "            let vptr: ptr = load_ptr(native);\n"
+            "            let n: i64 = load_i64(table);\n"
+            "            let i: i64 = 0;\n"
+            "            while (i < n) {\n"
+            "                let e: ptr = table + 8 + "
+            "i32(i * 16);\n"
+            "                if (load_ptr(e) == vptr) {\n"
+            "                    let create: fn(ptr, ptr) : "
+            "ptr = load_ptr(e + 8);\n"
+            "                    return create(env, native);\n"
+            "                }\n"
+            "                i = i + 1;\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    let create: fn(ptr, ptr) : ptr = fallback;\n"
+            "    return create(env, native);\n"
+            "}\n";
+    }
     // P7b leaf glue: native .t method -> JNI call into the degraded
     // DEX leaf body on the peer/holder class. Instance leaves need a
     // peer-backed receiver (slot reverse lookup); a native object
@@ -33363,9 +34438,14 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                "    if (" +
                                tmp + " == z && " + expr +
                                " != z) { " + tmp +
-                               " = p7_create_" +
-                               std::to_string(pj) + "(env, " +
-                               expr + "); }\n"
+                               // Concrete-class dispatch, as
+                               // in p7_leaf_receiver: a base
+                               // parameter descriptor must not
+                               // bind a base peer around a
+                               // subclass native half.
+                               " = p7_create_for_native(env, " +
+                               expr + ", ptr(p7_create_" +
+                               std::to_string(pj) + ")); }\n"
                                "    *(" +
                                at + ") = " + tmp + ";\n";
                     }
@@ -33461,15 +34541,22 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                            "    " + copyBackArgs + deleteArgs +
                            "return result;\n";
                 else if (std::string(ci.astType) == "ptr")
-                    // Note the jobject before it enters native
-                    // slots: a later Context-family pack or
-                    // conversion may only probe noted values
-                    // (round-3 known-ref registry). The object
-                    // ref itself transfers to the native slot and
-                    // is not deleted. Scalar returns
-                    // (i32/i64/f32/f64) are not refs.
+                    // Promote to a global ref before it enters
+                    // native slots: the result may be stored in
+                    // a field/static across native calls, where
+                    // a local ref dies with this call frame
+                    // (HUI P0 device 2026-12-21: lazily created
+                    // shared Paint stored in a static field was
+                    // a dead local ref 0xdead10c0 on the next
+                    // draw, SIGSEGV in the setter leaf).
+                    // p7_global_ref also notes the ref (round-3
+                    // known-ref registry); the local ref is
+                    // then released. Leaked global, matching
+                    // the arena/no-free model of slot
+                    // conversions. Scalar returns are not refs.
                     out += "    let result: ptr = "
-                           "p7_note_known_ref(got);\n"
+                           "p7_global_ref(env, got);\n"
+                           "    p7_delete_local(env, got);\n"
                            "    " + copyBackArgs + deleteArgs +
                            "return result;\n";
                 else
@@ -34063,7 +35150,8 @@ static int runBuildTApk(int argc,char**argv){
     std::vector<std::string> files,cliDeps,cliDepsCompileOnly,peerClassNames;
     std::string iconPath;
     bool peerAuto=true;
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--anti-tamper|--no-anti-tamper] [--mapping <path>|--no-mapping] [--icon <png>] [--define NAME[=VALUE]]... [--no-cache] [--cache-dir <dir>] <file.t>... -o <output.apk>\n";return 2;};
+    bool huiStdlib=false; // stage G rope distribution
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--anti-tamper|--no-anti-tamper] [--mapping <path>|--no-mapping] [--icon <png>] [--define NAME[=VALUE]]... [--no-cache] [--cache-dir <dir>] [--hui] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -34116,11 +35204,29 @@ static int runBuildTApk(int argc,char**argv){
             if(a=="--define"){if(!need(v))return usage();}
             else v=a.substr(9);
             if(!tDefineAdd(v,err)){std::cerr<<"aster build-t-apk: "<<err<<"\n";return 2;}}
+        else if(a=="--hui")huiStdlib=true;
         else if(a=="--no-cache")noCache=true;
         else if(a=="--cache-dir"){if(!need(cacheDir))return usage();}
         else if(a=="-o"){if(!need(output))return usage();}
         else if(a.rfind("--",0)==0)return usage();
         else files.push_back(a);}
+    if(huiStdlib){
+        // Stage G: prepend the HUI 基本库 rope package
+        // (绳包/HuxerUI基本库/源代码/ or stdlib-t-hui/,
+        // 20 files, missing file fail-closed named; explicit
+        // HUI files not duplicated). 安卓基本库 files stay
+        // explicit as before.
+        std::vector<std::string> lib=
+            huiRopeLibFiles(files,"build-t-apk");
+        // Insert before the last input (entry convention),
+        // not at the front: @外部依赖库 relative paths
+        // resolve against the first input file's directory
+        // (baseDir), and prepending the rope would move that
+        // base from 安卓基本库 to the HUI directory and break
+        // every ../../依赖库 declaration.
+        if(files.empty())return usage();
+        files.insert(files.end()-1,lib.begin(),lib.end());
+    }
     if(files.empty()||output.empty()||packageName.empty())return usage();
     if(carrier!="activity"&&carrier!="native"){
         std::cerr<<"aster build-t-apk: --carrier must be activity （安卓窗口） or native （安卓原生窗口）\n";return 2;}
@@ -34588,6 +35694,11 @@ static int runBuildTApk(int argc,char**argv){
     auto lowerFilesKey=[&]{
         CacheWriter kw;
         kw.startHash();
+        // Carrier channel changes lowering （原生表面 branch
+        // pruning); keep the file-list manifest index per
+        // carrier so dual-carrier builds do not evict each
+        // other's prefetch entry.
+        kw.str(carrier);
         for(const auto& file:files)kw.str(file);
         return tapkCache.keyFor("lower-manifest-files",
                                 kw.finishHash());
@@ -34717,6 +35828,19 @@ static int runBuildTApk(int argc,char**argv){
         merged=mergeTProgramFiles(files,"build-t-apk");
     }
     tapkTimer.mark("parse-t");
+    // Native-surface channel: native carrier + entry window
+    // inheriting an @原生表面 class (HUI窗口). Drives lowering
+    // branch pruning, the carrier DEX take*(null) omission and
+    // the dex-prune fingerprint below.
+    const bool huiEntry=tProgramNativeSurface(merged);
+    const bool nativeSurface=
+        carrierKind==CarrierKind::NativeActivity&&huiEntry;
+    aster::TLoweringOptions lowerOptions;
+    lowerOptions.nativeSurface=nativeSurface;
+    if(nativeSurface)
+        std::cerr<<"aster build-t-apk: native surface channel "
+                 <<"(entry window inherits @原生表面; no Java "
+                 <<"Canvas/View drawing or touch)\n";
     startPlatformPrefetch();
     // Incremental lower (2026-12-16): a body-only edit
     // re-lowers only the changed classes' steps
@@ -34760,7 +35884,7 @@ static int runBuildTApk(int argc,char**argv){
         bool lowered=false;
         if(segGate){
             std::string signatureFp=
-                lowerSignatureFingerprint(merged);
+                lowerSignatureFingerprint(merged,nativeSurface);
             std::string registerFp=
                 lowerRegisterFingerprint(merged,signatureFp);
             std::map<std::string,std::string> classFileHashes;
@@ -35044,7 +36168,7 @@ static int runBuildTApk(int argc,char**argv){
                         aster::TLowerSegmentSet segmentsOut;
                         aster::TLowerIncrementalStats stats;
                         if(aster::tLowerProgramIncremental(
-                               merged,{},signatureFp,registerFp,
+                               merged,lowerOptions,signatureFp,registerFp,
                                changed,std::move(previous),result,
                                segmentsOut,stats)){
                             lowered=true;
@@ -35151,7 +36275,7 @@ static int runBuildTApk(int argc,char**argv){
             if(!lowered&&hashesOk){
                 aster::TLowerSegmentSet segmentsOut;
                 result=aster::tLowerProgramRecording(
-                    merged,{},signatureFp,registerFp,segmentsOut);
+                    merged,lowerOptions,signatureFp,registerFp,segmentsOut);
                 lowered=true;
                 lowerSegActive=true;
                 std::vector<std::string> keys;
@@ -35202,7 +36326,7 @@ static int runBuildTApk(int argc,char**argv){
                     <<"\n";
             }
         }
-        if(!lowered)result=aster::tLowerProgram(merged);
+        if(!lowered)result=aster::tLowerProgram(merged,lowerOptions);
     }
     tapkTimer.mark("lower-t");
     // Notes + placeholder-trap log, batched into one write:
@@ -36146,6 +37270,14 @@ static int runBuildTApk(int argc,char**argv){
     decl.carrierKind=carrierKind;decl.hasCode=true;decl.debuggable=debuggable;
     decl.extractNativeLibs=compress;
     aster::manifest::consumeRecords(decl,manifestRecords);
+    // HUI entry windows draw their own top bar; the carrier
+    // action bar overlays the first 56dp of the page (title
+    // bar height was not part of the page layout, occluding
+    // the HUI top bar on device, 2026-12-21 screenshots).
+    // Default HUI packages to a no-action-bar window theme;
+    // a user-declared @窗口主题/@全局主题 wins.
+    if(huiEntry&&decl.windowTheme.empty()&&decl.theme.empty())
+        decl.windowTheme="@android:style/Theme.Material.Light.NoActionBar";
     // --icon PNG: launcher icon override. Wins over a declared
     // appIcon; manifest points at drawable/ic_launcher and the
     // packager embeds these bytes instead of the built-in PNG.
@@ -36448,6 +37580,7 @@ static int runBuildTApk(int argc,char**argv){
     carrierOptions.packageName=packageName;carrierOptions.soName=soName;
     carrierOptions.carrierKind=carrierKind;carrierOptions.includeReceiver=includeReceiver;
     carrierOptions.devHotpatch=devHotpatch;
+    carrierOptions.nativeSurface=nativeSurface;
     std::vector<aster::dex::DexClass> dexClasses=
         aster::dex::buildCarrierClasses(carrierOptions);
     tapkTimer.mark("manifest-resources");
@@ -37427,6 +38560,10 @@ static int runBuildTApk(int argc,char**argv){
         // pruned DEX would cross-serve a formal build sharing
         // the cache (caught by check-t-hotpatch daemon leg).
         fw.boolean(devHotpatch);
+        // Native-surface carrier bodies omit takeSurface/
+        // takeInputQueue; without this a native-surface DEX
+        // would cross-serve an ordinary native build.
+        fw.boolean(nativeSurface);
         fw.str(deriveCacheKey);
         fw.str(extraJavaKey);
         fw.str(d8CacheKey);
@@ -38242,6 +39379,10 @@ static int runBuildTApk(int argc,char**argv){
     // before DEX pruning, so a defined-but-pruned class still
     // keeps its handlers (conservative).
     std::vector<std::string> gcWeak;
+    // Concrete-class peer dispatch table (2026-12-21): weak so
+    // the joint fixpoint sees today's reachability; the
+    // register-filter relink roots the kept-entries table.
+    if(!peers.empty())gcWeak.push_back("g_p7_dispatch_table");
     bool receiverDefined=false;
     bool halSurfaceLive=false;
     if(useRuntime){
@@ -38349,6 +39490,16 @@ static int runBuildTApk(int argc,char**argv){
         // and key (BACK) handlers are not weakened: their entry
         // semantics stay exactly as before.
         gcWeak.push_back("td_on_touch_event_impl");
+        // HUI native-surface impls behind weak slots (r5): the
+        // only strong edge is td_hui_native_register re-arming
+        // them, and that entry is referenced only by the
+        // 原生表面登记 primitive in the native branch. Ordinary
+        // packages prune the whole surface/touch/config impl
+        // subgraph; the post-link assertion below fails closed
+        // if a kept register surface lost an impl.
+        gcWeak.push_back("td_hui_native_surface_impl");
+        gcWeak.push_back("td_hui_native_touch_impl");
+        gcWeak.push_back("td_hui_native_config_impl");
         gcWeak.push_back("td_on_activity_result_impl");
         gcWeak.push_back("td_on_task_event_impl");
         // Destroy-time cleanup behind the same weak-slot shape:
@@ -44248,10 +45399,23 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         if(jointGc&&!registerSource.empty()){
             std::string packageBinary=packageName;
             for(auto& c:packageBinary)if(c=='.')c='/';
+            // Dispatch entries only for creates the fixpoint
+            // kept: an entry roots its create+vtable in the
+            // relink below, so admitting a pruned create would
+            // resurrect its peer against the DEX decision.
+            std::set<std::string> keptCreates;
+            for(size_t i=0;i<peers.size();++i){
+                std::string n="p7_create_"+std::to_string(i);
+                if(gcReport.keptNames.count(n))
+                    keptCreates.insert(n);
+            }
             std::string filtered;
             p7PeerBootstrap(peers,degrade,packageBinary,
-                            &filtered,&keptGlue);
-            if(filtered!=registerSource){
+                            &filtered,&keptGlue,nullptr,true,
+                            &keptCreates);
+            if(filtered!=registerSource||
+               !gcReport.keptNames.count(
+                   "g_p7_dispatch_table")){
                 std::set<std::string> regBefore;
                 for(size_t i=0;i<peers.size();++i){
                     std::string n="p7_register_"+std::to_string(i);
@@ -44274,6 +45438,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     gcKeep.push_back(glue);
                 for(const std::string& init:keptStaticInits)
                     gcKeep.push_back(init);
+                // Root the filtered dispatch table: its only
+                // code reference is weak (fixpoint neutrality),
+                // so without this root it prunes and lazy-bind
+                // falls back to the owner class.
+                gcKeep.push_back("g_p7_dispatch_table");
                 std::vector<std::string> weakAll=gcWeak;
                 weakAll.insert(weakAll.end(),slotWeak.begin(),
                                slotWeak.end());
@@ -44312,6 +45481,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     throw Error("build-t-apk: register filter "
                                 "changed the kept peer set; "
                                 "refusing to package");
+                if(!gcReport.keptNames.count(
+                       "g_p7_dispatch_table"))
+                    throw Error("build-t-apk: peer dispatch "
+                                "table pruned after register "
+                                "filter; refusing to package");
                 std::cerr<<"aster build-t-apk: register table "
                             "filtered to "<<keptGlue.size()<<"/"
                          <<entriesTotal<<" kept-glue entries\n";
@@ -44384,7 +45558,13 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                 {{"td_register_receiver"},
                  "td_unregister_receiver_impl"},
                 {{"td_js_interface_hold"},
-                 "td_js_interface_release_all_impl"}};
+                 "td_js_interface_release_all_impl"},
+                {{"td_hui_native_register"},
+                 "td_hui_native_surface_impl"},
+                {{"td_hui_native_register"},
+                 "td_hui_native_touch_impl"},
+                {{"td_hui_native_register"},
+                 "td_hui_native_config_impl"}};
             for(const auto& entry:kCarrier){
                 std::string creator;
                 for(const auto& n:entry.first)
@@ -47099,6 +48279,11 @@ int main(int argc,char**argv){
             // P3: .t frontend only — parse .t files, print per-file
             // PASS/FAIL + first error, exit non-zero on any FAIL.
             return aster::tfrontend::runDiagnoseT(argc,argv);
+        }
+        if(cmd=="hui-metadata"){
+            // Stage G: @组件配置 property metadata JSON for
+            // the designer core registry.
+            return runHuiMetadata(argc,argv);
         }
         if(cmd=="lower-t"){
             // P3: .t lowering对照 — lower each file, print counts.

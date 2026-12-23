@@ -206,7 +206,15 @@ int runDiagnoseT(int argc, char** argv) {
             if (!first) std::cout << ",";
             first = false;
             std::cout << "{\"file\":\"" << jsonEscape(r.file)
-                      << "\",\"ok\":" << (r.ok ? "true" : "false");
+                      << "\",\"ok\":" << (r.ok ? "true" : "false")
+                      << ",\"warnings\":[";
+            bool wfirst = true;
+            for (const auto& w : r.prog.warnings) {
+                if (!wfirst) std::cout << ",";
+                wfirst = false;
+                std::cout << "\"" << jsonEscape(w) << "\"";
+            }
+            std::cout << "]";
             if (!r.ok) {
                 std::cout << ",\"code\":\"" << jsonEscape(r.code)
                           << "\",\"line\":" << r.line
@@ -223,6 +231,8 @@ int runDiagnoseT(int argc, char** argv) {
     for (const auto& r : results) {
         if (r.ok) {
             std::cout << "PASS " << r.file << "\n";
+            for (const auto& w : r.prog.warnings)
+                std::cout << "warning " << w << "\n";
             if (dump) std::cout << dumpTOutline(r.prog);
         } else {
             std::cout << "FAIL " << r.file << " " << r.code << " at "

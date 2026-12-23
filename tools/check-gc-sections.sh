@@ -1198,8 +1198,9 @@ pass "weak gc: address-taken pruned+null-patched, control rooted, call keeps"
     || { cat "$WORK/greeting-rtgc.out"; fail "greeting rtgc build"; }
 # 17 handlers + slim4 slots (6 register groups, JS, 6 HAL ops,
 # 5 completion impls) + R5 slots (touch/activity-result/
-# task-event impls, receiver-unregister, JS-release) = 40.
-grep -q "weak-pruned 40 optional carrier handler" \
+# task-event impls, receiver-unregister, JS-release) + HUI
+# native-surface impls (surface/touch/config) = 43.
+grep -q "weak-pruned 43 optional carrier handler" \
     "$WORK/greeting-rtgc.out" \
     || { grep weak "$WORK/greeting-rtgc.out"; fail "carrier weak line missing"; }
 for h in td_on_debug_log td_on_page_finished td_on_tts_init \
@@ -5357,7 +5358,13 @@ for i in range(len(words) - 1):
     a, c = words[i], words[i + 1]
     if (i + 1) * 4 in targets:
         continue
-    for size, scale, cap in ((3, 8, 4088), (2, 4, 2044)):
+    # cap is the STP imm7 range (ARM ARM: signed imm7 scaled,
+    # X lo<=504, W lo<=252; aarch64-as rejects 512/256). The
+    # old 4088/2044 cap shared the linker's mis-encoding that
+    # fused sp+512 into stp [sp,#-512] (device23 startup
+    # crash, 2026-12-21): pairs past imm7 are not fusable
+    # residuals, they are the correct two-store form.
+    for size, scale, cap in ((3, 8, 504), (2, 4, 252)):
         def is_str_sp(x):
             return (x & 0x3b000000) == 0x39000000 and \
                 (x >> 30) == size and ((x >> 22) & 3) == 0 and \

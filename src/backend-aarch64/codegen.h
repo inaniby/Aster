@@ -2738,7 +2738,11 @@ struct Codegen {
                         recordingScratch=outerRec;
                         // The result lands in the lower temporary so the
                         // higher one can be released first (the pool is LIFO).
-                        emit(fop|(uint32_t(d)<<16)|(uint32_t(fb)<<5)|uint32_t(fb));
+                        // Rn is the parked left operand (d), Rm the right
+                        // (fb): FSUB/FDIV are not commutative, and the
+                        // swapped fields computed b-a (HUI P0 2026-12-21:
+                        // 内宽=宽-左内边距-右内边距 came back 411).
+                        emit(fop|(uint32_t(fb)<<16)|(uint32_t(d)<<5)|uint32_t(fb));
                         releaseTemp(d);
                         --floatSpillDepth;
                         return fb;
@@ -2746,7 +2750,9 @@ struct Codegen {
                     if(cb){
                         int fb=gen(*e.b,ft);
                         int fa=gen(*e.a,ft);
-                        emit(fop|(uint32_t(fa)<<16)|(uint32_t(fb)<<5)|uint32_t(fb));
+                        // Rn=fa (left), Rm=fb (right), Rd=fb: a-b, not
+                        // b-a (same swapped-field bug as above).
+                        emit(fop|(uint32_t(fb)<<16)|(uint32_t(fa)<<5)|uint32_t(fb));
                         releaseTemp(fa);
                         return fb;
                     }
@@ -3837,6 +3843,46 @@ struct Codegen {
         releaseTemp(cb);releaseTemp(ca);releaseTemp(b);
         return a;
     }
+    // Emit FCMP for a float comparison, evaluating the operands so no
+    // FP temporary lives across a call: the integer spill bank a call
+    // parks live temporaries in would save an x register the double
+    // never wrote, and the reload would leave the call's d0 return in
+    // place of the left operand (HUI P0 2026-12-21: `文本高 <
+    // 主题.按钮高度` compared 48.0 < 48.0). Same discipline as float
+    // arithmetic: the side with the call first when only one has a
+    // call, both sides calling parks the left in the float spill gap.
+    void emitFloatCompare(const Expr& a,const Expr& b,Ty ft){
+        const uint32_t fcmp=ft==Ty::F64?0x1e602000u:0x1e202000u;
+        const bool ca=exprHasCall(a),cb=exprHasCall(b);
+        if(ca&&cb){
+            if(floatSpillDepth>=4)
+                throw Error("an f64 expression nests calls more than four levels deep in one operator");
+            const uint32_t slot=4000u+uint32_t(floatSpillDepth)*8u;
+            ++floatSpillDepth;
+            int fa=gen(a,ft);
+            const bool outerRec=recordingScratch;recordingScratch=true;
+            storeStackOff(fa,slot,ft);
+            releaseTemp(fa);
+            int fb=gen(b,ft);
+            int d=temp();
+            loadStackOff(d,slot,ft);
+            recordingScratch=outerRec;
+            emit(fcmp|(uint32_t(fb)<<16)|(uint32_t(d)<<5)); // FCMP D/S
+            releaseTemp(d);releaseTemp(fb);
+            --floatSpillDepth;
+            return;
+        }
+        if(cb){
+            int fb=gen(b,ft);
+            int fa=gen(a,ft);
+            emit(fcmp|(uint32_t(fb)<<16)|(uint32_t(fa)<<5)); // FCMP D/S
+            releaseTemp(fa);releaseTemp(fb);
+            return;
+        }
+        int fa=gen(a,ft),fb=gen(b,ft);
+        emit(fcmp|(uint32_t(fb)<<16)|(uint32_t(fa)<<5)); // FCMP D/S
+        releaseTemp(fb);releaseTemp(fa);
+    }
     int genBool(const Expr& e){
         // v0.23.60-dev: a cast to bool is itself a bool expression — `(bool)x`
         // normalizes to 0/1 inside gen(Cast), so materializing it at the bool
@@ -3857,9 +3903,7 @@ struct Codegen {
             if(tyIsFloat(ta)||tyIsFloat(tb)){
                 if(!(ta==tb&&tyIsFloat(ta)))
                     throw Error("comparing floating-point values needs two of the same type");
-                int fa=gen(*e.a,ta),fb=gen(*e.b,ta);
-                emit((ta==Ty::F64?0x1e602000u:0x1e202000u)|(uint32_t(fb)<<16)|(uint32_t(fa)<<5)); // FCMP D/S
-                releaseTemp(fb);releaseTemp(fa);
+                emitFloatCompare(*e.a,*e.b,ta);
                 int d=temp();
                 emit(csetBool(d,comparisonCond(e.k,false)));              // CSET Wd, <cond>
                 return d;
@@ -3972,9 +4016,7 @@ struct Codegen {
             if(tyIsFloat(ta)||tyIsFloat(tb)){
                 if(!(ta==tb&&tyIsFloat(ta)))
                     throw Error("comparing floating-point values needs two of the same type");
-                int fa=gen(*c.a,ta),fb=gen(*c.b,ta);
-                emit((ta==Ty::F64?0x1e602000u:0x1e202000u)|(uint32_t(fb)<<16)|(uint32_t(fa)<<5)); // FCMP D/S
-                releaseTemp(fb);releaseTemp(fa);
+                emitFloatCompare(*c.a,*c.b,ta);
                 at=code.size();emit(0);
                 return comparisonCond(c.k,false)^1;
             }

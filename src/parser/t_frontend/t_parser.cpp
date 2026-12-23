@@ -116,6 +116,7 @@ public:
         }
         prog.pos.line = 1;
         prog.pos.column = 1;
+        prog.warnings = warnings_;
         return prog;
     }
 
@@ -1248,6 +1249,45 @@ public:
                 e->kind = TExprKind::Binary;
                 e->rhs = parseBinary(prec + 1);
                 e->pos = mergePos(lhsPos, e->rhs->pos);
+                // Cast-precedence warning (2026-12-22, device73
+                // bounds): `:` cast binds tighter (10) than
+                // every binary operator, so `a * b : 整数`
+                // converts only b -- 2.625 truncated to 2
+                // before the multiply -- while most readers
+                // expect the whole product converted. The
+                // same shape bit 32 sites in the HUI rope.
+                // Warn (never error: the parse is legal and
+                // sometimes intended) when a cast is the
+                // direct right operand of a bitwise /
+                // comparison / arithmetic operator without
+                // parentheses; `(a * b) : 整数` and
+                // `a * (b : 整数)` both stay silent, as do
+                // 属于 tests and logical 且/或 operands.
+                if (prec >= 3 && e->rhs->kind == TExprKind::Cast &&
+                    !e->rhs->parenthesised) {
+                    std::string w =
+                        "TD-W-101 转换 ':' 只作用于右操作数，"
+                        "不作用于整个 '" +
+                        std::string(opText) +
+                        "' 表达式（转换优先级高于该运算符）；"
+                        "转换整个结果请写 '(左 " +
+                        std::string(opText) +
+                        " 右) : 类型'，确只转换右操作数请写 "
+                        "'左 " +
+                        std::string(opText) +
+                        " (右 : 类型)' at " + sourceFile_ + ":" +
+                        std::to_string(e->rhs->pos.line) + ":" +
+                        std::to_string(e->rhs->pos.column) +
+                        " (cast binds tighter than '" +
+                        std::string(opText) + "')";
+                    // Speculative re-parses (else-if
+                    // backtracking) can reach the same cast
+                    // twice; identical notes are one warning.
+                    bool seen = false;
+                    for (const auto& old : warnings_)
+                        if (old == w) { seen = true; break; }
+                    if (!seen) warnings_.push_back(std::move(w));
+                }
             }
             lhs = std::move(e);
         }
@@ -1484,6 +1524,7 @@ public:
                 // Parenthesised expression: keep the inner node but
                 // widen its position to cover the parens.
                 first->pos = rangeFrom(tok, prev());
+                first->parenthesised = true;
                 return first;
             }
             auto tuple = makeTNode<TExpr>();
@@ -1904,6 +1945,7 @@ public:
     std::string source_;
     std::string sourceFile_;
     std::size_t pos_ = 0;
+    std::vector<std::string> warnings_;
 };
 
 } // namespace

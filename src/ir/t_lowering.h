@@ -88,6 +88,17 @@ struct TLoweringOptions {
     // uses 原生宿主.调用 / 原生宿主.抛出异常, never the primitives
     // directly; without this flag they are refused by name.
     bool nativePlugin = false;
+    // build-t-apk --carrier native only, and only when the entry
+    // window inherits an @原生表面 class (HUI窗口): the native
+    // carrier keeps the framework surface/input queue and the
+    // .t program draws/touches through the native-surface
+    // primitives instead of the Java Canvas/View channel.
+    // 原生表面是否启用() constant-folds to this value and an
+    // If on it lowers only the taken branch, so the other
+    // carrier's bridge code never reaches reach-front/codegen.
+    // Off for 安卓窗口 and for ordinary native packages, whose
+    // lowering (and DEX carrier) stays byte-identical.
+    bool nativeSurface = false;
 };
 
 // One P4-bound record produced by lowering: binding (指代类/imports/
@@ -476,6 +487,7 @@ struct TRegisterSnapshot {
     bool strictUnresolved = false;
     bool linuxTaskRuntime = false;
     bool linuxDlImport = false;
+    bool nativeSurface = false;
     // Registry entries added, sorted by registry name for
     // hint insertion; classOrderAdds keeps registration order.
     std::vector<TRegisterClass> classes;
