@@ -326,8 +326,10 @@ assert_designer_mount() {
     # The native half must carry the insets JNI names and a
     # real nk body, not just the DEX listener declaration.
     so_strings=$(unzip -p "$apk" 'lib/arm64-v8a/*.so' | strings)
+    # (No getActionBar needle: nk pad top is insets-only since
+    # f00982d, the decor offsets a showing bar itself.)
     for needle in "setOnApplyWindowInsetsListener" \
-                  "getSystemWindowInsetTop" "getActionBar" \
+                  "getSystemWindowInsetTop" \
                   "requestApplyInsets"; do
         printf '%s\n' "$so_strings" | grep -qx "$needle" \
             || return 1
@@ -374,21 +376,19 @@ done
 # by an independent AXML parse. The pre-insets binary fails
 # assert_designer_mount on this shape (old-fail leg below).
 # Root cause found on device 2026-12-23 (vd-notitle three-pack
-# judge): nk inlined the bar-height call into the array-element
-# assignment pad[1] = pad[1] + i64(p4_action_bar_height(...)),
-# which produced a garbage pad top (654205985) when the bar
-# height was 0 (no-title theme), pushing every child
-# off-screen; binding bar_h to a local first pads 0 and the
-# child shows. Pin the local form so the inline shape cannot
-# silently return (device judge is the behavioural proof).
-grep -q 'let bar_h: i32 = p4_action_bar_height(env, activity);' \
-    src/aster.cpp \
-    || fail "nk bar height not bound to a local (notitle garbage pad)"
-if grep -q 'pad\[1\] = pad\[1\] + i64(p4_action_bar_height' \
-    src/aster.cpp; then
-    fail "nk inlines bar-height call into pad assignment (notitle garbage pad)"
+# judge): nk added the action-bar height to the pad top via
+# pad[1] = pad[1] + i64(p4_action_bar_height(...)), which
+# produced a garbage pad top (654205985) when the bar height
+# was 0 (no-title theme), pushing every child off-screen; and
+# with the height bound to a local it double-counted a showing
+# bar (dark-bar child top 294 vs decor offset 147). The decor
+# already offsets content below a showing bar, so nk must not
+# add the height at all. Pin that (device judge is the
+# behavioural proof).
+if grep -v '^\s*//' src/aster.cpp | grep -q 'pad\[1\] = pad\[1\] +'; then
+    fail "nk adds to pad top beyond insets (notitle garbage/double bar)"
 fi
-pass "nk bar height local-bound (notitle garbage-pad regression)"
+pass "nk pad top is insets-only (notitle garbage-pad regression)"
 cat > "$WORK/notitle.t" <<'EOF'
 @全局主题([[Blue]])
 类 启动窗口 : 窗口
