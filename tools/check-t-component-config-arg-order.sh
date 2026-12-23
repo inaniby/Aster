@@ -373,6 +373,22 @@ done
 # by an independent ResTable parse, manifest theme reference
 # by an independent AXML parse. The pre-insets binary fails
 # assert_designer_mount on this shape (old-fail leg below).
+# Root cause found on device 2026-12-23 (vd-notitle three-pack
+# judge): nk inlined the bar-height call into the array-element
+# assignment pad[1] = pad[1] + i64(p4_action_bar_height(...)),
+# which produced a garbage pad top (654205985) when the bar
+# height was 0 (no-title theme), pushing every child
+# off-screen; binding bar_h to a local first pads 0 and the
+# child shows. Pin the local form so the inline shape cannot
+# silently return (device judge is the behavioural proof).
+grep -q 'let bar_h: i32 = p4_action_bar_height(env, activity);' \
+    src/aster.cpp \
+    || fail "nk bar height not bound to a local (notitle garbage pad)"
+if grep -q 'pad\[1\] = pad\[1\] + i64(p4_action_bar_height' \
+    src/aster.cpp; then
+    fail "nk inlines bar-height call into pad assignment (notitle garbage pad)"
+fi
+pass "nk bar height local-bound (notitle garbage-pad regression)"
 cat > "$WORK/notitle.t" <<'EOF'
 @全局主题([[Blue]])
 类 启动窗口 : 窗口

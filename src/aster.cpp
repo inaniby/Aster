@@ -40232,7 +40232,14 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         pad[idx] = g_p4_root_base[idx] + i64(inset);
         idx = idx + 1;
     }
-    pad[1] = pad[1] + i64(p4_action_bar_height(env, activity));
+    // Bind the bar height to a local first: inlining the call
+    // into the array-element assignment (pad[1] = pad[1] +
+    // i64(p4_action_bar_height(...))) produced a garbage pad
+    // top (654205985) under the no-title theme on device
+    // 2026-12-23, pushing every child off-screen while the
+    // root itself drew full-screen; the local form pads 0.
+    let bar_h: i32 = p4_action_bar_height(env, activity);
+    pad[1] = pad[1] + i64(bar_h);
     let view_cls: ptr = get_class(env, view);
     if (p4_check(env) != 0 || view_cls == z) { return insets; }
     let set_padding: ptr = p4_method(env, view_cls, "setPadding", "(IIII)V");
