@@ -43,6 +43,7 @@
 	protected void setLayout(#cls<可视化组件> root) {
 		this.root = root;
 		setContentView(root.getView());
+		#cls<安卓窗口>.installRootInsets(this, root.getView());
 	}
 	
 	@Override

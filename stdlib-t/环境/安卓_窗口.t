@@ -41,6 +41,77 @@
 		intent.setClass(activity, clazz);
 		activity.startActivityForResult(intent, requestCode);
 	}
+
+	// Root-layout title/status-bar avoidance (2026-12-23):
+	// at targetSdk 35 on Android 15+ edge-to-edge enforcement
+	// lays setContentView content behind the status bar and
+	// the framework ActionBar, so the first component is
+	// obscured by the title bar. The designer root path is
+	// padded by the carrier insets listener in the compiler;
+	// 置窗口布局 reaches setLayout here instead, so the same
+	// padding is installed from Java. Base padding (from
+	// @组件配置 内边距) is kept; chrome insets and the real
+	// ActionBar height are added on top. No-title themes and
+	// 显示标题栏=假 answer a zero title height. Below
+	// SDK/target 35 the decor already fits content below the
+	// bars and this is a no-op.
+	public static void installRootInsets(
+			final android.app.Activity activity,
+			final android.view.View root) {
+		if (activity == null || root == null) {
+			return;
+		}
+		final int baseLeft = root.getPaddingLeft();
+		final int baseTop = root.getPaddingTop();
+		final int baseRight = root.getPaddingRight();
+		final int baseBottom = root.getPaddingBottom();
+		root.setOnApplyWindowInsetsListener(
+				new android.view.View.OnApplyWindowInsetsListener() {
+			@Override
+			public android.view.WindowInsets onApplyWindowInsets(
+					android.view.View view,
+					android.view.WindowInsets insets) {
+				if (android.os.Build.VERSION.SDK_INT >= 35
+						&& activity.getApplicationInfo()
+								.targetSdkVersion >= 35) {
+					int title = 0;
+					android.app.ActionBar bar =
+							activity.getActionBar();
+					if (bar != null && bar.isShowing()) {
+						title = bar.getHeight();
+						if (title <= 0) {
+							android.util.TypedValue value =
+									new android.util.TypedValue();
+							if (activity.getTheme().resolveAttribute(
+									16843499 /* android.R.attr.actionBarSize */,
+									value, true)) {
+								title = android.util.TypedValue
+										.complexToDimensionPixelSize(
+												value.data,
+												activity.getResources()
+														.getDisplayMetrics());
+							}
+						}
+					}
+					view.setPadding(
+							baseLeft + Math.min(
+									insets.getSystemWindowInsetLeft(),
+									insets.getStableInsetLeft()),
+							baseTop
+									+ insets.getSystemWindowInsetTop()
+									+ title,
+							baseRight + Math.min(
+									insets.getSystemWindowInsetRight(),
+									insets.getStableInsetRight()),
+							baseBottom + Math.min(
+									insets.getSystemWindowInsetBottom(),
+									insets.getStableInsetBottom()));
+				}
+				return insets;
+			}
+		});
+		root.requestApplyInsets();
+	}
 	@end
 
 	/*
@@ -83,6 +154,7 @@
 		} else {
 			actionBar.hide();
 		}
+		#this.getWindow().getDecorView().requestApplyInsets();
 		@end
 	结束 属性
 
@@ -165,6 +237,7 @@
 			#this.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
 			#this.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
 		}
+		#this.getWindow().getDecorView().requestApplyInsets();
 		@end
 	结束 属性
 
@@ -177,6 +250,7 @@
 		} else {
 			#this.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
 		}
+		#this.getWindow().getDecorView().requestApplyInsets();
 		@end
 	结束 属性
 
@@ -736,6 +810,7 @@
 	protected void setLayout(#cls<可视化组件> root) {
 		this.root = root;
 		setContentView(root.getView());
+		#cls<安卓窗口>.installRootInsets(this, root.getView());
 	}
 	
 	@Override

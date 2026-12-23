@@ -34,6 +34,7 @@ constexpr uint16_t kMoveResultObject = 0x0C;
 constexpr uint16_t kMoveException = 0x0D;
 constexpr uint16_t kReturnVoid = 0x0E;
 constexpr uint16_t kReturn = 0x0F;
+constexpr uint16_t kReturnObject = 0x11;
 constexpr uint16_t kConst4 = 0x12;
 constexpr uint16_t kConstStringJumbo = 0x1B;
 constexpr uint16_t kMonitorEnter = 0x1D;
@@ -121,6 +122,9 @@ struct Body {
     void returnVoid() { unit(kReturnVoid); }
     void returnReg(uint16_t reg) {
         unit(static_cast<uint16_t>(kReturn | (reg << 8)));
+    }
+    void returnObjectReg(uint16_t reg) {
+        unit(static_cast<uint16_t>(kReturnObject | (reg << 8)));
     }
     // if-nez reg, +offset (offset in code units from this instruction)
     void ifNez(uint16_t reg, int16_t offset) {
@@ -276,6 +280,14 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
     activity.interfaces.push_back("java/lang/Runnable");
     activity.interfaces.push_back(
         "android/view/Choreographer$FrameCallback");
+    // Root-layout insets (2026-12-23 title-bar overlap): the
+    // carrier is the OnApplyWindowInsetsListener installed on
+    // the root layout view by the set_root primitive; nk pads
+    // the root below the status/title bars under Android 15+
+    // edge-to-edge enforcement (targetSdk 35), where the
+    // framework ActionBar overlays setContentView content.
+    activity.interfaces.push_back(
+        "android/view/View$OnApplyWindowInsetsListener");
     activity.fields.push_back(nativeHandleField());
 
     if (options.devHotpatch && nativeWindow)
@@ -661,7 +673,9 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
     // nb Resume, nc Pause, nd Stop, ne Restart,
     // nf BackPressed, ng ConfigurationChanged,
     // nh CreateOptionsMenu, ni OptionsItemSelected,
-    // nj Init (onInit), nr RegisterNatives bootstrap (the
+    // nj Init (onInit), nk ApplyWindowInsets (root layout
+    // title/status-bar avoidance), nr RegisterNatives
+    // bootstrap (the
     // only Java_ export; onCreate calls it right after
     // loadLibrary and it binds n0..nj, so no other carrier
     // native needs a platform lookup name). The Java
@@ -716,6 +730,29 @@ std::vector<DexClass> buildCarrierClasses(const CarrierOptions& options) {
     activity.methods.push_back(nativeMethod(
         "ni", "(JLandroid/view/MenuItem;)Z"));
     activity.methods.push_back(nativeMethod("nj", "(J)V"));
+    {  // onApplyWindowInsets(View, WindowInsets)WindowInsets:
+        // forward to nk(this, view, insets) and return its
+        // result (the insets, unconsumed, so children still
+        // receive them). v0 result, v1 this, v2 view, v3 insets.
+        Body b;
+        b.invoke(kInvokeStatic, activityDesc, "nk",
+                 "(Landroid/app/Activity;Landroid/view/View;"
+                 "Landroid/view/WindowInsets;)"
+                 "Landroid/view/WindowInsets;",
+                 {1, 2, 3});
+        b.moveResultObject(0);
+        b.returnObjectReg(0);
+        activity.methods.push_back(method(
+            "onApplyWindowInsets",
+            "(Landroid/view/View;Landroid/view/WindowInsets;)"
+            "Landroid/view/WindowInsets;",
+            kPublic, 4, 3, 3, std::move(b)));
+    }
+    activity.methods.push_back(nativeMethod(
+        "nk",
+        "(Landroid/app/Activity;Landroid/view/View;"
+        "Landroid/view/WindowInsets;)"
+        "Landroid/view/WindowInsets;"));
 
     std::vector<DexClass> classes;
     classes.push_back(std::move(activity));

@@ -305,9 +305,10 @@ assert_designer_mount() {
     dex_strings=$(unzip -p "$apk" classes.dex | strings)
     for needle in "Landroid/widget/LinearLayout;" \
                   "Landroid/widget/TextView;" \
+                  "Landroid/view/View\$OnApplyWindowInsetsListener;" \
                   "addView" "setContentView" "getView" \
-                  "onCreateView"; do
-        printf '%s\n' "$dex_strings" | grep -qx "$needle" \
+                  "onCreateView" "onApplyWindowInsets"; do
+        printf '%s\n' "$dex_strings" | grep -qF "$needle" \
             || return 1
     done
     # set_root body must be real code, not the old empty stub
@@ -319,6 +320,23 @@ assert_designer_mount() {
     [ $((0x$root_size)) -gt 256 ] || return 1
     grep -q "^function __aster_cn_t_layout_peer_" "$apk.mapping" \
         || return 1
+    # Title-bar avoidance (2026-12-23 user report: designer
+    # components obscured by the title bar; targetSdk 35
+    # edge-to-edge lays content behind status/title bars).
+    # The native half must carry the insets JNI names and a
+    # real nk body, not just the DEX listener declaration.
+    so_strings=$(unzip -p "$apk" 'lib/arm64-v8a/*.so' | strings)
+    for needle in "setOnApplyWindowInsetsListener" \
+                  "getSystemWindowInsetTop" "getActionBar" \
+                  "requestApplyInsets"; do
+        printf '%s\n' "$so_strings" | grep -qx "$needle" \
+            || return 1
+    done
+    nk_size=$(sed -n \
+        's/^function .*TieDirectActivity_nk .*size=\([0-9a-f]*\).*/\1/p' \
+        "$apk.mapping")
+    [ -n "$nk_size" ] || return 1
+    [ $((0x$nk_size)) -gt 256 ] || return 1
     return 0
 }
 for carrier in activity native; do
@@ -367,9 +385,10 @@ if [ -n "${ASTER_OLD:-}" ]; then
     pass "old binary: empty-table form refused (old-fail shape)"
 fi
 if [ -n "${ASTER_OLD_MOUNT:-}" ]; then
-    # Old binary (1de1290) builds the designer shape but ships
-    # the blank window: no concrete peers in DEX, empty
-    # set_root. The artifact assertion must FAIL on it.
+    # Old binary (1de1290 blank window; 671ddf3 mounts the
+    # root but ships no title-bar insets avoidance) builds
+    # the designer shape but the artifact assertion must
+    # FAIL on it.
     if "$ASTER_OLD_MOUNT" build-t-apk --carrier activity \
         --placeholder-externals \
         --runtime-dir src/runtime \
@@ -380,7 +399,7 @@ if [ -n "${ASTER_OLD_MOUNT:-}" ]; then
         if assert_designer_mount "$WORK/designer-old.apk"; then
             fail "old binary unexpectedly ships concrete peers/root install"
         fi
-        pass "old binary: designer shape blank-window artifacts (old-fail shape)"
+        pass "old binary: designer shape blank-window/no-insets artifacts (old-fail shape)"
     else
         cat "$WORK/designer-old.out"
         fail "old binary designer build failed for a different reason"

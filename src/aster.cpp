@@ -38735,6 +38735,7 @@ fn p4_window_int_array(env: ptr, arr: ptr) : ptr {
     //   GetLongField    index 101  offset 808
     //   GetStaticFieldID index 144 offset 1152
     //   GetStaticObjectField index 145 offset 1160
+    //   GetStaticIntField index 150  offset 1200
     //   ExceptionCheck  index 228  offset 1824
     // (1320 is GetStringChars, index 165: the fourth-round device
     // SIGSEGV came from using it for NewStringUTF.)
@@ -38746,6 +38747,11 @@ let g_p4_args: u8[64] = 0;
 let g_p4_width: i64 = -1;
 let g_p4_height: i64 = -2;
 let g_p4_shown: i32 = 0;
+// Root layout base padding (left/top/right/bottom px), captured
+// at set_root install before the insets listener pads the root
+// below the status/title bars; nk adds chrome insets on top of
+// these, never replacing user padding from @组件配置.
+let g_p4_root_base: i64[4] = 0;
 let g_p4_sv_added: i32 = 0;
 let g_p4_hal_ok: i32 = 0;
 let g_p4_hal_ctx: u8[64] = 0;
@@ -39163,6 +39169,151 @@ fn p4_call_obj(env: ptr, obj: ptr, method: ptr, args: ptr) : ptr {
     let r: ptr = f(env, obj, method, args);
     if (p4_check(env) != 0) { let z: ptr = 0; return z; }
     return r;
+}
+fn p4_call_int(env: ptr, obj: ptr, method: ptr, args: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr, ptr) : i32 = p4_fn(env, 408);
+    let r: i32 = f(env, obj, method, args);
+    if (p4_check(env) != 0) { return 0; }
+    return r;
+}
+fn p4_call_bool(env: ptr, obj: ptr, method: ptr, args: ptr) : i32 {
+    let f: fn(ptr, ptr, ptr, ptr) : i32 = p4_fn(env, 312);
+    let r: i32 = f(env, obj, method, args);
+    if (p4_check(env) != 0) { return 0; }
+    return r;
+}
+// Title-bar height in px for the root insets listener (nk):
+// the framework ActionBar when present and showing. getHeight
+// is 0 before first layout, so fall back to the theme's
+// actionBarSize (android.R.attr.actionBarSize = 16843499,
+// verified against android.jar R$attr) resolved through
+// TypedValue.complexToDimensionPixelSize. A no-title-bar theme
+// (getActionBar null) and 显示标题栏=假 (isShowing false) both
+// answer 0: content then only avoids the status bar.
+fn p4_action_bar_height(env: ptr, activity: ptr) : i32 {
+    let z: ptr = 0;
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let act_cls: ptr = get_class(env, activity);
+    if (p4_check(env) != 0 || act_cls == z) { return 0; }
+    let get_bar: ptr = p4_method(env, act_cls, "getActionBar",
+                                 "()Landroid/app/ActionBar;");
+    if (get_bar == z) { return 0; }
+    let bar: ptr = p4_call_obj(env, activity, get_bar, g_p4_args);
+    if (bar == z) { return 0; }
+    let bar_cls: ptr = get_class(env, bar);
+    if (p4_check(env) != 0 || bar_cls == z) { return 0; }
+    let is_showing: ptr = p4_method(env, bar_cls, "isShowing", "()Z");
+    if (is_showing == z) { return 0; }
+    if (p4_call_bool(env, bar, is_showing, g_p4_args) == 0) {
+        return 0;
+    }
+    let get_height: ptr = p4_method(env, bar_cls, "getHeight", "()I");
+    if (get_height != z) {
+        let h: i32 = p4_call_int(env, bar, get_height, g_p4_args);
+        if (h > 0) { return h; }
+    }
+    let tv_cls: ptr = p4_find_class(env, "android/util/TypedValue");
+    if (tv_cls == z) { return 0; }
+    let tv_ctor: ptr = p4_method(env, tv_cls, "<init>", "()V");
+    if (tv_ctor == z) { return 0; }
+    let tv: ptr = p4_new_object(env, tv_cls, tv_ctor, g_p4_args);
+    if (tv == z) { return 0; }
+    let get_theme: ptr = p4_method(
+        env, act_cls, "getTheme",
+        "()Landroid/content/res/Resources$Theme;");
+    if (get_theme == z) { return 0; }
+    let theme: ptr = p4_call_obj(env, activity, get_theme, g_p4_args);
+    if (theme == z) { return 0; }
+    let theme_cls: ptr = get_class(env, theme);
+    if (p4_check(env) != 0 || theme_cls == z) { return 0; }
+    let resolve: ptr = p4_method(
+        env, theme_cls, "resolveAttribute",
+        "(ILandroid/util/TypedValue;Z)Z");
+    if (resolve == z) { return 0; }
+    store_i64(g_p4_args + 0, 16843499);
+    *(g_p4_args + 8) = tv;
+    store_i64(g_p4_args + 16, 1);
+    if (p4_call_bool(env, theme, resolve, g_p4_args) == 0) {
+        return 0;
+    }
+    let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
+    let data_fid: ptr = get_field(env, tv_cls, "data", "I");
+    if (p4_check(env) != 0 || data_fid == z) { return 0; }
+    let get_int_field: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 800);
+    let data: i32 = get_int_field(env, tv, data_fid);
+    if (p4_check(env) != 0) { return 0; }
+    let get_res: ptr = p4_method(
+        env, act_cls, "getResources",
+        "()Landroid/content/res/Resources;");
+    if (get_res == z) { return 0; }
+    let res: ptr = p4_call_obj(env, activity, get_res, g_p4_args);
+    if (res == z) { return 0; }
+    let res_cls: ptr = get_class(env, res);
+    if (p4_check(env) != 0 || res_cls == z) { return 0; }
+    let get_metrics: ptr = p4_method(
+        env, res_cls, "getDisplayMetrics",
+        "()Landroid/util/DisplayMetrics;");
+    if (get_metrics == z) { return 0; }
+    let metrics: ptr = p4_call_obj(env, res, get_metrics, g_p4_args);
+    if (metrics == z) { return 0; }
+    let get_static: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 904);
+    let complex: ptr = get_static(
+        env, tv_cls, "complexToDimensionPixelSize",
+        "(ILandroid/util/DisplayMetrics;)I");
+    if (p4_check(env) != 0 || complex == z) { return 0; }
+    store_i64(g_p4_args + 0, i64(data));
+    *(g_p4_args + 8) = metrics;
+    let call_static_int: fn(ptr, ptr, ptr, ptr) : i32 =
+        p4_fn(env, 1048);
+    let px: i32 = call_static_int(env, tv_cls, complex, g_p4_args);
+    if (p4_check(env) != 0 || px < 0) { return 0; }
+    return px;
+}
+// Install the carrier activity as the root view's
+// OnApplyWindowInsetsListener (nk pads below status/title
+// bars) and capture the root's current padding as the base
+// nk adds chrome insets to. Called by set_root right after
+// setContentView/addContentView, before 创建完毕 runs, so a
+// 显示标题栏/沉浸模式 assignment there is already in effect
+// at the first insets dispatch; later chrome changes
+// re-request insets from the 基本库 setters.
+fn p4_install_root_insets(env: ptr, activity: ptr, view: ptr) : void {
+    let z: ptr = 0;
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let view_cls: ptr = get_class(env, view);
+    if (p4_check(env) != 0 || view_cls == z) {
+        p4_show_log("p4 layout root: insets listener view class FAILED");
+        return;
+    }
+    let names: ptr = "getPaddingLeft";
+    let idx: i32 = 0;
+    while (idx < 4) {
+        if (idx == 1) { names = "getPaddingTop"; }
+        if (idx == 2) { names = "getPaddingRight"; }
+        if (idx == 3) { names = "getPaddingBottom"; }
+        let getter: ptr = p4_method(env, view_cls, names, "()I");
+        let base: i32 = 0;
+        if (getter != z) {
+            base = p4_call_int(env, view, getter, g_p4_args);
+        }
+        g_p4_root_base[idx] = i64(base);
+        idx = idx + 1;
+    }
+    let set_listener: ptr = p4_method(
+        env, view_cls, "setOnApplyWindowInsetsListener",
+        "(Landroid/view/View$OnApplyWindowInsetsListener;)V");
+    if (set_listener == z) {
+        p4_show_log("p4 layout root: setOnApplyWindowInsetsListener not found");
+        return;
+    }
+    *(g_p4_args + 0) = activity;
+    p4_call_void(env, view, set_listener, g_p4_args);
+    let request: ptr = p4_method(env, view_cls,
+                                 "requestApplyInsets", "()V");
+    if (request != z) {
+        p4_call_void(env, view, request, g_p4_args);
+    }
+    p4_show_log("p4 layout root insets listener installed");
 }
 // Capture the Activity as a GLOBAL ref (NewGlobalRef, offset
 // 168) plus the JavaVM (GetJavaVM, offset 1752). The jobject
@@ -39610,7 +39761,17 @@ fn p4_show_text(text: ptr) : void {
             // bar. Attach root.getView() as the content view;
             // children mount into the parent layout afterwards
             // in declaration order (addView on an attached
-            // layout is the ordinary Android path).
+            // layout is the ordinary Android path). The title
+            // bar is the framework ActionBar (基本库 显示标题栏
+            // is getActionBar().show/hide); at targetSdk 35 on
+            // Android 15+ edge-to-edge enforcement lays the
+            // content out behind the status/title bars (the
+            // original 结绳 targets 28, where the decor fits
+            // content below them), so installing the root
+            // also installs the carrier insets listener (nk)
+            // that pads the root below both bars -- without
+            // it the first component is obscured by the title
+            // bar (user report 2026-12-23).
             if(peers.empty()){
                 bootstrap+="    p4_show_log(\"p4 layout root: no "
                            "peer classes, root not installed\");\n";
@@ -39653,6 +39814,7 @@ fn p4_show_text(text: ptr) : void {
         let bring_front: ptr = p4_method(env, view_cls, "bringToFront", "()V");
         if (bring_front != z) { p4_call_void(env, view, bring_front, g_p4_args); }
     }
+    p4_install_root_insets(env, g_p4_activity, view);
     g_p4_shown = 1;
     p4_show_log("p4 layout root installed (addContentView)");
 )AST";
@@ -39661,6 +39823,7 @@ fn p4_show_text(text: ptr) : void {
     if (set_content == z) { p4_show_log("p4 layout root: setContentView not found"); return; }
     *(g_p4_args + 0) = view;
     p4_call_void(env, g_p4_activity, set_content, g_p4_args);
+    p4_install_root_insets(env, g_p4_activity, view);
     g_p4_shown = 1;
     p4_show_log("p4 layout root installed (setContentView)");
 )AST";
@@ -40000,6 +40163,88 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
               "    if (g_p4_oninit_done != 0) { "
               "let again: i32 = p4_window_event_hook(16, 0, "
               "g_p4_window_self); }\n");
+        // nk: root layout insets (2026-12-23 title-bar
+        // overlap). Only Android 15+ edge-to-edge enforcement
+        // (device SDK >= 35 and targetSdk >= 35, our default)
+        // lays content behind the status/title bars; below
+        // that the decor already fits content below them and
+        // padding here would double-count. Padding is the
+        // root's base padding (captured at install, so
+        // @组件配置 内边距 survives) plus system insets, plus
+        // the real ActionBar height on top (0 for no-title
+        // themes and 显示标题栏=假). Bottom/left/right use
+        // min(system, stable) so the IME inset does not pad
+        // the root and immersive-hidden bars do not either.
+        // Insets return unconsumed for children.
+        jniFn("nk",
+              "env: ptr, clazz: ptr, activity: ptr, view: ptr, "
+              "insets: ptr",
+              "ptr",
+              R"AST(    g_p4_env = env;
+    let z: ptr = 0;
+    if (activity == z || view == z || insets == z) { return insets; }
+    let version_cls: ptr = p4_find_class(env, "android/os/Build$VERSION");
+    if (version_cls == z) { return insets; }
+    let get_static_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 1152);
+    let sdk_fid: ptr = get_static_field(env, version_cls, "SDK_INT", "I");
+    if (p4_check(env) != 0 || sdk_fid == z) { return insets; }
+    let get_static_int: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 1200);
+    let sdk: i32 = get_static_int(env, version_cls, sdk_fid);
+    if (p4_check(env) != 0 || sdk < 35) { return insets; }
+    let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
+    let act_cls: ptr = get_class(env, activity);
+    if (p4_check(env) != 0 || act_cls == z) { return insets; }
+    let get_info: ptr = p4_method(env, act_cls, "getApplicationInfo",
+                                  "()Landroid/content/pm/ApplicationInfo;");
+    if (get_info == z) { return insets; }
+    let info: ptr = p4_call_obj(env, activity, get_info, g_p4_args);
+    if (info == z) { return insets; }
+    let info_cls: ptr = get_class(env, info);
+    if (p4_check(env) != 0 || info_cls == z) { return insets; }
+    let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
+    let target_fid: ptr = get_field(env, info_cls, "targetSdkVersion", "I");
+    if (p4_check(env) != 0 || target_fid == z) { return insets; }
+    let get_int_field: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 800);
+    let target: i32 = get_int_field(env, info, target_fid);
+    if (p4_check(env) != 0 || target < 35) { return insets; }
+    let insets_cls: ptr = get_class(env, insets);
+    if (p4_check(env) != 0 || insets_cls == z) { return insets; }
+    let pad: i64[4] = 0;
+    let idx: i32 = 0;
+    while (idx < 4) {
+        let sys_name: ptr = "getSystemWindowInsetLeft";
+        let stable_name: ptr = "getStableInsetLeft";
+        if (idx == 1) { sys_name = "getSystemWindowInsetTop"; stable_name = "getStableInsetTop"; }
+        if (idx == 2) { sys_name = "getSystemWindowInsetRight"; stable_name = "getStableInsetRight"; }
+        if (idx == 3) { sys_name = "getSystemWindowInsetBottom"; stable_name = "getStableInsetBottom"; }
+        let sys_mid: ptr = p4_method(env, insets_cls, sys_name, "()I");
+        let sys_inset: i32 = 0;
+        if (sys_mid != z) { sys_inset = p4_call_int(env, insets, sys_mid, g_p4_args); }
+        let inset: i32 = sys_inset;
+        if (idx != 1) {
+            let stable_mid: ptr = p4_method(env, insets_cls, stable_name, "()I");
+            if (stable_mid != z) {
+                let stable_inset: i32 = p4_call_int(env, insets, stable_mid, g_p4_args);
+                if (stable_inset < inset) { inset = stable_inset; }
+            }
+        }
+        if (inset < 0) { inset = 0; }
+        pad[idx] = g_p4_root_base[idx] + i64(inset);
+        idx = idx + 1;
+    }
+    pad[1] = pad[1] + i64(p4_action_bar_height(env, activity));
+    let view_cls: ptr = get_class(env, view);
+    if (p4_check(env) != 0 || view_cls == z) { return insets; }
+    let set_padding: ptr = p4_method(env, view_cls, "setPadding", "(IIII)V");
+    if (set_padding == z) { return insets; }
+    store_i64(g_p4_args + 0, pad[0]);
+    store_i64(g_p4_args + 8, pad[1]);
+    store_i64(g_p4_args + 16, pad[2]);
+    store_i64(g_p4_args + 24, pad[3]);
+    p4_call_void(env, view, set_padding, g_p4_args);
+    p4_show_log("p4 layout root insets applied");
+    return insets;
+)AST");
     }
 
     // Carrier nr registration (size-20261219d): nr is the only
@@ -40056,6 +40301,9 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             {"nh","(JLandroid/view/Menu;)Z",wrap("nh")},
             {"ni","(JLandroid/view/MenuItem;)Z",wrap("ni")},
             {"nj","(J)V",wrap("nj")},
+            {"nk","(Landroid/app/Activity;Landroid/view/View;"
+                  "Landroid/view/WindowInsets;)"
+                  "Landroid/view/WindowInsets;",wrap("nk")},
         };
         std::string blob,addrFields,addrInit;
         for(size_t i=0;i<natives.size();++i){
