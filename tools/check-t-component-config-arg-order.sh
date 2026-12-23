@@ -10,8 +10,12 @@
 # the {..} / [[..]] table are now accepted in any position; unknown
 # named arguments, duplicate tables and duplicate markers are named
 # errors instead of silent drops.
-# Old-fail: ASTER_OLD (pre-fix binary) fails the original-form build
-# with the neither-table message above.
+# Empty {} is the empty property table in every position
+# (@组件配置(根布局 = 真, {}) is what the designer writes for a
+# prop-less root; {} parses as an empty array literal, which
+# the arg-order fix initially still refused -- vd-drag1223b).
+# Old-fail: ASTER_OLD (pre-fix binary) fails the original-form
+# and empty-table builds with the neither-table message above.
 set -eu
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
@@ -155,6 +159,91 @@ EOF
 reject "duplicate parent marker" \
     "duplicate '父布局' marker" "$WORK/dup-marker.t"
 
+# Empty-table original form (designer write-back for prop-less
+# nodes) in every position, plus empty long-text: root/parent
+# marker before {}, {} before marker, {} alone, [[]] after
+# marker.  All must build; a non-empty array is not a table.
+cat > "$WORK/empty.t" <<'EOF'
+包名 示例.参数顺序空表
+
+类 主窗口
+    @组件配置(根布局 = 真, {})
+    变量 线性布局1: 线性布局
+    @组件配置(父布局 = 线性布局1, {})
+    变量 文本框1: 文本框
+    @组件配置({}, 父布局 = 线性布局1)
+    变量 文本框2: 文本框
+    @组件配置(父布局 = 线性布局1, [[]])
+    变量 文本框3: 文本框
+
+    事件 主窗口:创建完毕()
+        显示问候("你好")
+    结束 事件
+结束 类
+EOF
+for carrier in activity native; do
+    "$ASTER" build-t-apk --carrier "$carrier" \
+        --package com.example.argorderempty --label 参数顺序空表 \
+        --so-name argorderempty \
+        "$WORK/empty.t" -o "$WORK/empty-$carrier.apk" \
+        > "$WORK/empty-$carrier.out" 2>&1 \
+        || { cat "$WORK/empty-$carrier.out"; \
+             fail "empty-table build $carrier"; }
+    "$ASTER" verify-t-apk "$WORK/empty-$carrier.apk" \
+        > "$WORK/verify-empty-$carrier.out" 2>&1 \
+        || { cat "$WORK/verify-empty-$carrier.out"; \
+             fail "empty-table verify $carrier"; }
+    grep -q "^PASS verify-t-apk" "$WORK/verify-empty-$carrier.out" \
+        || fail "empty-table verify PASS line $carrier"
+    pass "empty {} table marker-first/table-first builds + verifies $carrier"
+done
+
+# Web backend shares the empty-table rule (@布局配置 form).
+cat > "$WORK/web-empty.t" <<'EOF'
+类 启动页 : 网页
+    @布局配置(根布局 = 真, {})
+    变量 弹性布局1 : 弹性布局
+    @布局配置(父布局 = 弹性布局1, {})
+    变量 按钮1 : 按钮
+    事件 启动页:创建完毕()
+    结束 事件
+结束 类
+EOF
+"$ASTER" build-t --web "$WORK/web-empty.t" \
+    -o "$WORK/web-empty.html" > "$WORK/web-empty.out" 2>&1 \
+    || { cat "$WORK/web-empty.out"; fail "web empty-table build"; }
+pass "web @布局配置 empty {} table builds"
+
+cat > "$WORK/array.t" <<'EOF'
+包名 示例.参数顺序数组
+
+类 主窗口
+    @组件配置(根布局 = 真, {1, 2})
+    变量 线性布局1: 线性布局
+
+    事件 主窗口:创建完毕()
+        显示问候("你好")
+    结束 事件
+结束 类
+EOF
+reject "non-empty array is not a property table" \
+    "argument is neither a {..} property table" "$WORK/array.t"
+
+cat > "$WORK/dup-empty.t" <<'EOF'
+包名 示例.参数顺序重空表
+
+类 主窗口
+    @组件配置(根布局 = 真, {}, {})
+    变量 线性布局1: 线性布局
+
+    事件 主窗口:创建完毕()
+        显示问候("你好")
+    结束 事件
+结束 类
+EOF
+reject "duplicate empty table" \
+    "duplicate property table" "$WORK/dup-empty.t"
+
 if [ -n "${ASTER_OLD:-}" ]; then
     if "$ASTER_OLD" build-t-apk --carrier activity \
         --package com.example.argorder --label 参数顺序 \
@@ -169,5 +258,18 @@ if [ -n "${ASTER_OLD:-}" ]; then
         || { cat "$WORK/original-old.out"; \
              fail "old binary failed for a different reason"; }
     pass "old binary: original form refused (old-fail shape)"
+    if "$ASTER_OLD" build-t-apk --carrier activity \
+        --package com.example.argorderempty --label 参数顺序空表 \
+        --so-name argorderempty \
+        "$WORK/empty.t" -o "$WORK/empty-old.apk" \
+        > "$WORK/empty-old.out" 2>&1; then
+        cat "$WORK/empty-old.out"
+        fail "old binary unexpectedly builds empty-table form"
+    fi
+    grep -q "argument is neither a {..} property table nor a long-text" \
+        "$WORK/empty-old.out" \
+        || { cat "$WORK/empty-old.out"; \
+             fail "old binary empty-table failed for a different reason"; }
+    pass "old binary: empty-table form refused (old-fail shape)"
 fi
 echo "check-t-component-config-arg-order: all PASS"

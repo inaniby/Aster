@@ -13701,6 +13701,13 @@ std::vector<Stmt> tLowerLayout(TLoweringContext& ctx, const TClassDecl& cls,
         if (value && value->kind == TExprKind::Table) {
             entries.insert(entries.end(), value->tableEntries.begin(),
                            value->tableEntries.end());
+        } else if (value && value->kind == TExprKind::ArrayLiteral &&
+                   value->elements.empty()) {
+            // Empty {} parses as an empty array literal (the
+            // table/array split needs a first `name =` entry);
+            // in @组件配置 position it is the original form's
+            // empty property table (@组件配置(根布局 = 真, {})),
+            // not an array.  A non-empty array still fails below.
         } else if (value && value->kind == TExprKind::Literal &&
                    (value->literalKind == TLiteralKind::String ||
                     value->literalKind == TLiteralKind::LongString)) {
