@@ -13789,6 +13789,15 @@ static int daemonStatusCommand(const std::string& projectDir, const std::string&
 // otherwise 文本 (long-text literal, raw). No VALUE means 真.
 // Duplicate names: last wins. Invalid names fail closed.
 static std::vector<std::pair<std::string,std::string>> g_tDefines;
+// --debug-bridge (HUI semantic bridge S3, PLAN D2): explicit
+// flag, not --define semantics. When set (build-t-apk only),
+// the HUI window-ready hook gains a registration call into
+// the rope package's bridge transport (桥传输.t), which is
+// otherwise unreferenced and trimmed: default/formal packages
+// carry no bridge transport/executor bytes (zero injection,
+// byte-asserted in check-hui-p1). Implies --debuggable and
+// disables anti-tamper (formalPackage excludes it).
+static bool g_debugBridge=false;
 static bool tDefineAdd(const std::string& spec,std::string& err){
     size_t eq=spec.find('=');
     std::string name=eq==std::string::npos?spec:spec.substr(0,eq);
@@ -13836,6 +13845,45 @@ static void tDefinesAppend(aster::TProgram& merged){
     src+="结束 类\n";
     aster::TProgram prog=aster::tfrontend::parseTProgram(src,"<--define>");
     for(auto& cls:prog.classes)merged.classes.push_back(std::move(cls));
+}
+// --debug-bridge injection: prepend HUI调试桥.注册() to the
+// HUI窗口就绪钩子.通知 body (the always-present neutral hook
+// in 平台桥.t). Fail closed naming the missing piece when the
+// program is not a HUI rope program: a debug bridge that
+// silently never starts is worse than a build error.
+static void debugBridgeInject(aster::TProgram& merged){
+    if(!g_debugBridge)return;
+    bool hasBridge=false;
+    aster::TClassDecl* hook=nullptr;
+    for(auto& cls:merged.classes){
+        if(cls.name=="HUI调试桥")hasBridge=true;
+        if(cls.name=="HUI窗口就绪钩子")hook=&cls;
+    }
+    if(!hasBridge)
+        throw Error("--debug-bridge: class HUI调试桥 not found; "
+                    "the HUI rope package (stdlib-t-hui/桥传输.t) "
+                    "must be part of the program");
+    if(!hook)
+        throw Error("--debug-bridge: class HUI窗口就绪钩子 not "
+                    "found; the HUI rope package (stdlib-t-hui/"
+                    "平台桥.t) must be part of the program");
+    for(auto& member:hook->members){
+        if(member.kind!=aster::TMemberKind::Method||
+           member.method.name!="通知")continue;
+        aster::TProgram snippet=aster::tfrontend::parseTProgram(
+            "类 调试桥注入壳\n"
+            "    方法 注入体()\n"
+            "        HUI调试桥.注册()\n"
+            "    结束 方法\n"
+            "结束 类\n","<--debug-bridge>");
+        auto& body=snippet.classes.at(0).members.at(0).method.body;
+        member.method.body.insert(member.method.body.begin(),
+            std::make_move_iterator(body.begin()),
+            std::make_move_iterator(body.end()));
+        return;
+    }
+    throw Error("--debug-bridge: HUI窗口就绪钩子.通知 method "
+                "not found in the HUI rope package");
 }
 static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
                                           const char* cmd){
@@ -13890,6 +13938,7 @@ static aster::TProgram mergeTProgramFiles(const std::vector<std::string>& files,
     // warning entries under --diagnostics-json.
     diagEmitNotes(merged.warnings,"aster: warning: ");
     tDefinesAppend(merged);
+    debugBridgeInject(merged);
     return merged;
 }
 // External-symbol classes in a lowering result: @code placeholders
@@ -14079,7 +14128,8 @@ static const char* kHuiLibFiles[] = {
     "主题.t", "光栅.t", "动画.t", "呈现.t", "图标.t",
     "图片.t", "字形.t", "导航.t", "展示.t", "布局.t",
     "平台桥.t", "扩展.t", "按钮.t", "文本.t", "样式.t",
-    "核心.t", "滚动.t", "语义.t", "输入.t", "选择.t"};
+    "核心.t", "滚动.t", "语义.t", "桥传输.t", "输入.t",
+    "选择.t"};
 
 static std::vector<std::string> huiRopeLibFiles(
         const std::vector<std::string>& files, const char* cmd) {
@@ -14135,7 +14185,7 @@ static std::vector<std::string> huiRopeLibFiles(
                 throw Error(std::string(cmd) +
                             ": HUI 基本库 file missing: " + cand +
                             " (explicit HUI rope files given; "
-                            "the full 20-file set must sit in "
+                            "the full 21-file set must sit in "
                             "the same directory)");
             libFiles.push_back(cand);
         }
@@ -35151,7 +35201,7 @@ static int runBuildTApk(int argc,char**argv){
     std::string iconPath;
     bool peerAuto=true;
     bool huiStdlib=false; // stage G rope distribution
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--anti-tamper|--no-anti-tamper] [--mapping <path>|--no-mapping] [--icon <png>] [--define NAME[=VALUE]]... [--no-cache] [--cache-dir <dir>] [--hui] <file.t>... -o <output.apk>\n";return 2;};
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--anti-tamper|--no-anti-tamper] [--mapping <path>|--no-mapping] [--icon <png>] [--define NAME[=VALUE]]... [--debug-bridge] [--no-cache] [--cache-dir <dir>] [--hui] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -35205,6 +35255,7 @@ static int runBuildTApk(int argc,char**argv){
             else v=a.substr(9);
             if(!tDefineAdd(v,err)){std::cerr<<"aster build-t-apk: "<<err<<"\n";return 2;}}
         else if(a=="--hui")huiStdlib=true;
+        else if(a=="--debug-bridge")g_debugBridge=true;
         else if(a=="--no-cache")noCache=true;
         else if(a=="--cache-dir"){if(!need(cacheDir))return usage();}
         else if(a=="-o"){if(!need(output))return usage();}
@@ -35213,7 +35264,7 @@ static int runBuildTApk(int argc,char**argv){
     if(huiStdlib){
         // Stage G: prepend the HUI 基本库 rope package
         // (绳包/HuxerUI基本库/源代码/ or stdlib-t-hui/,
-        // 20 files, missing file fail-closed named; explicit
+        // 21 files, missing file fail-closed named; explicit
         // HUI files not duplicated). 安卓基本库 files stay
         // explicit as before.
         std::vector<std::string> lib=
@@ -35241,6 +35292,15 @@ static int runBuildTApk(int argc,char**argv){
         debuggable=true;
         std::cerr<<"aster build-t-apk: --dev-hotpatch implies --debuggable (patch push uses run-as)\n";
     }
+    if(g_debugBridge&&!debuggable){
+        // The semantic debug bridge is a development surface
+        // by definition (PLAN D2/D4): a bridge package is
+        // debuggable and never a formal package.
+        debuggable=true;
+        std::cerr<<"aster build-t-apk: --debug-bridge implies "
+                    "--debuggable (semantic debug bridge is a "
+                    "development surface)\n";
+    }
     if(label.empty())label=packageName;
     const CarrierKind carrierKind=carrier=="native"?CarrierKind::NativeActivity:CarrierKind::Activity;
     // Formal = the package a user ships: not debuggable, no
@@ -35248,7 +35308,7 @@ static int runBuildTApk(int argc,char**argv){
     // formal packages carry the anti-tamper encoding; debug
     // packages keep the plain encoding and the mapping.
     const bool formalPackage=!debuggable&&!debugLog&&
-        !devHotpatch&&!patchSoOnly;
+        !devHotpatch&&!patchSoOnly&&!g_debugBridge;
     aster::AntiTamperOptions antiTamper;
     antiTamper.enabled=antiTamperOverride>0||
         (antiTamperOverride==0&&formalPackage);
@@ -35287,6 +35347,8 @@ static int runBuildTApk(int argc,char**argv){
         tapkCache.compilerHash=tapkCache.selfHashMemoised();
     for(const auto& kv:g_tDefines)
             tapkCache.compilerHash+="|define:"+kv.first+"="+kv.second;
+    if(g_debugBridge)
+        tapkCache.compilerHash+="|debug-bridge";
     // Resident daemon: attach the parent store's memory layers
     // and record what this build used for the parent refresh.
     if(g_resident&&tapkCache.enabled){
@@ -35706,7 +35768,7 @@ static int runBuildTApk(int argc,char**argv){
     Prefetch lowerPrefetch;
     TResidentStore lowerPrefetchStore;
     if(tapkJobs()>1&&!g_resident&&tapkCache.enabled&&
-       !debugLog&&g_ondemandPack){
+       !debugLog&&!g_debugBridge&&g_ondemandPack){
         try{
             lowerPrefetch.worker=std::thread([&]{
                 tapkJobsCap=2;
@@ -35824,6 +35886,7 @@ static int runBuildTApk(int argc,char**argv){
                 merged.classes.push_back(std::move(cls));
         }
         tDefinesAppend(merged);
+        debugBridgeInject(merged);
     }else{
         merged=mergeTProgramFiles(files,"build-t-apk");
     }
@@ -35877,7 +35940,7 @@ static int runBuildTApk(int argc,char**argv){
         // runs (and re-stores the units) -- replay can only
         // save time, never change the result.
         const bool segGate=tapkCache.enabled&&
-            !debugLog&&g_ondemandPack;
+            !debugLog&&!g_debugBridge&&g_ondemandPack;
         TResidentStore localSegStore;
         TResidentStore* segStore=
             g_resident?g_resident:&localSegStore;

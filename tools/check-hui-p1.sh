@@ -2045,6 +2045,225 @@ print(f"S2 probe main steps=18 treeVersion={main['treeVersion']} diff_ops={len(m
 PYEOF
     echo "FAIL S2 probe assertions"; cat "$TMP/hui-s2.out"; exit 1; }
 echo "PASS semantic action dispatch probe (S2)"
+# 语义桥 S3 调试传输 + 正式零注入 (2026-12-23):
+# abstract namespace LocalServerSocket (hui-bridge-
+# <包名>, adb forward localabstract) + JSON Lines
+# 协议 (hello/snapshot/program, 纯 .t 解析/分发);
+# --debug-bridge 显式旗标注入登记 (隐含 debuggable),
+# 默认/正式包桥传输+执行器整段裁剪字节断言全 0,
+# 无障碍帧作产品功能双载体保留。源码针旧树必 FAIL
+# (无 桥传输.t/--debug-bridge/窗口就绪钩子)。
+for needle in "类 HUI桥协议" "类 HUI桥解析器" "类 HUI调试桥" \
+    "LocalServerSocket" "hui-bridge-" "bad-request" \
+    "unknown-type"; do
+    grep -q "$needle" stdlib-t-hui/桥传输.t || {
+        echo "FAIL bridge transport missing $needle (S3)"; exit 1; }
+done
+grep -q -- "--debug-bridge" src/aster.cpp || {
+    echo "FAIL compiler --debug-bridge flag missing (S3)"; exit 1; }
+grep -q "类 HUI窗口就绪钩子" stdlib-t-hui/平台桥.t || {
+    echo "FAIL window-ready hook missing (S3)"; exit 1; }
+grep -q "deadline-exceeded" stdlib-t-hui/语义.t || {
+    echo "FAIL executor deadline missing (S3)"; exit 1; }
+echo "PASS semantic bridge transport source needles (S3)"
+# 无头协议探针: 请求行直喂 HUI桥协议.处理请求
+# (hello/snapshot/program/stale/deadline/bad-json/
+# unknown-type), 响应 JSON python 独立对账。
+cat >"$TMP/hui-s3.t" <<'TEOF'
+包名 探针.桥协议
+
+类 探针场景 : HUI语义场景
+	变量 时钟 : 整数 = 1000
+	变量 窗口 : 启动窗口?
+	方法 取根() : 组件基类
+		变量 窗口引用 : 启动窗口 = 窗口
+		返回 窗口引用.取根布局()
+	结束 方法
+	方法 取浮层() : 组件基类
+		变量 窗口引用 : 启动窗口 = 窗口
+		返回 窗口引用.取浮层()
+	结束 方法
+	方法 重排布()
+		变量 窗口引用 : 启动窗口 = 窗口
+		变量 根 : 组件基类 = 窗口引用.取根布局()
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+	结束 方法
+	方法 现在毫秒() : 整数
+		返回 时钟
+	结束 方法
+	方法 等待(毫秒 : 整数)
+		时钟 = 时钟 + 毫秒
+	结束 方法
+结束 类
+
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[s3.root]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+	@组件配置({文本=[[就绪]], 字号=14, 标识=[[s3.status]]}, 父布局=主布局)
+	变量 状态文本 : 文本组件
+	@组件配置({标签=[[姓名]], 文本=[[结绳]], 标识=[[s3.name]]}, 父布局=主布局)
+	变量 姓名输入 : 输入框
+	@组件配置({文本=[[深色模式]], 标识=[[s3.dark]]}, 父布局=主布局)
+	变量 深色开关 : 开关组件
+	事件 姓名输入:文本改变()
+		状态文本.文本 = [[姓名：]] + 姓名输入.文本
+	结束 事件
+	事件 深色开关:选中改变()
+		如果 深色开关.选中 则
+			状态文本.文本 = [[深色模式：开]]
+		否则
+			状态文本.文本 = [[深色模式：关]]
+		结束 如果
+	结束 事件
+结束 类
+
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口 : 启动窗口 = 创建 启动窗口
+		变量 场景 : 探针场景 = 创建 探针场景
+		场景.窗口 = 窗口
+		场景.密度 = 2.625
+		场景.宽dp = 411.0
+		场景.高dp = 914.0
+		变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
+		执行器.场景 = 场景
+		控制台.输出行([[hello=]] + HUI桥协议.处理请求(执行器, [[{"type":"hello"}]]))
+		控制台.输出行([[snapshot=]] + HUI桥协议.处理请求(执行器, [[{"type":"snapshot"}]]))
+		控制台.输出行([[program=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","programId":"p1","baseVersion":0,"deadlineMs":30000,"steps":[{"op":"setText","selector":{"identifier":"s3.name"},"text":"李四"},{"op":"assertText","selector":{"identifier":"s3.status"},"text":"姓名：李四"},{"op":"tap","selector":{"identifier":"s3.dark"}},{"op":"assertNode","selector":{"label":"深色模式：开","role":"text"}},{"op":"assertText","selector":{"identifier":"s3.status"},"text":"深色模式：开"},{"op":"snapshot"}]}]]))
+		控制台.输出行([[stale=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","programId":"p2","baseVersion":9999,"steps":[{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
+		控制台.输出行([[deadline=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","programId":"p3","deadlineMs":50,"steps":[{"op":"sleep","ms":100},{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
+		控制台.输出行([[badjson=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","steps":[{"op":"tap",}]}]]))
+		控制台.输出行([[unknown=]] + HUI桥协议.处理请求(执行器, [[{"type":"launch"}]]))
+		控制台.输出行([[S3探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/桥传输.t stdlib-t-hui/图标.t "$TMP/hui-s3.t" \
+    -o "$TMP/hui-s3" >"$TMP/hui-s3.build.log" 2>&1 || {
+    echo "FAIL S3 probe build"; tail -5 "$TMP/hui-s3.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-s3" >"$TMP/hui-s3.out" 2>&1 || {
+    echo "FAIL S3 probe run"; cat "$TMP/hui-s3.out"; exit 1; }
+python3 - "$TMP/hui-s3.out" <<'PYEOF' || {
+import json, sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8'):
+    if '=' in line:
+        k, v = line.strip().split('=', 1); kv[k] = v
+assert kv.get('S3探针') == '通过', kv
+hello = json.loads(kv['hello'])
+assert hello['type'] == 'hello' and hello['protocol'] == 1, hello
+assert 'tap' in hello['ops'] and 'setText' in hello['ops'], hello
+snap = json.loads(kv['snapshot'])
+ids = [n['identifier'] for n in snap['snapshot']['nodes']]
+assert 's3.dark' in ids and 's3.name' in ids, ids
+prog = json.loads(kv['program'])
+assert prog['type'] == 'result' and prog['programId'] == 'p1', prog
+assert prog['result']['ok'] and len(prog['result']['steps']) == 6, prog['result']
+vias = [s['via'] for s in prog['result']['steps']]
+assert vias == ['semantic', 'assert', 'semantic', 'assert',
+                'assert', 'snapshot'], vias
+stale = json.loads(kv['stale'])['result']
+assert not stale['ok'] and stale['error'] == 'stale-version', stale
+assert stale['steps'] == [] and 'snapshot' in stale, stale
+dead = json.loads(kv['deadline'])['result']
+assert not dead['ok'] and dead['error'] == 'deadline-exceeded', dead
+assert dead['failedStep'] == 1 and len(dead['steps']) == 1, dead
+bad = json.loads(kv['badjson'])
+assert bad['type'] == 'error' and bad['error'] == 'bad-request', bad
+unk = json.loads(kv['unknown'])
+assert unk['type'] == 'error' and unk['error'] == 'unknown-type', unk
+print(f"S3 probe program steps=6 treeVersion={prog['result']['treeVersion']}")
+PYEOF
+    echo "FAIL S3 probe assertions"; cat "$TMP/hui-s3.out"; exit 1; }
+echo "PASS semantic bridge protocol probe (S3)"
+# 正式零注入字节断言: 设置页正式包 (build_verify
+# 已建) DEX+native 桥字样全 0; 无障碍帧保留。
+python3 - "$TMP/settings-activity.apk" \
+    "$TMP/settings-native.apk" <<'PYEOF' || {
+import sys, zipfile
+needles = [b'hui-bridge', b'LocalServerSocket', b'huiBridge',
+           b'bad-request', b'unknown-type', b'programId',
+           b'deadline-exceeded', b'stale-version',
+           'HUI调试桥'.encode(), '桥传输'.encode()]
+for path in sys.argv[1:]:
+    with zipfile.ZipFile(path) as z:
+        dex = z.read('classes.dex')
+        so = z.read('lib/arm64-v8a/libp1.so')
+    for n in needles:
+        assert dex.count(n) == 0 and so.count(n) == 0, (path, n)
+    assert dex.count(b'huiSemValues') >= 1, path
+print('S3 formal zero-injection needles=0 both carriers, a11y kept')
+PYEOF
+    echo "FAIL S3 formal zero-injection"; exit 1; }
+echo "PASS semantic bridge formal zero-injection (S3)"
+# 调试包: --debug-bridge 设置页双载体构建+校验,
+# 传输/协议针在场, manifest debuggable, 绳包占位零。
+for carrier in activity native; do
+    "$BIN" build-t-apk --carrier "$carrier" --debug-bridge \
+        --placeholder-externals --runtime-dir src/runtime \
+        --package com.example.hui_p1 --label p1 --so-name p1 \
+        $STD $HUI examples/hui-settings/main.t \
+        -o "$TMP/settings-bridge-$carrier.apk" \
+        >"$TMP/settings-bridge-$carrier.log" 2>&1 || {
+        echo "FAIL S3 settings bridge $carrier build"
+        tail -5 "$TMP/settings-bridge-$carrier.log"; exit 1; }
+    "$BIN" verify-t-apk "$TMP/settings-bridge-$carrier.apk" \
+        >/dev/null 2>&1 || {
+        echo "FAIL S3 settings bridge $carrier verify"; exit 1; }
+    if grep "stdlib-t-hui/.*placeholder lowered" \
+            "$TMP/settings-bridge-$carrier.log" | \
+            grep -qv "组件基类\[64\]"; then
+        echo "FAIL S3 settings bridge $carrier rope placeholder"
+        exit 1
+    fi
+    echo "PASS S3 settings bridge $carrier $(wc -c <"$TMP/settings-bridge-$carrier.apk") B (formal $(wc -c <"$TMP/settings-$carrier.apk") B)"
+done
+python3 - "$TMP/settings-bridge-activity.apk" \
+    "$TMP/settings-bridge-native.apk" <<'PYEOF' || {
+import sys, zipfile
+for path in sys.argv[1:]:
+    with zipfile.ZipFile(path) as z:
+        dex = z.read('classes.dex')
+        so = z.read('lib/arm64-v8a/libp1.so')
+        man = z.read('AndroidManifest.xml')
+    assert dex.count(b'hui-bridge') >= 1, path
+    assert dex.count(b'LocalServerSocket') >= 1, path
+    assert so.count(b'programId') >= 1, path
+    assert so.count(b'deadline-exceeded') >= 1, path
+    assert man.count(b'debuggable') >= 1, path
+print('S3 bridge package needles present both carriers')
+PYEOF
+    echo "FAIL S3 bridge package needles"; exit 1; }
+echo "PASS semantic bridge debug package needles (S3)"
+# --debug-bridge 非 HUI 程序具名 fail-closed。
+cat >"$TMP/hui-nobridge.t" <<'TEOF'
+包名 探针.无桥
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		返回 0
+	结束 方法
+结束 类
+TEOF
+if "$BIN" build-t-apk --carrier activity --debug-bridge \
+        --placeholder-externals --runtime-dir src/runtime \
+        --package com.example.nobridge --label x --so-name p1 \
+        $STD "$TMP/hui-nobridge.t" \
+        -o "$TMP/nobridge.apk" >"$TMP/nobridge.log" 2>&1; then
+    echo "FAIL S3 debug-bridge without HUI accepted"; exit 1
+fi
+grep -q "HUI调试桥" "$TMP/nobridge.log" || {
+    echo "FAIL S3 debug-bridge missing piece not named"
+    cat "$TMP/nobridge.log"; exit 1; }
+echo "PASS semantic bridge flag fail-closed named (S3)"
 # B3 选项形态行为探针 (Linux+qemu): 模型拆拼/复制隔离/
 # 禁用清理/顺序无关、浮层翻转几何/滚动钳制/语义子项。
 # 旧树: 文本数组元素赋值 type mismatch 编译失败即旧
