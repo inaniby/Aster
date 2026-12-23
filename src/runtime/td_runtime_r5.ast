@@ -147,6 +147,8 @@ extern fn open(path: ptr, flags: i32) : i32;
 extern fn read(fd: i32, buf: ptr, count: i64) : i64;
 extern fn lseek(fd: i32, offset: i64, whence: i32) : i64;
 extern fn close(fd: i32) : i32;
+extern fn mmap(addr: ptr, length: i64, prot: i32, flags: i32, fd: i32, offset: i64) : ptr;
+extern fn munmap(addr: ptr, length: i64) : i32;
 
 extern let g_td_java_vm: ptr;
 extern let g_td_carrier_natives_registered: i32;
@@ -2574,15 +2576,29 @@ fn td_hui_native_ime(show: i32) : void {
 }
 
 // System-font file bytes for the pure-.t TrueType parser
-// (stdlib-t-hui/字形.t HUI系统字体). The runtime only reads
-// the font file into memory (no Java, no font library); all
-// parsing/rasterising is .t. Two slots: 0 regular, 1 bold.
-// Open returns the byte length (0 = unreadable/too large);
-// byte reads are bounds-checked and answer -1 outside.
+// (stdlib-t-hui/字形.t HUI系统字体). Stage D: the file is
+// mmap'ed PROT_READ/MAP_PRIVATE (no Java, no font library;
+// pages fault in on demand instead of a whole-file malloc+
+// read of ~15MB per slot), falling back to malloc+read when
+// mmap fails. All parsing/rasterising stays .t; the .t
+// primitives (open returns length, byte reads bounds-
+// checked, -1 outside) are unchanged. Two slots: 0 regular,
+// 1 bold. Reopen releases the old mapping/buffer by kind.
 let g_td_hui_font_data0: ptr = ptr(0);
 let g_td_hui_font_len0: i64 = 0;
+let g_td_hui_font_mapped0: i32 = 0;
 let g_td_hui_font_data1: ptr = ptr(0);
 let g_td_hui_font_len1: i64 = 0;
+let g_td_hui_font_mapped1: i32 = 0;
+
+fn td_hui_font_release(data: ptr, font_len: i64, mapped: i32) : void {
+    if (data == ptr(0)) { return; }
+    if (mapped != 0) {
+        let ignored: i32 = munmap(data, font_len);
+    } else {
+        free(data);
+    }
+}
 
 fn td_hui_font_open(slot: i32, path: ptr) : i32 {
     if (path == ptr(0) || (slot != 0 && slot != 1)) { return 0; }
@@ -2592,6 +2608,27 @@ fn td_hui_font_open(slot: i32, path: ptr) : i32 {
     if (size <= 0 || size > 67108864) {
         let ignored: i32 = close(fd);
         return 0;
+    }
+    // PROT_READ=1, MAP_PRIVATE=2. MAP_FAILED is (void*)-1.
+    let mapped_data: ptr = mmap(ptr(0), size, 1, 2, fd, 0);
+    if (mapped_data != ptr(0) && i64(mapped_data) != -1) {
+        let ignored_m: i32 = close(fd);
+        if (slot == 0) {
+            td_hui_font_release(g_td_hui_font_data0,
+                                g_td_hui_font_len0,
+                                g_td_hui_font_mapped0);
+            g_td_hui_font_data0 = mapped_data;
+            g_td_hui_font_len0 = size;
+            g_td_hui_font_mapped0 = 1;
+        } else {
+            td_hui_font_release(g_td_hui_font_data1,
+                                g_td_hui_font_len1,
+                                g_td_hui_font_mapped1);
+            g_td_hui_font_data1 = mapped_data;
+            g_td_hui_font_len1 = size;
+            g_td_hui_font_mapped1 = 1;
+        }
+        return i32(size);
     }
     let back: i64 = lseek(fd, 0, 0);  // SEEK_SET
     if (back != 0) {
@@ -2615,13 +2652,19 @@ fn td_hui_font_open(slot: i32, path: ptr) : i32 {
     }
     let ignored5: i32 = close(fd);
     if (slot == 0) {
-        if (g_td_hui_font_data0 != ptr(0)) { free(g_td_hui_font_data0); }
+        td_hui_font_release(g_td_hui_font_data0,
+                            g_td_hui_font_len0,
+                            g_td_hui_font_mapped0);
         g_td_hui_font_data0 = data;
         g_td_hui_font_len0 = size;
+        g_td_hui_font_mapped0 = 0;
     } else {
-        if (g_td_hui_font_data1 != ptr(0)) { free(g_td_hui_font_data1); }
+        td_hui_font_release(g_td_hui_font_data1,
+                            g_td_hui_font_len1,
+                            g_td_hui_font_mapped1);
         g_td_hui_font_data1 = data;
         g_td_hui_font_len1 = size;
+        g_td_hui_font_mapped1 = 0;
     }
     return i32(size);
 }

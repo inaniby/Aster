@@ -842,8 +842,10 @@ for needle in "方法 滚动平移" "保留帧有效" "测量缓存查询" \
     grep -rq "$needle" stdlib-t-hui/ || {
         echo "FAIL scroll perf missing $needle"; exit 1; }
 done
-grep -q "HUI字形位图\[1024\]" stdlib-t-hui/字形.t || {
-    echo "FAIL glyph cache not 1024-slot hash"; exit 1; }
+# 阶段 D: 字形缓存 1024 直映射扩 2048 二路组相联 LRU,
+# 旧树只有 [1024] 本针必 FAIL。
+grep -q "HUI字形位图\[2048\]" stdlib-t-hui/字形.t || {
+    echo "FAIL glyph cache not 2048-slot 2-way (stage D)"; exit 1; }
 if grep -q "HUI字形位图\[96\]" stdlib-t-hui/字形.t; then
     echo "FAIL glyph cache still 96-slot thrash"; exit 1
 fi
@@ -2919,6 +2921,227 @@ assert not bad, (bad, kv)
 PYEOF9
     echo "FAIL C theme probe assertions"; cat "$TMP/hui-theme.out"; exit 1; }
 echo "PASS C theme tokens/nested/seed/style probe (25 assertions)"
+
+
+# 阶段 D 性能体积: perf 探针双载体 (旧树无 examples/
+# hui-perf 且无预估/缓存范围/回收 API, 构建必 FAIL) +
+# 字体 mmap 针 (旧原生 so 无 mmap/munmap, 安卓窗口 so
+# 恒无) + 体积预算线 + 计数器裁剪针 + qemu 缓存/虚拟
+# 公式/脏矩形像素等价探针 (旧树无新 API 编译必 FAIL)。
+build_verify perfprobe examples/hui-perf/main.t
+# 体积预算线 (阶段 D 定线, 超线 FAIL): 基线 device95
+# 计数器 70309/101105、设置 131721/156783; D 轮实测
+# 计数器 70661/101954、设置 132786/158370、perf
+# 93541/116607。预算留约 2% 头寸, 涨幅须逐轮报增量
+# 并改线说明, 不许静默超线。
+for spec in "counter-activity 72000" "counter-native 104000" \
+    "settings-activity 135000" "settings-native 161000" \
+    "perfprobe-activity 96000" "perfprobe-native 120000"; do
+    set -- $spec
+    size=$(wc -c <"$TMP/$1.apk")
+    if [ "$size" -gt "$2" ]; then
+        echo "FAIL D budget $1 $size > $2"; exit 1
+    fi
+    echo "PASS D budget $1 $size <= $2"
+done
+if command -v strings >/dev/null 2>&1; then
+    unzip -p "$TMP/perfprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/perf.so" 2>/dev/null || true
+    for needle in 性能探针 跳到500 "回收=" mmap munmap; do
+        grep -aq "$needle" "$TMP/perf.so" || {
+            echo "FAIL D perf native so missing $needle"; exit 1; }
+    done
+    unzip -p "$TMP/perfprobe-activity.apk" "lib/arm64-v8a/libp1.so" >"$TMP/perf-activity.so" 2>/dev/null || true
+    for banned in mmap munmap HYZhengYuan; do
+        if grep -aq "$banned" "$TMP/perf-activity.so"; then
+            echo "FAIL D perf activity so contains $banned"; exit 1
+        fi
+    done
+    # 裁剪粒度: 计数器只用布局/文本/按钮, 未用组件/
+    # 图片解码/图标/呈现字符串不得进包 (so+dex 双查)。
+    for carrier in activity native; do
+        unzip -p "$TMP/counter-$carrier.apk" "lib/arm64-v8a/libp1.so" >"$TMP/counter-$carrier.so" 2>/dev/null || true
+        unzip -p "$TMP/counter-$carrier.apk" classes.dex >"$TMP/counter-$carrier.dex" 2>/dev/null || true
+        for banned in PNG 图片 图标 虚拟列表 对话框 下拉 输入框 抽屉 解码 进度 滑杆 复选 标签页 分页 drawBitmap createBitmap; do
+            if grep -aq "$banned" "$TMP/counter-$carrier.so" || grep -aq "$banned" "$TMP/counter-$carrier.dex"; then
+                echo "FAIL D counter $carrier contains unused $banned"; exit 1
+            fi
+        done
+    done
+    grep -aq mmap "$TMP/counter-native.so" || {
+        echo "FAIL D counter native so missing mmap font path"; exit 1; }
+    if grep -aq mmap "$TMP/counter-activity.so"; then
+        echo "FAIL D counter activity so contains mmap"; exit 1
+    fi
+    echo "PASS D perf/mmap/trimming needles"
+fi
+cat >"$TMP/hui-perf.t" <<'TEOF'
+包名 探针.性能
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 画笔(颜色 : 整数, 字号 : 小数) : HUI画笔
+		变量 笔 : HUI画笔 = 创建 HUI画笔
+		笔.颜色值 = 颜色
+		笔.文字大小 = 字号
+		笔.类型 = HUI画笔.类型_填充
+		笔.宽度 = 1.0
+		返回 笔
+	结束 方法
+
+	// 场景: alpha 圆角 + 不透明矩形 + 文字, 横坐标参数化。
+	@静态
+	方法 绘场景(画布 : HUI光栅画布, 横 : 小数)
+		画布.画圆角矩形(横, 10.0, 60.0, 40.0, 8.0, 8.0, 画笔(HUI颜色.修改透明度(0XFF1763EB, 128), 16.0))
+		画布.画矩形(横 + 8.0, 56.0, 30.0, 12.0, 画笔(0XFFB3261E, 16.0))
+		画布.画文字(横 + 8.0, 16.0, [[HUI]], 画笔(0XFF1C1B1F, 16.0))
+	结束 方法
+
+	@静态
+	方法 像素相同(甲 : HUI光栅画布, 乙 : HUI光栅画布) : 逻辑型
+		变量 甲像素 : 整数[] = 甲.取像素()
+		变量 乙像素 : 整数[] = 乙.取像素()
+		变量 i : 整数 = 0
+		循环(i < 120 * 80)
+			如果 甲像素[i] != 乙像素[i] 则
+				返回 假
+			结束 如果
+			i = i + 1
+		结束 循环
+		返回 真
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		// 文本宽缓存: 同键二次命中, 主题变化代次失效,
+		// 600 异文本填满 512 条目后有淘汰。
+		变量 宽一 : 小数 = HUI绘制工具.测量文本宽度([[性能探针文本]], 16.0, 假)
+		变量 命中前 : 整数 = HUI绘制工具.宽缓存命中
+		变量 宽二 : 小数 = HUI绘制工具.测量文本宽度([[性能探针文本]], 16.0, 假)
+		打印逻辑([[宽缓存命中]], 宽一 == 宽二 且 HUI绘制工具.宽缓存命中 == 命中前 + 1)
+		主题.设置家族(主题.MD暗)
+		变量 未命中前 : 整数 = HUI绘制工具.宽缓存未命中
+		变量 宽三 : 小数 = HUI绘制工具.测量文本宽度([[性能探针文本]], 16.0, 假)
+		打印逻辑([[宽缓存代次失效]], 宽三 == 宽一 且 HUI绘制工具.宽缓存未命中 == 未命中前 + 1)
+		主题.设置家族(主题.MD亮)
+		变量 i : 整数 = 0
+		循环(i < 600)
+			变量 宽 : 小数 = HUI绘制工具.测量文本宽度([[条目]] + i.到文本(), 14.0, 假)
+			如果 宽 < 0.0 则
+				宽 = 0.0
+			结束 如果
+			i = i + 1
+		结束 循环
+		打印逻辑([[宽缓存淘汰]], HUI绘制工具.宽缓存淘汰 > 0)
+		// 测量四槽: 四组约束轮换后首组仍命中 (旧双槽
+		// 第三组写入即踢首组)。
+		变量 文本一 : 文本组件 = 创建 文本组件
+		文本一.文本 = [[测量缓存]]
+		文本一.测量(360.0, 0.0)
+		文本一.测量(320.0, 0.0)
+		文本一.测量(280.0, 0.0)
+		文本一.测量(240.0, 0.0)
+		变量 测命中前 : 整数 = 组件基类.测量缓存命中
+		文本一.测量(360.0, 0.0)
+		打印逻辑([[测量四槽]], 组件基类.测量缓存命中 == 测命中前 + 1)
+		// 虚拟列表公式 (视口 560/项高 56/缓存 280)。
+		变量 列表 : 虚拟列表 = 创建 虚拟列表
+		列表.项目数量 = 1000
+		列表.排布(0.0, 0.0, 360.0, 560.0)
+		打印逻辑([[列表初始缓存]], 列表.缓存首索引 == 0 且 列表.缓存末索引 == 15)
+		列表.滚动偏移 = 5620.0
+		打印逻辑([[列表可见]], 列表.锚点索引 == 100 且 列表.可见首索引 == 100 且 列表.可见末索引 == 110)
+		打印逻辑([[列表缓存区]], 列表.缓存首索引 == 95 且 列表.缓存末索引 == 115)
+		打印逻辑([[列表回收]], 列表.回收计数 == 16)
+		列表.预估项目高度 = 72.0
+		打印逻辑([[列表锚定]], 列表.锚点索引 == 100 且 列表.滚动偏移 == 7220.0)
+		列表.滚动到项目(500, 1)
+		打印逻辑([[列表对齐居中]], 列表.滚动偏移 == 35756.0 且 列表.可见首索引 <= 500 且 列表.可见末索引 >= 500)
+		列表.缓存范围 = 0.0
+		打印逻辑([[列表零缓存]], 列表.缓存首索引 == 列表.可见首索引)
+		// 虚拟网格锚定/预估行高。
+		变量 网格 : 虚拟网格 = 创建 虚拟网格
+		网格.列数 = 3
+		网格.项目数量 = 300
+		网格.项目高度 = 64.0
+		网格.项目间距 = 8.0
+		网格.排布(0.0, 0.0, 360.0, 360.0)
+		网格.滚动到项目(99, 0)
+		打印逻辑([[网格锚点]], 网格.锚点索引 == 99 且 网格.可见首索引 == 99)
+		网格.预估行高 = 80.0
+		打印逻辑([[网格预估锚定]], 网格.锚点索引 == 99)
+		网格.列数 = 2
+		打印逻辑([[网格列数锚定]], 网格.可见首索引 <= 99 且 网格.可见末索引 >= 99)
+		// 脏矩形像素等价 (D2 探针, 不启用产品路径):
+		// 甲全量新场景; 乙旧场景+脏区恢复底重绘;
+		// 丙负例不恢复底 alpha 叠绘必不等。
+		变量 甲 : HUI光栅画布 = 创建 HUI光栅画布
+		甲.设置表面(120, 80, 1.0, 0, 0)
+		甲.填充(0XFFFFFFFF)
+		绘场景(甲, 30.0)
+		变量 乙 : HUI光栅画布 = 创建 HUI光栅画布
+		乙.设置表面(120, 80, 1.0, 0, 0)
+		乙.填充(0XFFFFFFFF)
+		绘场景(乙, 10.0)
+		乙.保存状态()
+		乙.裁剪矩形(8.0, 8.0, 84.0, 62.0)
+		乙.画矩形(8.0, 8.0, 84.0, 62.0, 画笔(0XFFFFFFFF, 16.0))
+		绘场景(乙, 30.0)
+		乙.恢复状态()
+		打印逻辑([[脏区等价]], 像素相同(甲, 乙))
+		变量 丙 : HUI光栅画布 = 创建 HUI光栅画布
+		丙.设置表面(120, 80, 1.0, 0, 0)
+		丙.填充(0XFFFFFFFF)
+		绘场景(丙, 10.0)
+		丙.保存状态()
+		丙.裁剪矩形(8.0, 8.0, 84.0, 62.0)
+		绘场景(丙, 30.0)
+		丙.恢复状态()
+		打印逻辑([[脏区负例不等]], 像素相同(甲, 丙) == 假)
+		控制台.输出行([[性能探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    "$TMP/hui-perf.t" -o "$TMP/hui-perf" \
+    >"$TMP/hui-perf.build.log" 2>&1 || {
+    echo "FAIL D perf probe build"; tail -5 "$TMP/hui-perf.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-perf" >"$TMP/hui-perf.out" 2>&1 || {
+    echo "FAIL D perf probe run"; cat "$TMP/hui-perf.out"; exit 1; }
+python3 - "$TMP/hui-perf.out" <<'PYEOF10' || {
+import sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+exp = {k:'1' for k in ['宽缓存命中','宽缓存代次失效','宽缓存淘汰',
+ '测量四槽','列表初始缓存','列表可见','列表缓存区','列表回收',
+ '列表锚定','列表对齐居中','列表零缓存','网格锚点','网格预估锚定',
+ '网格列数锚定','脏区等价','脏区负例不等']}
+exp['性能探针'] = '通过'
+bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
+assert not bad, (bad, kv)
+PYEOF10
+    echo "FAIL D perf probe assertions"; cat "$TMP/hui-perf.out"; exit 1; }
+echo "PASS D cache/virtual/dirty-rect probe (16 assertions)"
 
 
 echo "check-hui-p1 PASS"
