@@ -787,17 +787,26 @@ def verify(entry, skill, assertions):
     close_ime_if_shown(tag)
     if tag.startswith("settings-bridge"):
         res["semantic"] = semantic_run(tag, pkg, skill)
-        # fresh state for legacy channel
-        res["launch_legacy"], pid = launch(pkg)
-        close_ime_if_shown(tag)
-        res["legacy"] = legacy_run(tag, pkg, skill, assertions)
-        rows, summary = compare(res["semantic"],
-                                res["legacy"], assertions)
-        res["compare_rows"] = rows
-        res["compare"] = summary
-        print("COMPARE", tag, json.dumps(summary,
-                                         ensure_ascii=False),
-              flush=True)
+        if os.environ.get("HUI_SKIP_LEGACY"):
+            # device107d: legacy对照已在 107c 建立, 本轮
+            # dump 通道单步 237s 不可接受; 跳过并明记,
+            # semantic/FRAME/formal 门不变。
+            res["legacy"] = {"skipped": True, "groups": {}}
+            res["compare_rows"] = []
+            res["compare"] = {"skipped": True}
+            print("LEGACY_SKIPPED", tag, flush=True)
+        else:
+            # fresh state for legacy channel
+            res["launch_legacy"], pid = launch(pkg)
+            close_ime_if_shown(tag)
+            res["legacy"] = legacy_run(tag, pkg, skill,
+                                       assertions)
+            rows, summary = compare(res["semantic"],
+                                    res["legacy"], assertions)
+            res["compare_rows"] = rows
+            res["compare"] = summary
+            print("COMPARE", tag, json.dumps(
+                summary, ensure_ascii=False), flush=True)
     else:
         nodes = dump_nodes(tag, pkg)
         res["node_count"] = len(nodes)
@@ -827,13 +836,13 @@ def main():
     ADBD_ORIG = adb("getprop service.adb.tcp.port")
     print("ADBD_ORIG", ADBD_ORIG, flush=True)
     sh("adb", "push", os.path.join(INBOX, "scrcpy-server.jar"),
-       "/data/local/tmp/scrcpy-server-hui107c.jar")
+       "/data/local/tmp/scrcpy-server-hui107d.jar")
     sh("adb", "forward", "tcp:27307",
        "localabstract:scrcpy_12345807")
     log = open(os.path.join(OUT, "server.log"), "w")
     server = subprocess.Popen(
         ["adb", "shell",
-         "CLASSPATH=/data/local/tmp/scrcpy-server-hui107c.jar "
+         "CLASSPATH=/data/local/tmp/scrcpy-server-hui107d.jar "
          "app_process / com.genymobile.scrcpy.Server 5.1 "
          "log_level=info scid=12345807 tunnel_forward=true "
          "audio=false control=true cleanup=false "
@@ -920,7 +929,7 @@ def main():
             # device104b: 1 packet (session misparsed) must
             # not read as a recorded stream
             record_ok = len(packets) > 1
-            meta = {"session_id": "device107c",
+            meta = {"session_id": "device107d",
                     "package": "com.example.hui_settings",
                     "display_id": display_id,
                     "started_at": int(t0),
@@ -947,9 +956,9 @@ def main():
         time.sleep(1)
         server.kill()
         sh("adb", "forward", "--remove", "tcp:27307")
-        adb("rm -f /data/local/tmp/scrcpy-server-hui107c.jar")
+        adb("rm -f /data/local/tmp/scrcpy-server-hui107d.jar")
         print("scrcpy107 removed:",
-              adb("ls /data/local/tmp/scrcpy-server-hui107c.jar")
+              adb("ls /data/local/tmp/scrcpy-server-hui107d.jar")
               or "(absent)", flush=True)
         try:
             cur = adb("getprop service.adb.tcp.port")
