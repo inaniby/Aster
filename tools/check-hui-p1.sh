@@ -2201,6 +2201,7 @@ needles = [b'hui-bridge', b'LocalServerSocket', b'huiBridge',
            b'bad-request', b'unknown-type', b'programId',
            b'deadline-exceeded', b'stale-version',
            b'unauthorized', b'hb token', b'SecureRandom',
+           b'hui bridge program frames',
            'HUI调试桥'.encode(), '桥传输'.encode()]
 for path in sys.argv[1:]:
     with zipfile.ZipFile(path) as z:
@@ -2245,6 +2246,7 @@ for path in sys.argv[1:]:
         man = z.read('AndroidManifest.xml')
     assert dex.count(b'hui-bridge') >= 1, path
     assert dex.count(b'LocalServerSocket') >= 1, path
+    assert dex.count(b'hui bridge program frames=') >= 1, path
     assert so.count(b'programId') >= 1, path
     assert so.count(b'deadline-exceeded') >= 1, path
     assert man.count(b'debuggable') >= 1, path
@@ -2509,6 +2511,159 @@ if command -v ffmpeg >/dev/null 2>&1 && \
 else
     echo "SKIP S5 video pipeline selftest (no ffmpeg/ffprobe)"
 fi
+# 帧驱动续行 (2026-12-24, 四项第三项): 执行器状态
+# 机 开始执行/推进一帧 + 协议分步面 开始处理请求/
+# 推进请求一帧 + 传输层 postDelayed 逐帧续投 + 完成
+# 帧日志。旧树无状态类/分步面/postDelayed 续投/帧
+# 日志/判定脚本, 源码针必 FAIL; 行为靠无头分步探针
+# (手动时钟逐帧喂入: sleep 跨多帧让出、wait 超时帧
+# 数、hello 即时完成), 同步口径 S2/S3/S5 探针原样
+# 守 (deadline sleep100 步间检查仍触发)。
+for needle in "类 HUI语义执行状态" "方法 开始执行" \
+    "方法 推进一帧" "方法 推进等待步" "方法 推进睡眠步"; do
+    grep -q "$needle" stdlib-t-hui/语义.t || {
+        echo "FAIL frame executor missing $needle"; exit 1; }
+done
+for needle in "类 HUI桥请求状态" "方法 开始处理请求" \
+    "方法 推进请求一帧" "静态开始处理请求行" \
+    "静态推进请求一帧" "postDelayed(this, 16)" \
+    "hui bridge program frames="; do
+    grep -q "$needle" stdlib-t-hui/桥传输.t || {
+        echo "FAIL frame transport missing $needle"; exit 1; }
+done
+grep -q "FRAME_OK" tools/hui-semantic-judge/vd-settings-107.py || {
+    echo "FAIL frame judge gate missing (device107)"; exit 1; }
+echo "PASS semantic bridge frame-drive source needles"
+cat >"$TMP/hui-frame.t" <<'TEOF'
+包名 探针.帧驱动
+
+类 探针场景 : HUI语义场景
+	变量 时钟 : 整数 = 1000
+	变量 窗口 : 启动窗口?
+	方法 取根() : 组件基类
+		变量 窗口引用 : 启动窗口 = 窗口
+		返回 窗口引用.取根布局()
+	结束 方法
+	方法 取浮层() : 组件基类
+		变量 窗口引用 : 启动窗口 = 窗口
+		返回 窗口引用.取浮层()
+	结束 方法
+	方法 重排布()
+		变量 窗口引用 : 启动窗口 = 窗口
+		变量 根 : 组件基类 = 窗口引用.取根布局()
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+	结束 方法
+	方法 现在毫秒() : 整数
+		返回 时钟
+	结束 方法
+	方法 等待(毫秒 : 整数)
+		时钟 = 时钟 + 毫秒
+	结束 方法
+结束 类
+
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[frame.root]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+	@组件配置({文本=[[就绪]], 字号=14, 标识=[[frame.status]]}, 父布局=主布局)
+	变量 状态文本 : 文本组件
+	@组件配置({文本=[[深色模式]], 标识=[[frame.dark]]}, 父布局=主布局)
+	变量 深色开关 : 开关组件
+	事件 深色开关:选中改变()
+		如果 深色开关.选中 则
+			状态文本.文本 = [[深色模式：开]]
+		否则
+			状态文本.文本 = [[深色模式：关]]
+		结束 如果
+	结束 事件
+结束 类
+
+类 启动类
+	@静态
+	方法 逐帧(执行器 : HUI语义执行器, 场景 : 探针场景, 请求行 : 文本, 名 : 文本)
+		变量 状态 : HUI桥请求状态 = HUI桥协议.开始处理请求(执行器, 请求行)
+		如果 状态.已完成 则
+			控制台.输出行(名 + [[BeginDone=1]])
+		否则
+			控制台.输出行(名 + [[BeginDone=0]])
+		结束 如果
+		变量 帧数 : 整数 = 0
+		变量 响应 : 文本 = [[]]
+		如果 状态.已完成 则
+			响应 = 状态.响应行
+		结束 如果
+		循环(HUI文本.是否为空(响应) 且 帧数 < 200)
+			场景.时钟 = 场景.时钟 + 16
+			响应 = HUI桥协议.推进请求一帧(状态)
+			帧数 = 帧数 + 1
+		结束 循环
+		控制台.输出行(名 + [[Frames=]] + 帧数.到文本())
+		控制台.输出行(名 + [[Result=]] + 响应)
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口 : 启动窗口 = 创建 启动窗口
+		变量 场景 : 探针场景 = 创建 探针场景
+		场景.窗口 = 窗口
+		场景.密度 = 2.625
+		场景.宽dp = 411.0
+		场景.高dp = 914.0
+		变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
+		执行器.场景 = 场景
+		HUI调试桥.设置令牌([[probe-token-0123456789abcdef]])
+		逐帧(执行器, 场景, [[{"type":"hello","token":"probe-token-0123456789abcdef"}]], [[hello]])
+		逐帧(执行器, 场景, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"f1","deadlineMs":30000,"steps":[{"op":"sleep","ms":300},{"op":"tap","selector":{"identifier":"frame.dark"}},{"op":"assertText","selector":{"identifier":"frame.status"},"text":"深色模式：开"}]}]], [[sleep]])
+		逐帧(执行器, 场景, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"f2","steps":[{"op":"waitNode","selector":{"identifier":"frame.missing"},"timeoutMs":200}]}]], [[waitTimeout]])
+		逐帧(执行器, 场景, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"f3","steps":[{"op":"tap","selector":{"identifier":"frame.dark"}},{"op":"waitText","selector":{"identifier":"frame.status"},"text":"深色模式：关","timeoutMs":1000}]}]], [[waitOk]])
+		控制台.输出行([[帧探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/桥传输.t stdlib-t-hui/图标.t "$TMP/hui-frame.t" \
+    -o "$TMP/hui-frame" >"$TMP/hui-frame.build.log" 2>&1 || {
+    echo "FAIL frame probe build"; tail -5 "$TMP/hui-frame.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-frame" >"$TMP/hui-frame.out" 2>&1 || {
+    echo "FAIL frame probe run"; cat "$TMP/hui-frame.out"; exit 1; }
+python3 - "$TMP/hui-frame.out" <<'PYEOF' || {
+import json, sys
+kv = {}
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if "=" in line:
+        k, v = line.split("=", 1)
+        kv[k] = v
+assert kv.get("帧探针") == "通过", kv
+# hello 即时响应不走帧驱动
+assert kv["helloBeginDone"] == "1" and kv["helloFrames"] == "0", kv
+# sleep300 跨帧让出: 16ms/帧约 19 帧 + tap + assert
+assert kv["sleepBeginDone"] == "0", kv
+sf = int(kv["sleepFrames"])
+assert 15 <= sf <= 30, sf
+r = json.loads(kv["sleepResult"])["result"]
+assert r["ok"] and len(r["steps"]) == 3, r
+assert [s["via"] for s in r["steps"]] == ["sleep", "semantic", "assert"], r
+# waitNode 超时逐帧检查后具名失败
+wf = int(kv["waitTimeoutFrames"])
+assert 10 <= wf <= 20, wf
+r = json.loads(kv["waitTimeoutResult"])["result"]
+assert not r["ok"] and r["error"] == "wait-timeout" \
+    and r["failedStep"] == 0, r
+# waitText 条件满足即收尾 (tap 帧 + wait 帧)
+assert int(kv["waitOkFrames"]) == 2, kv
+r = json.loads(kv["waitOkResult"])["result"]
+assert r["ok"] and len(r["steps"]) == 2, r
+print("frame probe sleepFrames=%d waitTimeoutFrames=%d "
+      "waitOkFrames=2 hello immediate" % (sf, wf))
+PYEOF
+    echo "FAIL frame probe assertions"; cat "$TMP/hui-frame.out"; exit 1; }
+echo "PASS semantic bridge frame-drive probe"
 # B3 选项形态行为探针 (Linux+qemu): 模型拆拼/复制隔离/
 # 禁用清理/顺序无关、浮层翻转几何/滚动钳制/语义子项。
 # 旧树: 文本数组元素赋值 type mismatch 编译失败即旧

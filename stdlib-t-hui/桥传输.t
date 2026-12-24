@@ -56,9 +56,13 @@
 // program）须带 "token" 字段，无/错 token 回
 // unauthorized 且不回快照；token 未设置时一律
 // 拒绝（fail-closed）。正式包零注入仍是硬门控，
-// 调试包不得分发。执行在 UI 线程同步跑（S2 执行
-// 器语义），wait/sleep 有界封顶，帧驱动续行未做
-// （偏差登记，见 S3 报告）。
+// 调试包不得分发。执行帧驱动续行（2026-12-24）：
+// program 不再 UI 线程一口气同步跑完，传输层逐帧
+// 在 main looper 推进一帧（postDelayed 约 16ms
+// 续投），wait/sleep 步帧间让出，动画/输入法/触
+// 摸事件帧间插得进来；完成 logcat 记
+// hui bridge program frames=N elapsedMs=M。
+// hello/snapshot/错误等即时响应不走帧驱动。
 
 // JSON 请求解析器（纯 .t，字节级递归下降；未知
 // 字段跳过，深度/步数有界，错误具名不静默）。
@@ -590,8 +594,22 @@
 	结束 方法
 结束 类
 
-// 协议分发（纯 .t）：请求行 -> 响应行。执行器由
-// 调用方绑定窗口场景；无头探针同路直测。
+// 协议请求状态（帧驱动续行）：开始处理请求返回，
+// 即时响应（hello/snapshot/错误/unauthorized）
+// 已完成=真带响应行；program 待续行时已完成=假，
+// 推进请求一帧逐帧推进，返回响应行或空（未完成）。
+类 HUI桥请求状态
+	变量 执行器 : HUI语义执行器?
+	变量 执行状态 : HUI语义执行状态?
+	变量 程序标识 : 文本 = [[]]
+	变量 截止 : 整数 = 0
+	变量 响应行 : 文本 = [[]]
+	变量 已完成 : 逻辑型 = 假
+结束 类
+
+// 协议分发（纯 .t）：请求行 -> 请求状态 -> 逐帧推
+// 进 -> 响应行。执行器由调用方绑定窗口场景；无头
+// 探针同路直测（处理请求 为同步口径保留）。
 @全局类
 类 HUI桥协议
 	@静态
@@ -600,27 +618,46 @@
 	结束 方法
 
 	@静态
-	方法 处理请求(执行器 : HUI语义执行器, 请求行 : 文本) : 文本
+	方法 即时状态(响应行 : 文本) : HUI桥请求状态
+		变量 状态 : HUI桥请求状态 = 创建 HUI桥请求状态
+		状态.响应行 = 响应行
+		状态.已完成 = 真
+		返回 状态
+	结束 方法
+
+	// program 完成组装结果响应（清执行器截止时刻）。
+	@静态
+	方法 组装结果响应(状态 : HUI桥请求状态)
+		变量 执行器 : HUI语义执行器 = 状态.执行器
+		执行器.截止时刻毫秒 = 0
+		变量 执行状态 : HUI语义执行状态 = 状态.执行状态
+		变量 结果 : HUI语义结果 = 执行状态.结果
+		状态.响应行 = [[{"type":"result","programId":]] + HUI语义桥.转义(状态.程序标识) + [[,"deadlineMs":]] + 状态.截止.到文本() + [[,"result":]] + 结果.结果JSON() + [[}]]
+		状态.已完成 = 真
+	结束 方法
+
+	@静态
+	方法 开始处理请求(执行器 : HUI语义执行器, 请求行 : 文本) : HUI桥请求状态
 		如果 HUI文本.是否为空(请求行) 则
-			返回 错误响应([[bad-request]], [[空请求行]])
+			返回 即时状态(错误响应([[bad-request]], [[空请求行]]))
 		结束 如果
 		如果 执行器.场景 == 空 则
-			返回 错误响应([[no-scene]], [[执行器未绑定场景]])
+			返回 即时状态(错误响应([[no-scene]], [[执行器未绑定场景]]))
 		结束 如果
 		变量 解析器 : HUI桥解析器 = 创建 HUI桥解析器
 		如果 解析器.解析请求(请求行) == 假 则
-			返回 错误响应([[bad-request]], 解析器.错误)
+			返回 即时状态(错误响应([[bad-request]], 解析器.错误))
 		结束 如果
 		如果 HUI调试桥.令牌匹配(解析器.令牌) == 假 则
-			返回 错误响应([[unauthorized]], [[token 缺失或不符]])
+			返回 即时状态(错误响应([[unauthorized]], [[token 缺失或不符]]))
 		结束 如果
 		如果 HUI绘制工具.文本相同(解析器.类型, [[hello]]) 或 HUI绘制工具.文本相同(解析器.类型, [[ping]]) 则
 			变量 帧 : HUI语义帧 = 执行器.当前帧()
-			返回 [[{"type":"hello","protocol":1,"treeVersion":]] + 帧.版本.到文本() + [[,"ops":["tap","longpress","setText","scroll","assertNode","assertText","waitNode","waitText","waitGone","snapshot","sleep"]}]]
+			返回 即时状态([[{"type":"hello","protocol":1,"treeVersion":]] + 帧.版本.到文本() + [[,"ops":["tap","longpress","setText","scroll","assertNode","assertText","waitNode","waitText","waitGone","snapshot","sleep"]}]])
 		结束 如果
 		如果 HUI绘制工具.文本相同(解析器.类型, [[snapshot]]) 则
 			变量 帧 : HUI语义帧 = 执行器.当前帧()
-			返回 [[{"type":"snapshot","treeVersion":]] + 帧.版本.到文本() + [[,"snapshot":]] + HUI语义桥.快照JSON(帧) + [[}]]
+			返回 即时状态([[{"type":"snapshot","treeVersion":]] + 帧.版本.到文本() + [[,"snapshot":]] + HUI语义桥.快照JSON(帧) + [[}]])
 		结束 如果
 		如果 HUI绘制工具.文本相同(解析器.类型, [[program]]) 则
 			变量 截止 : 整数 = 解析器.截止毫秒
@@ -642,11 +679,48 @@
 			否则
 				执行器.截止时刻毫秒 = 0
 			结束 如果
-			变量 结果 : HUI语义结果 = 执行器.执行(表, 解析器.基版本)
-			执行器.截止时刻毫秒 = 0
-			返回 [[{"type":"result","programId":]] + HUI语义桥.转义(解析器.程序标识) + [[,"deadlineMs":]] + 截止.到文本() + [[,"result":]] + 结果.结果JSON() + [[}]]
+			变量 状态 : HUI桥请求状态 = 创建 HUI桥请求状态
+			状态.执行器 = 执行器
+			状态.程序标识 = 解析器.程序标识
+			状态.截止 = 截止
+			状态.执行状态 = 执行器.开始执行(表, 解析器.基版本)
+			变量 执行状态 : HUI语义执行状态 = 状态.执行状态
+			如果 执行状态.完成 则
+				组装结果响应(状态)
+			结束 如果
+			返回 状态
 		结束 如果
-		返回 错误响应([[unknown-type]], [[未知请求类型 ]] + 解析器.类型)
+		返回 即时状态(错误响应([[unknown-type]], [[未知请求类型 ]] + 解析器.类型))
+	结束 方法
+
+	// 推进一帧：完成返回响应行，未完成返回空文本。
+	@静态
+	方法 推进请求一帧(状态 : HUI桥请求状态) : 文本
+		如果 状态.已完成 则
+			返回 状态.响应行
+		结束 如果
+		变量 执行器 : HUI语义执行器 = 状态.执行器
+		变量 执行状态 : HUI语义执行状态 = 状态.执行状态
+		如果 执行器.推进一帧(执行状态) 则
+			组装结果响应(状态)
+			返回 状态.响应行
+		结束 如果
+		返回 [[]]
+	结束 方法
+
+	// 同步口径（无头探针/进程内）：开始 + 循环推进，
+	// 推进间场景.等待(50) 虚拟步进，同执行器同步路。
+	@静态
+	方法 处理请求(执行器 : HUI语义执行器, 请求行 : 文本) : 文本
+		变量 状态 : HUI桥请求状态 = 开始处理请求(执行器, 请求行)
+		循环(状态.已完成 == 假)
+			推进请求一帧(状态)
+			如果 状态.已完成 == 假 则
+				变量 场景 : HUI语义场景 = 执行器.场景
+				场景.等待(50)
+			结束 如果
+		结束 循环
+		返回 状态.响应行
 	结束 方法
 结束 类
 
@@ -687,6 +761,10 @@
 	变量 窗口引用 : HUI窗口?
 	@静态
 	变量 已启动 : 逻辑型 = 假
+	// 在飞请求状态（单连接串行，同一时刻至多一个；
+	// 静态对象字段口径同窗口引用）。
+	@静态
+	变量 当前请求 : HUI桥请求状态?
 	@静态
 	方法 设置令牌(令牌 : 文本)
 		HUI桥令牌.设置(令牌)
@@ -746,8 +824,10 @@
 		结束 如果
 	结束 方法
 
+	// 帧驱动入口：开始处理，返回响应行或空（待续行，
+	// 传输层逐帧调 静态推进请求一帧 直至非空）。
 	@静态
-	方法 静态处理请求行(请求行 : 文本) : 文本
+	方法 静态开始处理请求行(请求行 : 文本) : 文本
 		如果 窗口引用 == 空 则
 			返回 HUI桥协议.错误响应([[no-window]], [[窗口未就绪]])
 		结束 如果
@@ -768,13 +848,32 @@
 			密度 = 1.0
 		结束 如果
 		变量 执行器 : HUI语义执行器 = 窗口.创建语义执行器(密度, 宽, 高)
-		返回 HUI桥协议.处理请求(执行器, 请求行)
+		变量 状态 : HUI桥请求状态 = HUI桥协议.开始处理请求(执行器, 请求行)
+		当前请求 = 状态
+		如果 状态.已完成 则
+			返回 状态.响应行
+		结束 如果
+		返回 [[]]
 	结束 方法
+
+	@静态
+	方法 静态推进请求一帧() : 文本
+		如果 当前请求 == 空 则
+			返回 HUI桥协议.错误响应([[no-window]], [[无在飞请求]])
+		结束 如果
+		变量 状态 : HUI桥请求状态 = 当前请求
+		返回 HUI桥协议.推进请求一帧(状态)
+	结束 方法
+
 结束 类
 
 // 传输层（@code Java，与 .t 协议严格分方法）：
 // abstract namespace LocalServerSocket，单连接
-// 串行，读行后投递 UI 线程执行并等响应回写。
+// 串行，读行后投递 UI 线程帧驱动执行：首帧开始
+// 处理，未完成 postDelayed 约 16ms 逐帧续投推进
+// 一帧（帧间 looper 处理动画/输入法/触摸），完成
+// latch 放行回响应并 logcat 记 frames/elapsedMs。
+// latch 超时 70s 口径不变（deadlineMs 上限 60s）。
 // 双载体同路：安卓窗口本为 Java/Canvas；原生窗口
 // 绘制/触摸仍原生表面，本传输只在调试包扩 Java
 // 面（不称原生零 Java，正式包整段不生成）。
@@ -786,11 +885,38 @@
 		public String line;
 		public String result;
 		public java.util.concurrent.CountDownLatch latch;
+		public android.os.Handler handler;
+		public boolean started = false;
+		public int frames = 0;
+		public long startNanos = 0;
 		public void run() {
 			try {
-				result = #mem<HUI调试桥.静态处理请求行>(line);
+				if (!started) {
+					started = true;
+					startNanos = System.nanoTime();
+					result = #mem<HUI调试桥.静态开始处理请求行>(line);
+				} else {
+					frames++;
+					result = #mem<HUI调试桥.静态推进请求一帧>();
+				}
 			} catch (Throwable e) {
 				result = "{\"type\":\"error\",\"error\":\"internal\",\"message\":\"bridge handler failed\"}";
+			}
+			if (result == null || result.length() == 0) {
+				// program 待续行: 下一帧再推进, 本帧让出
+				// looper 给动画/输入法/触摸事件。
+				result = null;
+				if (handler.postDelayed(this, 16)) {
+					return;
+				}
+				result = "{\"type\":\"error\",\"error\":\"internal\",\"message\":\"main looper post failed\"}";
+			}
+			if (frames > 0) {
+				long elapsedMs = (System.nanoTime()
+					- startNanos) / 1000000;
+				android.util.Log.i("HUI",
+					"hui bridge program frames=" + frames
+					+ " elapsedMs=" + elapsedMs);
 			}
 			latch.countDown();
 		}
@@ -814,6 +940,7 @@
 		task.latch = new java.util.concurrent.CountDownLatch(1);
 		android.os.Handler handler = new android.os.Handler(
 			android.os.Looper.getMainLooper());
+		task.handler = handler;
 		if (!handler.post(task)) {
 			return "{\"type\":\"error\",\"error\":\"internal\",\"message\":\"main looper post failed\"}";
 		}
