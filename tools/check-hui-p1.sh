@@ -2055,7 +2055,8 @@ echo "PASS semantic action dispatch probe (S2)"
 # (无 桥传输.t/--debug-bridge/窗口就绪钩子)。
 for needle in "类 HUI桥协议" "类 HUI桥解析器" "类 HUI调试桥" \
     "LocalServerSocket" "hui-bridge-" "bad-request" \
-    "unknown-type"; do
+    "unknown-type" "unauthorized" "SecureRandom" \
+    "hui bridge token="; do
     grep -q "$needle" stdlib-t-hui/桥传输.t || {
         echo "FAIL bridge transport missing $needle (S3)"; exit 1; }
 done
@@ -2129,13 +2130,16 @@ cat >"$TMP/hui-s3.t" <<'TEOF'
 		场景.高dp = 914.0
 		变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
 		执行器.场景 = 场景
-		控制台.输出行([[hello=]] + HUI桥协议.处理请求(执行器, [[{"type":"hello"}]]))
-		控制台.输出行([[snapshot=]] + HUI桥协议.处理请求(执行器, [[{"type":"snapshot"}]]))
-		控制台.输出行([[program=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","programId":"p1","baseVersion":0,"deadlineMs":30000,"steps":[{"op":"setText","selector":{"identifier":"s3.name"},"text":"李四"},{"op":"assertText","selector":{"identifier":"s3.status"},"text":"姓名：李四"},{"op":"tap","selector":{"identifier":"s3.dark"}},{"op":"assertNode","selector":{"label":"深色模式：开","role":"text"}},{"op":"assertText","selector":{"identifier":"s3.status"},"text":"深色模式：开"},{"op":"snapshot"}]}]]))
-		控制台.输出行([[stale=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","programId":"p2","baseVersion":9999,"steps":[{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
-		控制台.输出行([[deadline=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","programId":"p3","deadlineMs":50,"steps":[{"op":"sleep","ms":100},{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
-		控制台.输出行([[badjson=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","steps":[{"op":"tap",}]}]]))
-		控制台.输出行([[unknown=]] + HUI桥协议.处理请求(执行器, [[{"type":"launch"}]]))
+		HUI调试桥.设置令牌([[probe-token-0123456789abcdef]])
+		控制台.输出行([[notoken=]] + HUI桥协议.处理请求(执行器, [[{"type":"snapshot"}]]))
+		控制台.输出行([[wrongtoken=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"wrong","steps":[{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
+		控制台.输出行([[hello=]] + HUI桥协议.处理请求(执行器, [[{"type":"hello","token":"probe-token-0123456789abcdef"}]]))
+		控制台.输出行([[snapshot=]] + HUI桥协议.处理请求(执行器, [[{"type":"snapshot","token":"probe-token-0123456789abcdef"}]]))
+		控制台.输出行([[program=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"p1","baseVersion":0,"deadlineMs":30000,"steps":[{"op":"setText","selector":{"identifier":"s3.name"},"text":"李四"},{"op":"assertText","selector":{"identifier":"s3.status"},"text":"姓名：李四"},{"op":"tap","selector":{"identifier":"s3.dark"}},{"op":"assertNode","selector":{"label":"深色模式：开","role":"text"}},{"op":"assertText","selector":{"identifier":"s3.status"},"text":"深色模式：开"},{"op":"snapshot"}]}]]))
+		控制台.输出行([[stale=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"p2","baseVersion":9999,"steps":[{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
+		控制台.输出行([[deadline=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"p3","deadlineMs":50,"steps":[{"op":"sleep","ms":100},{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
+		控制台.输出行([[badjson=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","steps":[{"op":"tap",}]}]]))
+		控制台.输出行([[unknown=]] + HUI桥协议.处理请求(执行器, [[{"type":"launch","token":"probe-token-0123456789abcdef"}]]))
 		控制台.输出行([[S3探针=通过]])
 		返回 0
 	结束 方法
@@ -2158,6 +2162,10 @@ for line in open(sys.argv[1], encoding='utf-8'):
     if '=' in line:
         k, v = line.strip().split('=', 1); kv[k] = v
 assert kv.get('S3探针') == '通过', kv
+for k in ('notoken', 'wrongtoken'):
+    r = json.loads(kv[k])
+    assert r['type'] == 'error' and r['error'] == 'unauthorized', r
+    assert 'snapshot' not in r and 's3.dark' not in kv[k], kv[k]
 hello = json.loads(kv['hello'])
 assert hello['type'] == 'hello' and hello['protocol'] == 1, hello
 assert 'tap' in hello['ops'] and 'setText' in hello['ops'], hello
@@ -2192,6 +2200,7 @@ import sys, zipfile
 needles = [b'hui-bridge', b'LocalServerSocket', b'huiBridge',
            b'bad-request', b'unknown-type', b'programId',
            b'deadline-exceeded', b'stale-version',
+           b'unauthorized', b'hb token', b'SecureRandom',
            'HUI调试桥'.encode(), '桥传输'.encode()]
 for path in sys.argv[1:]:
     with zipfile.ZipFile(path) as z:
@@ -2380,7 +2389,8 @@ out = ["包名 探针.S5设置页", """
 \t\t场景.高dp = 914.0
 \t\t变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
 \t\t执行器.场景 = 场景
-\t\t控制台.输出行([[SNAP0=]] + HUI桥协议.处理请求(执行器, [[{"type":"snapshot"}]]))"""]
+\t\tHUI调试桥.设置令牌([[probe-token-0123456789abcdef]])
+\t\t控制台.输出行([[SNAP0=]] + HUI桥协议.处理请求(执行器, [[{"type":"snapshot","token":"probe-token-0123456789abcdef"}]]))"""]
 for gi, g in enumerate(skill["groups"]):
     out.append("\t\t变量 表%d : HUI语义指令[%d]"
                % (gi, len(g["steps"])))
@@ -2416,7 +2426,7 @@ for gi, g in enumerate(skill["groups"]):
                % (g["id"], gi))
 out.append("\t\t控制台.输出行([[SNAP1=]] + "
            "HUI桥协议.处理请求(执行器, "
-           "[[{\"type\":\"snapshot\"}]]))")
+           "[[{\"type\":\"snapshot\",\"token\":\"probe-token-0123456789abcdef\"}]]))")
 out.append("\t\t控制台.输出行([[S5探针=完成]])")
 out.append("\t\t返回 0\n\t结束 方法\n结束 类")
 open(sys.argv[1], "w", encoding="utf-8").write(

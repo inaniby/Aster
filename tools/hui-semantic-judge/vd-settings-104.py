@@ -245,7 +245,28 @@ def bridge_forward(pkg):
           (out.stdout + out.stderr).strip(), flush=True)
 
 
-def bridge_rpc(f, obj):
+BRIDGE_TOKEN = None
+
+
+def bridge_token():
+    global BRIDGE_TOKEN
+    for attempt in range(20):
+        out = sh("adb", "logcat", "-d").stdout
+        toks = [ln.rsplit("hui bridge token=", 1)[1].strip()
+                for ln in out.splitlines()
+                if "hui bridge token=" in ln]
+        if toks:
+            BRIDGE_TOKEN = toks[-1].split()[0]
+            print("BRIDGE_TOKEN_LEN", len(BRIDGE_TOKEN),
+                  flush=True)
+            return BRIDGE_TOKEN
+        time.sleep(0.5)
+    raise RuntimeError("BRIDGE_TOKEN_NOT_IN_LOGCAT")
+
+
+def bridge_rpc(f, obj, auth=True):
+    if auth and BRIDGE_TOKEN and "token" not in obj:
+        obj = dict(obj, token=BRIDGE_TOKEN)
     f.write((json.dumps(obj, ensure_ascii=False) + "\n")
             .encode("utf-8"))
     f.flush()
@@ -277,6 +298,7 @@ def semantic_run(tag, pkg, skill):
     params = {k: v["default"]
               for k, v in skill["params"].items()}
     bridge_forward(pkg)
+    bridge_token()
     conn = f = None
     for attempt in range(20):
         try:
@@ -297,8 +319,15 @@ def semantic_run(tag, pkg, skill):
             time.sleep(1)
     if conn is None:
         return {"connect": False, "groups": {}}
+    no_tok = bridge_rpc(f, {"type": "snapshot"}, auth=False)
+    wrong = bridge_rpc(f, {"type": "program", "token": "wrong",
+                           "steps": []}, auth=False)
     out = {"connect": True,
-           "hello": hello.get("protocol") == 1, "groups": {}}
+           "hello": hello.get("protocol") == 1, "groups": {},
+           "auth_no_token": no_tok.get("error") == "unauthorized"
+           and "snapshot" not in no_tok,
+           "auth_wrong_token":
+           wrong.get("error") == "unauthorized"}
     snap = bridge_rpc(f, {"type": "snapshot"})
     nodes = snap_nodes(snap)
     missing = [i for i in skill["fingerprint"]["identifiers"]
@@ -595,6 +624,7 @@ def formal_checks(tag, pkg, path):
     needles = [b"hui-bridge", b"LocalServerSocket", b"huiBridge",
                b"bad-request", b"unknown-type", b"programId",
                b"deadline-exceeded", b"stale-version",
+               b"unauthorized", b"SecureRandom",
                "HUI调试桥".encode(), "桥传输".encode()]
     with zipfile.ZipFile(path) as z:
         dex = z.read("classes.dex")

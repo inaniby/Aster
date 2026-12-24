@@ -49,9 +49,13 @@
 // 请求行上限 64KiB、程序步数上限 64。
 // 安全边界：只绑 abstract namespace 本地 socket，
 // 无网络监听；仅调试包（--debug-bridge 隐含
-// debuggable、防篡改关）生成。风险登记：同设备
-// 其他进程若知 socket 名可连调试包（abstract
-// socket 无文件权限面），故正式包零注入是硬门控，
+// debuggable、防篡改关）生成。鉴权（2026-12-24）：
+// 启动时 SecureRandom 生成 32 位十六进制 token，
+// 经 logcat（hui bridge token=...，普通应用无权
+// 读 logcat）给判定侧；全部请求（hello/snapshot/
+// program）须带 "token" 字段，无/错 token 回
+// unauthorized 且不回快照；token 未设置时一律
+// 拒绝（fail-closed）。正式包零注入仍是硬门控，
 // 调试包不得分发。执行在 UI 线程同步跑（S2 执行
 // 器语义），wait/sleep 有界封顶，帧驱动续行未做
 // （偏差登记，见 S3 报告）。
@@ -65,6 +69,7 @@
 	变量 错误 : 文本 = [[]]
 	// 请求字段（解析请求 填充）。
 	变量 类型 : 文本 = [[]]
+	变量 令牌 : 文本 = [[]]
 	变量 程序标识 : 文本 = [[]]
 	变量 基版本 : 整数 = 0
 	变量 截止毫秒 : 整数 = 30000
@@ -519,6 +524,7 @@
 		长度 = HUI文本.字节长度(请求行)
 		错误 = [[]]
 		类型 = [[]]
+		令牌 = [[]]
 		程序标识 = [[]]
 		基版本 = 0
 		截止毫秒 = 30000
@@ -539,6 +545,8 @@
 			变量 已处理 : 逻辑型 = 真
 			如果 HUI绘制工具.文本相同(键, [[type]]) 则
 				类型 = 解析字符串()
+			否则 HUI绘制工具.文本相同(键, [[token]]) 则
+				令牌 = 解析字符串()
 			否则 HUI绘制工具.文本相同(键, [[programId]]) 则
 				程序标识 = 解析字符串()
 			否则 HUI绘制工具.文本相同(键, [[baseVersion]]) 则
@@ -603,6 +611,9 @@
 		如果 解析器.解析请求(请求行) == 假 则
 			返回 错误响应([[bad-request]], 解析器.错误)
 		结束 如果
+		如果 HUI调试桥.令牌匹配(解析器.令牌) == 假 则
+			返回 错误响应([[unauthorized]], [[token 缺失或不符]])
+		结束 如果
 		如果 HUI绘制工具.文本相同(解析器.类型, [[hello]]) 或 HUI绘制工具.文本相同(解析器.类型, [[ping]]) 则
 			变量 帧 : HUI语义帧 = 执行器.当前帧()
 			返回 [[{"type":"hello","protocol":1,"treeVersion":]] + 帧.版本.到文本() + [[,"ops":["tap","longpress","setText","scroll","assertNode","assertText","waitNode","waitText","waitGone","snapshot","sleep"]}]]
@@ -639,6 +650,35 @@
 	结束 方法
 结束 类
 
+// token 持有者：存实例字段（静态文本字段在 APK
+// 降解类型不符，主机轮实证；静态对象字段口径同
+// 窗口就绪钩子处理器）。独立类避免无头探针拉入
+// 窗口/@code 传输面。
+类 HUI桥令牌
+	变量 值 : 文本 = [[]]
+	@静态
+	变量 实例引用 : HUI桥令牌?
+
+	@静态
+	方法 取实例() : HUI桥令牌
+		如果 实例引用 == 空 则
+			实例引用 = 创建 HUI桥令牌
+		结束 如果
+		变量 实例 : HUI桥令牌 = 实例引用
+		返回 实例
+	结束 方法
+
+	@静态
+	方法 设置(令牌 : 文本)
+		取实例().值 = 令牌
+	结束 方法
+
+	@静态
+	方法 取() : 文本
+		返回 取实例().值
+	结束 方法
+结束 类
+
 // 调试桥处理器：--debug-bridge 注入登记后，窗口
 // 就绪时启动传输；请求在 UI 线程以当前窗口场景
 // 执行（触摸回退/模态陷阱与真手指同口径）。
@@ -647,6 +687,48 @@
 	变量 窗口引用 : HUI窗口?
 	@静态
 	变量 已启动 : 逻辑型 = 假
+	@静态
+	方法 设置令牌(令牌 : 文本)
+		HUI桥令牌.设置(令牌)
+	结束 方法
+
+	// 常量时间比较（长度差也计入，不提前返回）；
+	// 期望令牌为空（未启动传输）一律拒绝。
+	@静态
+	方法 令牌匹配(候选 : 文本) : 逻辑型
+		变量 期望 : 文本 = HUI桥令牌.取()
+		变量 期望长 : 整数 = HUI文本.字节长度(期望)
+		变量 候选长 : 整数 = HUI文本.字节长度(候选)
+		如果 期望长 == 0 则
+			返回 假
+		结束 如果
+		变量 差 : 整数 = 期望长 - 候选长
+		如果 差 < 0 则
+			差 = -差
+		结束 如果
+		变量 上限 : 整数 = 期望长
+		如果 候选长 > 上限 则
+			上限 = 候选长
+		结束 如果
+		变量 i : 整数 = 0
+		循环(i < 上限)
+			变量 a : 整数 = 0
+			变量 b : 整数 = 0
+			如果 i < 期望长 则
+				a = 文本取字节(期望, i)
+			结束 如果
+			如果 i < 候选长 则
+				b = 文本取字节(候选, i)
+			结束 如果
+			变量 异或 : 整数 = a - b
+			如果 异或 < 0 则
+				异或 = -异或
+			结束 如果
+			差 = 差 + 异或
+			i = i + 1
+		结束 循环
+		返回 差 == 0
+	结束 方法
 
 	@静态
 	方法 注册()
@@ -779,6 +861,16 @@
 		} catch (Throwable e) {
 		}
 		huiBridgeName = "hui-bridge-" + pkg;
+		byte[] tokenBytes = new byte[16];
+		new java.security.SecureRandom().nextBytes(tokenBytes);
+		StringBuilder tokenHex = new StringBuilder();
+		for (byte tb : tokenBytes) {
+			tokenHex.append(String.format("%02x", tb & 0xff));
+		}
+		String bridgeToken = tokenHex.toString();
+		#mem<HUI调试桥.设置令牌>(bridgeToken);
+		android.util.Log.i("HUI",
+			"hui bridge token=" + bridgeToken);
 		android.net.LocalServerSocket server = null;
 		try {
 			server = new android.net.LocalServerSocket(
