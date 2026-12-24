@@ -65,8 +65,8 @@
     },
     {
       "path": "源代码/平台桥.t",
-      "bytes": 131108,
-      "sha256": "d2118eac69474fc15ab95516f7f58235d03d6ee43997dd9da02ff5643b65e0a5"
+      "bytes": 134090,
+      "sha256": "7f54e2667b4b9da5e7ed0718da3760d04980a174370c364e42df9b913fbe73e8"
     },
     {
       "path": "源代码/扩展.t",
@@ -95,8 +95,8 @@
     },
     {
       "path": "源代码/桥传输.t",
-      "bytes": 33269,
-      "sha256": "e35c16d84bd5ae77cf050a6acc9a83bde9f5ace90e6af288dc3fd0e5713d8e39"
+      "bytes": 34196,
+      "sha256": "31f8eef147be69b1e171d830f62dc9b444aa99647b601cb4a9577d0181ead8ce"
     },
     {
       "path": "源代码/滚动.t",
@@ -105,8 +105,8 @@
     },
     {
       "path": "源代码/语义.t",
-      "bytes": 66948,
-      "sha256": "ff94d0f535763e7144a074f585fdb0019a942ccb919bb1fcfb419b193137ed77"
+      "bytes": 86929,
+      "sha256": "a6c8bcebae08e81e7513755eb2a50af14e5ec7a39381e65494cd48e85f078fca"
     },
     {
       "path": "源代码/输入.t",
@@ -121,7 +121,7 @@
     {
       "path": "组件元数据.json",
       "bytes": 887710,
-      "sha256": "a11e63e5346dc9d6e12b737f25bc283c8242e552d26b011fab82e0b49b9d728f"
+      "sha256": "edd87f0326bd287f4dbc9abf952b98e889b9e86ff44c860690a54982ba118950"
     },
     {
       "path": "组件目录.md",

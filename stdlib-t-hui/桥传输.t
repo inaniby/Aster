@@ -42,7 +42,9 @@
 // 可选 "index":n（多命中显式取第几个，不猜）。
 // 指令集 v0：tap/longpress/setText/scroll/
 // assertNode/assertText/waitNode/waitText/waitGone/
-// snapshot/sleep。baseVersion>0 与当前帧不符整
+// snapshot/sleep/measureFrames/inspect。inspect 请求
+// 一次回 rendering/layout/performance/snapshot，
+// hello capabilities 自描述（INSPECT-DESIGN）。baseVersion>0 与当前帧不符整
 // 程序拒绝（stale-version 回快照，S2 语义）。
 // deadlineMs 默认 30000、上限 60000：步间检查，
 // 超时中止回已执行步数（deadline-exceeded）。
@@ -653,11 +655,17 @@
 		结束 如果
 		如果 HUI绘制工具.文本相同(解析器.类型, [[hello]]) 或 HUI绘制工具.文本相同(解析器.类型, [[ping]]) 则
 			变量 帧 : HUI语义帧 = 执行器.当前帧()
-			返回 即时状态([[{"type":"hello","protocol":1,"treeVersion":]] + 帧.版本.到文本() + [[,"ops":["tap","longpress","setText","scroll","assertNode","assertText","waitNode","waitText","waitGone","snapshot","sleep"]}]])
+			返回 即时状态([[{"type":"hello","protocol":1,"treeVersion":]] + 帧.版本.到文本() + [[,"capabilities":["snapshot","program","inspect","measureFrames","layoutDiagnostics","frameStats"],"ops":["tap","longpress","setText","scroll","assertNode","assertText","waitNode","waitText","waitGone","snapshot","sleep","measureFrames","inspect"]}]])
 		结束 如果
 		如果 HUI绘制工具.文本相同(解析器.类型, [[snapshot]]) 则
 			变量 帧 : HUI语义帧 = 执行器.当前帧()
-			返回 即时状态([[{"type":"snapshot","treeVersion":]] + 帧.版本.到文本() + [[,"snapshot":]] + HUI语义桥.快照JSON(帧) + [[}]])
+			变量 场景引用 : HUI语义场景 = 执行器.场景
+			返回 即时状态([[{"type":"snapshot","treeVersion":]] + 帧.版本.到文本() + [[,"rendering":{"carrier":]] + HUI语义桥.转义(场景引用.取载体名()) + [[,"density":]] + HUI文本.格式化小数(帧.密度) + [[,"frameStats":]] + HUI语义检查.帧统计JSON() + [[},"snapshot":]] + HUI语义桥.快照JSON(帧) + [[}]])
+		结束 如果
+		如果 HUI绘制工具.文本相同(解析器.类型, [[inspect]]) 则
+			变量 帧 : HUI语义帧 = 执行器.当前帧()
+			变量 场景引用 : HUI语义场景 = 执行器.场景
+			返回 即时状态([[{"type":"inspect","treeVersion":]] + 帧.版本.到文本() + [[,"inspect":]] + HUI语义检查.检查JSON(场景引用, 帧, 真) + [[}]])
 		结束 如果
 		如果 HUI绘制工具.文本相同(解析器.类型, [[program]]) 则
 			变量 截止 : 整数 = 解析器.截止毫秒
@@ -810,6 +818,7 @@
 
 	@静态
 	方法 注册()
+		HUI渲染统计.设置启用(真)
 		如果 HUI窗口就绪钩子.处理器 == 空 则
 			变量 处理器 : HUI调试桥 = 创建 HUI调试桥
 			HUI窗口就绪钩子.登记(处理器)

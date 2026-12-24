@@ -2054,11 +2054,17 @@ echo "PASS semantic action dispatch probe (S2)"
 # 无障碍帧作产品功能双载体保留。源码针旧树必 FAIL
 # (无 桥传输.t/--debug-bridge/窗口就绪钩子)。
 for needle in "类 HUI桥协议" "类 HUI桥解析器" "类 HUI调试桥" \
+    "measureFrames" "layoutDiagnostics" "frameStats" \
     "LocalServerSocket" "hui-bridge-" "bad-request" \
     "unknown-type" "unauthorized" "SecureRandom" \
     "hui bridge token="; do
     grep -q "$needle" stdlib-t-hui/桥传输.t || {
         echo "FAIL bridge transport missing $needle (S3)"; exit 1; }
+done
+for needle in "类 HUI语义检查" "类 HUI渲染统计" "方法 帧统计JSON" \
+    "方法 布局诊断JSON" "方法 检查JSON"; do
+    grep -q "$needle" stdlib-t-hui/语义.t || {
+        echo "FAIL inspect missing $needle"; exit 1; }
 done
 grep -q -- "--debug-bridge" src/aster.cpp || {
     echo "FAIL compiler --debug-bridge flag missing (S3)"; exit 1; }
@@ -2140,6 +2146,15 @@ cat >"$TMP/hui-s3.t" <<'TEOF'
 		控制台.输出行([[deadline=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"p3","deadlineMs":50,"steps":[{"op":"sleep","ms":100},{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
 		控制台.输出行([[badjson=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","steps":[{"op":"tap",}]}]]))
 		控制台.输出行([[unknown=]] + HUI桥协议.处理请求(执行器, [[{"type":"launch","token":"probe-token-0123456789abcdef"}]]))
+		HUI渲染统计.设置启用(真)
+		HUI渲染统计.清空()
+		变量 帧序 : 整数 = 0
+		循环(帧序 < 20)
+			HUI渲染统计.记录帧(1000 + 帧序 * 16, 800, 2400, 900, 300, 1)
+			帧序 = 帧序 + 1
+		结束 循环
+		控制台.输出行([[inspect=]] + HUI桥协议.处理请求(执行器, [[{"type":"inspect","token":"probe-token-0123456789abcdef"}]]))
+		控制台.输出行([[measure=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"p4","steps":[{"op":"inspect"},{"op":"measureFrames","ms":100}]}]]))
 		控制台.输出行([[S3探针=通过]])
 		返回 0
 	结束 方法
@@ -2188,6 +2203,24 @@ bad = json.loads(kv['badjson'])
 assert bad['type'] == 'error' and bad['error'] == 'bad-request', bad
 unk = json.loads(kv['unknown'])
 assert unk['type'] == 'error' and unk['error'] == 'unknown-type', unk
+assert 'inspect' in hello['capabilities'] and 'measureFrames' in hello['ops'], hello
+assert snap['rendering']['carrier'] == 'headless', snap['rendering']
+insp = json.loads(kv['inspect'])
+assert insp['type'] == 'inspect', insp
+ins = insp['inspect']
+assert ins['rendering']['carrier'] == 'headless' and ins['rendering']['density'] == 2.625, ins['rendering']
+assert 'insetsDp' in ins['rendering'] and 'measureCache' in ins['rendering'], ins['rendering']
+assert ins['layout']['nodeCount'] == len(ins['snapshot']['nodes']) > 0, ins['layout']
+assert 'warnings' in ins['layout'] and 'smallTouchTarget' in ins['layout'], ins['layout']
+perf = ins['performance']
+assert perf['enabled'] and perf['frames'] == 20 and perf['fps'] > 55, perf
+assert perf['intervalMs']['median'] == 16 and perf['drawMs']['median'] == 2.4, perf
+assert perf['presentMeasured'] and perf['verdict'] == 'smooth-60', perf
+meas = json.loads(kv['measure'])['result']
+assert meas['ok'] and meas['steps'][0]['via'] == 'inspect', meas
+assert 'layout' in meas['steps'][0]['detail']['inspect'], meas
+assert meas['steps'][1]['via'] == 'measure', meas
+assert 'frameStats' in meas['steps'][1]['detail'], meas
 print(f"S3 probe program steps=6 treeVersion={prog['result']['treeVersion']}")
 PYEOF
     echo "FAIL S3 probe assertions"; cat "$TMP/hui-s3.out"; exit 1; }
@@ -2201,6 +2234,8 @@ needles = [b'hui-bridge', b'LocalServerSocket', b'huiBridge',
            b'bad-request', b'unknown-type', b'programId',
            b'deadline-exceeded', b'stale-version',
            b'unauthorized', b'hb token', b'SecureRandom',
+           b'inspect', b'measureFrames', b'frameStats',
+           b'capabilities', b'layoutDiagnostics',
            b'hui bridge program frames',
            'HUI调试桥'.encode(), '桥传输'.encode()]
 for path in sys.argv[1:]:
