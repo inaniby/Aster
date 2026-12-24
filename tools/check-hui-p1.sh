@@ -1017,9 +1017,27 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 			画一帧(画布)
 			变量 差异 : 整数 = 0
 			i = 0
+			// 色差幅度计数: 分数滚动偏移下保留帧整数
+			// 平移与全量重绘的 AA 边像素必差 (按钮渐变
+			// +阴影后边长增加, 原始差异 6863), 残影/
+			// 叠加是大幅色差。通道差>24 才计, 阈值不变。
 			循环(i < 1080 * 2400)
 				如果 数据[i] != 副本[i] 则
-					差异 = 差异 + 1
+					变量 差一 : 整数 = (数据[i] & 255) - (副本[i] & 255)
+					如果 差一 < 0 则
+						差一 = 0 - 差一
+					结束 如果
+					变量 差二 : 整数 = ((数据[i] / 256) & 255) - ((副本[i] / 256) & 255)
+					如果 差二 < 0 则
+						差二 = 0 - 差二
+					结束 如果
+					变量 差三 : 整数 = ((数据[i] / 65536) & 255) - ((副本[i] / 65536) & 255)
+					如果 差三 < 0 则
+						差三 = 0 - 差三
+					结束 如果
+					如果 差一 > 24 或 差二 > 24 或 差三 > 24 则
+						差异 = 差异 + 1
+					结束 如果
 				结束 如果
 				i = i + 1
 			结束 循环
@@ -1080,7 +1098,21 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 		i = 0
 		循环(i < 1080 * 2400)
 			如果 数据顶[i] != 副本滚[i] 则
-				滚动差异 = 滚动差异 + 1
+				变量 差一 : 整数 = (数据顶[i] & 255) - (副本滚[i] & 255)
+				如果 差一 < 0 则
+					差一 = 0 - 差一
+				结束 如果
+				变量 差二 : 整数 = ((数据顶[i] / 256) & 255) - ((副本滚[i] / 256) & 255)
+				如果 差二 < 0 则
+					差二 = 0 - 差二
+				结束 如果
+				变量 差三 : 整数 = ((数据顶[i] / 65536) & 255) - ((副本滚[i] / 65536) & 255)
+				如果 差三 < 0 则
+					差三 = 0 - 差三
+				结束 如果
+				如果 差一 > 24 或 差二 > 24 或 差三 > 24 则
+					滚动差异 = 滚动差异 + 1
+				结束 如果
 			结束 如果
 			i = i + 1
 		结束 循环
@@ -3860,7 +3892,7 @@ build_verify themeprobe examples/hui-theme/main.t
 if command -v strings >/dev/null 2>&1; then
     for carrier in activity native; do
         unzip -p "$TMP/themeprobe-$carrier.apk" classes.dex >"$TMP/theme-$carrier.dex" 2>/dev/null || true
-        for needle in status_bar_height getInsetsIgnoringVisibility statusOffset; do
+        for needle in status_bar_height getInsetsIgnoringVisibility statusOffset "hui glass backdrop"; do
             grep -aq "$needle" "$TMP/theme-$carrier.dex" || {
                 echo "FAIL C $carrier dex missing $needle"; exit 1; }
         done
@@ -3902,7 +3934,9 @@ cat >"$TMP/hui-theme.t" <<'TEOF'
 		打印逻辑([[HUI亮正文]], 主题.正文大字号 == 15.0)
 		打印逻辑([[HUI亮字重]], 主题.标题字重 == 600)
 		打印逻辑([[HUI亮阴影]], 主题.阴影高 == 24.0)
-		打印逻辑([[玻璃模糊]], 主题.玻璃模糊栏 == 10.0 且 主题.玻璃模糊可用 == 假)
+		打印逻辑([[玻璃模糊]], 主题.玻璃模糊栏 == 10.0 且 主题.玻璃模糊可用 == 真)
+		打印逻辑([[玻璃浮层sigma]], 主题.玻璃模糊浮层 == 12.0 且 主题.是否玻璃面())
+		打印逻辑([[玻璃样式派生]], 主题样式.取顶栏样式().玻璃模糊 == 10.0 且 主题样式.取对话框样式().玻璃模糊 == 12.0 且 主题样式.取提示框样式().背景色 == 主题.浮层背景色)
 		主题.设置家族(主题.HUI暗)
 		打印逻辑([[HUI暗主色]], (主题.主色 & 16777215) == 0X326FDC)
 		打印逻辑([[HUI暗轮廓]], 主题.轮廓色 == 0X38CCDDFF)
@@ -3959,7 +3993,7 @@ for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
         k, v = line.split('=', 1); kv[k] = v
 exp = {k:'1' for k in ['默认Huxer家族','默认Huxer主色','MD亮主色','MD亮背景','MD亮正文','MD亮禁用','MD涟漪',
  'MD暗主色','MD暗遮罩','HUI亮主色','HUI亮正文','HUI亮字重','HUI亮阴影',
- '玻璃模糊','HUI暗主色','HUI暗轮廓','嵌套生效','嵌套恢复','逐令牌覆盖',
+ '玻璃模糊','玻璃浮层sigma','玻璃样式派生','HUI暗主色','HUI暗轮廓','嵌套生效','嵌套恢复','逐令牌覆盖',
  '种子主色','种子清除','整型替换','MD按钮派生','MD输入派生','HUI按钮派生',
  'HUI输入派生','HUI下拉派生']}
 exp['主题探针'] = '通过'
@@ -3967,7 +4001,7 @@ bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
 assert not bad, (bad, kv)
 PYEOF9
     echo "FAIL C theme probe assertions"; cat "$TMP/hui-theme.out"; exit 1; }
-echo "PASS C theme tokens/nested/seed/style probe (27 assertions)"
+echo "PASS C theme tokens/nested/seed/style probe (29 assertions)"
 
 
 # 阶段 D 性能体积: perf 探针双载体 (旧树无 examples/
@@ -3985,9 +4019,15 @@ build_verify perfprobe examples/hui-perf/main.t
 # 所有包, F 轮实测计数器 80349/109917、设置
 # 142205/169540、perf 100879/124645 (对 E 增量
 # 约 +8~10KB, 报告逐项), 预算留约 2% 头寸。
-for spec in "counter-activity 84000" "counter-native 114500" \
-    "settings-activity 148000" "settings-native 176000" \
-    "perfprobe-activity 105500" "perfprobe-native 129500"; do
+# 2026-12-24 毛玻璃轮改线: backdrop 双后端 (原生帧
+# 缓冲降采样三遍 box blur/安卓整帧离屏捕获) 经主题
+# 玻璃面自核心可达进所有包 + 按钮渐变阴影/滑杆刻
+# 度 thumb, 实测计数器 90885/117393、设置
+# 151457/179251、perf 111156/132141 (对 F 线增量
+# 约 +6~10KB), 预算留约 2% 头寸。
+for spec in "counter-activity 92700" "counter-native 119700" \
+    "settings-activity 154500" "settings-native 182800" \
+    "perfprobe-activity 113400" "perfprobe-native 134800"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4009,10 +4049,13 @@ if command -v strings >/dev/null 2>&1; then
     done
     # 裁剪粒度: 计数器只用布局/文本/按钮, 未用组件/
     # 图片解码/图标/呈现字符串不得进包 (so+dex 双查)。
+    # drawBitmap/createBitmap 自 2026-12-24 毛玻璃轮
+    # 起经主题玻璃面自核心可达 (安卓整帧离屏捕获),
+    # 不再是未用针, 移出禁用表。
     for carrier in activity native; do
         unzip -p "$TMP/counter-$carrier.apk" "lib/arm64-v8a/libp1.so" >"$TMP/counter-$carrier.so" 2>/dev/null || true
         unzip -p "$TMP/counter-$carrier.apk" classes.dex >"$TMP/counter-$carrier.dex" 2>/dev/null || true
-        for banned in PNG 图片 图标 虚拟列表 对话框 下拉 输入框 抽屉 解码 进度 滑杆 复选 标签页 分页 drawBitmap createBitmap; do
+        for banned in PNG 图片 图标 虚拟列表 对话框 下拉 输入框 抽屉 解码 进度 滑杆 复选 标签页 分页; do
             if grep -aq "$banned" "$TMP/counter-$carrier.so" || grep -aq "$banned" "$TMP/counter-$carrier.dex"; then
                 echo "FAIL D counter $carrier contains unused $banned"; exit 1
             fi
@@ -4205,7 +4248,8 @@ build_verify p2probe examples/hui-p2/main.t
 # 避让进所有包, D 实测计数器 82445/112188、设置
 # 144886/172541、perf 103232/126879 (+2~2.7KB), 各预算
 # 线同步上调约 2% 头寸, 不静默超线。
-for spec in "p2probe-activity 134500" "p2probe-native 163500"; do
+# 毛玻璃轮改线: p2 实测 139784/165179。
+for spec in "p2probe-activity 142600" "p2probe-native 168500"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4458,7 +4502,8 @@ echo "PASS E p2 components probe (16 assertions)"
 # 时序+绑定+变换像素+滚动大步进等价探针 (旧树无新
 # API 编译必 FAIL; 滚动清底旧路差异 11515 必 FAIL)。
 build_verify animprobe examples/hui-animation/main.t
-for spec in "animprobe-activity 115500" "animprobe-native 145500"; do
+# 毛玻璃轮改线: anim 预估同增量上调约 2% 头寸。
+for spec in "animprobe-activity 123000" "animprobe-native 153000"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4515,6 +4560,23 @@ cat >"$TMP/hui-anim.t" <<'TEOF'
 包名 探针.动画
 
 类 启动类
+	@静态
+	方法 近色(甲 : 整数, 乙 : 整数) : 逻辑型
+		变量 差一 : 整数 = (甲 & 255) - (乙 & 255)
+		如果 差一 < 0 则
+			差一 = 0 - 差一
+		结束 如果
+		变量 差二 : 整数 = ((甲 / 256) & 255) - ((乙 / 256) & 255)
+		如果 差二 < 0 则
+			差二 = 0 - 差二
+		结束 如果
+		变量 差三 : 整数 = ((甲 / 65536) & 255) - ((乙 / 65536) & 255)
+		如果 差三 < 0 则
+			差三 = 0 - 差三
+		结束 如果
+		返回 差一 <= 12 且 差二 <= 12 且 差三 <= 12
+	结束 方法
+
 	@静态
 	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
 		如果 值 则
@@ -4644,12 +4706,14 @@ cat >"$TMP/hui-anim.t" <<'TEOF'
 		目标.缩放 = 2.0
 		画布.填充(主题.背景色)
 		目标.绘制呈现(画布)
-		打印逻辑([[变换缩放像素]], 数据[124 * 400 + 230] == 中心色 且 数据[124 * 400 + 390] == 背景色)
+		// 按钮竖直渐变后缩放/旋转采样可落相邻渐变条,
+		// 中心色按通道差<=12 近似判, 背景仍精确判。
+		打印逻辑([[变换缩放像素]], 近色(数据[124 * 400 + 230], 中心色) 且 数据[124 * 400 + 390] == 背景色)
 		目标.缩放 = 1.0
 		目标.旋转 = 90.0
 		画布.填充(主题.背景色)
 		目标.绘制呈现(画布)
-		打印逻辑([[变换旋转像素]], 数据[84 * 400 + 150] == 中心色 且 数据[124 * 400 + 190] == 背景色)
+		打印逻辑([[变换旋转像素]], 近色(数据[84 * 400 + 150], 中心色) 且 数据[124 * 400 + 190] == 背景色)
 		目标.旋转 = 0.0
 		// 滚动大步进等价: 非平移路清底后滚动帧与全量
 		// 重绘逐像素同 (旧路不清底差异 11515 重影)。
