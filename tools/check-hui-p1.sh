@@ -1553,7 +1553,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 		变量 根 : 组件基类 = 窗口.取根布局()
 		根.测量(411.0, 914.0)
 		根.排布(0.0, 0.0, 411.0, 914.0)
-		变量 帧一 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1000)
+		变量 帧一 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1000, 0, 0)
 		控制台.输出行([[SNAPSHOT=]] + HUI语义桥.快照JSON(帧一))
 		打印整数([[节点数]], 帧一.数量)
 		打印整数([[版本一]], 帧一.版本)
@@ -1574,14 +1574,14 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 			i = i + 1
 		结束 循环
 		打印整数([[无障碍数]], 无障碍数)
-		变量 帧同 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1010)
+		变量 帧同 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1010, 0, 0)
 		打印整数([[同帧版本]], 帧同.版本)
 		控制台.输出行([[DIFF0=]] + HUI语义桥.差分JSON(帧一, 帧同))
 		如果 窗口.深色开关.处理语义动作(HUI语义动作.激活, [[]]) == 假 则
 			控制台.输出行([[开关动作失败]])
 			返回 1
 		结束 如果
-		变量 帧二 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1100)
+		变量 帧二 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1100, 0, 0)
 		打印整数([[版本二]], 帧二.版本)
 		控制台.输出行([[DIFF1=]] + HUI语义桥.差分JSON(帧一, 帧二))
 		打印整数([[开关事件]], 探针记录.开关事件)
@@ -1606,7 +1606,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 		打印整数([[列表事件]], 探针记录.列表事件)
 		根.测量(411.0, 914.0)
 		根.排布(0.0, 0.0, 411.0, 914.0)
-		变量 帧三 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1200)
+		变量 帧三 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1200, 0, 0)
 		控制台.输出行([[SNAPSHOT2=]] + HUI语义桥.快照JSON(帧三))
 		// device82 bounds 跟随键盘收缩: 内容高 914->503.62
 		// 重排布+祖先滚动滚入后, 语义帧 bounds 须报收缩
@@ -1618,7 +1618,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 		窗口.滚动区.确保子组件可见(窗口.对话框按钮)
 		根.测量(411.0, 503.62)
 		根.排布(0.0, 0.0, 411.0, 503.62)
-		变量 帧缩 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 503.62, 1300)
+		变量 帧缩 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 503.62, 1300, 0, 0)
 		变量 收缩后节点 : HUI语义节点 = 帧缩.查找([[settings.dialog.open]])
 		打印整数([[收缩后上]], (收缩后节点.上 : 整数))
 		打印整数([[收缩后下]], ((收缩后节点.上 + 收缩后节点.高) : 整数))
@@ -1629,7 +1629,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 			控制台.输出行([[静默判定失败=待生成仍静默]])
 			返回 1
 		结束 如果
-		变量 帧四 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 2100)
+		变量 帧四 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 2100, 0, 0)
 		如果 HUI语义桥.是否静默(2200, 50) == 假 则
 			控制台.输出行([[静默判定失败=窗口后未静默]])
 			返回 1
@@ -1651,7 +1651,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 		结束 循环
 		大根.测量(411.0, 914.0)
 		大根.排布(0.0, 0.0, 411.0, 914.0)
-		变量 大帧 : HUI语义帧 = HUI语义桥.生成帧(大根, 空, 1.0, 411.0, 914.0, 3000)
+		变量 大帧 : HUI语义帧 = HUI语义桥.生成帧(大根, 空, 1.0, 411.0, 914.0, 3000, 0, 0)
 		打印整数([[大帧节点数]], 大帧.数量)
 		控制台.输出行([[语义探针=通过]])
 		返回 0
@@ -1768,6 +1768,1039 @@ print(f"semantic probe nodes={len(snap['nodes'])} snapshot={snap_bytes}B diff1={
 PYEOF
     echo "FAIL semantic probe assertions"; cat "$TMP/hui-sem.out"; exit 1; }
 echo "PASS semantic frame snapshot/diff/actions probe (S0/S1)"
+# 语义桥 S2 动作分发 (2026-12-23): 选择器解析/版本
+# 校验/虚拟动作或触摸回退 via/等静默/结果包 + 指令集
+# v0; 子类覆写尾部委托 基础语义动作处理 修长按被吞
+# (S2 前按钮等覆写只认自身动作)。源码针旧树必 FAIL
+# (无 HUI语义执行器/长按回退), 新树 PASS;
+# 行为靠无头探针动作序列跑设置页 + 旧版本拒绝 +
+# 多命中不猜 + 结果 JSON python 独立对账。
+for needle in "类 HUI语义执行器" "类 HUI语义选择器" \
+    "类 HUI语义指令集" "方法 执行(指令表" "ambiguous-selector" \
+    "stale-version" "node-disabled"; do
+    grep -q "$needle" stdlib-t-hui/语义.t || {
+        echo "FAIL semantic executor missing $needle (S2)"; exit 1; }
+done
+# 长按基类回退: 子类覆写只认自身动作, 执行器/无障碍
+# 经 启用长按 直发处理长按 (组件基类加委托方法触发
+# linux 探针段错误, 委托路线弃用, 见 S2 报告)。
+grep -q "目标组件.处理长按()" stdlib-t-hui/语义.t || {
+    echo "FAIL executor longpress fallback missing (S2)"; exit 1; }
+grep -q "组件.处理长按()" stdlib-t-hui/平台桥.t || {
+    echo "FAIL a11y longpress fallback missing (S2)"; exit 1; }
+grep -q "类 HUI窗口语义场景" stdlib-t-hui/平台桥.t || {
+    echo "FAIL window semantic scene adapter missing (S2)"; exit 1; }
+build_verify semanticprobe examples/hui-semantic/main.t
+cat >"$TMP/hui-s2.t" <<'TEOF'
+包名 探针.语义动作
+
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[sem.root]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+	@组件配置({标题=[[语义探针]], 显示返回=真, 标识=[[sem.topbar]]}, 父布局=主布局)
+	变量 顶栏组件 : 顶栏
+	@组件配置({权重=1, 标识=[[sem.scroll]]}, 父布局=主布局)
+	变量 滚动区 : 滚动容器
+	@组件配置({间距=14, 内边距=20, 标识=[[sem.content]]}, 父布局=滚动区)
+	变量 内容布局 : 纵向布局
+	@组件配置({文本=[[就绪]], 字号=14, 标识=[[sem.status]]}, 父布局=内容布局)
+	变量 状态文本 : 文本组件
+	@组件配置({标签=[[姓名]], 提示文本=[[请输入姓名]], 文本=[[结绳]], 标识=[[sem.name]]}, 父布局=内容布局)
+	变量 姓名输入 : 输入框
+	@组件配置({标签=[[主题]], 选项=[[MD亮|MD暗|HUI亮|HUI暗]], 选中索引=0, 标识=[[sem.theme]]}, 父布局=内容布局)
+	变量 主题下拉 : 下拉选择
+	@组件配置({标签=[[城市]], 选项=[[北京|上海|广州|深圳]], 文本=[[北京]], 标识=[[sem.city]]}, 父布局=内容布局)
+	变量 城市组合 : 组合框
+	@组件配置({文本=[[深色模式]], 标识=[[sem.dark]]}, 父布局=内容布局)
+	变量 深色开关 : 开关组件
+	@组件配置({文本=[[触摸回退目标]], 字号=16, 标识=[[sem.touch]]}, 父布局=内容布局)
+	变量 触摸文本 : 文本组件
+	@组件配置({文本=[[重复按钮]], 宽度=-1, 标识=[[sem.dup1]]}, 父布局=内容布局)
+	变量 重复一 : 按钮组件
+	@组件配置({文本=[[重复按钮]], 宽度=-1, 标识=[[sem.dup2]]}, 父布局=内容布局)
+	变量 重复二 : 按钮组件
+	@组件配置({文本=[[禁用按钮]], 宽度=-1, 标识=[[sem.disabled]]}, 父布局=内容布局)
+	变量 禁用按钮 : 按钮组件
+	@组件配置({文本=[[长按按钮]], 启用长按=真, 宽度=-1, 标识=[[sem.long]]}, 父布局=内容布局)
+	变量 长按按钮 : 按钮组件
+	@组件配置({文本=[[打开对话框]], 宽度=-1, 标识=[[sem.dialog.open]]}, 父布局=内容布局)
+	变量 对话框按钮 : 按钮组件
+	变量 对话框实例 : 对话框组件?
+	变量 长按计数 : 整数 = 0
+	变量 重复计数 : 整数 = 0
+	方法 设状态(文本内容 : 文本)
+		状态文本.文本 = 文本内容
+	结束 方法
+	事件 姓名输入:文本改变()
+		设状态([[姓名：]] + 姓名输入.文本)
+	结束 事件
+	事件 主题下拉:选中改变()
+		设状态([[主题：]] + 主题下拉.选中文本)
+	结束 事件
+	事件 城市组合:选中改变()
+		设状态([[城市：]] + 城市组合.选中文本)
+	结束 事件
+	事件 深色开关:选中改变()
+		如果 深色开关.选中 则
+			设状态([[深色模式：开]])
+		否则
+			设状态([[深色模式：关]])
+		结束 如果
+	结束 事件
+	事件 重复一:被单击()
+		重复计数 = 重复计数 + 1
+	结束 事件
+	事件 重复二:被单击()
+		重复计数 = 重复计数 + 10
+	结束 事件
+	事件 长按按钮:被长按()
+		长按计数 = 长按计数 + 1
+	结束 事件
+	事件 对话框按钮:被单击()
+		如果 对话框实例 == 空 则
+			对话框实例 = 创建 对话框组件
+			对话框实例.标题 = [[确认操作]]
+			对话框实例.内容 = [[确定要继续吗？]]
+			订阅事件 对话框实例
+		结束 如果
+		变量 对话框引用 : 对话框组件 = 对话框实例
+		对话框引用.显示()
+	结束 事件
+	事件 对话框实例:确认()
+		设状态([[对话框：确认]])
+	结束 事件
+	事件 对话框实例:取消()
+		设状态([[对话框：取消]])
+	结束 事件
+结束 类
+
+类 探针场景 : HUI语义场景
+	变量 窗口 : 启动窗口?
+	变量 触摸计数 : 整数 = 0
+	方法 取根() : 组件基类
+		返回 窗口.取根布局()
+	结束 方法
+	方法 取浮层() : 组件基类
+		返回 窗口.取浮层()
+	结束 方法
+	方法 重排布()
+		变量 根 : 组件基类 = 窗口.取根布局()
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+		变量 浮层 : 组件基类 = 窗口.取浮层()
+		如果 浮层 != 空 则
+			浮层.测量(411.0, 914.0)
+			浮层.排布(0.0, 0.0, 411.0, 914.0)
+		结束 如果
+	结束 方法
+	方法 合成点按(横 : 小数, 纵 : 小数, 长按 : 逻辑型) : 逻辑型
+		变量 目标 : 组件基类?
+		变量 浮层 : 组件基类 = 窗口.取浮层()
+		如果 浮层 != 空 则
+			目标 = 浮层.命中呈现(横, 纵)
+		结束 如果
+		如果 目标 == 空 则
+			目标 = 窗口.取根布局().命中呈现(横, 纵)
+		结束 如果
+		如果 目标 == 空 则
+			返回 假
+		结束 如果
+		触摸计数 = 触摸计数 + 1
+		目标.处理触摸(HUI触摸.按下, 横, 纵)
+		目标.处理触摸(HUI触摸.抬起, 横, 纵)
+		返回 真
+	结束 方法
+	方法 合成拖动(横 : 小数, 纵 : 小数, 纵移 : 小数) : 逻辑型
+		变量 目标 : 组件基类 = 窗口.取根布局().命中呈现(横, 纵)
+		如果 目标 == 空 则
+			返回 假
+		结束 如果
+		触摸计数 = 触摸计数 + 1
+		目标.处理触摸(HUI触摸.按下, 横, 纵)
+		目标.处理触摸(HUI触摸.移动, 横, 纵 + 纵移)
+		目标.处理触摸(HUI触摸.抬起, 横, 纵 + 纵移)
+		返回 真
+	结束 方法
+结束 类
+
+类 启动类
+	@静态
+	方法 打印结果(名 : 文本, 结果 : HUI语义结果)
+		控制台.输出行(名 + [[=]] + 结果.结果JSON())
+	结束 方法
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口 : 启动窗口 = 创建 启动窗口
+		窗口.禁用按钮.可用 = 假
+		变量 场景 : 探针场景 = 创建 探针场景
+		场景.窗口 = 窗口
+		场景.密度 = 2.625
+		场景.宽dp = 411.0
+		场景.高dp = 914.0
+		变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
+		执行器.场景 = 场景
+		变量 主表 : HUI语义指令[18]
+		主表[0] = HUI语义指令集.设文本(HUI语义指令集.按标识([[sem.name]]), [[李四]])
+		主表[1] = HUI语义指令集.断言文本(HUI语义指令集.按标识([[sem.status]]), [[姓名：李四]])
+		主表[2] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.theme]]))
+		主表[3] = HUI语义指令集.等待节点(HUI语义指令集.按标签角色([[MD暗]], HUI语义.列表项), 2000)
+		主表[4] = HUI语义指令集.点按(HUI语义指令集.按标签角色([[MD暗]], HUI语义.列表项))
+		主表[5] = HUI语义指令集.断言文本(HUI语义指令集.按标识([[sem.status]]), [[主题：MD暗]])
+		主表[6] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.city]]))
+		主表[7] = HUI语义指令集.等待节点(HUI语义指令集.按标签角色([[上海]], HUI语义.列表项), 2000)
+		主表[8] = HUI语义指令集.点按(HUI语义指令集.按标签角色([[上海]], HUI语义.列表项))
+		主表[9] = HUI语义指令集.断言文本(HUI语义指令集.按标识([[sem.status]]), [[城市：上海]])
+		主表[10] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.dark]]))
+		主表[11] = HUI语义指令集.断言文本(HUI语义指令集.按标识([[sem.status]]), [[深色模式：开]])
+		主表[12] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.dialog.open]]))
+		主表[13] = HUI语义指令集.等待节点(HUI语义指令集.按标签角色([[确定]], HUI语义.按钮), 2000)
+		主表[14] = HUI语义指令集.点按(HUI语义指令集.按标签角色([[确定]], HUI语义.按钮))
+		主表[15] = HUI语义指令集.断言文本(HUI语义指令集.按标识([[sem.status]]), [[对话框：确认]])
+		主表[16] = HUI语义指令集.等待消失(HUI语义指令集.按标签角色([[确定]], HUI语义.按钮), 2000)
+		主表[17] = HUI语义指令集.休眠(10)
+		变量 主结果 : HUI语义结果 = 执行器.执行(主表, 0)
+		打印结果([[主结果]], 主结果)
+		变量 旧表 : HUI语义指令[1]
+		旧表[0] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.dark]]))
+		打印结果([[旧版本结果]], 执行器.执行(旧表, 主结果.版本 + 100))
+		变量 多表 : HUI语义指令[1]
+		多表[0] = HUI语义指令集.点按(HUI语义指令集.按标签([[重复按钮]]))
+		打印结果([[多命中结果]], 执行器.执行(多表, 0))
+		变量 索引表 : HUI语义指令[1]
+		索引表[0] = HUI语义指令集.点按(HUI语义指令集.按标签([[重复按钮]]).第几个(1))
+		打印结果([[索引结果]], 执行器.执行(索引表, 0))
+		控制台.输出行([[重复计数=]] + 窗口.重复计数.到文本())
+		变量 禁用表 : HUI语义指令[1]
+		禁用表[0] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.disabled]]))
+		打印结果([[禁用结果]], 执行器.执行(禁用表, 0))
+		变量 杂表 : HUI语义指令[5]
+		杂表[0] = HUI语义指令集.长按(HUI语义指令集.按标识([[sem.long]]))
+		杂表[1] = HUI语义指令集.点按(HUI语义指令集.按标识([[sem.touch]]))
+		杂表[2] = HUI语义指令集.滚动(HUI语义指令集.按标识([[sem.scroll]]), [[200]])
+		杂表[3] = HUI语义指令集.断言节点(HUI语义指令集.按标签包含([[打开对话]]))
+		杂表[4] = HUI语义指令集.快照()
+		打印结果([[杂项结果]], 执行器.执行(杂表, 0))
+		控制台.输出行([[长按计数=]] + 窗口.长按计数.到文本())
+		控制台.输出行([[触摸计数=]] + 场景.触摸计数.到文本())
+		变量 超时表 : HUI语义指令[1]
+		超时表[0] = HUI语义指令集.等待节点(HUI语义指令集.按标识([[sem.nope]]), 200)
+		打印结果([[超时结果]], 执行器.执行(超时表, 0))
+		变量 睡表 : HUI语义指令[1]
+		睡表[0] = HUI语义指令集.休眠(99999)
+		打印结果([[超睡结果]], 执行器.执行(睡表, 0))
+		控制台.输出行([[S2探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/图标.t "$TMP/hui-s2.t" \
+    -o "$TMP/hui-s2" >"$TMP/hui-s2.build.log" 2>&1 || {
+    echo "FAIL S2 probe build"; tail -5 "$TMP/hui-s2.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-s2" >"$TMP/hui-s2.out" 2>&1 || {
+    echo "FAIL S2 probe run"; cat "$TMP/hui-s2.out"; exit 1; }
+python3 - "$TMP/hui-s2.out" <<'PYEOF' || {
+import json, sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+res, kv = {}, {}
+for line in lines:
+    if '结果=' in line:
+        k, v = line.split('=', 1); res[k] = json.loads(v)
+    elif '=' in line:
+        k, v = line.split('=', 1); kv[k] = v
+assert kv.get('S2探针') == '通过', kv
+main = res['主结果']
+assert main['ok'] and main['failedStep'] == -1 and main['quiet'], main
+assert len(main['steps']) == 18 and all(s['ok'] for s in main['steps']), main['steps']
+vias = [s['via'] for s in main['steps']]
+assert vias[0] == 'semantic' and vias[2] == 'semantic' and vias[4] == 'semantic', vias
+assert vias[6] == 'semantic' and vias[14] == 'semantic' and vias[17] == 'sleep', vias
+assert main['diff']['treeVersion'] == main['treeVersion'] > main['baseVersion'], main['diff']
+stale = res['旧版本结果']
+assert not stale['ok'] and stale['error'] == 'stale-version', stale
+assert stale['snapshot']['treeVersion'] == stale['treeVersion'], stale
+assert stale['steps'] == [], stale
+amb = res['多命中结果']
+assert not amb['ok'] and amb['error'] == 'ambiguous-selector' and amb['failedStep'] == 0, amb
+assert 'snapshot' in amb, amb
+idx = res['索引结果']
+assert idx['ok'] and kv['重复计数'] == '10', (idx, kv)
+dis = res['禁用结果']
+assert not dis['ok'] and dis['error'] == 'node-disabled', dis
+misc = res['杂项结果']
+assert misc['ok'], misc
+mv = [s['via'] for s in misc['steps']]
+assert mv == ['semantic', 'touch', 'semantic', 'assert', 'snapshot'], mv
+assert kv['长按计数'] == '1' and int(kv['触摸计数']) >= 1, kv
+assert 'snapshot' in misc, misc
+tout = res['超时结果']
+assert not tout['ok'] and tout['error'] == 'wait-timeout', tout
+slp = res['超睡结果']
+assert not slp['ok'] and slp['error'] == 'sleep-too-long', slp
+print(f"S2 probe main steps=18 treeVersion={main['treeVersion']} diff_ops={len(main['diff']['ops'])}")
+PYEOF
+    echo "FAIL S2 probe assertions"; cat "$TMP/hui-s2.out"; exit 1; }
+echo "PASS semantic action dispatch probe (S2)"
+# 语义桥 S3 调试传输 + 正式零注入 (2026-12-23):
+# abstract namespace LocalServerSocket (hui-bridge-
+# <包名>, adb forward localabstract) + JSON Lines
+# 协议 (hello/snapshot/program, 纯 .t 解析/分发);
+# --debug-bridge 显式旗标注入登记 (隐含 debuggable),
+# 默认/正式包桥传输+执行器整段裁剪字节断言全 0,
+# 无障碍帧作产品功能双载体保留。源码针旧树必 FAIL
+# (无 桥传输.t/--debug-bridge/窗口就绪钩子)。
+for needle in "类 HUI桥协议" "类 HUI桥解析器" "类 HUI调试桥" \
+    "measureFrames" "layoutDiagnostics" "frameStats" \
+    "LocalServerSocket" "hui-bridge-" "bad-request" \
+    "unknown-type" "unauthorized" "SecureRandom" \
+    "hui bridge token="; do
+    grep -q "$needle" stdlib-t-hui/桥传输.t || {
+        echo "FAIL bridge transport missing $needle (S3)"; exit 1; }
+done
+for needle in "类 HUI语义检查" "类 HUI渲染统计" "方法 帧统计JSON" \
+    "方法 布局诊断JSON" "方法 检查JSON"; do
+    grep -q "$needle" stdlib-t-hui/语义.t || {
+        echo "FAIL inspect missing $needle"; exit 1; }
+done
+grep -q -- "--debug-bridge" src/aster.cpp || {
+    echo "FAIL compiler --debug-bridge flag missing (S3)"; exit 1; }
+grep -q "类 HUI窗口就绪钩子" stdlib-t-hui/平台桥.t || {
+    echo "FAIL window-ready hook missing (S3)"; exit 1; }
+grep -q "deadline-exceeded" stdlib-t-hui/语义.t || {
+    echo "FAIL executor deadline missing (S3)"; exit 1; }
+echo "PASS semantic bridge transport source needles (S3)"
+# 无头协议探针: 请求行直喂 HUI桥协议.处理请求
+# (hello/snapshot/program/stale/deadline/bad-json/
+# unknown-type), 响应 JSON python 独立对账。
+cat >"$TMP/hui-s3.t" <<'TEOF'
+包名 探针.桥协议
+
+类 探针场景 : HUI语义场景
+	变量 时钟 : 整数 = 1000
+	变量 窗口 : 启动窗口?
+	方法 取根() : 组件基类
+		变量 窗口引用 : 启动窗口 = 窗口
+		返回 窗口引用.取根布局()
+	结束 方法
+	方法 取浮层() : 组件基类
+		变量 窗口引用 : 启动窗口 = 窗口
+		返回 窗口引用.取浮层()
+	结束 方法
+	方法 重排布()
+		变量 窗口引用 : 启动窗口 = 窗口
+		变量 根 : 组件基类 = 窗口引用.取根布局()
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+	结束 方法
+	方法 现在毫秒() : 整数
+		返回 时钟
+	结束 方法
+	方法 等待(毫秒 : 整数)
+		时钟 = 时钟 + 毫秒
+	结束 方法
+结束 类
+
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[s3.root]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+	@组件配置({文本=[[就绪]], 字号=14, 标识=[[s3.status]]}, 父布局=主布局)
+	变量 状态文本 : 文本组件
+	@组件配置({标签=[[姓名]], 文本=[[结绳]], 标识=[[s3.name]]}, 父布局=主布局)
+	变量 姓名输入 : 输入框
+	@组件配置({文本=[[深色模式]], 标识=[[s3.dark]]}, 父布局=主布局)
+	变量 深色开关 : 开关组件
+	事件 姓名输入:文本改变()
+		状态文本.文本 = [[姓名：]] + 姓名输入.文本
+	结束 事件
+	事件 深色开关:选中改变()
+		如果 深色开关.选中 则
+			状态文本.文本 = [[深色模式：开]]
+		否则
+			状态文本.文本 = [[深色模式：关]]
+		结束 如果
+	结束 事件
+结束 类
+
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口 : 启动窗口 = 创建 启动窗口
+		变量 场景 : 探针场景 = 创建 探针场景
+		场景.窗口 = 窗口
+		场景.密度 = 2.625
+		场景.宽dp = 411.0
+		场景.高dp = 914.0
+		变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
+		执行器.场景 = 场景
+		HUI调试桥.设置令牌([[probe-token-0123456789abcdef]])
+		控制台.输出行([[notoken=]] + HUI桥协议.处理请求(执行器, [[{"type":"snapshot"}]]))
+		控制台.输出行([[wrongtoken=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"wrong","steps":[{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
+		控制台.输出行([[hello=]] + HUI桥协议.处理请求(执行器, [[{"type":"hello","token":"probe-token-0123456789abcdef"}]]))
+		控制台.输出行([[snapshot=]] + HUI桥协议.处理请求(执行器, [[{"type":"snapshot","token":"probe-token-0123456789abcdef"}]]))
+		控制台.输出行([[program=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"p1","baseVersion":0,"deadlineMs":30000,"steps":[{"op":"setText","selector":{"identifier":"s3.name"},"text":"李四"},{"op":"assertText","selector":{"identifier":"s3.status"},"text":"姓名：李四"},{"op":"tap","selector":{"identifier":"s3.dark"}},{"op":"assertNode","selector":{"label":"深色模式：开","role":"text"}},{"op":"assertText","selector":{"identifier":"s3.status"},"text":"深色模式：开"},{"op":"snapshot"}]}]]))
+		控制台.输出行([[stale=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"p2","baseVersion":9999,"steps":[{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
+		控制台.输出行([[deadline=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"p3","deadlineMs":50,"steps":[{"op":"sleep","ms":100},{"op":"tap","selector":{"identifier":"s3.dark"}}]}]]))
+		控制台.输出行([[badjson=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","steps":[{"op":"tap",}]}]]))
+		控制台.输出行([[unknown=]] + HUI桥协议.处理请求(执行器, [[{"type":"launch","token":"probe-token-0123456789abcdef"}]]))
+		HUI渲染统计.设置启用(真)
+		HUI渲染统计.清空()
+		变量 帧序 : 整数 = 0
+		循环(帧序 < 20)
+			HUI渲染统计.记录帧(1000 + 帧序 * 16, 800, 2400, 900, 300, 1)
+			帧序 = 帧序 + 1
+		结束 循环
+		控制台.输出行([[inspect=]] + HUI桥协议.处理请求(执行器, [[{"type":"inspect","token":"probe-token-0123456789abcdef"}]]))
+		控制台.输出行([[measure=]] + HUI桥协议.处理请求(执行器, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"p4","steps":[{"op":"inspect"},{"op":"measureFrames","ms":100}]}]]))
+		控制台.输出行([[S3探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/桥传输.t stdlib-t-hui/图标.t "$TMP/hui-s3.t" \
+    -o "$TMP/hui-s3" >"$TMP/hui-s3.build.log" 2>&1 || {
+    echo "FAIL S3 probe build"; tail -5 "$TMP/hui-s3.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-s3" >"$TMP/hui-s3.out" 2>&1 || {
+    echo "FAIL S3 probe run"; cat "$TMP/hui-s3.out"; exit 1; }
+python3 - "$TMP/hui-s3.out" <<'PYEOF' || {
+import json, sys
+kv = {}
+for line in open(sys.argv[1], encoding='utf-8'):
+    if '=' in line:
+        k, v = line.strip().split('=', 1); kv[k] = v
+assert kv.get('S3探针') == '通过', kv
+for k in ('notoken', 'wrongtoken'):
+    r = json.loads(kv[k])
+    assert r['type'] == 'error' and r['error'] == 'unauthorized', r
+    assert 'snapshot' not in r and 's3.dark' not in kv[k], kv[k]
+hello = json.loads(kv['hello'])
+assert hello['type'] == 'hello' and hello['protocol'] == 1, hello
+assert 'tap' in hello['ops'] and 'setText' in hello['ops'], hello
+snap = json.loads(kv['snapshot'])
+ids = [n['identifier'] for n in snap['snapshot']['nodes']]
+assert 's3.dark' in ids and 's3.name' in ids, ids
+prog = json.loads(kv['program'])
+assert prog['type'] == 'result' and prog['programId'] == 'p1', prog
+assert prog['result']['ok'] and len(prog['result']['steps']) == 6, prog['result']
+vias = [s['via'] for s in prog['result']['steps']]
+assert vias == ['semantic', 'assert', 'semantic', 'assert',
+                'assert', 'snapshot'], vias
+stale = json.loads(kv['stale'])['result']
+assert not stale['ok'] and stale['error'] == 'stale-version', stale
+assert stale['steps'] == [] and 'snapshot' in stale, stale
+dead = json.loads(kv['deadline'])['result']
+assert not dead['ok'] and dead['error'] == 'deadline-exceeded', dead
+assert dead['failedStep'] == 1 and len(dead['steps']) == 1, dead
+bad = json.loads(kv['badjson'])
+assert bad['type'] == 'error' and bad['error'] == 'bad-request', bad
+unk = json.loads(kv['unknown'])
+assert unk['type'] == 'error' and unk['error'] == 'unknown-type', unk
+assert 'inspect' in hello['capabilities'] and 'measureFrames' in hello['ops'], hello
+assert snap['rendering']['carrier'] == 'headless', snap['rendering']
+insp = json.loads(kv['inspect'])
+assert insp['type'] == 'inspect', insp
+ins = insp['inspect']
+assert ins['rendering']['carrier'] == 'headless' and ins['rendering']['density'] == 2.625, ins['rendering']
+assert 'insetsDp' in ins['rendering'] and 'measureCache' in ins['rendering'], ins['rendering']
+assert ins['layout']['nodeCount'] == len(ins['snapshot']['nodes']) > 0, ins['layout']
+assert 'warnings' in ins['layout'] and 'smallTouchTarget' in ins['layout'], ins['layout']
+perf = ins['performance']
+assert perf['enabled'] and perf['frames'] == 20 and perf['fps'] > 55, perf
+assert perf['intervalMs']['median'] == 16 and perf['drawMs']['median'] == 2.4, perf
+assert perf['presentMeasured'] and perf['verdict'] == 'smooth-60', perf
+meas = json.loads(kv['measure'])['result']
+assert meas['ok'] and meas['steps'][0]['via'] == 'inspect', meas
+assert 'layout' in meas['steps'][0]['detail']['inspect'], meas
+assert meas['steps'][1]['via'] == 'measure', meas
+assert 'frameStats' in meas['steps'][1]['detail'], meas
+print(f"S3 probe program steps=6 treeVersion={prog['result']['treeVersion']}")
+PYEOF
+    echo "FAIL S3 probe assertions"; cat "$TMP/hui-s3.out"; exit 1; }
+echo "PASS semantic bridge protocol probe (S3)"
+# 正式零注入字节断言: 设置页正式包 (build_verify
+# 已建) DEX+native 桥字样全 0; 无障碍帧保留。
+python3 - "$TMP/settings-activity.apk" \
+    "$TMP/settings-native.apk" <<'PYEOF' || {
+import sys, zipfile
+needles = [b'hui-bridge', b'LocalServerSocket', b'huiBridge',
+           b'bad-request', b'unknown-type', b'programId',
+           b'deadline-exceeded', b'stale-version',
+           b'unauthorized', b'hb token', b'SecureRandom',
+           b'inspect', b'measureFrames', b'frameStats',
+           b'capabilities', b'layoutDiagnostics',
+           b'hui bridge program frames',
+           'HUI调试桥'.encode(), '桥传输'.encode()]
+for path in sys.argv[1:]:
+    with zipfile.ZipFile(path) as z:
+        dex = z.read('classes.dex')
+        so = z.read('lib/arm64-v8a/libp1.so')
+    for n in needles:
+        assert dex.count(n) == 0 and so.count(n) == 0, (path, n)
+    assert dex.count(b'huiSemValues') >= 1, path
+print('S3 formal zero-injection needles=0 both carriers, a11y kept')
+PYEOF
+    echo "FAIL S3 formal zero-injection"; exit 1; }
+echo "PASS semantic bridge formal zero-injection (S3)"
+# 调试包: --debug-bridge 设置页双载体构建+校验,
+# 传输/协议针在场, manifest debuggable, 绳包占位零。
+for carrier in activity native; do
+    "$BIN" build-t-apk --carrier "$carrier" --debug-bridge \
+        --placeholder-externals --runtime-dir src/runtime \
+        --package com.example.hui_p1 --label p1 --so-name p1 \
+        $STD $HUI examples/hui-settings/main.t \
+        -o "$TMP/settings-bridge-$carrier.apk" \
+        >"$TMP/settings-bridge-$carrier.log" 2>&1 || {
+        echo "FAIL S3 settings bridge $carrier build"
+        tail -5 "$TMP/settings-bridge-$carrier.log"; exit 1; }
+    "$BIN" verify-t-apk "$TMP/settings-bridge-$carrier.apk" \
+        >/dev/null 2>&1 || {
+        echo "FAIL S3 settings bridge $carrier verify"; exit 1; }
+    if grep "stdlib-t-hui/.*placeholder lowered" \
+            "$TMP/settings-bridge-$carrier.log" | \
+            grep -qv "组件基类\[64\]"; then
+        echo "FAIL S3 settings bridge $carrier rope placeholder"
+        exit 1
+    fi
+    echo "PASS S3 settings bridge $carrier $(wc -c <"$TMP/settings-bridge-$carrier.apk") B (formal $(wc -c <"$TMP/settings-$carrier.apk") B)"
+done
+python3 - "$TMP/settings-bridge-activity.apk" \
+    "$TMP/settings-bridge-native.apk" <<'PYEOF' || {
+import sys, zipfile
+for path in sys.argv[1:]:
+    with zipfile.ZipFile(path) as z:
+        dex = z.read('classes.dex')
+        so = z.read('lib/arm64-v8a/libp1.so')
+        man = z.read('AndroidManifest.xml')
+    assert dex.count(b'hui-bridge') >= 1, path
+    assert dex.count(b'LocalServerSocket') >= 1, path
+    assert dex.count(b'hui bridge program frames=') >= 1, path
+    assert so.count(b'programId') >= 1, path
+    assert so.count(b'deadline-exceeded') >= 1, path
+    assert man.count(b'debuggable') >= 1, path
+print('S3 bridge package needles present both carriers')
+PYEOF
+    echo "FAIL S3 bridge package needles"; exit 1; }
+echo "PASS semantic bridge debug package needles (S3)"
+# --debug-bridge 非 HUI 程序具名 fail-closed。
+cat >"$TMP/hui-nobridge.t" <<'TEOF'
+包名 探针.无桥
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		返回 0
+	结束 方法
+结束 类
+TEOF
+if "$BIN" build-t-apk --carrier activity --debug-bridge \
+        --placeholder-externals --runtime-dir src/runtime \
+        --package com.example.nobridge --label x --so-name p1 \
+        $STD "$TMP/hui-nobridge.t" \
+        -o "$TMP/nobridge.apk" >"$TMP/nobridge.log" 2>&1; then
+    echo "FAIL S3 debug-bridge without HUI accepted"; exit 1
+fi
+grep -q "HUI调试桥" "$TMP/nobridge.log" || {
+    echo "FAIL S3 debug-bridge missing piece not named"
+    cat "$TMP/nobridge.log"; exit 1; }
+echo "PASS semantic bridge flag fail-closed named (S3)"
+# 语义桥 S5 判定接入与技能沉淀 (2026-12-24): 设置页
+# 双跑对照资产 (tools/hui-semantic-judge/: 共享断言集/
+# 技能样本/判定脚本/视频管线) + identifier 硬定位补齐
+# (合成子项派生标识 父#索引、选项浮层 父.options#索引、
+# 页签头子项、示例对话框/提示条实例标识)。旧树无
+# tools/hui-semantic-judge 且三处源码针计数 0, 必 FAIL。
+grep -q "子节点.标识 = 节点.标识" stdlib-t-hui/语义.t || {
+    echo "FAIL synthetic child derived identifier missing (S5)"; exit 1; }
+grep -q "浮层.语义标识 = 语义标识 + \[\[.options\]\]" stdlib-t-hui/输入.t || {
+    echo "FAIL options overlay derived identifier missing (S5)"; exit 1; }
+grep -q "settings.dialog\]\]" examples/hui-settings/main.t || {
+    echo "FAIL settings dialog identifier missing (S5)"; exit 1; }
+grep -q "settings.snackbar\]\]" examples/hui-settings/main.t || {
+    echo "FAIL settings snackbar identifier missing (S5)"; exit 1; }
+# device104: 同步执行等待须推进动画时钟 (旧树场景
+# 无等待覆写, waitGone 对退出动画空转超时必 FAIL)。
+grep -q "HUI动画时钟.推进(毫秒 : 小数)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL semantic wait animation advance missing (device104)"; exit 1; }
+# device104b: scrcpy session 包 (flags/宽/高) 须先消费,
+# 误作帧头 size=H 致实录整轮只剩 1 包 (旧脚本无此针必 FAIL)。
+grep -q "SESSION.*0x80000000\|flags != 0x80000000" \
+    tools/hui-semantic-judge/vd-settings-104.py || {
+    echo "FAIL scrcpy session packet handling missing (device104b)"; exit 1; }
+# device105: token 鉴权结果须打印且进 all_pass 门 (旧脚本
+# 算了 auth 却不打印不设门, meta PASS 证明不了鉴权, 必 FAIL)。
+grep -q '"AUTH", tag, out\["auth_no_token"\]' \
+    tools/hui-semantic-judge/vd-settings-104.py || {
+    echo "FAIL bridge auth verdict not printed/gated (device105)"; exit 1; }
+# device106 TalkBack: 滑杆须有语义标签来源 (旧示例无
+# 语义标签, TalkBack 只读数值无名, 必 FAIL); 判定脚本
+# 须恢复无障碍 secure 设置并核实。
+grep -q "语义标签=\[\[音量\]\]" examples/hui-settings/main.t || {
+    echo "FAIL slider semantic label source missing (device106)"; exit 1; }
+grep -q "A11Y_RESTORED" \
+    tools/hui-semantic-judge/vd-talkback-106.py || {
+    echo "FAIL talkback judge restore check missing (device106)"; exit 1; }
+python3 - <<'PYEOF' || {
+import ast, hashlib, json, re
+base = "tools/hui-semantic-judge/"
+skill = json.load(open(base + "skills/hui-settings-full.skill.json",
+                       encoding="utf-8"))
+assertions = json.load(open(base + "assertions.json",
+                            encoding="utf-8"))
+vd = open(base + "vd-settings-104.py", encoding="utf-8").read()
+tree = ast.parse(vd)
+legacy_keys = None
+for node in tree.body:
+    if isinstance(node, ast.Assign) and getattr(
+            node.targets[0], "id", "") == "LEGACY_KEYS":
+        legacy_keys = {k.value for k in node.value.keys}
+skill_ids = [g["id"] for g in skill["groups"]]
+assert_ids = [a["id"] for a in assertions["assertions"]]
+assert skill_ids == assert_ids, (skill_ids, assert_ids)
+assert legacy_keys == set(assert_ids), legacy_keys
+src = open("examples/hui-settings/main.t", encoding="utf-8").read()
+example_ids = set(re.findall(r"标识=\[\[(settings\.[a-z.-]+)\]\]", src))
+example_ids |= set(re.findall(r"语义标识 = \[\[(settings\.[a-z.-]+)\]\]", src))
+def base_id(ident):
+    ident = re.sub(r"#\d+$", "", ident)
+    ident = re.sub(r"\.options$", "", ident)
+    return ident
+used = []
+for g in skill["groups"]:
+    for st in g["steps"]:
+        sel = st.get("selector") or {}
+        assert set(sel) == {"identifier"}, (g["id"], sel)
+        used.append(sel["identifier"])
+for ident in used:
+    assert base_id(ident) in example_ids, ident
+fp = skill["fingerprint"]["identifiers"]
+assert set(fp) <= example_ids, set(fp) - example_ids
+digest = hashlib.sha256(
+    "\n".join(sorted(fp)).encode()).hexdigest()
+assert digest == skill["fingerprint"]["sha256"]
+assert skill["successCriteria"] and skill["params"]
+print("S5 skill/assertions/legacy consistent groups=%d "
+      "steps=%d identifiers=%d fingerprint=%d"
+      % (len(skill_ids), len(used), len(set(used)), len(fp)))
+PYEOF
+    echo "FAIL S5 skill/assertion consistency"; exit 1; }
+echo "PASS semantic judge skill + dual-run assertion set (S5)"
+# S5 无头行为探针: 由技能 JSON 生成 .t 程序, 设置页
+# 示例全序列分组执行 (与判定脚本同分组口径), 18 组
+# 全过、via 无 touch、指纹标识全在首帧、密码脱敏。
+python3 - "$TMP/hui-s5.t" <<'PYEOF' || {
+import json, sys
+skill = json.load(open(
+    "tools/hui-semantic-judge/skills/"
+    "hui-settings-full.skill.json", encoding="utf-8"))
+params = {k: v["default"] for k, v in skill["params"].items()}
+def subst(s):
+    for k, v in params.items():
+        s = s.replace("{{" + k + "}}", v)
+    return s
+out = ["包名 探针.S5设置页", """
+类 探针场景 : HUI语义场景
+\t变量 窗口 : 启动窗口?
+\t方法 取根() : 组件基类
+\t\t变量 窗口引用 : 启动窗口 = 窗口
+\t\t返回 窗口引用.取根布局()
+\t结束 方法
+\t方法 取浮层() : 组件基类
+\t\t变量 窗口引用 : 启动窗口 = 窗口
+\t\t返回 窗口引用.取浮层()
+\t结束 方法
+\t方法 重排布()
+\t\t变量 窗口引用 : 启动窗口 = 窗口
+\t\t变量 根 : 组件基类 = 窗口引用.取根布局()
+\t\t根.测量(411.0, 914.0)
+\t\t根.排布(0.0, 0.0, 411.0, 914.0)
+\t\t变量 浮层 : 组件基类 = 窗口引用.取浮层()
+\t\t如果 浮层 != 空 则
+\t\t\t浮层.测量(411.0, 914.0)
+\t\t\t浮层.排布(0.0, 0.0, 411.0, 914.0)
+\t\t结束 如果
+\t结束 方法
+结束 类
+
+类 启动类
+\t@静态
+\t方法 启动方法() : 整数
+\t\t变量 窗口 : 启动窗口 = 创建 启动窗口
+\t\t变量 场景 : 探针场景 = 创建 探针场景
+\t\t场景.窗口 = 窗口
+\t\t场景.密度 = 2.625
+\t\t场景.宽dp = 411.0
+\t\t场景.高dp = 914.0
+\t\t变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
+\t\t执行器.场景 = 场景
+\t\tHUI调试桥.设置令牌([[probe-token-0123456789abcdef]])
+\t\t控制台.输出行([[SNAP0=]] + HUI桥协议.处理请求(执行器, [[{"type":"snapshot","token":"probe-token-0123456789abcdef"}]]))"""]
+for gi, g in enumerate(skill["groups"]):
+    out.append("\t\t变量 表%d : HUI语义指令[%d]"
+               % (gi, len(g["steps"])))
+    for i, st in enumerate(g["steps"]):
+        sel = ("HUI语义指令集.按标识([[%s]])"
+               % st["selector"]["identifier"])
+        op = st["op"]
+        if op == "tap":
+            expr = "HUI语义指令集.点按(%s)" % sel
+        elif op == "setText":
+            expr = "HUI语义指令集.设文本(%s, [[%s]])" % (
+                sel, subst(st["text"]))
+        elif op == "assertText":
+            expr = "HUI语义指令集.断言文本(%s, [[%s]])" % (
+                sel, subst(st["text"]))
+        elif op == "assertNode":
+            expr = "HUI语义指令集.断言节点(%s)" % sel
+        elif op == "waitNode":
+            expr = "HUI语义指令集.等待节点(%s, %d)" % (
+                sel, st.get("timeoutMs", 3000))
+        elif op == "waitGone":
+            expr = "HUI语义指令集.等待消失(%s, %d)" % (
+                sel, st.get("timeoutMs", 3000))
+        elif op == "scroll":
+            expr = "HUI语义指令集.滚动(%s, [[%s]])" % (
+                sel, st["delta"])
+        else:
+            raise ValueError(op)
+        out.append("\t\t表%d[%d] = %s" % (gi, i, expr))
+    out.append("\t\t变量 结果%d : HUI语义结果 = "
+               "执行器.执行(表%d, 0)" % (gi, gi))
+    out.append("\t\t控制台.输出行([[%s=]] + 结果%d.结果JSON())"
+               % (g["id"], gi))
+out.append("\t\t控制台.输出行([[SNAP1=]] + "
+           "HUI桥协议.处理请求(执行器, "
+           "[[{\"type\":\"snapshot\",\"token\":\"probe-token-0123456789abcdef\"}]]))")
+out.append("\t\t控制台.输出行([[S5探针=完成]])")
+out.append("\t\t返回 0\n\t结束 方法\n结束 类")
+open(sys.argv[1], "w", encoding="utf-8").write(
+    "\n".join(out) + "\n")
+PYEOF
+    echo "FAIL S5 probe generation"; exit 1; }
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/桥传输.t stdlib-t-hui/图标.t stdlib-t-hui/图片.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t \
+    examples/hui-settings/main.t "$TMP/hui-s5.t" \
+    -o "$TMP/hui-s5" >"$TMP/hui-s5.build.log" 2>&1 || {
+    echo "FAIL S5 probe build"; tail -5 "$TMP/hui-s5.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-s5" >"$TMP/hui-s5.out" 2>&1 || {
+    echo "FAIL S5 probe run"; cat "$TMP/hui-s5.out"; exit 1; }
+python3 - "$TMP/hui-s5.out" <<'PYEOF' || {
+import json, sys
+skill = json.load(open(
+    "tools/hui-semantic-judge/skills/"
+    "hui-settings-full.skill.json", encoding="utf-8"))
+groups, snaps = {}, {}
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    if k.startswith("SNAP"):
+        snaps[k] = json.loads(v)["snapshot"]
+    elif v.startswith("{"):
+        groups[k] = json.loads(v)
+assert [g["id"] for g in skill["groups"]] == list(groups), \
+    list(groups)
+for gid, r in groups.items():
+    assert r["ok"], (gid, r)
+    vias = [s["via"] for s in r["steps"]]
+    assert "touch" not in vias, (gid, vias)
+ids0 = {n["identifier"] for n in snaps["SNAP0"]["nodes"]
+        if n["identifier"]}
+missing = [i for i in skill["fingerprint"]["identifiers"]
+           if i not in ids0]
+assert not missing, missing
+nodes1 = {n["identifier"]: n for n in snaps["SNAP1"]["nodes"]
+          if n["identifier"]}
+assert nodes1["settings.status"]["label"] == "底栏索引：1"
+pw = nodes1["settings.password"]
+assert pw["value"] == "" and "password" in pw["state"], pw
+print("S5 probe groups=%d fingerprint=%d final=%s"
+      % (len(groups), len(ids0),
+         nodes1["settings.status"]["label"]))
+PYEOF
+    echo "FAIL S5 probe assertions"; cat "$TMP/hui-s5.out"; exit 1; }
+echo "PASS semantic settings full-sequence probe (S5)"
+# S5 视频管线自测 (SB B1): 合成帧+合成 h264 跑通
+# 语义回放/实录双 mp4 (含字幕轨) + 保留策略; 无真机
+# 样本时为合成自测, 不冒充实录。ffmpeg 为判定侧工具。
+if command -v ffmpeg >/dev/null 2>&1 && \
+   command -v ffprobe >/dev/null 2>&1; then
+    python3 tools/hui-semantic-judge/semantic_replay.py \
+        --selftest >"$TMP/hui-s5-video.log" 2>&1 || {
+        echo "FAIL S5 video pipeline selftest"
+        cat "$TMP/hui-s5-video.log"; exit 1; }
+    cat "$TMP/hui-s5-video.log"
+    echo "PASS semantic replay/record video pipeline (S5)"
+else
+    echo "SKIP S5 video pipeline selftest (no ffmpeg/ffprobe)"
+fi
+# 视频判据 session 包过滤 (2026-12-24, 四项第四项
+# device109 备包): 中途 session 包 (载体切换/尺寸变化
+# 再发) 旧 record_thread 只消费流首一个, 中途包被当
+# 帧头解析产垃圾 pts (device108 frames.jsonl 3 行
+# ~2^61)。合成流含流首+中途 2 个 session 包 + config
+# 包: 旧解析必产垃圾/失步 (FAIL 腿), 新解析 packets
+# 恰为 config+帧、pts 单调、session 跳过计数 3。
+python3 - <<'PYEOF109' || {
+import importlib.util, struct
+spec = importlib.util.spec_from_file_location(
+    "vd107", "tools/hui-semantic-judge/vd-settings-107.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+BASE = 10**12  # uptime-based pts_us, >> 2^32
+def session(w=1080, h=2400):
+    return struct.pack(">III", 0x80000000, w, h)
+def frame(pts, payload, config=False, key=False):
+    v = pts | (1 << 63 if config else 0) \
+        | (1 << 62 if key else 0)
+    return struct.pack(">QI", v, len(payload)) + payload
+stream = b"\x00" + b"d" * 64 + b"h264" + session()
+stream += frame(BASE, b"c" * 20, config=True)
+for i in range(10):
+    if i in (3, 7):
+        stream += session()
+    stream += frame(BASE + i * 8333, bytes([i]) * 30,
+                    key=(i == 0))
+class FakeSock:
+    def __init__(self, data): self.data = data
+    def recv(self, n):
+        out, self.data = self.data[:n], self.data[n:]
+        return out
+# old parse: head session consumed, loop treats mid
+# session as frame header (size=height=2400, eats stream)
+old = stream[69 + 12:]
+old_pkts = []
+while len(old) >= 12:
+    pts, size = struct.unpack(">QI", old[:12])
+    old = old[12:]
+    if len(old) < size:
+        old_pkts.append((pts, size, len(old)))
+        break
+    old_pkts.append((pts, size, size))
+    old = old[size:]
+old_clean = [p for p in old_pkts
+             if not (p[0] >> 63)
+             and BASE <= (p[0] & ((1 << 62) - 1))
+             < BASE + 10 * 8333]
+assert len(old_clean) < 10, ("old parse must fail", old_pkts)
+m.record_thread(FakeSock(stream))
+pts = [p[1] for p in m.packets]
+assert len(m.packets) == 11, m.packets  # config + 10
+assert pts[0] >> 63, "config packet eaten as session"
+assert [p & ((1 << 62) - 1) for p in pts[1:]] == \
+    [BASE + i * 8333 for i in range(10)], pts
+assert len(m.session_packets) == 3, m.session_packets
+print("session-packet filter: old clean frames %d/10 "
+      "(garbage/desync), new packets=11 sessions=3"
+      % len(old_clean))
+PYEOF109
+    echo "FAIL session packet mid-stream filter"; exit 1; }
+echo "PASS scrcpy session packet mid-stream filter (device109)"
+# 帧驱动续行 (2026-12-24, 四项第三项): 执行器状态
+# 机 开始执行/推进一帧 + 协议分步面 开始处理请求/
+# 推进请求一帧 + 传输层 postDelayed 逐帧续投 + 完成
+# 帧日志。旧树无状态类/分步面/postDelayed 续投/帧
+# 日志/判定脚本, 源码针必 FAIL; 行为靠无头分步探针
+# (手动时钟逐帧喂入: sleep 跨多帧让出、wait 超时帧
+# 数、hello 即时完成), 同步口径 S2/S3/S5 探针原样
+# 守 (deadline sleep100 步间检查仍触发)。
+for needle in "类 HUI语义执行状态" "方法 开始执行" \
+    "方法 推进一帧" "方法 推进等待步" "方法 推进睡眠步"; do
+    grep -q "$needle" stdlib-t-hui/语义.t || {
+        echo "FAIL frame executor missing $needle"; exit 1; }
+done
+for needle in "类 HUI桥请求状态" "方法 开始处理请求" \
+    "方法 推进请求一帧" "静态开始处理请求行" \
+    "静态推进请求一帧" "postDelayed(this, 16)" \
+    "hui bridge program frames=" "窗口.取密度()"; do
+    grep -q "$needle" stdlib-t-hui/桥传输.t || {
+        echo "FAIL frame transport missing $needle"; exit 1; }
+done
+grep -q "FRAME_OK" tools/hui-semantic-judge/vd-settings-107.py || {
+    echo "FAIL frame judge gate missing (device107)"; exit 1; }
+# device107b: 原生取当前毫秒不得回上次触摸时间 (冻结
+# 时钟使 sleep/wait 超时永不到期), 双载体 SystemClock。
+if grep -A3 "方法 取当前毫秒" stdlib-t-hui/平台桥.t | \
+    grep -q "原生触摸时间"; then
+    echo "FAIL frame clock frozen touch time (device107b)"; exit 1
+fi
+# device107c: 原生语义 bounds 与渲染偏移 (内容本地
+# dp 未叠状态栏偏移, 语义中心点按低约 87px 落空);
+# 帧/场景带内容偏移, JSON bounds 报屏幕坐标, 窗口
+# 按载体填偏移与无障碍同源。旧树无偏移字段必 FAIL。
+for needle in "变量 偏移左px" "contentOffset" \
+    "场景.偏移左px, 场景.偏移上px"; do
+    grep -q "$needle" stdlib-t-hui/语义.t || {
+        echo "FAIL bounds offset missing $needle (device107c)"; exit 1; }
+done
+grep -q "场景.偏移上px = 有效内容上()" stdlib-t-hui/平台桥.t || {
+    echo "FAIL bounds offset native fill missing (device107c)"; exit 1; }
+grep -q "场景.偏移上px = HUI安卓宿主.取状态栏偏移px()" \
+    stdlib-t-hui/平台桥.t || {
+    echo "FAIL bounds offset activity fill missing (device107c)"; exit 1; }
+echo "PASS semantic bridge frame-drive source needles"
+cat >"$TMP/hui-frame.t" <<'TEOF'
+包名 探针.帧驱动
+
+类 探针场景 : HUI语义场景
+	变量 时钟 : 整数 = 1000
+	变量 窗口 : 启动窗口?
+	方法 取根() : 组件基类
+		变量 窗口引用 : 启动窗口 = 窗口
+		返回 窗口引用.取根布局()
+	结束 方法
+	方法 取浮层() : 组件基类
+		变量 窗口引用 : 启动窗口 = 窗口
+		返回 窗口引用.取浮层()
+	结束 方法
+	方法 重排布()
+		变量 窗口引用 : 启动窗口 = 窗口
+		变量 根 : 组件基类 = 窗口引用.取根布局()
+		根.测量(411.0, 914.0)
+		根.排布(0.0, 0.0, 411.0, 914.0)
+	结束 方法
+	方法 现在毫秒() : 整数
+		返回 时钟
+	结束 方法
+	方法 等待(毫秒 : 整数)
+		时钟 = 时钟 + 毫秒
+	结束 方法
+结束 类
+
+类 启动窗口 : HUI窗口
+	@组件配置({间距=0, 标识=[[frame.root]]}, 根布局=真)
+	变量 主布局 : 纵向布局
+	@组件配置({文本=[[就绪]], 字号=14, 标识=[[frame.status]]}, 父布局=主布局)
+	变量 状态文本 : 文本组件
+	@组件配置({文本=[[深色模式]], 标识=[[frame.dark]]}, 父布局=主布局)
+	变量 深色开关 : 开关组件
+	事件 深色开关:选中改变()
+		如果 深色开关.选中 则
+			状态文本.文本 = [[深色模式：开]]
+		否则
+			状态文本.文本 = [[深色模式：关]]
+		结束 如果
+	结束 事件
+结束 类
+
+类 启动类
+	@静态
+	方法 逐帧(执行器 : HUI语义执行器, 场景 : 探针场景, 请求行 : 文本, 名 : 文本)
+		变量 状态 : HUI桥请求状态 = HUI桥协议.开始处理请求(执行器, 请求行)
+		如果 状态.已完成 则
+			控制台.输出行(名 + [[BeginDone=1]])
+		否则
+			控制台.输出行(名 + [[BeginDone=0]])
+		结束 如果
+		变量 帧数 : 整数 = 0
+		变量 响应 : 文本 = [[]]
+		如果 状态.已完成 则
+			响应 = 状态.响应行
+		结束 如果
+		循环(HUI文本.是否为空(响应) 且 帧数 < 200)
+			场景.时钟 = 场景.时钟 + 16
+			响应 = HUI桥协议.推进请求一帧(状态)
+			帧数 = 帧数 + 1
+		结束 循环
+		控制台.输出行(名 + [[Frames=]] + 帧数.到文本())
+		控制台.输出行(名 + [[Result=]] + 响应)
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 窗口 : 启动窗口 = 创建 启动窗口
+		变量 场景 : 探针场景 = 创建 探针场景
+		场景.窗口 = 窗口
+		场景.密度 = 2.625
+		场景.宽dp = 411.0
+		场景.高dp = 914.0
+		变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
+		执行器.场景 = 场景
+		HUI调试桥.设置令牌([[probe-token-0123456789abcdef]])
+		逐帧(执行器, 场景, [[{"type":"snapshot","token":"probe-token-0123456789abcdef"}]], [[snap0]])
+		场景.偏移上px = 87
+		逐帧(执行器, 场景, [[{"type":"snapshot","token":"probe-token-0123456789abcdef"}]], [[snap87]])
+		场景.偏移上px = 0
+		逐帧(执行器, 场景, [[{"type":"hello","token":"probe-token-0123456789abcdef"}]], [[hello]])
+		逐帧(执行器, 场景, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"f1","deadlineMs":30000,"steps":[{"op":"sleep","ms":300},{"op":"tap","selector":{"identifier":"frame.dark"}},{"op":"assertText","selector":{"identifier":"frame.status"},"text":"深色模式：开"}]}]], [[sleep]])
+		逐帧(执行器, 场景, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"f2","steps":[{"op":"waitNode","selector":{"identifier":"frame.missing"},"timeoutMs":200}]}]], [[waitTimeout]])
+		逐帧(执行器, 场景, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"f3","steps":[{"op":"tap","selector":{"identifier":"frame.dark"}},{"op":"waitText","selector":{"identifier":"frame.status"},"text":"深色模式：关","timeoutMs":1000}]}]], [[waitOk]])
+		控制台.输出行([[帧探针=通过]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/桥传输.t stdlib-t-hui/图标.t "$TMP/hui-frame.t" \
+    -o "$TMP/hui-frame" >"$TMP/hui-frame.build.log" 2>&1 || {
+    echo "FAIL frame probe build"; tail -5 "$TMP/hui-frame.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-frame" >"$TMP/hui-frame.out" 2>&1 || {
+    echo "FAIL frame probe run"; cat "$TMP/hui-frame.out"; exit 1; }
+python3 - "$TMP/hui-frame.out" <<'PYEOF' || {
+import json, sys
+kv = {}
+for line in open(sys.argv[1], encoding="utf-8"):
+    line = line.strip()
+    if "=" in line:
+        k, v = line.split("=", 1)
+        kv[k] = v
+assert kv.get("帧探针") == "通过", kv
+# hello 即时响应不走帧驱动
+assert kv["helloBeginDone"] == "1" and kv["helloFrames"] == "0", kv
+# sleep300 跨帧让出: 16ms/帧约 19 帧 + tap + assert
+assert kv["sleepBeginDone"] == "0", kv
+sf = int(kv["sleepFrames"])
+assert 15 <= sf <= 30, sf
+r = json.loads(kv["sleepResult"])["result"]
+assert r["ok"] and len(r["steps"]) == 3, r
+assert [s["via"] for s in r["steps"]] == ["sleep", "semantic", "assert"], r
+# waitNode 超时逐帧检查后具名失败
+wf = int(kv["waitTimeoutFrames"])
+assert 10 <= wf <= 20, wf
+r = json.loads(kv["waitTimeoutResult"])["result"]
+assert not r["ok"] and r["error"] == "wait-timeout" \
+    and r["failedStep"] == 0, r
+# waitText 条件满足即收尾 (tap 帧 + wait 帧)
+assert int(kv["waitOkFrames"]) == 2, kv
+# device107c bounds offset: same node, offset 87px ->
+# bounds top +87 exactly, visibleBoundsDp top +87/2.625
+def snap_node(key):
+    snap = json.loads(kv[key])["snapshot"]
+    node = [n for n in snap["nodes"]
+            if n.get("identifier") == "frame.dark"][0]
+    return snap, node
+snap0, node0 = snap_node("snap0Result")
+snap87, node87 = snap_node("snap87Result")
+assert snap0["contentOffset"] == [0, 0], snap0
+assert snap87["contentOffset"] == [0, 87], snap87
+assert node87["bounds"][1] - node0["bounds"][1] == 87, (node0, node87)
+assert node87["bounds"][0] == node0["bounds"][0], (node0, node87)
+dv = node87["visibleBoundsDp"][1] - node0["visibleBoundsDp"][1]
+assert abs(dv - 87 / 2.625) < 0.01, dv
+print("bounds offset probe boundsTop +87 visibleDpTop +%.3f" % dv)
+r = json.loads(kv["waitOkResult"])["result"]
+assert r["ok"] and len(r["steps"]) == 2, r
+print("frame probe sleepFrames=%d waitTimeoutFrames=%d "
+      "waitOkFrames=2 hello immediate" % (sf, wf))
+PYEOF
+    echo "FAIL frame probe assertions"; cat "$TMP/hui-frame.out"; exit 1; }
+echo "PASS semantic bridge frame-drive probe"
 # B3 选项形态行为探针 (Linux+qemu): 模型拆拼/复制隔离/
 # 禁用清理/顺序无关、浮层翻转几何/滚动钳制/语义子项。
 # 旧树: 文本数组元素赋值 type mismatch 编译失败即旧
@@ -1878,7 +2911,7 @@ cat >"$TMP/hui-options.t" <<'TEOF'
 		打印整数([[子项总数]], 浮层.取语义子项总数())
 		打印逻辑([[禁用子项可用]], 浮层.取语义子项可用(23))
 		打印逻辑([[浮层语义选禁用]], 浮层.处理语义动作(HUI语义动作.选定, [[23]]))
-		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(浮层, 空, 1.0, 411.0, 914.0, 1000)
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(浮层, 空, 1.0, 411.0, 914.0, 1000, 0, 0)
 		控制台.输出行([[OPTSNAP=]] + HUI语义桥.快照JSON(帧))
 		// 顶部锚点向下展开, 高度限到下方可用
 		变量 顶浮层 : HUI选项浮层 = 创建 HUI选项浮层
@@ -2136,7 +3169,7 @@ cat >"$TMP/hui-presentation.t" <<'TEOF'
 		打印逻辑([[对话框子项一确定]], HUI绘制工具.文本相同(焦点框.取语义子项标签(1), [[确定]]))
 		打印整数([[对话框子项角色]], 焦点框.取语义子项角色(1))
 		打印逻辑([[对话框子项视觉序]], 焦点框.取语义子项左(0) < 焦点框.取语义子项左(1))
-		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根, 焦点框, 2.625, 411.0, 914.0, 5000)
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根, 焦点框, 2.625, 411.0, 914.0, 5000, 0, 0)
 		变量 按钮节点数 : 整数 = 0
 		变量 fi : 整数 = 0
 		循环(fi < 帧.数量)
@@ -2165,7 +3198,7 @@ cat >"$TMP/hui-presentation.t" <<'TEOF'
 		打印整数([[提示条语义子项数]], 动作条.取语义子项总数())
 		打印逻辑([[提示条子项撤销]], HUI绘制工具.文本相同(动作条.取语义子项标签(0), [[撤销]]))
 		打印整数([[提示条子项角色]], 动作条.取语义子项角色(0))
-		变量 条帧 : HUI语义帧 = HUI语义桥.生成帧(根, 动作条, 2.625, 411.0, 914.0, 5100)
+		变量 条帧 : HUI语义帧 = HUI语义桥.生成帧(根, 动作条, 2.625, 411.0, 914.0, 5100, 0, 0)
 		变量 撤销节点数 : 整数 = 0
 		变量 ti : 整数 = 0
 		循环(ti < 条帧.数量)
@@ -2666,7 +3699,7 @@ cat >"$TMP/hui-platform.t" <<'TEOF'
 		打印逻辑([[末项已排布]], 末项.实际高度 > 0.0)
 		打印逻辑([[末项在首项下]], 末项.上 > 内容.取子组件(0).上)
 		// 语义计数: 帧含 200 子项节点
-		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根甲, 空, 1.0, 411.0, 914.0, 0)
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根甲, 空, 1.0, 411.0, 914.0, 0, 0, 0)
 		打印整数([[语义节点数]], 帧.数量)
 		// 移除/清空后扩容表仍可用
 		内容.移除组件(内容.取子组件(0))
