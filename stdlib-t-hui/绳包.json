@@ -20,8 +20,8 @@
     },
     {
       "path": "源代码/光栅.t",
-      "bytes": 97716,
-      "sha256": "3bfbafeaf164723d2eb737a180a49a6a699d15ce13b87f343fe169b9f1a01c99"
+      "bytes": 98598,
+      "sha256": "8b56e11366807b38d9d811abece71b706477c5836c6d299e10a80b18e33647eb"
     },
     {
       "path": "源代码/动画.t",
@@ -50,8 +50,8 @@
     },
     {
       "path": "源代码/导航.t",
-      "bytes": 52812,
-      "sha256": "5b2809436c2247c375cfd62262246ea4083c80f530ebd9be7ad556d3c2c6d483"
+      "bytes": 53143,
+      "sha256": "c5802ec33b9f48dc988b2e8dbe0387b99179a4d05d9d32bcf9a09a833fccd90f"
     },
     {
       "path": "源代码/展示.t",
