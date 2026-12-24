@@ -97,6 +97,20 @@ def record_thread(sock):
     recvn(sock, 1)
     recvn(sock, 64)
     recvn(sock, 4)
+    # scrcpy session packet (device104b probe): 12 bytes
+    # flags=0x80000000, width, height before config/frame
+    # packets. Treating it as a frame header read size=H
+    # and desynced the stream (1 packet saved all round).
+    hdr = recvn(sock, 12)
+    if len(hdr) == 12:
+        flags, sw, sh_ = struct.unpack(">III", hdr)
+        print("SESSION", hex(flags), sw, sh_, flush=True)
+        if flags != 0x80000000:
+            # not a session packet: it was a frame header
+            pts, size = struct.unpack(">QI", hdr)
+            payload = recvn(sock, size)
+            if len(payload) == size:
+                packets.append((now_ms(), pts, payload))
     while not stop_rec.is_set():
         hdr = recvn(sock, 12)
         if len(hdr) < 12:
@@ -769,12 +783,17 @@ def main():
                 if r["carrier"].startswith("settings-formal"))
             clean = all(not r.get("anr") and not r.get("crash")
                         for r in results)
+            # device104b: 1 packet (session misparsed) must
+            # not read as a recorded stream
+            record_ok = len(packets) > 1
             meta = {"session_id": "device104",
                     "package": "com.example.hui_settings",
                     "display_id": display_id,
                     "started_at": int(t0),
                     "result": "PASS" if (sem_ok and formal_ok
-                                         and clean) else "FAIL",
+                                         and clean
+                                         and record_ok)
+                    else "FAIL",
                     "packets": len(packets),
                     "synth": "host: python3 semantic_replay.py "
                              "<this dir> -> semantic-replay.mp4"

@@ -2282,6 +2282,11 @@ grep -q "settings.snackbar\]\]" examples/hui-settings/main.t || {
 # 无等待覆写, waitGone 对退出动画空转超时必 FAIL)。
 grep -q "HUI动画时钟.推进(毫秒 : 小数)" stdlib-t-hui/平台桥.t || {
     echo "FAIL semantic wait animation advance missing (device104)"; exit 1; }
+# device104b: scrcpy session 包 (flags/宽/高) 须先消费,
+# 误作帧头 size=H 致实录整轮只剩 1 包 (旧脚本无此针必 FAIL)。
+grep -q "SESSION.*0x80000000\|flags != 0x80000000" \
+    tools/hui-semantic-judge/vd-settings-104.py || {
+    echo "FAIL scrcpy session packet handling missing (device104b)"; exit 1; }
 python3 - <<'PYEOF' || {
 import ast, hashlib, json, re
 base = "tools/hui-semantic-judge/"
