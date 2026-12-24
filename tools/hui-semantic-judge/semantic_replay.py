@@ -228,6 +228,41 @@ def synth_semantic_replay(round_dir, actions, snaps, out_mp4):
         shutil.rmtree(tmp, ignore_errors=True)  # raw frames删
 
 
+def clean_frame_pts(frames):
+    """Defense layer for session-packet garbage pts
+    (device108: 3 rows ~2^61 in frames.jsonl; unfiltered
+    concat durations dropped 1227 -> 514 frames).
+    Returns (kept_frames, dropped_count): non-config
+    frames whose pts_us is monotonic and within 5s of a
+    kept neighbour. A garbage value is isolated (both
+    neighbours far away), so neighbour distance rejects
+    it without a magnitude threshold that could eat a
+    legit uptime-based pts; non-monotonic rows drop too.
+    """
+    cand = [f for f in frames if not f.get("config")
+            and f.get("pts_us") is not None]
+    kept = []
+    for i, f in enumerate(cand):
+        pts = f["pts_us"]
+        # window +-2: a real frame next to a garbage row
+        # still sees its real neighbour two slots away;
+        # sign must match slot order (garbage ~2^61 fails
+        # both directions against real neighbours)
+        near = False
+        for j in (i - 2, i - 1, i + 1, i + 2):
+            if 0 <= j < len(cand):
+                d = pts - cand[j]["pts_us"]
+                if 0 < abs(d) <= 5_000_000 \
+                        and (d > 0) == (j < i):
+                    near = True
+        if not near:
+            continue
+        if kept and pts <= kept[-1]["pts_us"]:
+            continue
+        kept.append(f)
+    return kept, len(cand) - len(kept)
+
+
 def synth_record(round_dir, actions, frames, out_mp4):
     stream = os.path.join(round_dir, "stream.h264")
     if not os.path.exists(stream) or not frames:
@@ -242,7 +277,7 @@ def synth_record(round_dir, actions, frames, out_mp4):
                     os.path.join(tmp, "f%05d.png")])
         pngs = sorted(f for f in os.listdir(tmp)
                       if f.endswith(".png"))
-        data = [f for f in frames if not f.get("config")]
+        data, dropped = clean_frame_pts(frames)
         if not pngs:
             return None
         concat = []
@@ -268,14 +303,15 @@ def synth_record(round_dir, actions, frames, out_mp4):
                     "-metadata:s:s:0", "language=zho",
                     out_mp4])
         return {"decoded_frames": len(pngs),
-                "packets": len(data)}
+                "packets": len(data),
+                "dropped_garbage_pts": dropped}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)  # raw frames删
 
 
 def frame_interval_stats(frames):
-    pts = [f["pts_us"] for f in frames
-           if not f.get("config") and f.get("pts_us") is not None]
+    kept, dropped = clean_frame_pts(frames)
+    pts = [f["pts_us"] for f in kept]
     if len(pts) < 3:
         return None
     iv = sorted((b - a) / 1000.0 for a, b in zip(pts, pts[1:])
@@ -284,7 +320,9 @@ def frame_interval_stats(frames):
         return None
     def pct(p):
         return iv[min(len(iv) - 1, int(len(iv) * p))]
-    return {"frames": len(pts), "interval_ms_median": pct(0.5),
+    return {"frames": len(pts),
+            "dropped_garbage_pts": dropped,
+            "interval_ms_median": pct(0.5),
             "interval_ms_p95": pct(0.95),
             "interval_ms_max": iv[-1],
             "long_frames_over_25ms": sum(1 for x in iv if x > 25)}
@@ -384,6 +422,13 @@ def selftest():
         with open(os.path.join(tmp, "frames.jsonl"), "w") as f:
             pts = 0
             for i in range(30):
+                if i in (1, 15, 29):
+                    # device108 session-packet garbage pts
+                    f.write(json.dumps(
+                        {"t_ms": 1000 + pts // 1000,
+                         "pts_us": (1 << 61) + 1080,
+                         "size": 2400,
+                         "config": False}) + "\n")
                 f.write(json.dumps(
                     {"t_ms": 1000 + pts // 1000, "pts_us": pts,
                      "size": 1000, "config": False}) + "\n")
@@ -399,6 +444,11 @@ def selftest():
             kinds = sorted(s["codec_type"] for s in streams)
             assert kinds == ["subtitle", "video"], (key, streams)
         assert out["frame_intervals"]["frames"] == 30, out
+        assert out["frame_intervals"][
+            "dropped_garbage_pts"] == 3, out
+        assert out["record"]["packets"] == 30, out
+        assert out["record"][
+            "dropped_garbage_pts"] == 3, out
         # retention: 7 pass + 1 fail, keep 5 pass
         root = os.path.join(tmp, "rounds")
         os.makedirs(root)

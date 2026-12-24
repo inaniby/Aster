@@ -100,28 +100,55 @@ def recvn(s, n):
     return d
 
 
+session_packets = []  # (t_ms, width, height) skipped
+
+
+def session_dims(hdr):
+    """(width, height) if hdr is a scrcpy session packet.
+
+    Session packet: 12 bytes flags=0x80000000, width,
+    height; re-sent mid-stream on carrier switch / size
+    change (device108: 3 garbage pts in frames.jsonl
+    because only the stream-head one was consumed).
+    Frame header is pts u64 + size u32: pts bit63 =
+    config, bit62 = keyframe, bits61..0 = pts_us, so a
+    config packet's first u32 is 0x80000000 |
+    (pts_us >> 32 & 0x3fffffff). It equals the session
+    flags exactly only when pts_us < 2^32 (~71 min of
+    uptime; scrcpy pts is uptime-based and far past
+    that), and then width would be pts_us low bits and
+    height the payload size. The even/plausible size
+    check keeps even that corner from eating a config
+    packet unless pts_us mod 2^32 is a plausible even
+    width and the config payload is exactly a plausible
+    even height.
+    """
+    if len(hdr) < 12:
+        return None
+    flags, sw, sh_ = struct.unpack(">III", hdr)
+    if flags != 0x80000000:
+        return None
+    if not (16 <= sw <= 8192 and 16 <= sh_ <= 8192
+            and sw % 2 == 0 and sh_ % 2 == 0):
+        return None
+    return sw, sh_
+
+
 def record_thread(sock):
     recvn(sock, 1)
     recvn(sock, 64)
     recvn(sock, 4)
-    # scrcpy session packet (device104b probe): 12 bytes
-    # flags=0x80000000, width, height before config/frame
-    # packets. Treating it as a frame header read size=H
-    # and desynced the stream (1 packet saved all round).
-    hdr = recvn(sock, 12)
-    if len(hdr) == 12:
-        flags, sw, sh_ = struct.unpack(">III", hdr)
-        print("SESSION", hex(flags), sw, sh_, flush=True)
-        if flags != 0x80000000:
-            # not a session packet: it was a frame header
-            pts, size = struct.unpack(">QI", hdr)
-            payload = recvn(sock, size)
-            if len(payload) == size:
-                packets.append((now_ms(), pts, payload))
     while not stop_rec.is_set():
         hdr = recvn(sock, 12)
         if len(hdr) < 12:
             break
+        dims = session_dims(hdr)
+        if dims is not None:
+            session_packets.append((now_ms(),) + dims)
+            print("SESSION", dims[0], dims[1],
+                  "skipped", len(session_packets),
+                  flush=True)
+            continue
         pts, size = struct.unpack(">QI", hdr)
         payload = recvn(sock, size)
         if len(payload) < size:

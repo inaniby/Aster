@@ -2511,6 +2511,68 @@ if command -v ffmpeg >/dev/null 2>&1 && \
 else
     echo "SKIP S5 video pipeline selftest (no ffmpeg/ffprobe)"
 fi
+# 视频判据 session 包过滤 (2026-12-24, 四项第四项
+# device109 备包): 中途 session 包 (载体切换/尺寸变化
+# 再发) 旧 record_thread 只消费流首一个, 中途包被当
+# 帧头解析产垃圾 pts (device108 frames.jsonl 3 行
+# ~2^61)。合成流含流首+中途 2 个 session 包 + config
+# 包: 旧解析必产垃圾/失步 (FAIL 腿), 新解析 packets
+# 恰为 config+帧、pts 单调、session 跳过计数 3。
+python3 - <<'PYEOF109' || {
+import importlib.util, struct
+spec = importlib.util.spec_from_file_location(
+    "vd107", "tools/hui-semantic-judge/vd-settings-107.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+BASE = 10**12  # uptime-based pts_us, >> 2^32
+def session(w=1080, h=2400):
+    return struct.pack(">III", 0x80000000, w, h)
+def frame(pts, payload, config=False, key=False):
+    v = pts | (1 << 63 if config else 0) \
+        | (1 << 62 if key else 0)
+    return struct.pack(">QI", v, len(payload)) + payload
+stream = b"\x00" + b"d" * 64 + b"h264" + session()
+stream += frame(BASE, b"c" * 20, config=True)
+for i in range(10):
+    if i in (3, 7):
+        stream += session()
+    stream += frame(BASE + i * 8333, bytes([i]) * 30,
+                    key=(i == 0))
+class FakeSock:
+    def __init__(self, data): self.data = data
+    def recv(self, n):
+        out, self.data = self.data[:n], self.data[n:]
+        return out
+# old parse: head session consumed, loop treats mid
+# session as frame header (size=height=2400, eats stream)
+old = stream[69 + 12:]
+old_pkts = []
+while len(old) >= 12:
+    pts, size = struct.unpack(">QI", old[:12])
+    old = old[12:]
+    if len(old) < size:
+        old_pkts.append((pts, size, len(old)))
+        break
+    old_pkts.append((pts, size, size))
+    old = old[size:]
+old_clean = [p for p in old_pkts
+             if not (p[0] >> 63)
+             and BASE <= (p[0] & ((1 << 62) - 1))
+             < BASE + 10 * 8333]
+assert len(old_clean) < 10, ("old parse must fail", old_pkts)
+m.record_thread(FakeSock(stream))
+pts = [p[1] for p in m.packets]
+assert len(m.packets) == 11, m.packets  # config + 10
+assert pts[0] >> 63, "config packet eaten as session"
+assert [p & ((1 << 62) - 1) for p in pts[1:]] == \
+    [BASE + i * 8333 for i in range(10)], pts
+assert len(m.session_packets) == 3, m.session_packets
+print("session-packet filter: old clean frames %d/10 "
+      "(garbage/desync), new packets=11 sessions=3"
+      % len(old_clean))
+PYEOF109
+    echo "FAIL session packet mid-stream filter"; exit 1; }
+echo "PASS scrcpy session packet mid-stream filter (device109)"
 # 帧驱动续行 (2026-12-24, 四项第三项): 执行器状态
 # 机 开始执行/推进一帧 + 协议分步面 开始处理请求/
 # 推进请求一帧 + 传输层 postDelayed 逐帧续投 + 完成
