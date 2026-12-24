@@ -65,8 +65,8 @@
     },
     {
       "path": "源代码/平台桥.t",
-      "bytes": 130673,
-      "sha256": "26475d21a4bf430a8dc0b68706726e7e00cf6f696fa7fc4c6684ce914c23d3e8"
+      "bytes": 131108,
+      "sha256": "d2118eac69474fc15ab95516f7f58235d03d6ee43997dd9da02ff5643b65e0a5"
     },
     {
       "path": "源代码/扩展.t",
@@ -105,8 +105,8 @@
     },
     {
       "path": "源代码/语义.t",
-      "bytes": 65300,
-      "sha256": "f2ddaa8c3f16a83d159606e760b7e7e5e27d4d93a1a2dd85fde0f39a879f02b8"
+      "bytes": 66948,
+      "sha256": "ff94d0f535763e7144a074f585fdb0019a942ccb919bb1fcfb419b193137ed77"
     },
     {
       "path": "源代码/输入.t",

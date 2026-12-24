@@ -34,7 +34,7 @@ import zipfile
 W, H, DPI = 1080, 2400, 420
 HOME = os.path.expanduser("~")
 INBOX = os.path.join(HOME, "phone-verify-inbox", "hui-p0")
-OUT = os.path.join(HOME, "vd-hui-settings-107c")
+OUT = os.path.join(HOME, "vd-hui-settings-107d")
 os.makedirs(OUT, exist_ok=True)
 packets = []
 t0 = time.time()
@@ -42,17 +42,17 @@ stop_rec = threading.Event()
 control = None
 display_id = None
 PKGS = [
- ("hui-settings-bridge-activity-dad04969.apk",
-  "com.example.hui_settings", "dad0496994e3343fe6d0405e4c62dca72857da66da23989d2bf656c166f2d207",
+ ("hui-settings-bridge-activity-618315d6.apk",
+  "com.example.hui_settings", "618315d67b2469ecc7ea897f7f01d95bdcd8bacb9adba41343683af38e005958",
   "settings-bridge-activity"),
- ("hui-settings-bridge-native-8666a6ac.apk",
-  "com.example.hui_settings", "8666a6acb9b7fd6fc3c51cd14e351eb0fec299d57691753a0a8ffc453dbca039",
+ ("hui-settings-bridge-native-f0374dcb.apk",
+  "com.example.hui_settings", "f0374dcbbb9a23a25f36996eff9b38a0edd07747f2b4cb087eac05edf1f29a90",
   "settings-bridge-native"),
- ("hui-settings-formal-activity-48bb98b7.apk",
-  "com.example.hui_settings", "48bb98b775bcfd56fdcadda09b2d54fc598db1737de9a4fd93159ef864eac09a",
+ ("hui-settings-formal-activity-18c470a9.apk",
+  "com.example.hui_settings", "18c470a99780abfa27eb6e75896dad1d3d37aed34f2234bd1ff01accc1537843",
   "settings-formal-activity"),
- ("hui-settings-formal-native-79fab695.apk",
-  "com.example.hui_settings", "79fab695d89989fd36adccf218dfe5470b90d1e4f4b4f225508d69c39ba55128",
+ ("hui-settings-formal-native-4e0b0803.apk",
+  "com.example.hui_settings", "4e0b0803f3246ca20d6559211606b83ad49eea02037f4458a6dce82115645aac",
   "settings-formal-native"),
 ]
 ADBD_ORIG = None
@@ -317,6 +317,7 @@ def frame_evidence(f, tag):
     snap = bridge_rpc(f, {"type": "snapshot"})
     nodes = snap_nodes(snap)
     density = snap["snapshot"].get("density") or 2.625
+    content_offset = snap["snapshot"].get("contentOffset")
     status_before = (nodes.get("settings.status") or {}).get(
         "label")
     tab = nodes.get("settings.bottom#2") or {}
@@ -367,7 +368,9 @@ def frame_evidence(f, tag):
                     and frames is not None and frames >= 20
                     and elapsed is not None and elapsed >= 1000
                     and touch_processed
-                    and density > 1.5)
+                    and density > 1.5
+                    and isinstance(content_offset, list)
+                    and 0 <= cx < W and 0 <= cy < H)
     out = {"frame_ok": frame_ok,
            "program_ok": bool(result.get("ok")),
            "wall_ms": round(holder.get("wall_ms", 0), 1),
@@ -375,7 +378,9 @@ def frame_evidence(f, tag):
            "status_before": status_before,
            "status_after": status_after,
            "touch_processed": touch_processed,
-           "tap_px": [cx, cy], "density": density}
+           "tap_px": [cx, cy], "density": density,
+           "content_offset": content_offset,
+           "tab_bounds_px": tab.get("bounds")}
     print("FRAME", tag, json.dumps(out, ensure_ascii=False),
           flush=True)
     print("FRAME_OK", tag, frame_ok, flush=True)

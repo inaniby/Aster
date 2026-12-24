@@ -1553,7 +1553,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 		变量 根 : 组件基类 = 窗口.取根布局()
 		根.测量(411.0, 914.0)
 		根.排布(0.0, 0.0, 411.0, 914.0)
-		变量 帧一 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1000)
+		变量 帧一 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1000, 0, 0)
 		控制台.输出行([[SNAPSHOT=]] + HUI语义桥.快照JSON(帧一))
 		打印整数([[节点数]], 帧一.数量)
 		打印整数([[版本一]], 帧一.版本)
@@ -1574,14 +1574,14 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 			i = i + 1
 		结束 循环
 		打印整数([[无障碍数]], 无障碍数)
-		变量 帧同 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1010)
+		变量 帧同 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1010, 0, 0)
 		打印整数([[同帧版本]], 帧同.版本)
 		控制台.输出行([[DIFF0=]] + HUI语义桥.差分JSON(帧一, 帧同))
 		如果 窗口.深色开关.处理语义动作(HUI语义动作.激活, [[]]) == 假 则
 			控制台.输出行([[开关动作失败]])
 			返回 1
 		结束 如果
-		变量 帧二 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1100)
+		变量 帧二 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1100, 0, 0)
 		打印整数([[版本二]], 帧二.版本)
 		控制台.输出行([[DIFF1=]] + HUI语义桥.差分JSON(帧一, 帧二))
 		打印整数([[开关事件]], 探针记录.开关事件)
@@ -1606,7 +1606,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 		打印整数([[列表事件]], 探针记录.列表事件)
 		根.测量(411.0, 914.0)
 		根.排布(0.0, 0.0, 411.0, 914.0)
-		变量 帧三 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1200)
+		变量 帧三 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 1200, 0, 0)
 		控制台.输出行([[SNAPSHOT2=]] + HUI语义桥.快照JSON(帧三))
 		// device82 bounds 跟随键盘收缩: 内容高 914->503.62
 		// 重排布+祖先滚动滚入后, 语义帧 bounds 须报收缩
@@ -1618,7 +1618,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 		窗口.滚动区.确保子组件可见(窗口.对话框按钮)
 		根.测量(411.0, 503.62)
 		根.排布(0.0, 0.0, 411.0, 503.62)
-		变量 帧缩 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 503.62, 1300)
+		变量 帧缩 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 503.62, 1300, 0, 0)
 		变量 收缩后节点 : HUI语义节点 = 帧缩.查找([[settings.dialog.open]])
 		打印整数([[收缩后上]], (收缩后节点.上 : 整数))
 		打印整数([[收缩后下]], ((收缩后节点.上 + 收缩后节点.高) : 整数))
@@ -1629,7 +1629,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 			控制台.输出行([[静默判定失败=待生成仍静默]])
 			返回 1
 		结束 如果
-		变量 帧四 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 2100)
+		变量 帧四 : HUI语义帧 = HUI语义桥.生成帧(根, 空, 2.625, 411.0, 914.0, 2100, 0, 0)
 		如果 HUI语义桥.是否静默(2200, 50) == 假 则
 			控制台.输出行([[静默判定失败=窗口后未静默]])
 			返回 1
@@ -1651,7 +1651,7 @@ cat >"$TMP/hui-sem.t" <<'TEOF'
 		结束 循环
 		大根.测量(411.0, 914.0)
 		大根.排布(0.0, 0.0, 411.0, 914.0)
-		变量 大帧 : HUI语义帧 = HUI语义桥.生成帧(大根, 空, 1.0, 411.0, 914.0, 3000)
+		变量 大帧 : HUI语义帧 = HUI语义桥.生成帧(大根, 空, 1.0, 411.0, 914.0, 3000, 0, 0)
 		打印整数([[大帧节点数]], 大帧.数量)
 		控制台.输出行([[语义探针=通过]])
 		返回 0
@@ -2539,6 +2539,20 @@ if grep -A3 "方法 取当前毫秒" stdlib-t-hui/平台桥.t | \
     grep -q "原生触摸时间"; then
     echo "FAIL frame clock frozen touch time (device107b)"; exit 1
 fi
+# device107c: 原生语义 bounds 与渲染偏移 (内容本地
+# dp 未叠状态栏偏移, 语义中心点按低约 87px 落空);
+# 帧/场景带内容偏移, JSON bounds 报屏幕坐标, 窗口
+# 按载体填偏移与无障碍同源。旧树无偏移字段必 FAIL。
+for needle in "变量 偏移左px" "contentOffset" \
+    "场景.偏移左px, 场景.偏移上px"; do
+    grep -q "$needle" stdlib-t-hui/语义.t || {
+        echo "FAIL bounds offset missing $needle (device107c)"; exit 1; }
+done
+grep -q "场景.偏移上px = 有效内容上()" stdlib-t-hui/平台桥.t || {
+    echo "FAIL bounds offset native fill missing (device107c)"; exit 1; }
+grep -q "场景.偏移上px = HUI安卓宿主.取状态栏偏移px()" \
+    stdlib-t-hui/平台桥.t || {
+    echo "FAIL bounds offset activity fill missing (device107c)"; exit 1; }
 echo "PASS semantic bridge frame-drive source needles"
 cat >"$TMP/hui-frame.t" <<'TEOF'
 包名 探针.帧驱动
@@ -2618,6 +2632,10 @@ cat >"$TMP/hui-frame.t" <<'TEOF'
 		变量 执行器 : HUI语义执行器 = 创建 HUI语义执行器
 		执行器.场景 = 场景
 		HUI调试桥.设置令牌([[probe-token-0123456789abcdef]])
+		逐帧(执行器, 场景, [[{"type":"snapshot","token":"probe-token-0123456789abcdef"}]], [[snap0]])
+		场景.偏移上px = 87
+		逐帧(执行器, 场景, [[{"type":"snapshot","token":"probe-token-0123456789abcdef"}]], [[snap87]])
+		场景.偏移上px = 0
 		逐帧(执行器, 场景, [[{"type":"hello","token":"probe-token-0123456789abcdef"}]], [[hello]])
 		逐帧(执行器, 场景, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"f1","deadlineMs":30000,"steps":[{"op":"sleep","ms":300},{"op":"tap","selector":{"identifier":"frame.dark"}},{"op":"assertText","selector":{"identifier":"frame.status"},"text":"深色模式：开"}]}]], [[sleep]])
 		逐帧(执行器, 场景, [[{"type":"program","token":"probe-token-0123456789abcdef","programId":"f2","steps":[{"op":"waitNode","selector":{"identifier":"frame.missing"},"timeoutMs":200}]}]], [[waitTimeout]])
@@ -2663,6 +2681,22 @@ assert not r["ok"] and r["error"] == "wait-timeout" \
     and r["failedStep"] == 0, r
 # waitText 条件满足即收尾 (tap 帧 + wait 帧)
 assert int(kv["waitOkFrames"]) == 2, kv
+# device107c bounds offset: same node, offset 87px ->
+# bounds top +87 exactly, visibleBoundsDp top +87/2.625
+def snap_node(key):
+    snap = json.loads(kv[key])["snapshot"]
+    node = [n for n in snap["nodes"]
+            if n.get("identifier") == "frame.dark"][0]
+    return snap, node
+snap0, node0 = snap_node("snap0Result")
+snap87, node87 = snap_node("snap87Result")
+assert snap0["contentOffset"] == [0, 0], snap0
+assert snap87["contentOffset"] == [0, 87], snap87
+assert node87["bounds"][1] - node0["bounds"][1] == 87, (node0, node87)
+assert node87["bounds"][0] == node0["bounds"][0], (node0, node87)
+dv = node87["visibleBoundsDp"][1] - node0["visibleBoundsDp"][1]
+assert abs(dv - 87 / 2.625) < 0.01, dv
+print("bounds offset probe boundsTop +87 visibleDpTop +%.3f" % dv)
 r = json.loads(kv["waitOkResult"])["result"]
 assert r["ok"] and len(r["steps"]) == 2, r
 print("frame probe sleepFrames=%d waitTimeoutFrames=%d "
@@ -2780,7 +2814,7 @@ cat >"$TMP/hui-options.t" <<'TEOF'
 		打印整数([[子项总数]], 浮层.取语义子项总数())
 		打印逻辑([[禁用子项可用]], 浮层.取语义子项可用(23))
 		打印逻辑([[浮层语义选禁用]], 浮层.处理语义动作(HUI语义动作.选定, [[23]]))
-		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(浮层, 空, 1.0, 411.0, 914.0, 1000)
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(浮层, 空, 1.0, 411.0, 914.0, 1000, 0, 0)
 		控制台.输出行([[OPTSNAP=]] + HUI语义桥.快照JSON(帧))
 		// 顶部锚点向下展开, 高度限到下方可用
 		变量 顶浮层 : HUI选项浮层 = 创建 HUI选项浮层
@@ -3038,7 +3072,7 @@ cat >"$TMP/hui-presentation.t" <<'TEOF'
 		打印逻辑([[对话框子项一确定]], HUI绘制工具.文本相同(焦点框.取语义子项标签(1), [[确定]]))
 		打印整数([[对话框子项角色]], 焦点框.取语义子项角色(1))
 		打印逻辑([[对话框子项视觉序]], 焦点框.取语义子项左(0) < 焦点框.取语义子项左(1))
-		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根, 焦点框, 2.625, 411.0, 914.0, 5000)
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根, 焦点框, 2.625, 411.0, 914.0, 5000, 0, 0)
 		变量 按钮节点数 : 整数 = 0
 		变量 fi : 整数 = 0
 		循环(fi < 帧.数量)
@@ -3067,7 +3101,7 @@ cat >"$TMP/hui-presentation.t" <<'TEOF'
 		打印整数([[提示条语义子项数]], 动作条.取语义子项总数())
 		打印逻辑([[提示条子项撤销]], HUI绘制工具.文本相同(动作条.取语义子项标签(0), [[撤销]]))
 		打印整数([[提示条子项角色]], 动作条.取语义子项角色(0))
-		变量 条帧 : HUI语义帧 = HUI语义桥.生成帧(根, 动作条, 2.625, 411.0, 914.0, 5100)
+		变量 条帧 : HUI语义帧 = HUI语义桥.生成帧(根, 动作条, 2.625, 411.0, 914.0, 5100, 0, 0)
 		变量 撤销节点数 : 整数 = 0
 		变量 ti : 整数 = 0
 		循环(ti < 条帧.数量)
@@ -3568,7 +3602,7 @@ cat >"$TMP/hui-platform.t" <<'TEOF'
 		打印逻辑([[末项已排布]], 末项.实际高度 > 0.0)
 		打印逻辑([[末项在首项下]], 末项.上 > 内容.取子组件(0).上)
 		// 语义计数: 帧含 200 子项节点
-		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根甲, 空, 1.0, 411.0, 914.0, 0)
+		变量 帧 : HUI语义帧 = HUI语义桥.生成帧(根甲, 空, 1.0, 411.0, 914.0, 0, 0, 0)
 		打印整数([[语义节点数]], 帧.数量)
 		// 移除/清空后扩容表仍可用
 		内容.移除组件(内容.取子组件(0))
