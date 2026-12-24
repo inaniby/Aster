@@ -2533,6 +2533,12 @@ for needle in "类 HUI桥请求状态" "方法 开始处理请求" \
 done
 grep -q "FRAME_OK" tools/hui-semantic-judge/vd-settings-107.py || {
     echo "FAIL frame judge gate missing (device107)"; exit 1; }
+# device107b: 原生取当前毫秒不得回上次触摸时间 (冻结
+# 时钟使 sleep/wait 超时永不到期), 双载体 SystemClock。
+if grep -A3 "方法 取当前毫秒" stdlib-t-hui/平台桥.t | \
+    grep -q "原生触摸时间"; then
+    echo "FAIL frame clock frozen touch time (device107b)"; exit 1
+fi
 echo "PASS semantic bridge frame-drive source needles"
 cat >"$TMP/hui-frame.t" <<'TEOF'
 包名 探针.帧驱动

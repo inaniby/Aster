@@ -34,7 +34,7 @@ import zipfile
 W, H, DPI = 1080, 2400, 420
 HOME = os.path.expanduser("~")
 INBOX = os.path.join(HOME, "phone-verify-inbox", "hui-p0")
-OUT = os.path.join(HOME, "vd-hui-settings-107b")
+OUT = os.path.join(HOME, "vd-hui-settings-107c")
 os.makedirs(OUT, exist_ok=True)
 packets = []
 t0 = time.time()
@@ -45,14 +45,14 @@ PKGS = [
  ("hui-settings-bridge-activity-dad04969.apk",
   "com.example.hui_settings", "dad0496994e3343fe6d0405e4c62dca72857da66da23989d2bf656c166f2d207",
   "settings-bridge-activity"),
- ("hui-settings-bridge-native-14ebf36c.apk",
-  "com.example.hui_settings", "14ebf36cd694f35dac662497da21f396d23020c0c7c961586814c45384331d1b",
+ ("hui-settings-bridge-native-8666a6ac.apk",
+  "com.example.hui_settings", "8666a6acb9b7fd6fc3c51cd14e351eb0fec299d57691753a0a8ffc453dbca039",
   "settings-bridge-native"),
  ("hui-settings-formal-activity-48bb98b7.apk",
   "com.example.hui_settings", "48bb98b775bcfd56fdcadda09b2d54fc598db1737de9a4fd93159ef864eac09a",
   "settings-formal-activity"),
- ("hui-settings-formal-native-6ba6f506.apk",
-  "com.example.hui_settings", "6ba6f506556fab295867c04199b358917fbeeee9a6f3d7a695f69b3b753cf118",
+ ("hui-settings-formal-native-79fab695.apk",
+  "com.example.hui_settings", "79fab695d89989fd36adccf218dfe5470b90d1e4f4b4f225508d69c39ba55128",
   "settings-formal-native"),
 ]
 ADBD_ORIG = None
@@ -822,13 +822,13 @@ def main():
     ADBD_ORIG = adb("getprop service.adb.tcp.port")
     print("ADBD_ORIG", ADBD_ORIG, flush=True)
     sh("adb", "push", os.path.join(INBOX, "scrcpy-server.jar"),
-       "/data/local/tmp/scrcpy-server-hui107b.jar")
+       "/data/local/tmp/scrcpy-server-hui107c.jar")
     sh("adb", "forward", "tcp:27307",
        "localabstract:scrcpy_12345807")
     log = open(os.path.join(OUT, "server.log"), "w")
     server = subprocess.Popen(
         ["adb", "shell",
-         "CLASSPATH=/data/local/tmp/scrcpy-server-hui107b.jar "
+         "CLASSPATH=/data/local/tmp/scrcpy-server-hui107c.jar "
          "app_process / com.genymobile.scrcpy.Server 5.1 "
          "log_level=info scid=12345807 tunnel_forward=true "
          "audio=false control=true cleanup=false "
@@ -915,7 +915,7 @@ def main():
             # device104b: 1 packet (session misparsed) must
             # not read as a recorded stream
             record_ok = len(packets) > 1
-            meta = {"session_id": "device107b",
+            meta = {"session_id": "device107c",
                     "package": "com.example.hui_settings",
                     "display_id": display_id,
                     "started_at": int(t0),
@@ -942,9 +942,9 @@ def main():
         time.sleep(1)
         server.kill()
         sh("adb", "forward", "--remove", "tcp:27307")
-        adb("rm -f /data/local/tmp/scrcpy-server-hui107b.jar")
+        adb("rm -f /data/local/tmp/scrcpy-server-hui107c.jar")
         print("scrcpy107 removed:",
-              adb("ls /data/local/tmp/scrcpy-server-hui107b.jar")
+              adb("ls /data/local/tmp/scrcpy-server-hui107c.jar")
               or "(absent)", flush=True)
         try:
             cur = adb("getprop service.adb.tcp.port")
