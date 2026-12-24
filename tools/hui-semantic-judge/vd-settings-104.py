@@ -328,6 +328,8 @@ def semantic_run(tag, pkg, skill):
            and "snapshot" not in no_tok,
            "auth_wrong_token":
            wrong.get("error") == "unauthorized"}
+    print("AUTH", tag, out["auth_no_token"],
+          out["auth_wrong_token"], flush=True)
     snap = bridge_rpc(f, {"type": "snapshot"})
     nodes = snap_nodes(snap)
     missing = [i for i in skill["fingerprint"]["identifiers"]
@@ -392,8 +394,14 @@ def semantic_run(tag, pkg, skill):
         print("SEMANTIC", tag, gid, ok, round(ms, 1), vias,
               status, flush=True)
     out["total_ms"] = round((time.time() - total0) * 1000, 1)
-    out["all_pass"] = all(g["pass"]
-                          for g in out["groups"].values())
+    # device105: token auth + hello + fingerprint are
+    # judge criteria, not just group passes (old script
+    # computed auth but never printed or gated on it)
+    out["all_pass"] = (out["hello"] and out["auth_no_token"]
+                       and out["auth_wrong_token"]
+                       and out["fingerprint_ok"]
+                       and all(g["pass"]
+                               for g in out["groups"].values()))
     out["via_all_semantic"] = all(
         v in ("semantic", "assert", "wait", "snapshot",
               "sleep")
@@ -869,6 +877,10 @@ def main():
             .get("fingerprint_ok"),
             "via_all_semantic": r.get("semantic", {})
             .get("via_all_semantic"),
+            "auth_no_token": r.get("semantic", {})
+            .get("auth_no_token"),
+            "auth_wrong_token": r.get("semantic", {})
+            .get("auth_wrong_token"),
             "legacy_pass_count": r.get("legacy", {})
             .get("pass_count"),
             "compare": r.get("compare"),

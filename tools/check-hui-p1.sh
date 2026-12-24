@@ -2296,6 +2296,11 @@ grep -q "HUI动画时钟.推进(毫秒 : 小数)" stdlib-t-hui/平台桥.t || {
 grep -q "SESSION.*0x80000000\|flags != 0x80000000" \
     tools/hui-semantic-judge/vd-settings-104.py || {
     echo "FAIL scrcpy session packet handling missing (device104b)"; exit 1; }
+# device105: token 鉴权结果须打印且进 all_pass 门 (旧脚本
+# 算了 auth 却不打印不设门, meta PASS 证明不了鉴权, 必 FAIL)。
+grep -q '"AUTH", tag, out\["auth_no_token"\]' \
+    tools/hui-semantic-judge/vd-settings-104.py || {
+    echo "FAIL bridge auth verdict not printed/gated (device105)"; exit 1; }
 python3 - <<'PYEOF' || {
 import ast, hashlib, json, re
 base = "tools/hui-semantic-judge/"
