@@ -3793,8 +3793,8 @@ exp = {
  '乙差':'1','甲差':'0','甲差二':'1','乙差二':'0',
  '注销后窗口数':'1','当前回甲':'1',
  '状态栏高':'24','导航栏高':'16','挖孔上':'32','键盘高':'320',
- '同值空转差':'0','系统深色':'1','深色家族':'1','是否深色':'1',
- '亮色家族':'0','单选末选中':'1','单选首互斥':'1',
+ '同值空转差':'0','系统深色':'1','深色家族':'3','是否深色':'1',
+ '亮色家族':'2','单选末选中':'1','单选首互斥':'1',
  '平台探针':'通过'}
 bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
 assert not bad, (bad, kv)
@@ -3886,6 +3886,8 @@ cat >"$TMP/hui-theme.t" <<'TEOF'
 
 	@静态
 	方法 启动方法() : 整数
+		打印逻辑([[默认Huxer家族]], 主题.家族选择 == 主题.跟随系统 且 主题.当前家族 == 主题.HUI亮)
+		打印逻辑([[默认Huxer主色]], (主题.主色 & 16777215) == 0X1763EB)
 		主题.设置家族(主题.MD亮)
 		打印逻辑([[MD亮主色]], (主题.主色 & 16777215) == 0X6750A4)
 		打印逻辑([[MD亮背景]], (主题.背景色 & 16777215) == 0XFFFBFE)
@@ -3955,7 +3957,7 @@ kv = {}
 for line in open(sys.argv[1], encoding='utf-8').read().splitlines():
     if '=' in line:
         k, v = line.split('=', 1); kv[k] = v
-exp = {k:'1' for k in ['MD亮主色','MD亮背景','MD亮正文','MD亮禁用','MD涟漪',
+exp = {k:'1' for k in ['默认Huxer家族','默认Huxer主色','MD亮主色','MD亮背景','MD亮正文','MD亮禁用','MD涟漪',
  'MD暗主色','MD暗遮罩','HUI亮主色','HUI亮正文','HUI亮字重','HUI亮阴影',
  '玻璃模糊','HUI暗主色','HUI暗轮廓','嵌套生效','嵌套恢复','逐令牌覆盖',
  '种子主色','种子清除','整型替换','MD按钮派生','MD输入派生','HUI按钮派生',
@@ -3965,7 +3967,7 @@ bad = {k:(kv.get(k),v) for k,v in exp.items() if kv.get(k)!=v}
 assert not bad, (bad, kv)
 PYEOF9
     echo "FAIL C theme probe assertions"; cat "$TMP/hui-theme.out"; exit 1; }
-echo "PASS C theme tokens/nested/seed/style probe (25 assertions)"
+echo "PASS C theme tokens/nested/seed/style probe (27 assertions)"
 
 
 # 阶段 D 性能体积: perf 探针双载体 (旧树无 examples/
