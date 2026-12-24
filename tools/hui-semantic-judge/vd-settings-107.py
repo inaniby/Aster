@@ -34,7 +34,7 @@ import zipfile
 W, H, DPI = 1080, 2400, 420
 HOME = os.path.expanduser("~")
 INBOX = os.path.join(HOME, "phone-verify-inbox", "hui-p0")
-OUT = os.path.join(HOME, "vd-hui-settings-107")
+OUT = os.path.join(HOME, "vd-hui-settings-107b")
 os.makedirs(OUT, exist_ok=True)
 packets = []
 t0 = time.time()
@@ -42,11 +42,11 @@ stop_rec = threading.Event()
 control = None
 display_id = None
 PKGS = [
- ("hui-settings-bridge-activity-1a6bc95e.apk",
-  "com.example.hui_settings", "1a6bc95ed742f1e12f627344d55bc1a251dd3a68aba615b7c49c8e9af836720e",
+ ("hui-settings-bridge-activity-dad04969.apk",
+  "com.example.hui_settings", "dad0496994e3343fe6d0405e4c62dca72857da66da23989d2bf656c166f2d207",
   "settings-bridge-activity"),
- ("hui-settings-bridge-native-a0e4aa51.apk",
-  "com.example.hui_settings", "a0e4aa5183b118714192bce6c11cdbd0039c4c28f8dd24cef910299c53070efe",
+ ("hui-settings-bridge-native-14ebf36c.apk",
+  "com.example.hui_settings", "14ebf36cd694f35dac662497da21f396d23020c0c7c961586814c45384331d1b",
   "settings-bridge-native"),
  ("hui-settings-formal-activity-48bb98b7.apk",
   "com.example.hui_settings", "48bb98b775bcfd56fdcadda09b2d54fc598db1737de9a4fd93159ef864eac09a",
@@ -366,7 +366,8 @@ def frame_evidence(f, tag):
                     and holder.get("wall_ms", 0) >= 1100
                     and frames is not None and frames >= 20
                     and elapsed is not None and elapsed >= 1000
-                    and touch_processed)
+                    and touch_processed
+                    and density > 1.5)
     out = {"frame_ok": frame_ok,
            "program_ok": bool(result.get("ok")),
            "wall_ms": round(holder.get("wall_ms", 0), 1),
@@ -374,7 +375,7 @@ def frame_evidence(f, tag):
            "status_before": status_before,
            "status_after": status_after,
            "touch_processed": touch_processed,
-           "tap_px": [cx, cy]}
+           "tap_px": [cx, cy], "density": density}
     print("FRAME", tag, json.dumps(out, ensure_ascii=False),
           flush=True)
     print("FRAME_OK", tag, frame_ok, flush=True)
@@ -821,13 +822,13 @@ def main():
     ADBD_ORIG = adb("getprop service.adb.tcp.port")
     print("ADBD_ORIG", ADBD_ORIG, flush=True)
     sh("adb", "push", os.path.join(INBOX, "scrcpy-server.jar"),
-       "/data/local/tmp/scrcpy-server-hui107.jar")
+       "/data/local/tmp/scrcpy-server-hui107b.jar")
     sh("adb", "forward", "tcp:27307",
        "localabstract:scrcpy_12345807")
     log = open(os.path.join(OUT, "server.log"), "w")
     server = subprocess.Popen(
         ["adb", "shell",
-         "CLASSPATH=/data/local/tmp/scrcpy-server-hui107.jar "
+         "CLASSPATH=/data/local/tmp/scrcpy-server-hui107b.jar "
          "app_process / com.genymobile.scrcpy.Server 5.1 "
          "log_level=info scid=12345807 tunnel_forward=true "
          "audio=false control=true cleanup=false "
@@ -914,7 +915,7 @@ def main():
             # device104b: 1 packet (session misparsed) must
             # not read as a recorded stream
             record_ok = len(packets) > 1
-            meta = {"session_id": "device107",
+            meta = {"session_id": "device107b",
                     "package": "com.example.hui_settings",
                     "display_id": display_id,
                     "started_at": int(t0),
@@ -941,9 +942,9 @@ def main():
         time.sleep(1)
         server.kill()
         sh("adb", "forward", "--remove", "tcp:27307")
-        adb("rm -f /data/local/tmp/scrcpy-server-hui107.jar")
+        adb("rm -f /data/local/tmp/scrcpy-server-hui107b.jar")
         print("scrcpy107 removed:",
-              adb("ls /data/local/tmp/scrcpy-server-hui107.jar")
+              adb("ls /data/local/tmp/scrcpy-server-hui107b.jar")
               or "(absent)", flush=True)
         try:
             cur = adb("getprop service.adb.tcp.port")

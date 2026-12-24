@@ -2527,7 +2527,7 @@ done
 for needle in "类 HUI桥请求状态" "方法 开始处理请求" \
     "方法 推进请求一帧" "静态开始处理请求行" \
     "静态推进请求一帧" "postDelayed(this, 16)" \
-    "hui bridge program frames="; do
+    "hui bridge program frames=" "窗口.取密度()"; do
     grep -q "$needle" stdlib-t-hui/桥传输.t || {
         echo "FAIL frame transport missing $needle"; exit 1; }
 done
