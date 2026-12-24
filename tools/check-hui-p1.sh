@@ -2301,6 +2301,14 @@ grep -q "SESSION.*0x80000000\|flags != 0x80000000" \
 grep -q '"AUTH", tag, out\["auth_no_token"\]' \
     tools/hui-semantic-judge/vd-settings-104.py || {
     echo "FAIL bridge auth verdict not printed/gated (device105)"; exit 1; }
+# device106 TalkBack: 滑杆须有语义标签来源 (旧示例无
+# 语义标签, TalkBack 只读数值无名, 必 FAIL); 判定脚本
+# 须恢复无障碍 secure 设置并核实。
+grep -q "语义标签=\[\[音量\]\]" examples/hui-settings/main.t || {
+    echo "FAIL slider semantic label source missing (device106)"; exit 1; }
+grep -q "A11Y_RESTORED" \
+    tools/hui-semantic-judge/vd-talkback-106.py || {
+    echo "FAIL talkback judge restore check missing (device106)"; exit 1; }
 python3 - <<'PYEOF' || {
 import ast, hashlib, json, re
 base = "tools/hui-semantic-judge/"
