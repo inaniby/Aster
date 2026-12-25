@@ -208,6 +208,12 @@
     {
      "op": "tap",
      "selector": {
+      "identifier": "settings.light"
+     }
+    },
+    {
+     "op": "tap",
+     "selector": {
       "identifier": "settings.dark-radio"
      }
     },

@@ -521,6 +521,10 @@ def legacy_group(tag, pkg, gid, params):
         "items": ("条目三", "条目索引：2"),
         "bottom": ("发现", "底栏索引：1"),
     }
+    if gid == "dark-radio":
+        # 主题同步: 下拉切 MD暗 已选中深色单选, 直接点按无事件;
+        # 先切浅色再切深色 (与技能 JSON 同口径)
+        legacy_tap_text(tag, pkg, "浅色", scrolls=6)
     if gid in simple:
         text, expect = simple[gid]
         legacy_tap_text(tag, pkg, text,
