@@ -3932,6 +3932,13 @@ if command -v strings >/dev/null 2>&1; then
     grep -aq "hui glass cache hit activity" "$TMP/theme-activity.dex" || {
         echo "FAIL perf activity dex missing glass cache needle"; exit 1; }
     echo "PASS perf glass cache needle activity"
+    # device129 白帧/OOM 回归针: 两遍呈现诊断串在、
+    # 软件层翻转串不在 (旧 dex 反之即旧 FAIL)。
+    grep -aq "hui glass pass count=" "$TMP/theme-activity.dex" || {
+        echo "FAIL white-oom activity dex missing glass pass needle"; exit 1; }
+    if grep -aq "hui glass software layer=" "$TMP/theme-activity.dex"; then
+        echo "FAIL white-oom activity dex still toggles software layer"; exit 1; fi
+    echo "PASS white-oom two-pass no software layer activity"
 fi
 cat >"$TMP/hui-theme.t" <<'TEOF'
 包名 探针.主题
@@ -4564,7 +4571,8 @@ build_verify animprobe examples/hui-animation/main.t
 # 毛玻璃轮改线: anim 预估同增量上调约 2% 头寸。
 # 打磨批 (滚动条淡出/标签页家族口径/图片 SDF 覆盖)
 # 实测 activity 123415, 上调至 124000 留约 0.5% 头寸。
-for spec in "animprobe-activity 127500" "animprobe-native 156000"; do
+# 白帧/OOM 两遍呈现+诊断实测 activity 127546, 上调至 128000。
+for spec in "animprobe-activity 128000" "animprobe-native 156000"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
