@@ -12727,8 +12727,8 @@ struct AsyncTransform {
                        Ty::Ptr, "td_task_new_dedicated");
         ensureExternal(ctx, "td_task_new_await", {Ty::Ptr, Ty::Ptr},
                        Ty::Ptr, "td_task_new_await");
-        ensureExternal(ctx, "td_jni_delete_global_ref_current", {Ty::Ptr},
-                       Ty::Void, "td_jni_delete_global_ref_current");
+        ensureExternal(ctx, "__aster_cn_t_delete_global_ref", {Ty::Ptr},
+                       Ty::Void, "__aster_cn_t_delete_global_ref");
         ensureExternal(ctx, "free", {Ty::Ptr}, Ty::Void, "free");
         ensureExternal(ctx, "td_task_finish", {Ty::Ptr}, Ty::Void,
                        "td_task_finish");
@@ -12974,7 +12974,8 @@ struct AsyncTransform {
                 // P7g: failure carries the exception message
                 // (class: getMessage, captured by the bootstrap
                 // into the TLS slot), not only code -15. The
-                // throwable global ref is deleted, not leaked.
+                // throwable global-ref acquisition is
+                // released, not leaked.
                 failBody.push_back(mkLetStmt(
                     "__aster_cn_await_fail_msg", Ty::Ptr,
                     mkCall("__aster_cn_t_exc_message_get", pos),
@@ -12983,7 +12984,7 @@ struct AsyncTransform {
                     "__aster_cn_await_fail_obj", Ty::Ptr,
                     mkCall("__aster_cn_t_exc_take", pos), pos));
                 {
-                    E del = mkCall("td_jni_delete_global_ref_current",
+                    E del = mkCall("__aster_cn_t_delete_global_ref",
                                    pos);
                     del->args.push_back(mkVar(
                         "__aster_cn_await_fail_obj", pos));

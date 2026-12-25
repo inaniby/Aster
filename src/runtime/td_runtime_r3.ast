@@ -1075,6 +1075,7 @@ fn td_jni_init_cache() : void {
             td_panic("jni cache init: FindClass failed", 0, 0);
         }
         let global: ptr = td_jni_new_global_ref(env, cls);
+        td_jni_delete_local_ref(env, cls);
         if (global == ptr(0)) {
             td_jni_describe_exception(env);
             td_panic("jni cache init: NewGlobalRef failed", 0, 0);

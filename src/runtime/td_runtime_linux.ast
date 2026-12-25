@@ -152,6 +152,7 @@ fn memcpy(dst: ptr, src: ptr, n: i64) : ptr {
 }
 fn free(p: ptr) : void { if (p == ptr(0)) { return; } }
 fn td_jni_delete_global_ref_current(p: ptr) : void { if (p == ptr(0)) { return; } }
+fn __aster_cn_t_delete_global_ref(p: ptr) : void { if (p == ptr(0)) { return; } }
 fn td_strlen(s: ptr) : i64 {
     if (s == ptr(0)) { return 0; }
     let i: i64 = 0;

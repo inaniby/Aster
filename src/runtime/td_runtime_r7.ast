@@ -1844,6 +1844,16 @@ fn td_js_interface_hold(instance: ptr) : i32 {
     }
     let env: ptr = td_jni_env();
     if (env == ptr(0)) { td_log(1, "js interface hold: no JNIEnv"); return 0; }
+    let held_i: i32 = 0;
+    while (held_i < g_td_js_interface_count) {
+        let held: ptr = load_ptr(td_rt_at7(
+            ptr(&g_td_js_interfaces[0]), i64(held_i) * 8));
+        if (held != ptr(0) &&
+            td_jni_is_same_object(env, held, instance) != 0) {
+            return 1;
+        }
+        held_i = held_i + 1;
+    }
     let global: ptr = td_jni_new_global_ref(env, instance);
     if (global == ptr(0)) {
         td_jni_describe_exception(env);
