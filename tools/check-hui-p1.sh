@@ -4434,14 +4434,14 @@ cat >"$TMP/hui-p2b.t" <<'TEOF'
 		变量 导航 : 导航面板 = 创建 导航面板
 		导航.选项 = [[首页|文件|设置]]
 		导航.展开 = 假
-		变量 导航宽 : 逻辑型 = 导航.测量内容宽度(0.0) == 80.0 且 导航.取语义子项总数() == 3
+		变量 导航宽 : 逻辑型 = 导航.测量内容宽度(0.0) == 72.0 且 导航.取语义子项总数() == 3
 		导航.展开 = 真
 		导航.排布(0.0, 0.0, 260.0, 224.0)
-		导航.处理触摸(HUI触摸.按下, 130.0, 84.0)
-		导航.处理触摸(HUI触摸.抬起, 130.0, 84.0)
+		导航.处理触摸(HUI触摸.按下, 130.0, 60.0)
+		导航.处理触摸(HUI触摸.抬起, 130.0, 60.0)
 		变量 导航选一 : 逻辑型 = 导航.选中索引 == 1
-		导航.处理触摸(HUI触摸.按下, 130.0, 140.0)
-		导航.处理触摸(HUI触摸.抬起, 130.0, 140.0)
+		导航.处理触摸(HUI触摸.按下, 130.0, 100.0)
+		导航.处理触摸(HUI触摸.抬起, 130.0, 100.0)
 		打印逻辑([[导航面板]], 导航宽 且 导航选一 且 导航.选中索引 == 2)
 		变量 抽屉 : 抽屉布局 = 创建 抽屉布局
 		变量 内容 : 文本组件 = 创建 文本组件
@@ -5102,7 +5102,7 @@ cat >"$TMP/hui-polish2.t" <<'TEOF'
 		主题.设置家族(主题.MD亮)
 		变量 栏二 : 底栏 = 新底栏()
 		打印整数([[MD测高]], (栏二.测量内容高度(914.0) : 整数))
-		栏二.排布(0.0, 826.0, 411.0, 88.0)
+		栏二.排布(0.0, 810.0, 411.0, 104.0)
 		控制台.输出行([[段=MD底栏]])
 		栏二.绘制(画布)
 		打印整数([[MD语义首左]], (栏二.取语义子项左(0) : 整数))
@@ -5186,8 +5186,8 @@ def eq(k, want):
 for k, w in [('HUI测高',94),('HUI语义首左',13),('HUI语义槽宽',128),
              ('HUI边距命中',-1),('HUI顶边距命中',-1),('HUI首槽命中',0),
              ('HUI底边距命中',-1),('HUI样式高',62),('HUI样式图标',20),
-             ('HUI样式指示主色',1),('键盘测高',70),('MD测高',88),
-             ('MD语义首左',0),('MD边距命中',0),('MD键盘测高',64),
+             ('HUI样式指示主色',1),('键盘测高',70),('MD测高',104),
+             ('MD语义首左',0),('MD边距命中',0),('MD键盘测高',80),
              ('抽屉子背景恢复',1)]:
     eq(k, w)
 def has(sec, kind, x, y, w, h, r=None):
@@ -5211,7 +5211,7 @@ if not has('HUI胶囊','圆角',13,829,128,52,26):
 if has('HUI胶囊','矩形',0,820,411,1):
     fails.append('HUI胶囊仍有贴底分隔线')
 # MD bar: full-width opaque, no glass
-if not has('MD底栏','矩形',0,826,411,88):
+if not has('MD底栏','矩形',0,810,411,104):
     fails.append(f"MD底栏非贴底 {secs.get('MD底栏')}")
 if any(s[0]=='玻璃' for s in secs.get('MD底栏',[])):
     fails.append('MD底栏不应玻璃')
@@ -5233,5 +5233,165 @@ print('PASS polish2 probe (capsule/keyboard/drawer-glass)')
 PYEOF
     echo "FAIL polish2 probe assertions"; cat "$TMP/hui-polish2.out"; exit 1; }
 echo "PASS polish2 floating capsule/keyboard-resize/drawer-glass probe"
+
+# 打磨三 (2026-12-25): 底栏/导航面板选中药丸弹簧
+# 滑动 (上游 sliding_indicator+HuxerSpring 440/0.82,
+# 减少动效瞬时) + 导航面板行高家族口径 (HUI40/
+# 边距12x2, MD56/12x4) + MD 底栏高80/次容器指示
+# 64x32 居中。记录画布+虚拟时钟探针只用既有 API,
+# 旧树同探针 FAIL (药丸瞬时到槽/面板行高56/MD64)。
+cat >"$TMP/hui-polish3.t" <<'TEOF'
+包名 探针.打磨三
+
+类 记录画布 : HUI画布
+	方法 打印形(名 : 文本, 左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 半径 : 小数, 色 : 整数)
+		控制台.输出行(名 + [[ ]] + (左位 : 整数).到文本() + [[ ]] + (上位 : 整数).到文本() + [[ ]] + (宽 : 整数).到文本() + [[ ]] + (高 : 整数).到文本() + [[ ]] + (半径 : 整数).到文本() + [[ ]] + 色.到文本())
+	结束 方法
+	方法 画矩形(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 画笔 : HUI画笔)
+		打印形([[矩形]], 左位, 上位, 宽, 高, 0.0, 画笔.颜色值)
+	结束 方法
+	方法 画圆角矩形(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 横半径 : 小数, 纵半径 : 小数, 画笔 : HUI画笔)
+		打印形([[圆角]], 左位, 上位, 宽, 高, 横半径, 画笔.颜色值)
+	结束 方法
+	方法 画毛玻璃(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 半径 : 小数, 模糊 : 小数, 面色 : 整数)
+		打印形([[玻璃]], 左位, 上位, 宽, 高, 半径, 面色)
+	结束 方法
+结束 类
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 画布 : 记录画布 = 创建 记录画布
+		HUI动画时钟.设置虚拟模式(真)
+		主题.设置家族(主题.HUI亮)
+		HUI平台.设置边距(HUI平台.边距_导航栏, 0.0, 0.0, 0.0, 24.0)
+		HUI平台.设置边距(HUI平台.边距_键盘, 0.0, 0.0, 0.0, 0.0)
+		变量 栏 : 底栏 = 创建 底栏
+		栏.选项文本 = [[首页|发现|我的]]
+		栏.图标名数组 = {[[主页]], [[搜索]], [[人物]]}
+		栏.选中索引 = 0
+		栏.排布(0.0, 820.0, 411.0, 94.0)
+		控制台.输出行([[段=底栏初始]])
+		栏.绘制(画布)
+		栏.选中索引 = 2
+		HUI动画时钟.推进(50.0)
+		控制台.输出行([[段=底栏途中]])
+		栏.绘制(画布)
+		HUI动画时钟.推进(2000.0)
+		控制台.输出行([[段=底栏落定]])
+		栏.绘制(画布)
+		主题.设置减少动效(真)
+		栏.选中索引 = 0
+		控制台.输出行([[段=底栏减动效]])
+		栏.绘制(画布)
+		主题.设置减少动效(假)
+		主题.设置家族(主题.MD亮)
+		变量 栏二 : 底栏 = 创建 底栏
+		栏二.选项文本 = [[首页|发现|我的]]
+		栏二.图标名数组 = {[[主页]], [[搜索]], [[人物]]}
+		栏二.选中索引 = 0
+		打印整数([[MD样式高]], (主题样式.取底栏样式().高度 : 整数))
+		变量 指示对 : 整数 = 0
+		如果 主题样式.取底栏样式().选中指示色 == 主题.次容器色 则
+			指示对 = 1
+		结束 如果
+		打印整数([[MD指示次容器]], 指示对)
+		栏二.排布(0.0, 810.0, 411.0, 104.0)
+		控制台.输出行([[段=MD底栏三]])
+		栏二.绘制(画布)
+		主题.设置家族(主题.HUI亮)
+		变量 面板 : 导航面板 = 创建 导航面板
+		面板.选项 = [[首页|文件|设置|关于]]
+		面板.选中索引 = 0
+		打印整数([[面板HUI测高]], (面板.测量内容高度(914.0) : 整数))
+		打印整数([[面板HUI测宽]], (面板.测量内容宽度(914.0) : 整数))
+		面板.排布(0.0, 0.0, 280.0, 200.0)
+		控制台.输出行([[段=面板初始]])
+		面板.绘制(画布)
+		面板.选中索引 = 2
+		HUI动画时钟.推进(50.0)
+		控制台.输出行([[段=面板途中]])
+		面板.绘制(画布)
+		HUI动画时钟.推进(2000.0)
+		控制台.输出行([[段=面板落定]])
+		面板.绘制(画布)
+		打印整数([[面板语义行上]], (面板.取语义子项上(2) : 整数))
+		打印整数([[面板语义行高]], (面板.取语义子项高(2) : 整数))
+		主题.设置家族(主题.MD亮)
+		变量 面板二 : 导航面板 = 创建 导航面板
+		面板二.选项 = [[首页|文件|设置|关于]]
+		面板二.选中索引 = 0
+		打印整数([[面板MD测高]], (面板二.测量内容高度(914.0) : 整数))
+		打印整数([[面板MD测宽]], (面板二.测量内容宽度(914.0) : 整数))
+		面板二.排布(0.0, 0.0, 280.0, 240.0)
+		控制台.输出行([[段=MD面板]])
+		面板二.绘制(画布)
+		HUI平台.设置边距(HUI平台.边距_导航栏, 0.0, 0.0, 0.0, 0.0)
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-polish3.t" -o "$TMP/hui-polish3" \
+    >"$TMP/hui-polish3.build.log" 2>&1 || {
+    echo "FAIL polish3 probe build"; tail -5 "$TMP/hui-polish3.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-polish3" >"$TMP/hui-polish3.out" 2>&1 || {
+    echo "FAIL polish3 probe run"; cat "$TMP/hui-polish3.out"; exit 1; }
+python3 - "$TMP/hui-polish3.out" <<'PYEOF' || {
+import sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+kv = {}; secs = {}; cur = None
+for ln in lines:
+    if ln.startswith('段='):
+        cur = ln[2:]; secs[cur] = []
+    elif '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+    elif cur:
+        p = ln.split()
+        if len(p) == 7:
+            secs[cur].append((p[0],) + tuple(int(x) for x in p[1:]))
+fails = []
+def eq(k, want):
+    if kv.get(k) != str(want):
+        fails.append(f'{k}={kv.get(k)} want {want}')
+for k, w in [('MD样式高',80),('MD指示次容器',1),('面板HUI测高',160),
+             ('面板HUI测宽',240),('面板语义行上',80),('面板语义行高',40),
+             ('面板MD测高',224),('面板MD测宽',256)]:
+    eq(k, w)
+def pill(sec, w, h):
+    return [s for s in secs.get(sec, []) if s[0]=='圆角' and s[3]==w and s[4]==h]
+for sec, lo, hi in [('底栏初始',13,13),('底栏途中',14,268),
+                    ('底栏落定',269,269),('底栏减动效',13,13)]:
+    ps = pill(sec,128,52)
+    if not ps or not (lo <= ps[0][1] <= hi):
+        fails.append(f'{sec} 药丸 {ps} want x {lo}..{hi}')
+if not any(s[0]=='圆角' and s[1]==36 and s[2]==824 and s[3]==64 and s[4]==32
+           for s in secs.get('MD底栏三', [])):
+    fails.append(f"MD指示 {secs.get('MD底栏三')}")
+for sec, lo, hi in [('面板初始',2,2),('面板途中',3,81),('面板落定',82,82)]:
+    ps = pill(sec,256,36)
+    if not ps or not (lo <= ps[0][2] <= hi) or ps[0][1] != 12:
+        fails.append(f'{sec} 药丸 {ps} want y {lo}..{hi} x12')
+if not any(s[0]=='圆角' and s[1]==12 and s[2]==4 and s[3]==256 and s[4]==48
+           for s in secs.get('MD面板', [])):
+    fails.append(f"MD面板药丸 {secs.get('MD面板')}")
+if fails:
+    print('FAIL polish3 probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS polish3 probe (sliding pill/pane rows/MD bar 80)')
+PYEOF
+    echo "FAIL polish3 probe assertions"; cat "$TMP/hui-polish3.out"; exit 1; }
+echo "PASS polish3 sliding-pill/pane-rows/MD-bar80 probe"
 
 echo "check-hui-p1 PASS"
