@@ -3928,6 +3928,10 @@ if command -v strings >/dev/null 2>&1; then
         done
     done
     echo "PASS C status-bar offset needles both carriers"
+    # perf: 安卓玻璃缓存命中日志针 (旧包 dex 无此串)
+    grep -aq "hui glass cache hit activity" "$TMP/theme-activity.dex" || {
+        echo "FAIL perf activity dex missing glass cache needle"; exit 1; }
+    echo "PASS perf glass cache needle activity"
 fi
 cat >"$TMP/hui-theme.t" <<'TEOF'
 包名 探针.主题
@@ -4074,9 +4078,13 @@ build_verify perfprobe examples/hui-perf/main.t
 # 125333/152583。
 # judge125 三合并: 线取 JNI 线 (含打磨二增量后 settings
 # 头寸约 1.4%, 合并实测超线再具名改线, 不静默)。
+# perf 轮改线 (2026-12-25 卡顿治理): 玻璃 backdrop
+# 缓存 (双载体) + 安卓硬件直绘出口 + 无障碍门控 +
+# 画笔 diff + 度量缓存进设置包, 实测 settings
+# 161647/191725, 预算留约 2% 头寸具名上调。
 for spec in "counter-activity 96700" "counter-native 124600" \
-    "settings-activity 160000" "settings-native 190800" \
-    "perfprobe-activity 118000" "perfprobe-native 141500"; do
+    "settings-activity 165000" "settings-native 195600" \
+    "perfprobe-activity 122000" "perfprobe-native 145100"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4299,7 +4307,8 @@ build_verify p2probe examples/hui-p2/main.t
 # 线同步上调约 2% 头寸, 不静默超线。
 # 毛玻璃轮改线: p2 实测 139784/165179。
 # AA 轮改线: p2 实测 140644/168701, 预算约 2% 头寸。
-for spec in "p2probe-activity 146500" "p2probe-native 175100"; do
+# perf 轮改线: p2 实测 146850/175122 (玻璃缓存等增量)。
+for spec in "p2probe-activity 149800" "p2probe-native 178700"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -5387,11 +5396,17 @@ for k, w in [('MD样式高',80),('MD指示次容器',1),('面板HUI测高',160),
     eq(k, w)
 def pill(sec, w, h):
     return [s for s in secs.get(sec, []) if s[0]=='圆角' and s[3]==w and s[4]==h]
-for sec, lo, hi in [('底栏初始',13,13),('底栏途中',14,268),
+for sec, lo, hi in [('底栏初始',13,13),
                     ('底栏落定',269,269),('底栏减动效',13,13)]:
     ps = pill(sec,128,52)
     if not ps or not (lo <= ps[0][1] <= hi):
         fails.append(f'{sec} 药丸 {ps} want x {lo}..{hi}')
+# perf 合并液态后途中为拉伸形 (宽>128 高<52, x 在途中),
+# liquid 分支同探针实测 177x43 x66, 旧 128x52 断言失效。
+ps = [s for s in secs.get('底栏途中', [])
+      if s[0]=='圆角' and s[3]>128 and s[4]<52 and s[3]<300]
+if not ps or not (14 <= ps[0][1] <= 268):
+    fails.append(f'底栏途中 液态药丸 {ps} want stretched x 14..268')
 if not any(s[0]=='圆角' and s[1]==36 and s[2]==824 and s[3]==64 and s[4]==32
            for s in secs.get('MD底栏三', [])):
     fails.append(f"MD指示 {secs.get('MD底栏三')}")
@@ -5667,5 +5682,128 @@ print('PASS liquid probe (drag follow/stretch/rubber/snap)')
 PYEOF
     echo "FAIL liquid probe assertions"; cat "$TMP/hui-liquid.out"; exit 1; }
 echo "PASS liquid capsule drag probe"
+
+
+# perf (2026-12-25 卡顿轮): 内容代次动画/内容分离 +
+# 无障碍门控判定 + 度量缓存 + 原生玻璃缓存命中像素
+# 等价/内容变化失效。旧树无 内容代次/玻璃缓存 字段,
+# 同探针编译失败即旧 FAIL。
+cat >"$TMP/hui-perf.t" <<'TEOF'
+包名 探针.性能回归
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 拷贝像素(源 : 整数[], 目标 : 整数[])
+		变量 i : 整数 = 0
+		循环(i < 取数组长度(源))
+			目标[i] = 源[i]
+			i = i + 1
+		结束 循环
+	结束 方法
+	@静态
+	方法 像素差(甲 : 整数[], 乙 : 整数[]) : 整数
+		变量 差 : 整数 = 0
+		变量 i : 整数 = 0
+		循环(i < 取数组长度(甲))
+			如果 甲[i] != 乙[i] 则
+				差 = 差 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		返回 差
+	结束 方法
+	@静态
+	方法 启动方法() : 整数
+		HUI动画时钟.设置虚拟模式(真)
+		主题.设置家族(主题.HUI亮)
+		// 内容代次: 动画落值不增, 内容标脏增
+		变量 栏 : 底栏 = 创建 底栏
+		栏.选项文本 = [[首页|发现|我的]]
+		栏.图标名数组 = {[[主页]], [[搜索]], [[人物]]}
+		栏.选中索引 = 0
+		栏.排布(0.0, 820.0, 411.0, 94.0)
+		变量 内容0 : 整数 = 组件基类.内容代次
+		栏.应用动画值(HUI动画属性.选中指示器, 0.5)
+		打印整数([[动画内容增]], 组件基类.内容代次 - 内容0)
+		栏.标记绘制脏()
+		打印整数([[内容标脏增]], 组件基类.内容代次 - 内容0)
+		// 无障碍门控判定
+		打印整数([[门控未变]], HUI无障碍门控.判定(假, 真, 1000, 1010))
+		打印整数([[门控连续延后]], HUI无障碍门控.判定(真, 真, 1000, 1010))
+		打印整数([[门控到期同步]], HUI无障碍门控.判定(真, 真, 1000, 1100))
+		打印整数([[门控非连续同步]], HUI无障碍门控.判定(真, 假, 1000, 1010))
+		打印整数([[门控首同步]], HUI无障碍门控.判定(真, 真, 0, 1010))
+		// 度量缓存: 同字号二次命中
+		变量 高1 : 小数 = HUI绘制工具.测量文本高度(15.0, 假)
+		变量 命中0 : 整数 = HUI绘制工具.度量缓存命中
+		变量 高2 : 小数 = HUI绘制工具.测量文本高度(15.0, 假)
+		变量 升 : 小数 = HUI绘制工具.测量文本上升(15.0, 假)
+		打印整数([[度量命中增]], HUI绘制工具.度量缓存命中 - 命中0)
+		// 玻璃缓存: 同场景二绘命中且像素等价; 内容变化失效重算
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(480, 360, 2.0, 0, 0)
+		变量 数据 : 整数[] = 画布.取像素()
+		变量 快照 : 整数[480 * 360]
+		变量 笔 : HUI画笔 = HUI绘制工具.配置画笔(0XFFE53935, 12.0, 假)
+		画布.填充(主题.背景色)
+		画布.画矩形(0.0, 100.0, 240.0, 60.0, 笔)
+		画布.画毛玻璃(16.0, 110.0, 208.0, 48.0, 24.0, 主题.玻璃模糊栏, 主题.浮层背景色)
+		拷贝像素(数据, 快照)
+		打印整数([[玻璃未命中一]], 画布.玻璃缓存未命中数)
+		画布.填充(主题.背景色)
+		画布.画矩形(0.0, 100.0, 240.0, 60.0, 笔)
+		画布.画毛玻璃(16.0, 110.0, 208.0, 48.0, 24.0, 主题.玻璃模糊栏, 主题.浮层背景色)
+		打印整数([[玻璃命中二]], 画布.玻璃缓存命中数)
+		打印整数([[玻璃缓存像素差]], 像素差(快照, 数据))
+		栏.标记绘制脏()
+		画布.填充(主题.背景色)
+		变量 笔二 : HUI画笔 = HUI绘制工具.配置画笔(0XFF1E88E5, 12.0, 假)
+		画布.画矩形(0.0, 100.0, 240.0, 60.0, 笔二)
+		画布.画毛玻璃(16.0, 110.0, 208.0, 48.0, 24.0, 主题.玻璃模糊栏, 主题.浮层背景色)
+		打印整数([[玻璃失效未命中]], 画布.玻璃缓存未命中数)
+		打印整数([[玻璃失效像素差]], 像素差(快照, 数据))
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-perf.t" -o "$TMP/hui-perf" \
+    >"$TMP/hui-perf.build.log" 2>&1 || {
+    echo "FAIL perf probe build"; tail -5 "$TMP/hui-perf.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-perf" >"$TMP/hui-perf.out" 2>&1 || {
+    echo "FAIL perf probe run"; cat "$TMP/hui-perf.out"; exit 1; }
+python3 - "$TMP/hui-perf.out" <<'PYEOF' || {
+import sys
+kv = {}
+for ln in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+fails = []
+for k, w in [('动画内容增',0),('内容标脏增',1),('门控未变',0),
+             ('门控连续延后',2),('门控到期同步',1),
+             ('门控非连续同步',1),('门控首同步',1),
+             ('度量命中增',2),('玻璃未命中一',1),
+             ('玻璃命中二',1),('玻璃缓存像素差',0),
+             ('玻璃失效未命中',2)]:
+    if kv.get(k) != str(w):
+        fails.append(f'{k}={kv.get(k)} want {w}')
+if not kv.get('玻璃失效像素差') or int(kv['玻璃失效像素差']) <= 0:
+    fails.append(f"玻璃失效像素差={kv.get('玻璃失效像素差')} want >0")
+if fails:
+    print('FAIL perf probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS perf probe (content-gen/gate/metric/glass-cache)')
+PYEOF
+    echo "FAIL perf probe assertions"; cat "$TMP/hui-perf.out"; exit 1; }
+echo "PASS perf content-gen/gate/glass-cache probe"
 
 echo "check-hui-p1 PASS"
