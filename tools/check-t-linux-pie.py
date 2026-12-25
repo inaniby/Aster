@@ -42,6 +42,24 @@ for _, flags, off, vaddr, filesz, memsz, align in loads:
     assert filesz <= memsz
 assert any(f & 1 and v <= e_entry < v + m for _, f, _, v, _, m, _ in loads), \
     "entry not inside an executable PT_LOAD"
+# PT_LOAD page ranges (16 KB pages) with different permissions must
+# not overlap: the loader maps segments in order, so a later
+# read-only segment sharing the writable segment's tail page (the
+# .bss tail past .data's file end) remaps that page read-only and
+# writes to tail globals fault (2026-12-25 semantic-probe crash:
+# .rela.dyn PT_LOAD started on the page .bss ended in).
+PAGE = 16384
+for i in range(len(loads)):
+    for j in range(i + 1, len(loads)):
+        _, fi, _, vi, _, mi, _ = loads[i]
+        _, fj, _, vj, _, mj, _ = loads[j]
+        if fi == fj or mi == 0 or mj == 0:
+            continue
+        pi = (vi // PAGE, (vi + mi - 1) // PAGE)
+        pj = (vj // PAGE, (vj + mj - 1) // PAGE)
+        assert pi[1] < pj[0] or pj[1] < pi[0], (
+            f"PT_LOAD page overlap with different flags: "
+            f"[{vi:#x}+{mi:#x} f={fi}] vs [{vj:#x}+{mj:#x} f={fj}]")
 for _, _, off, vaddr, filesz, memsz, align in by_type.get(7, []):  # PT_TLS
     assert filesz <= memsz, "PT_TLS p_filesz exceeds p_memsz"
     assert align and align & (align - 1) == 0, f"PT_TLS p_align={align} is not a power of two"

@@ -353,10 +353,19 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
     const uint64_t debugAbbrevOff=hasDebugInfo?alignUp(afterDebugLine,8):0;
     const uint64_t debugInfoOff=hasDebugInfo?alignUp(debugAbbrevOff+debugAbbrev.size(),8):0;
     const uint64_t afterDebugInfo=hasDebugInfo?debugInfoOff+debugInfo.size():afterDebugLine;
+    // Loaded tail: .bss/.tbss occupy address space past the last file
+    // byte, so a later read-only PT_LOAD (.eh_frame/.rela.dyn) placed
+    // from the file tail alone can start on the very page the
+    // writable segment's memsz ends in; the loader maps it after the
+    // RW segment and that page turns read-only, faulting writes to
+    // tail globals (2026-12-25: HUI semantic probe, .rela.dyn at
+    // 0x70000 over .bss ending 0x70028). Loaded sections therefore
+    // start past the data segment's memory end, not its file end.
+    const uint64_t loadedTail=hasData?std::max(afterDebugInfo,dataMemEnd-base):afterDebugInfo;
     // The unwind table has to be readable at run time, so it rides in a PT_LOAD
     // of its own — a PT_GNU_EH_FRAME that pointed outside every loadable
     // segment would be invisible to an unwinder that maps the image.
-    const uint64_t ehFrameOff=hasEhFrame?alignUp(afterDebugInfo,pageSize):0,ehFrameVaddr=hasEhFrame?base+ehFrameOff:0;
+    const uint64_t ehFrameOff=hasEhFrame?alignUp(loadedTail,pageSize):0,ehFrameVaddr=hasEhFrame?base+ehFrameOff:0;
     const uint64_t ehFrameHdrOff=hasEhFrame?alignUp(ehFrameOff+ehFrame.size(),8):0,ehFrameHdrVaddr=hasEhFrame?base+ehFrameHdrOff:0;
     // An FDE says where its function is with a displacement from the field that
     // says it, so the table has to be at its final address before a single one
@@ -386,14 +395,14 @@ void writeElfBytes(const std::string& path,const std::vector<uint8_t>& text,uint
             ehPut32(ehFrameHdr,(uint32_t)((int64_t)(ehFrameVaddr+e.second)-(int64_t)ehFrameHdrVaddr));
         }
     }
-    const uint64_t ehFrameEnd=hasEhFrame?ehFrameHdrOff+ehFrameHdr.size():afterDebugInfo;
+    const uint64_t ehFrameEnd=hasEhFrame?ehFrameHdrOff+ehFrameHdr.size():loadedTail;
     // .rela.dyn rides in its own read-only PT_LOAD past every other
     // loaded byte, so no existing address moves however many
     // RELATIVE relocations the program carries.
     const uint64_t relaDynOff=hasRela?alignUp(ehFrameEnd,pageSize):0;
     const uint64_t relaDynSize=uint64_t(pieRelocs.size()+pieImports.size())*24;
     const uint64_t relaDynEnd=hasRela?relaDynOff+relaDynSize:ehFrameEnd;
-    const uint64_t symOff=alignUp(relaDynEnd,8),symSize=uint64_t(st.syms.size())*sizeof(Sym);
+    const uint64_t symOff=alignUp((hasRela||hasEhFrame)?relaDynEnd:afterDebugInfo,8),symSize=uint64_t(st.syms.size())*sizeof(Sym);
     const uint64_t strOff=symOff+symSize,shstrOff=strOff+st.strtab.size();
     const uint64_t shoff=alignUp(shstrOff+shstr.size(),8);
     const uint16_t phnum=(uint16_t)(1+(hasRodataSection?1:0)+(hasData?1:0)+(hasTlsSection?1:0)+(hasEhFrame?2:0)+(hasDynamic?2:0)+(hasInterp?1:0)+(hasRela?1:0));
