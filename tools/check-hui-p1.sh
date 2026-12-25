@@ -5561,4 +5561,111 @@ PYEOF2
     echo "FAIL polish4 probe assertions"; cat "$TMP/hui-polish4.out"; exit 1; }
 echo "PASS polish4 virtual-list/grid blit probe"
 
+# 胶囊拖动液态过渡探针 (2026-12-25 用户指出上游胶囊
+# 可拖): 跟手位移/速度拉伸挤压/橡皮筋/松手吸附。
+# 旧代码移动只取消按下, 药丸不动不拉伸 -> FAIL。
+cat >"$TMP/hui-liquid.t" <<'TEOF'
+包名 探针.液态胶囊
+类 记录画布二 : HUI画布
+	方法 打印形(名 : 文本, 左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 色 : 整数)
+		控制台.输出行(名 + [[ ]] + (左位 : 整数).到文本() + [[ ]] + (上位 : 整数).到文本() + [[ ]] + (宽 : 整数).到文本() + [[ ]] + (高 : 整数).到文本() + [[ ]] + 色.到文本())
+	结束 方法
+	方法 画圆角矩形(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 横半径 : 小数, 纵半径 : 小数, 画笔 : HUI画笔)
+		打印形([[圆角]], 左位, 上位, 宽, 高, 画笔.颜色值)
+	结束 方法
+	方法 画毛玻璃(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 半径 : 小数, 模糊 : 小数, 面色 : 整数)
+		打印形([[玻璃]], 左位, 上位, 宽, 高, 面色)
+	结束 方法
+结束 类
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		变量 画布 : 记录画布二 = 创建 记录画布二
+		HUI动画时钟.设置虚拟模式(真)
+		主题.设置家族(主题.HUI亮)
+		HUI平台.设置边距(HUI平台.边距_导航栏, 0.0, 0.0, 0.0, 24.0)
+		HUI平台.设置边距(HUI平台.边距_键盘, 0.0, 0.0, 0.0, 0.0)
+		变量 栏 : 底栏 = 创建 底栏
+		栏.选项文本 = [[首页|发现|我的]]
+		栏.图标名数组 = {[[主页]], [[搜索]], [[人物]]}
+		栏.选中索引 = 0
+		栏.排布(0.0, 820.0, 411.0, 94.0)
+		栏.绘制(画布)
+		栏.处理触摸(HUI触摸.按下, 77.0, 855.0)
+		HUI动画时钟.推进(16.0)
+		栏.处理触摸(HUI触摸.移动, 107.0, 855.0)
+		HUI动画时钟.推进(16.0)
+		栏.处理触摸(HUI触摸.移动, 141.0, 855.0)
+		控制台.输出行([[段=拖动中]])
+		栏.绘制(画布)
+		HUI动画时钟.推进(300.0)
+		栏.处理触摸(HUI触摸.移动, 141.0, 855.0)
+		栏.处理触摸(HUI触摸.抬起, 141.0, 855.0)
+		控制台.输出行([[拖后选中=]] + 栏.选中索引.到文本())
+		HUI动画时钟.推进(2000.0)
+		控制台.输出行([[段=吸附落定]])
+		栏.绘制(画布)
+		栏.处理触摸(HUI触摸.按下, 205.0, 855.0)
+		HUI动画时钟.推进(16.0)
+		栏.处理触摸(HUI触摸.移动, 60.0, 855.0)
+		控制台.输出行([[段=橡皮筋]])
+		栏.绘制(画布)
+		栏.处理触摸(HUI触摸.取消, 60.0, 855.0)
+		HUI动画时钟.推进(2000.0)
+		控制台.输出行([[段=取消回槽]])
+		栏.绘制(画布)
+		控制台.输出行([[取消后选中=]] + 栏.选中索引.到文本())
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-liquid.t" -o "$TMP/hui-liquid" \
+    >"$TMP/hui-liquid.build.log" 2>&1 || {
+    echo "FAIL liquid probe build"; tail -5 "$TMP/hui-liquid.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-liquid" >"$TMP/hui-liquid.out" 2>&1 || {
+    echo "FAIL liquid probe run"; cat "$TMP/hui-liquid.out"; exit 1; }
+python3 - "$TMP/hui-liquid.out" <<'PYEOF' || {
+import sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+kv = {}; secs = {}; cur = None
+for ln in lines:
+    if ln.startswith('段='):
+        cur = ln[2:]; secs[cur] = []
+    elif '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+    elif cur:
+        p = ln.split()
+        if len(p) == 6:
+            secs[cur].append((p[0],) + tuple(int(x) for x in p[1:]))
+fails = []
+# 药丸 = 主色圆角形中高 30..60 者 (胶囊玻璃另列)
+def pills(sec):
+    return [s for s in secs.get(sec, []) if s[0]=='圆角' and 30 <= s[4] <= 60]
+drag = pills('拖动中')
+if not drag or not (30 <= drag[0][1] <= 90 and drag[0][3] > 140 and drag[0][4] < 52):
+    fails.append(f'拖动中药丸 {drag} want 跟手x30..90 拉伸宽>140 挤压高<52')
+for sec, x in [('吸附落定',141),('取消回槽',141)]:
+    ps = [s for s in pills(sec) if s[3]==128 and s[4]==52]
+    if not ps or ps[0][1] != x:
+        fails.append(f'{sec} 药丸 {ps} want x{x} 128x52')
+rub = pills('橡皮筋')
+if not rub or not (-60 <= rub[0][1] < 13):
+    fails.append(f'橡皮筋药丸 {rub} want x -60..12')
+for k in ['拖后选中','取消后选中']:
+    if kv.get(k) != '1':
+        fails.append(f'{k}={kv.get(k)} want 1')
+if fails:
+    print('FAIL liquid probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS liquid probe (drag follow/stretch/rubber/snap)')
+PYEOF
+    echo "FAIL liquid probe assertions"; cat "$TMP/hui-liquid.out"; exit 1; }
+echo "PASS liquid capsule drag probe"
+
 echo "check-hui-p1 PASS"
