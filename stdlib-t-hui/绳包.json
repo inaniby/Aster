@@ -15,8 +15,8 @@
     },
     {
       "path": "源代码/主题.t",
-      "bytes": 34730,
-      "sha256": "5fbae3dbaef4749faa9f8615ea7961be8ed002bc51ab34a9b5403ad0e602c9df"
+      "bytes": 37939,
+      "sha256": "094ce4343b705e604af7871af6e37c036c2ee14e101c995ba4691f14ca2daf8f"
     },
     {
       "path": "源代码/光栅.t",
@@ -65,13 +65,13 @@
     },
     {
       "path": "源代码/平台桥.t",
-      "bytes": 152627,
-      "sha256": "0fb25b94b3db9b58a60514b1b5cdf2421fd51b2720c15efdcd18292af5833140"
+      "bytes": 153484,
+      "sha256": "b78daf94ba7eda456f315b2102b758cca53d54acda2519d1e25435601506d9fa"
     },
     {
       "path": "源代码/扩展.t",
-      "bytes": 136392,
-      "sha256": "e08909bd39e2ec57f552a052265665feef0a0d942693f5eb4e92bd7925663caa"
+      "bytes": 136356,
+      "sha256": "962354bef173d96bd0c4ebd50fa24b2d3429d54e9ec22de0ef4f7d38a218395d"
     },
     {
       "path": "源代码/按钮.t",
@@ -121,7 +121,7 @@
     {
       "path": "组件元数据.json",
       "bytes": 887710,
-      "sha256": "dfffd34fe248f643c8507c6bf6cf878fac670db42bfc833f78cec826334f0480"
+      "sha256": "319ab02bed5c6e5e0e4466a1c2277f43330cbf34285db0a1980bffc2c7541295"
     },
     {
       "path": "组件目录.md",
