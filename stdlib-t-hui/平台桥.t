@@ -111,8 +111,6 @@
 	// 全局引用槽且无终结器回收; 改单槽缓存同步复用 (绘制
 	// 单线程同步使用, 用完即弃, 不嵌套持有)。
 	变量 缓存路径 : 绘图路径?
-	变量 缓存浮点矩形 : 浮点矩形?
-	变量 缓存矩形 : 矩形?
 
 	方法 取路径() : 绘图路径
 		如果 缓存路径 == 空 则
@@ -122,23 +120,7 @@
 		返回 缓存路径
 	结束 方法
 
-	方法 取浮点矩形(左 : 单精度小数, 上 : 单精度小数, 右 : 单精度小数, 下 : 单精度小数) : 浮点矩形
-		如果 缓存浮点矩形 == 空 则
-			缓存浮点矩形 = (左, 上, 右, 下)
-		否则
-			缓存浮点矩形.设置(左, 上, 右, 下)
-		结束 如果
-		返回 缓存浮点矩形
-	结束 方法
 
-	方法 取矩形(左 : 整数, 上 : 整数, 右 : 整数, 下 : 整数) : 矩形
-		如果 缓存矩形 == 空 则
-			缓存矩形 = (左, 上, 右, 下)
-		否则
-			缓存矩形.设置(左, 上, 右, 下)
-		结束 如果
-		返回 缓存矩形
-	结束 方法
 
 	方法 设置目标(画布 : 画布对象)
 		目标画布 = 画布
@@ -281,21 +263,13 @@
 		如果 源区域右 <= 源区域左 或 源区域下 <= 源区域上 则
 			返回()
 		结束 如果
-		变量 源区域 : 矩形 = 取矩形(源区域左, 源区域上, 源区域右, 源区域下)
-		变量 目标区域 : 浮点矩形 = 取浮点矩形((左 : 单精度小数), (上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数))
-		变量 画笔 : HUI画笔 = HUI绘制工具.配置画笔(-16777216, 12.0, 假)
-		变量 目标笔 : 画笔对象 = 同步画笔(画笔)
-		目标笔.过滤位图 = 真
-		目标笔.抗锯齿 = 真
 		目标画布.保存()
 		如果 半径 > 0.0 则
-			变量 路径 : 绘图路径 = 取路径()
-			路径.添加圆角矩形(目标区域, (半径 : 单精度小数), (半径 : 单精度小数), 真)
-			变量 裁剪成功 : 逻辑型 = 目标画布.裁剪路径(路径)
+			变量 裁剪成功 : 逻辑型 = 圆角裁剪叶子(目标画布, (左 : 单精度小数), (上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数), (半径 : 单精度小数))
 		否则
 			目标画布.矩形裁剪((左 : 单精度小数), (上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数))
 		结束 如果
-		目标画布.画区域位图(缓存位图, 源区域, 目标区域, 目标笔)
+		画区域位图叶子(目标画布, 缓存位图, 源区域左, 源区域上, 源区域右, 源区域下, (左 : 单精度小数), (上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数))
 		目标画布.恢复()
 	结束 方法
 
@@ -370,7 +344,6 @@
 			结束 如果
 			变换深度 = 变换深度 + 1
 		结束 如果
-		变量 区域 : 浮点矩形 = 取浮点矩形(((左 - 24.0) : 单精度小数), ((上 - 24.0) : 单精度小数), ((左 + 宽 + 24.0) : 单精度小数), ((上 + 高 + 24.0) : 单精度小数))
 		变量 透明 : 整数 = ((不透明度 * 255.0 + 0.5) : 整数)
 		如果 透明 < 0 则
 			透明 = 0
@@ -378,9 +351,7 @@
 		如果 透明 > 255 则
 			透明 = 255
 		结束 如果
-		变量 图层笔 : HUI画笔 = HUI绘制工具.配置画笔(HUI颜色.修改透明度(-16777216, 透明), 12.0, 假)
-		变量 目标笔 : 画笔对象 = 同步画笔(图层笔)
-		目标画布.保存图层(区域, 目标笔)
+		保存图层叶子(目标画布, ((左 - 24.0) : 单精度小数), ((上 - 24.0) : 单精度小数), ((左 + 宽 + 24.0) : 单精度小数), ((上 + 高 + 24.0) : 单精度小数), 透明)
 		变量 中心横 : 小数 = 左 + 宽 * 0.5
 		变量 中心纵 : 小数 = 上 + 高 * 0.5
 		目标画布.平移((偏移横 : 单精度小数), (偏移纵 : 单精度小数))
@@ -404,6 +375,48 @@
 			累移纵 = 栈表[变换深度 * 4 + 2]
 		结束 如果
 		目标画布.恢复()
+	结束 方法
+
+	// 圆角裁剪/区域位图/保存图层叶子 (polish4): 安卓
+	// 抽屉玻璃梯度 26.3 vs 原生 2.7、按钮渐变面采样
+	// (200,218,246) 与阴影层预混色逐值吻合, 即面色/
+	// 阴影都在、唯圆角裁剪内的模糊层/渐变条整片未
+	// 落地 (面 alpha .72 x 锐梯度 92 = 25.8 与实测
+	// 吻合); 三处同走基本库 取路径/添加圆角矩形
+	// (RectF)/裁剪路径 叶子链, 图标折线路径叶子在
+	// 安卓正常, 嫌疑收窄到 addRoundRect(RectF) 链。
+	// 改纯 @code 叶子在 DEX 内直构 Path/RectF/Rect
+	// (Java 局部对象 ART 回收, 不占 JNI 全局引用),
+	// 绕开该叶子链; 裁剪结果打日志供真机判据。
+	方法 圆角裁剪叶子(目标 : 画布对象, 左 : 单精度小数, 上 : 单精度小数, 右 : 单精度小数, 下 : 单精度小数, 半径 : 单精度小数) : 逻辑型
+		@code
+		android.graphics.Path path = new android.graphics.Path();
+		path.addRoundRect(new android.graphics.RectF(#左, #上, #右, #下),
+			#半径, #半径, android.graphics.Path.Direction.CW);
+		boolean clipped = #目标.clipPath(path);
+		if (!clipped) android.util.Log.i("HUI", "hui round clip=false");
+		return clipped;
+		@end
+	结束 方法
+
+	方法 画区域位图叶子(目标 : 画布对象, 位图 : 位图对象, 源左 : 整数, 源上 : 整数, 源右 : 整数, 源下 : 整数, 目标左 : 单精度小数, 目标上 : 单精度小数, 目标右 : 单精度小数, 目标下 : 单精度小数)
+		@code
+		android.graphics.Paint paint = new android.graphics.Paint();
+		paint.setFilterBitmap(true);
+		paint.setAntiAlias(true);
+		#目标.drawBitmap(#位图,
+			new android.graphics.Rect(#源左, #源上, #源右, #源下),
+			new android.graphics.RectF(#目标左, #目标上, #目标右, #目标下),
+			paint);
+		@end
+	结束 方法
+
+	方法 保存图层叶子(目标 : 画布对象, 左 : 单精度小数, 上 : 单精度小数, 右 : 单精度小数, 下 : 单精度小数, 透明 : 整数)
+		@code
+		android.graphics.Paint paint = new android.graphics.Paint();
+		paint.setAlpha(#透明);
+		#目标.saveLayer(#左, #上, #右, #下, paint);
+		@end
 	结束 方法
 
 	// 玻璃像素叶子: 离屏位图区域读入/降采样图写回。
@@ -478,11 +491,8 @@
 			返回()
 		结束 如果
 		目标画布.保存()
-		变量 目标区域 : 浮点矩形 = 取浮点矩形((左 : 单精度小数), (上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数))
 		如果 半径 > 0.0 则
-			变量 路径 : 绘图路径 = 取路径()
-			路径.添加圆角矩形(目标区域, (半径 : 单精度小数), (半径 : 单精度小数), 真)
-			变量 裁剪成功 : 逻辑型 = 目标画布.裁剪路径(路径)
+			变量 裁剪成功 : 逻辑型 = 圆角裁剪叶子(目标画布, (左 : 单精度小数), (上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数), (半径 : 单精度小数))
 		否则
 			目标画布.矩形裁剪((左 : 单精度小数), (上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数))
 		结束 如果
@@ -609,21 +619,13 @@
 		如果 内下 <= 内上 则
 			内下 = 内上 + 1
 		结束 如果
-		变量 源区域 : 矩形 = 取矩形(内左, 内上, 内右, 内下)
-		变量 目标区域 : 浮点矩形 = 取浮点矩形((目标左 : 单精度小数), (目标上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数))
-		变量 图笔 : HUI画笔 = HUI绘制工具.配置画笔(-16777216, 12.0, 假)
-		变量 目标笔 : 画笔对象 = 同步画笔(图笔)
-		目标笔.过滤位图 = 真
-		目标笔.抗锯齿 = 真
 		目标画布.保存()
 		如果 半径 > 0.0 则
-			变量 路径 : 绘图路径 = 取路径()
-			路径.添加圆角矩形(目标区域, (半径 : 单精度小数), (半径 : 单精度小数), 真)
-			变量 裁剪成功 : 逻辑型 = 目标画布.裁剪路径(路径)
+			变量 裁剪成功 : 逻辑型 = 圆角裁剪叶子(目标画布, (目标左 : 单精度小数), (目标上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数), (半径 : 单精度小数))
 		否则
 			目标画布.矩形裁剪((左 : 单精度小数), (上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数))
 		结束 如果
-		目标画布.画区域位图(小图, 源区域, 目标区域, 目标笔)
+		画区域位图叶子(目标画布, 小图, 内左, 内上, 内右, 内下, (目标左 : 单精度小数), (目标上 : 单精度小数), ((左 + 宽) : 单精度小数), ((上 + 高) : 单精度小数))
 		目标画布.恢复()
 		画玻璃面色(左, 上, 宽, 高, 半径, 面色)
 		玻璃本帧数 = 玻璃本帧数 + 1
@@ -915,6 +917,11 @@
 	public static String huiEditorText = "";
 	public static int huiEditorCursor = 0;
 	public static int huiImeGeneration = 0;
+	// polish4: 启动自动弹键盘门控。宿主 View 常驻焦点
+	// + onCheckIsTextEditor 恒真时系统对聚焦编辑器自动
+	// 显 IME (device126 复现); 改由 显示输入法 显式
+	// 置位, 未点输入组件前不自称文本编辑器。
+	public static boolean huiImeWanted = false;
 	public static boolean huiDensityLogged = false;
 	public static boolean huiGlassLogged = false;
 	// IME inset (device81): targetSdk 35 edge-to-edge 下
@@ -1039,7 +1046,7 @@
 			}
 			return super.onKeyMultiple(keyCode, repeatCount, e);
 		}
-		@Override public boolean onCheckIsTextEditor() { return true; }
+		@Override public boolean onCheckIsTextEditor() { return huiImeWanted; }
 		@Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
 			outAttrs.inputType = android.text.InputType.TYPE_CLASS_TEXT;
 			outAttrs.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
@@ -1159,7 +1166,8 @@
 		// 保留作旧系统兜底；键盘高经宿主 IME inset
 		// 监听扣内容高，焦点滚入由窗口排布后处理。
 		act.getWindow().setSoftInputMode(
-			android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+			android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+			| android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
 		huiHostView = new HUIHostView(act);
 		act.setContentView(huiHostView);
 		// 内容高 = 画布高 - IME inset。inset 动画逐帧
@@ -1351,17 +1359,23 @@
 				.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
 		if (imm == null) return;
 		final int generation = ++huiImeGeneration;
+		android.util.Log.i("HUI", "hui ime wanted=" + #显示 + " carrier=activity");
 		if (#显示) {
+			// 先置位再 requestFocus/restartInput: 系统据
+			// onCheckIsTextEditor 决定是否给真连接/显 IME,
+			// 点输入框仍能弹 (device29/52/53 路径不变)。
+			huiImeWanted = true;
 			huiHostView.requestFocus();
 			imm.restartInput(huiHostView);
 			imm.showSoftInput(huiHostView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
 			huiHostView.postDelayed(new Runnable() {
 				@Override public void run() {
-					if (huiHostView == null || generation != huiImeGeneration) return;
+					if (huiHostView == null || generation != huiImeGeneration || !huiImeWanted) return;
 					imm.showSoftInput(huiHostView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
 				}
 			}, 350);
 		} else {
+			huiImeWanted = false;
 			imm.hideSoftInputFromWindow(huiHostView.getWindowToken(), 0);
 		}
 		@end
@@ -3325,6 +3339,12 @@
 	public static String huiNativeEditorText = "";
 	public static int huiNativeEditorCursor = 0;
 	public static int huiNativeImeGeneration = 0;
+	// polish4: 同安卓窗口门控。HUIImeView 懒安装不抢
+	// 焦点, 但恒真 onCheckIsTextEditor 在窗口焦点/
+	// 配置变化时仍可被系统自动显 IME; 显示输入法
+	// 显式置位前不自称文本编辑器 (device60 上屏路
+	// 在置位后 restartInput 不变)。
+	public static boolean huiNativeImeWanted = false;
 	// IME inset (device81): 同安卓窗口, 已应用/待应用/
 	// 去抖代次。只读键盘高喂原生内容高, 不扩绘制/触摸。
 	public static int huiNativeImeInsetPx = 0;
@@ -3440,7 +3460,7 @@
 			setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
 			setAlpha(0f);
 		}
-		@Override public boolean onCheckIsTextEditor() { return true; }
+		@Override public boolean onCheckIsTextEditor() { return huiNativeImeWanted; }
 		@Override public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
 			outAttrs.inputType = android.text.InputType.TYPE_CLASS_TEXT;
 			outAttrs.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
@@ -3519,7 +3539,8 @@
 		// 兜底；edge-to-edge 下 content rect 不收缩，
 		// 键盘高经本 View IME inset 监听扣内容高。
 		act.getWindow().setSoftInputMode(
-			android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+			android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+			| android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
 		HUIImeView imeView = new HUIImeView(act);
 		android.view.ViewGroup decor = (android.view.ViewGroup) act.getWindow().getDecorView();
 		android.widget.FrameLayout.LayoutParams params =
@@ -3793,7 +3814,9 @@
 				.getSystemService(android.content.Context.INPUT_METHOD_SERVICE);
 		if (imm == null) return;
 		final int generation = ++huiNativeImeGeneration;
+		android.util.Log.i("HUI", "hui ime wanted=" + #显示 + " carrier=native");
 		if (#显示) {
+			huiNativeImeWanted = true;
 			boolean focused = huiNativeImeView.requestFocus();
 			imm.restartInput(huiNativeImeView);
 			boolean shown = imm.showSoftInput(huiNativeImeView, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
@@ -3804,7 +3827,7 @@
 				+ " windowFocus=" + huiNativeImeView.hasWindowFocus());
 			huiNativeImeView.postDelayed(new Runnable() {
 				@Override public void run() {
-					if (huiNativeImeView == null || generation != huiNativeImeGeneration) return;
+					if (huiNativeImeView == null || generation != huiNativeImeGeneration || !huiNativeImeWanted) return;
 					boolean focused = huiNativeImeView.requestFocus();
 					imm.restartInput(huiNativeImeView);
 					boolean shown = imm.showSoftInput(huiNativeImeView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
@@ -3814,6 +3837,7 @@
 				}
 			}, 350);
 		} else {
+			huiNativeImeWanted = false;
 			imm.hideSoftInputFromWindow(huiNativeImeView.getWindowToken(), 0);
 		}
 		@end

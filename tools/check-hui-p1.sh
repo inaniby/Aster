@@ -77,7 +77,8 @@ if command -v strings >/dev/null 2>&1; then
         # 占位 (dex 无串/宿主整类被裁实证), 延迟应用
         # 转交静态方法一层匿名形。
         for needle in ClipboardManager setPrimaryClip getPrimaryClip \
-            SOFT_INPUT_ADJUST_RESIZE "hui kb avoid" \
+            SOFT_INPUT_ADJUST_RESIZE SOFT_INPUT_STATE_HIDDEN \
+            "hui kb avoid" "hui ime wanted" \
             setOnApplyWindowInsetsListener "hui ime inset"; do
             grep -aq "$needle" "$TMP/input-$carrier.dex" || {
                 echo "FAIL B2 $carrier dex missing $needle"; exit 1; }
@@ -87,6 +88,20 @@ if command -v strings >/dev/null 2>&1; then
     # 通道、宿主类被裁), 只查 activity dex。
     grep -aq "hui sem sync" "$TMP/input-activity.dex" || {
         echo "FAIL B2 activity dex missing hui sem sync"; exit 1; }
+    # polish4 启动自动弹键盘: onCheckIsTextEditor 改
+    # huiImeWanted/huiNativeImeWanted 门控 + STATE_HIDDEN
+    # (device126 安卓窗口启动自动弹键盘复现; 旧 dex
+    # 无 wanted 字段/STATE_HIDDEN 即旧 FAIL)。圆角
+    # 裁剪/区域位图改 @code 叶子直构 Path/RectF
+    # (安卓抽屉玻璃梯度 26.3 vs 原生 2.7 = 面色
+    # alpha.72 x 锐梯度, 模糊层整片未落地; 旧 dex
+    # 无 hui round clip 串)。
+    grep -aq "huiImeWanted" "$TMP/input-activity.dex" || {
+        echo "FAIL polish4 activity dex missing huiImeWanted gate"; exit 1; }
+    grep -aq "huiNativeImeWanted" "$TMP/input-native.dex" || {
+        echo "FAIL polish4 native dex missing huiNativeImeWanted gate"; exit 1; }
+    grep -aq "hui round clip" "$TMP/input-activity.dex" || {
+        echo "FAIL polish4 activity dex missing round-clip leaf"; exit 1; }
     unzip -p "$TMP/inputprobe-native.apk" "lib/arm64-v8a/libp1.so" >"$TMP/input.so" 2>/dev/null || true
     for needle in 复制 剪切 粘贴 全选 邮箱格式不正确; do
         grep -aq "$needle" "$TMP/input.so" || {
@@ -5393,5 +5408,157 @@ print('PASS polish3 probe (sliding pill/pane rows/MD bar 80)')
 PYEOF
     echo "FAIL polish3 probe assertions"; cat "$TMP/hui-polish3.out"; exit 1; }
 echo "PASS polish3 sliding-pill/pane-rows/MD-bar80 probe"
+
+
+# 打磨四 (2026-12-25): 虚拟列表/网格进滚动 blit 路由
+# (排布登记滚动视口+偏移走滚动代次+平移露出带/
+# 滚动条带重绘, 光栅像素与全绘逐值等价) + 嵌套
+# 登记数 2 路由回全量。旧树同探针 FAIL (登记数 0/
+# 子滚动代次递增/滚动代次不变)。键盘门控与圆角
+# 裁剪叶子针在 B2 dex 段。
+cat >"$TMP/hui-polish4.t" <<'TEOF'
+包名 探针.打磨四
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+
+	@静态
+	方法 拷贝像素(源 : 整数[], 目标 : 整数[])
+		变量 i : 整数 = 0
+		循环(i < 取数组长度(源))
+			目标[i] = 源[i]
+			i = i + 1
+		结束 循环
+	结束 方法
+
+	@静态
+	方法 像素差(甲 : 整数[], 乙 : 整数[]) : 整数
+		变量 差 : 整数 = 0
+		变量 i : 整数 = 0
+		循环(i < 取数组长度(甲))
+			如果 甲[i] != 乙[i] 则
+				差 = 差 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		返回 差
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		HUI动画时钟.设置虚拟模式(真)
+		主题.设置家族(主题.HUI亮)
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(240, 320, 1.0, 0, 0)
+		变量 数据 : 整数[] = 画布.取像素()
+		变量 快照 : 整数[240 * 320]
+		变量 列表 : 虚拟列表 = 创建 虚拟列表
+		列表.项目数量 = 100
+		列表.项目高度 = 56.0
+		列表.选中索引 = 3
+		变量 子0 : 整数 = 组件基类.子滚动代次
+		变量 滚0 : 整数 = 组件基类.滚动代次
+		组件基类.滚动容器数 = 0
+		列表.排布(0.0, 0.0, 240.0, 320.0)
+		打印整数([[列表登记数]], 组件基类.滚动容器数)
+		变量 登记对 : 整数 = 0
+		如果 组件基类.滚动容器登记 == 列表 则
+			登记对 = 1
+		结束 如果
+		打印整数([[列表登记对]], 登记对)
+		画布.填充(主题.背景色)
+		列表.绘制(画布)
+		画布.记录呈现帧(假)
+		列表.滚动偏移 = 30.0
+		打印整数([[列表子增]], 组件基类.子滚动代次 - 子0)
+		打印整数([[列表滚增]], 组件基类.滚动代次 - 滚0)
+		组件基类.滚动容器数 = 0
+		列表.排布(0.0, 0.0, 240.0, 320.0)
+		打印整数([[列表登记数二]], 组件基类.滚动容器数)
+		列表.绘制(画布)
+		拷贝像素(数据, 快照)
+		画布.填充(主题.背景色)
+		列表.绘制(画布)
+		打印整数([[列表像素差]], 像素差(快照, 数据))
+		画布.记录呈现帧(假)
+		列表.滚动偏移 = 12.0
+		组件基类.滚动容器数 = 0
+		列表.排布(0.0, 0.0, 240.0, 320.0)
+		列表.绘制(画布)
+		拷贝像素(数据, 快照)
+		画布.填充(主题.背景色)
+		列表.绘制(画布)
+		打印整数([[列表反向像素差]], 像素差(快照, 数据))
+		变量 网格 : 虚拟网格 = 创建 虚拟网格
+		网格.项目数量 = 100
+		网格.列数 = 2
+		网格.项目高度 = 96.0
+		网格.选中索引 = 5
+		子0 = 组件基类.子滚动代次
+		滚0 = 组件基类.滚动代次
+		组件基类.滚动容器数 = 0
+		网格.排布(0.0, 0.0, 240.0, 320.0)
+		打印整数([[网格登记数]], 组件基类.滚动容器数)
+		画布.填充(主题.背景色)
+		网格.绘制(画布)
+		画布.记录呈现帧(假)
+		网格.滚动偏移 = 40.0
+		打印整数([[网格子增]], 组件基类.子滚动代次 - 子0)
+		打印整数([[网格滚增]], 组件基类.滚动代次 - 滚0)
+		组件基类.滚动容器数 = 0
+		网格.排布(0.0, 0.0, 240.0, 320.0)
+		网格.绘制(画布)
+		拷贝像素(数据, 快照)
+		画布.填充(主题.背景色)
+		网格.绘制(画布)
+		打印整数([[网格像素差]], 像素差(快照, 数据))
+		变量 容器 : 滚动容器 = 创建 滚动容器
+		变量 内列表 : 虚拟列表 = 创建 虚拟列表
+		内列表.项目数量 = 100
+		内列表.项目高度 = 56.0
+		内列表.高度 = 320.0
+		容器.添加组件(内列表)
+		组件基类.滚动容器数 = 0
+		容器.排布(0.0, 0.0, 240.0, 320.0)
+		打印整数([[嵌套登记数]], 组件基类.滚动容器数)
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-polish4.t" -o "$TMP/hui-polish4" \
+    >"$TMP/hui-polish4.build.log" 2>&1 || {
+    echo "FAIL polish4 probe build"; tail -5 "$TMP/hui-polish4.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-polish4" >"$TMP/hui-polish4.out" 2>&1 || {
+    echo "FAIL polish4 probe run"; cat "$TMP/hui-polish4.out"; exit 1; }
+python3 - "$TMP/hui-polish4.out" <<'PYEOF2' || {
+import sys
+kv = {}
+for ln in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+fails = []
+for k, w in [('列表登记数',1),('列表登记对',1),('列表子增',0),
+             ('列表滚增',1),('列表登记数二',1),('列表像素差',0),
+             ('列表反向像素差',0),('网格登记数',1),('网格子增',0),
+             ('网格滚增',1),('网格像素差',0),('嵌套登记数',2)]:
+    if kv.get(k) != str(w):
+        fails.append(f'{k}={kv.get(k)} want {w}')
+if fails:
+    print('FAIL polish4 probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS polish4 probe (virtual blit route/pixel-equal/nested)')
+PYEOF2
+    echo "FAIL polish4 probe assertions"; cat "$TMP/hui-polish4.out"; exit 1; }
+echo "PASS polish4 virtual-list/grid blit probe"
 
 echo "check-hui-p1 PASS"
