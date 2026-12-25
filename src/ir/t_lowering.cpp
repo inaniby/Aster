@@ -1185,6 +1185,7 @@ Function makeFunction(
     const std::string& returnTypeName, const TNodePos& pos);
 void lowerMethodBody(TLoweringContext& ctx, const TClassInfo& cls,
                      const TMethodInfo& method);
+void lowerClassInternal(TLoweringContext& ctx, const std::string& owner);
 void ensureExternal(TLoweringContext& ctx, const std::string& symbol,
                     const std::vector<Ty>& params, Ty ret,
                     const std::string& sourceName = "");
@@ -5143,6 +5144,31 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
         return call;
     }
     auto owner = ctx.classes.find(method.owner);
+    // Virtual dispatch must not depend on file/class lowering
+    // order: vtableSid is only assigned when the owner class is
+    // lowered, so a caller lowered before the owner (HUI 主题.t
+    // sorts before 核心.t, where HUI画布 lives) used to fall
+    // through to a direct call of the base implementation --
+    // MD dialog/dropdown card faces drew through the empty
+    // HUI画布.画圆角矩形/画矩形 bodies and stayed transparent
+    // on device (device118/119), while the same call from a
+    // later file dispatched through the vtable. Lower the
+    // owner (and receiver) class on demand, exactly as base
+    // classes are already lowered on demand for struct layout,
+    // so the slot exists before deciding. currentFile is
+    // restored: the caller's remaining bodies keep their own
+    // file attribution.
+    if (!direct && !method.isOperator && !method.codeMember &&
+        receiverExpr &&
+        receiverExpr->kind != TExprKind::Super &&
+        owner != ctx.classes.end() && !owner->second.isProxy &&
+        owner->second.sid >= 0 && owner->second.vtableSid < 0) {
+        std::string savedFile = ctx.currentFile;
+        lowerClassInternal(ctx, method.owner);
+        ctx.currentFile = savedFile;
+        g_tLowerFile = ctx.currentFile;
+        owner = ctx.classes.find(method.owner);
+    }
     const bool canVirtual =
         !direct && !method.isOperator && !method.codeMember &&
         receiverExpr &&
@@ -5151,6 +5177,20 @@ E callMethod(TLoweringContext& ctx, const TMethodInfo& method,
     if (canVirtual) {
         std::string receiverType = typeOfExpr(ctx, receiverExpr);
         auto receiverCls = ctx.classes.find(baseTypeNameView(receiverType));
+        if (receiverCls != ctx.classes.end() &&
+            !receiverCls->second.isProxy &&
+            receiverCls->second.sid >= 0 &&
+            receiverCls->second.vtableSid < 0 &&
+            isSubclassOf(ctx, receiverType, method.owner)) {
+            std::string savedFile = ctx.currentFile;
+            lowerClassInternal(
+                ctx, std::string(baseTypeNameView(receiverType)));
+            ctx.currentFile = savedFile;
+            g_tLowerFile = ctx.currentFile;
+            receiverCls =
+                ctx.classes.find(baseTypeNameView(receiverType));
+            owner = ctx.classes.find(method.owner);
+        }
         // AN-9 global-base methods dispatch directly: the
         // receiver's vtable has no slot for a method it does
         // not inherit.

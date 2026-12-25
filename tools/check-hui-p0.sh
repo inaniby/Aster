@@ -437,6 +437,69 @@ if [ -n "${ASTER_OLD:-}" ]; then
     echo "PASS old binary headless probe does not render (old-fail leg)"
 fi
 
+# 2f. 虚派发不得依赖文件/类降低顺序（旧败: device118/119
+# MD 对话框/下拉卡面透明——主题.t 排序在 核心.t 前，
+# 主题.绘制玻璃面 直调 画布.画圆角矩形/画矩形 时
+# HUI画布 vtable 尚未建立，callMethod 静默落到基类空
+# 实现；同一调用在靠后文件里走 vtable 正常。主机光栅
+# 探针文件序 核心 在 主题 前故一直绿。调用者文件在前、
+# 基类/子类在后，子类覆写必须被派发到。
+cat >"$TMP/vdisp-caller.t" <<'TEOF'
+包名 示例.虚派发
+类 调用者
+	@静态
+	变量 结果 : 整数 = 0
+	@静态
+	方法 绘制(画布 : 画布基类)
+		画布.画矩形()
+	结束 方法
+结束 类
+TEOF
+cat >"$TMP/vdisp-canvas.t" <<'TEOF'
+包名 示例.虚派发
+类 画布基类
+	@虚拟方法
+	方法 画矩形()
+	结束 方法
+结束 类
+类 记录画布 : 画布基类
+	方法 画矩形()
+		调用者.结果 = 42
+	结束 方法
+结束 类
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		变量 画布 : 记录画布 = 创建 记录画布
+		调用者.绘制(画布)
+		控制台.输出行([[虚派发结果=]] + 调用者.结果.到文本())
+		如果 调用者.结果 == 42 则
+			返回 0
+		结束 如果
+		返回 1
+	结束 方法
+结束 类
+TEOF
+vdisp_probe() {
+    "$1" build-t --linux-static "$TMP/vdisp-caller.t" \
+        "$TMP/vdisp-canvas.t" -o "$2" >"$2.build.log" 2>&1 || {
+        cat "$2.build.log"; return 1; }
+    qemu-aarch64 "$2" >"$2.out" 2>&1
+}
+vdisp_probe "$BIN" "$TMP/vdisp" || { cat "$TMP/vdisp.out"; exit 1; }
+grep -q "虚派发结果=42" "$TMP/vdisp.out" || {
+    echo "FAIL virtual dispatch depends on file order"
+    cat "$TMP/vdisp.out"; exit 1; }
+echo "PASS virtual dispatch independent of file order (caller first)"
+if [ -n "${ASTER_OLD:-}" ]; then
+    if vdisp_probe "$ASTER_OLD" "$TMP/vdisp-old" && \
+       grep -q "虚派发结果=42" "$TMP/vdisp-old.out"; then
+        echo "FAIL old binary virtual dispatch already order-independent (old-fail shape gone)"
+        cat "$TMP/vdisp-old.out"; exit 1
+    fi
+    echo "PASS old binary virtual dispatch order-dependent (old-fail leg)"
+fi
+
 # 3. 计数器双载体构建 + 独立校验
 STDLIB79=$(find stdlib-t -name '*.t' | sort)
 HUI=$(find stdlib-t-hui -name '*.t' | sort)
