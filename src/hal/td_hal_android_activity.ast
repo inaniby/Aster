@@ -15,6 +15,7 @@
 extern fn td_jni_env() : ptr;
 extern fn td_activity_jobject() : ptr;
 extern fn td_jni_new_global_ref(env: ptr, obj: ptr) : ptr;
+extern fn td_jni_delete_global_ref(env: ptr, obj: ptr) : void;
 extern fn td_jni_get_method_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
 extern fn td_jni_get_static_method_id(env: ptr, clazz: ptr, name: ptr, sig: ptr) : ptr;
 extern fn td_jni_call_static_object_method(env: ptr, clazz: ptr, method: ptr) : ptr;
@@ -104,7 +105,13 @@ fn td_hal_impl_android_activity_init(ctx: ptr) : i32 {
         td_jni_clear_exception(env);
         return td_hal_fail(TD_HAL_E_IO);
     }
-    g_td_hal_choreographer = global;
+    if (g_td_hal_choreographer != ptr(0)) {
+        // Re-init: the Choreographer singleton is already
+        // held; delete the duplicate global ref.
+        td_jni_delete_global_ref(env, global);
+    } else {
+        g_td_hal_choreographer = global;
+    }
     g_td_hal_post_frame_callback = post;
     td_hal_remember_ctx(ctx);
     td_hal_capture_sdk(env);

@@ -4045,9 +4045,16 @@ build_verify perfprobe examples/hui-perf/main.t
 # 多边形/矩形边) + 描边圆环, 实测计数器 91834/120109、
 # 设置 152596/183061、perf 111986/135770 (对毛玻璃轮
 # native +2.7KB/activity +0.9KB), 预算留约 2% 头寸。
-for spec in "counter-activity 93600" "counter-native 122500" \
-    "settings-activity 155700" "settings-native 186700" \
-    "perfprobe-activity 114200" "perfprobe-native 138500"; do
+# 2026-12-25 JNI 全局引用泄漏修复轮改线: 引用计数共享
+# 全局引用缓存 (identityHashCode+IsSameObject 表/票锁)
+# 自 bootstrap 进所有包, 实测计数器 94865/122123、设置
+# 156900/187075、perf 115743/138788 (对 AA 轮 +1.3~4.3KB,
+# 含平台桥 Path/RectF 复用), 预算留约 2% 头寸。E/F 线
+# 同增量上调, 复跑实测 p2 144182/172203、anim
+# 125333/152583。
+for spec in "counter-activity 96700" "counter-native 124600" \
+    "settings-activity 160000" "settings-native 190800" \
+    "perfprobe-activity 118000" "perfprobe-native 141500"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4270,7 +4277,7 @@ build_verify p2probe examples/hui-p2/main.t
 # 线同步上调约 2% 头寸, 不静默超线。
 # 毛玻璃轮改线: p2 实测 139784/165179。
 # AA 轮改线: p2 实测 140644/168701, 预算约 2% 头寸。
-for spec in "p2probe-activity 143500" "p2probe-native 172100"; do
+for spec in "p2probe-activity 146500" "p2probe-native 175100"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4526,7 +4533,7 @@ build_verify animprobe examples/hui-animation/main.t
 # 毛玻璃轮改线: anim 预估同增量上调约 2% 头寸。
 # 打磨批 (滚动条淡出/标签页家族口径/图片 SDF 覆盖)
 # 实测 activity 123415, 上调至 124000 留约 0.5% 头寸。
-for spec in "animprobe-activity 124000" "animprobe-native 153000"; do
+for spec in "animprobe-activity 127500" "animprobe-native 156000"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then

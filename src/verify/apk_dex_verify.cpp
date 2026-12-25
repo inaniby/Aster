@@ -5250,16 +5250,17 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
         // crash 2026-12-15): p7_note_exc stores each throwable
         // in the pending-exception slot as a JNI global ref
         // (NewGlobalRef, jni.h index 21, table offset 168).
-        // Overwriting the slot without DeleteGlobalRef (index
-        // 22, offset 176) leaked one global ref per throw;
-        // 50,792 leaked NPE refs overflowed ART's global
-        // reference table (max 51200) and aborted. Audit from
-        // the bytes alone: an ADRP/ADD xref to the exact
-        // string "unknown" (the exception-class fallback only
-        // p7_note_exc copies) anchors the function; a MOVZ
-        // loading offset 176 (the p4_fn DeleteGlobalRef
-        // argument shape) must appear in the window before
-        // that xref, where the previous slot ref is released.
+        // Overwriting the slot without releasing the previous
+        // ref leaked one global ref per throw; 50,792 leaked
+        // NPE refs overflowed ART's global reference table
+        // (max 51200) and aborted. Audit from the bytes alone:
+        // an ADRP/ADD xref to the exact string "unknown" (the
+        // exception-class fallback only p7_note_exc copies)
+        // anchors the function; before that xref there must be
+        // either a MOVZ loading offset 176 (the p4_fn
+        // DeleteGlobalRef argument shape, index 22) or a direct
+        // BL to a helper whose body loads offset 176 (the
+        // refcounted-cache release helper, 2026-12-25).
         uint64_t excSites = 0, badExcSites = 0, firstBadExc = 0;
         // Scan ranges: SHF_EXECINSTR sections when a section
         // header table exists (the exec PT_LOAD also covers
@@ -5455,9 +5456,69 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                             // zero-extended value, and the
                             // anti-tamper encoding uses the X
                             // form).
-                            if (b.u32(size_t(ioff)) == 0x52801600u ||
-                                b.u32(size_t(ioff)) == 0xd2801600u)
+                            uint32_t iw = b.u32(size_t(ioff));
+                            if (iw == 0x52801600u ||
+                                iw == 0xd2801600u)
                                 released = true;
+                            // BL to a release helper: decode the
+                            // PC-relative target (ARM ARM C4)
+                            // and scan its body for the same
+                            // MOVZ #176 shape, following one
+                            // more BL level (the refcounted
+                            // release helper delegates the
+                            // DeleteGlobalRef load to its own
+                            // delete helper).
+                            if (!released && (iw >> 26) == 0x25) {
+                                auto blTarget = [](uint64_t from,
+                                                   uint32_t w) {
+                                    int64_t imm =
+                                        int64_t(w & 0x3ffffffu);
+                                    if (imm & 0x2000000)
+                                        imm -= 0x4000000;
+                                    return uint64_t(
+                                        int64_t(from) + imm * 4);
+                                };
+                                uint64_t stack[16];
+                                int depth[16];
+                                int sp = 0;
+                                stack[sp] = blTarget(iva, iw);
+                                depth[sp] = 2;
+                                sp++;
+                                while (sp > 0 && !released) {
+                                    sp--;
+                                    uint64_t tgt = stack[sp];
+                                    int d = depth[sp];
+                                    // Bounded body scan, no RET
+                                    // break: conditional early
+                                    // returns precede the delete
+                                    // call in the release helper.
+                                    for (uint64_t k2 = 0;
+                                         k2 < 160 && !released;
+                                         k2++) {
+                                        uint64_t hva =
+                                            tgt + k2 * 4;
+                                        uint64_t hoff = 0;
+                                        if (!inExec(hva) ||
+                                            !vaddrToOff(hva,
+                                                        hoff) ||
+                                            !b.ok(size_t(hoff), 4))
+                                            break;
+                                        uint32_t hw =
+                                            b.u32(size_t(hoff));
+                                        if (hw == 0x52801600u ||
+                                            hw == 0xd2801600u)
+                                            released = true;
+                                        if (d > 0 &&
+                                            (hw >> 26) == 0x25 &&
+                                            sp < 16) {
+                                            stack[sp] =
+                                                blTarget(hva, hw);
+                                            depth[sp] = d - 1;
+                                            sp++;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         if (!released) {
                             if (!badExcSites) firstBadExc = va;
@@ -5515,8 +5576,8 @@ void verifyElf(Checker& ck, const std::vector<uint8_t>& bytes,
                      ? num(badExcSites) +
                            " exception-capture site(s) store a "
                            "NewGlobalRef throwable in the pending-"
-                           "exception slot with no DeleteGlobalRef "
-                           "release of the previous slot ref "
+                           "exception slot with no release of the "
+                           "previous slot ref "
                            "(global reference table overflow shape), "
                            "first at vaddr " +
                            num(firstBadExc)

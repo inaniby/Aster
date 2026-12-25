@@ -13988,6 +13988,7 @@ static bool p7IsEmbeddedExternal(const std::string& name){
            name=="__aster_cn_t_box_int_local"||
            name=="__aster_cn_t_box_float_local"||
            name=="__aster_cn_t_delete_local_ref"||
+           name=="__aster_cn_t_delete_global_ref"||
            // 对象[] <-> 对象 slot crossing (convertValue).
            name=="__aster_cn_t_object_array_to_object"||
            name=="__aster_cn_t_object_to_object_array"||
@@ -15200,6 +15201,7 @@ fn memcpy(dst: ptr, src: ptr, n: i64) : ptr {
 }
 fn free(p: ptr) : void { if (p == ptr(0)) { return; } }
 fn td_jni_delete_global_ref_current(p: ptr) : void { if (p == ptr(0)) { return; } }
+fn __aster_cn_t_delete_global_ref(p: ptr) : void { if (p == ptr(0)) { return; } }
 fn td_strlen(s: ptr) : i64 {
     if (s == ptr(0)) { return 0; }
     let i: i64 = 0;
@@ -19257,6 +19259,7 @@ static int runBuildT(int argc,char**argv){
             "td_rt6_i32","td_rt_f32_bits","td_rt_f64_bits",
             "td_rt_bits_f32","td_rt_bits_f64","td_string_from_cstr",
             "td_strlen","td_jni_delete_global_ref_current",
+            "__aster_cn_t_delete_global_ref",
             "td_task_delay_ms","td_task_is_done","td_task_error_code",
             "td_rt_task_error_text","td_task_cancel",
             "td_task_group_start","td_task_group_all_done",
@@ -31049,6 +31052,8 @@ fn p7_seed_context_field(env: ptr, peer: ptr, cls: ptr) : void {
             p4_fn(env, 832);
         set_obj(env, peer, fid, g_p4_activity);
         if (p4_check(env) != 0) { return; }
+    } else {
+        p7_delete_local(env, cur);
     }
     // 可视化组件 family: `protected View view` is assigned by
     // onInit() (view = onCreateView(context)), which the host
@@ -31069,7 +31074,11 @@ fn p7_seed_context_field(env: ptr, peer: ptr, cls: ptr) : void {
                               "Landroid/view/View;");
     if (p4_check(env) != 0 || vfid == z) { return; }
     let view: ptr = get_obj(env, peer, vfid);
-    if (p4_check(env) != 0 || view != z) { return; }
+    if (p4_check(env) != 0) { return; }
+    if (view != z) {
+        p7_delete_local(env, view);
+        return;
+    }
     let get_method: fn(ptr, ptr, ptr, ptr) : ptr =
         p4_fn(env, 264);
     let on_init: ptr = get_method(env, cls, "onInit", "()V");
@@ -31088,6 +31097,7 @@ fn p7_runnable_field(env: ptr, self: ptr, name: ptr) : i64 {
     if (p4_check(env) != 0 || cls == z) { return 0; }
     let get_field: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 752);
     let fid: ptr = get_field(env, cls, name, "J");
+    p7_delete_local(env, cls);
     if (p4_check(env) != 0 || fid == z) { return 0; }
     let get_long: fn(ptr, ptr, ptr) : i64 = p4_fn(env, 808);
     let v: i64 = get_long(env, self, fid);
@@ -31111,19 +31121,16 @@ fn p7_runnable_register(env: ptr) : i32 {
         p4_show_log("p7 submit: Runnable class not found");
         return 0;
     }
-    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-    let gcls: ptr = new_global(env, cls);
-    if (gcls == z || p7_exc_pending(env) != 0) {
-        p7_note_exc(env);
-        return 0;
-    }
+    let gcls: ptr = p7_global_ref(env, cls);
+    if (gcls == z) { return 0; }
     let rn: i32 = p7_native_set(g_p7_runnable_table, 0, "run",
                                 "()V", ptr(p7_runnable_run));
     if (p7_register(env, gcls, g_p7_runnable_table, 1) == 0) {
         p4_show_log("p7 submit: Runnable RegisterNatives FAILED");
+        let rel: i32 = p7_release_global_ref(env, gcls);
         return 0;
     }
-    g_p7_runnable_class = p7_note_known_ref(gcls);
+    g_p7_runnable_class = gcls;
     return 1;
 }
 fn p7_make_runnable(env: ptr, fn_ptr: ptr, self: ptr, pack: ptr,
@@ -31157,6 +31164,7 @@ fn p7_call_runnable(env: ptr, obj: ptr, name: ptr, desc: ptr,
     let cls: ptr = get_class(env, obj);
     if (p4_check(env) != 0 || cls == z) { return 0; }
     let m: ptr = p4_method(env, cls, name, desc);
+    p7_delete_local(env, cls);
     if (m == z) { return 0; }
     *(g_p7_args + 0) = runnable;
     let call_void: fn(ptr, ptr, ptr, ptr) : void = p4_fn(env, 504);
@@ -31246,30 +31254,38 @@ fn __aster_cn_t_submit_0(fn_ptr: ptr, self: ptr, pack: ptr,
     if (runnable == z) { return z; }
     let env: ptr = g_p7_submit_env;
     let thread_cls: ptr = p4_find_class(env, "java/lang/Thread");
-    if (thread_cls == z) { return z; }
+    if (thread_cls == z) {
+        p7_delete_local(env, runnable);
+        return z;
+    }
     let ctor: ptr = p4_method(env, thread_cls, "<init>",
                               "(Ljava/lang/Runnable;)V");
-    if (ctor == z) { return z; }
+    if (ctor == z) {
+        p7_delete_local(env, runnable);
+        return z;
+    }
     *(g_p7_args + 0) = runnable;
     let thread: ptr = p4_new_object(env, thread_cls, ctor,
                                     g_p7_args);
+    p7_delete_local(env, runnable);
     if (thread == z) { return z; }
-    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-    let handle: ptr = new_global(env, thread);
-    if (handle == z || p7_exc_pending(env) != 0) {
-        p7_note_exc(env);
+    // The handle acquisition is released by join.
+    let handle: ptr = p7_global_ref(env, thread);
+    if (handle == z) {
+        p7_delete_local(env, thread);
         return z;
     }
-    handle = p7_note_known_ref(handle);
     let start: ptr = p4_method(env, thread_cls, "start", "()V");
-    if (start == z) { return handle; }
-    let call_void: fn(ptr, ptr, ptr, ptr) : void =
-        p4_fn(env, 504);
-    call_void(env, thread, start, g_p7_args);
-    if (p7_exc_pending(env) != 0) {
-        p7_note_exc(env);
-        p7_threw_log("p7 submit thread start");
+    if (start != z) {
+        let call_void: fn(ptr, ptr, ptr, ptr) : void =
+            p4_fn(env, 504);
+        call_void(env, thread, start, g_p7_args);
+        if (p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            p7_threw_log("p7 submit thread start");
+        }
     }
+    p7_delete_local(env, thread);
     return handle;
 }
 fn __aster_cn_t_submit_1(fn_ptr: ptr, self: ptr, pack: ptr,
@@ -31287,11 +31303,13 @@ fn __aster_cn_t_submit_1(fn_ptr: ptr, self: ptr, pack: ptr,
         env, target, "android/app/Activity", 2);
     if (obj == z) {
         p4_show_log("p7 submit: runOnUiThread target unresolved, segment not submitted");
+        p7_delete_local(env, runnable);
         return z;
     }
     let ok: i32 = p7_call_runnable(
         env, obj, "runOnUiThread", "(Ljava/lang/Runnable;)V",
         runnable);
+    p7_delete_local(env, runnable);
     return z;
 }
 fn __aster_cn_t_submit_2(fn_ptr: ptr, self: ptr, pack: ptr,
@@ -31303,7 +31321,10 @@ fn __aster_cn_t_submit_2(fn_ptr: ptr, self: ptr, pack: ptr,
     let env: ptr = g_p7_submit_env;
     let looper_cls: ptr =
         p4_find_class(env, "android/os/Looper");
-    if (looper_cls == z) { return z; }
+    if (looper_cls == z) {
+        p7_delete_local(env, runnable);
+        return z;
+    }
     let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
         p4_fn(env, 904);
     let get_main: ptr = get_static(env, looper_cls,
@@ -31311,6 +31332,7 @@ fn __aster_cn_t_submit_2(fn_ptr: ptr, self: ptr, pack: ptr,
                                    "()Landroid/os/Looper;");
     if (get_main == z || p7_exc_pending(env) != 0) {
         p7_note_exc(env);
+        p7_delete_local(env, runnable);
         return z;
     }
     let call_obj: fn(ptr, ptr, ptr, ptr) : ptr =
@@ -31319,22 +31341,37 @@ fn __aster_cn_t_submit_2(fn_ptr: ptr, self: ptr, pack: ptr,
                                g_p7_args);
     if (p7_exc_pending(env) != 0 || looper == z) {
         p7_note_exc(env);
+        p7_delete_local(env, runnable);
         return z;
     }
     let handler_cls: ptr =
         p4_find_class(env, "android/os/Handler");
-    if (handler_cls == z) { return z; }
+    if (handler_cls == z) {
+        p7_delete_local(env, looper);
+        p7_delete_local(env, runnable);
+        return z;
+    }
     let ctor: ptr = p4_method(env, handler_cls, "<init>",
                               "(Landroid/os/Looper;)V");
-    if (ctor == z) { return z; }
+    if (ctor == z) {
+        p7_delete_local(env, looper);
+        p7_delete_local(env, runnable);
+        return z;
+    }
     *(g_p7_args + 0) = looper;
     let handler: ptr = p4_new_object(env, handler_cls, ctor,
                                      g_p7_args);
-    if (handler == z) { return z; }
+    p7_delete_local(env, looper);
+    if (handler == z) {
+        p7_delete_local(env, runnable);
+        return z;
+    }
     handler = p7_note_known_ref(handler);
     let ok: i32 = p7_call_runnable(
         env, handler, "post", "(Ljava/lang/Runnable;)Z",
         runnable);
+    p7_delete_local(env, handler);
+    p7_delete_local(env, runnable);
     return z;
 }
 fn __aster_cn_t_submit_3(fn_ptr: ptr, self: ptr, pack: ptr,
@@ -31346,6 +31383,7 @@ fn __aster_cn_t_submit_3(fn_ptr: ptr, self: ptr, pack: ptr,
     let ok: i32 = p7_static_runnable(
         g_p7_submit_env, "__ASYNC_HOLDER__", "submitGlobal",
         runnable);
+    p7_delete_local(g_p7_submit_env, runnable);
     return z;
 }
 fn __aster_cn_t_submit_4(fn_ptr: ptr, self: ptr, pack: ptr,
@@ -31357,6 +31395,7 @@ fn __aster_cn_t_submit_4(fn_ptr: ptr, self: ptr, pack: ptr,
     let ok: i32 = p7_static_runnable(
         g_p7_submit_env, "__ASYNC_HOLDER__", "submitMain",
         runnable);
+    p7_delete_local(g_p7_submit_env, runnable);
     return z;
 }
 fn __aster_cn_t_submit_5(fn_ptr: ptr, self: ptr, pack: ptr,
@@ -31370,6 +31409,7 @@ fn __aster_cn_t_submit_5(fn_ptr: ptr, self: ptr, pack: ptr,
     let ok: i32 = p7_call_runnable(
         env, obj, "submit", "(Ljava/lang/Runnable;)V",
         runnable);
+    p7_delete_local(env, runnable);
     return z;
 }
 fn p7_submit_pool(env: ptr, runnable: ptr, kind: i32) : ptr {
@@ -31434,6 +31474,7 @@ fn p7_submit_pool(env: ptr, runnable: ptr, kind: i32) : ptr {
     let ok: i32 = p7_call_runnable(
         env, pool, "execute", "(Ljava/lang/Runnable;)V",
         runnable);
+    p7_delete_local(env, pool);
     return z;
 }
 fn __aster_cn_t_submit_6(fn_ptr: ptr, self: ptr, pack: ptr,
@@ -31442,7 +31483,9 @@ fn __aster_cn_t_submit_6(fn_ptr: ptr, self: ptr, pack: ptr,
     let runnable: ptr = p7_submit_prepare(fn_ptr, self, pack,
                                           target);
     if (runnable == z) { return z; }
-    return p7_submit_pool(g_p7_submit_env, runnable, 6);
+    let done: ptr = p7_submit_pool(g_p7_submit_env, runnable, 6);
+    p7_delete_local(g_p7_submit_env, runnable);
+    return done;
 }
 fn __aster_cn_t_submit_7(fn_ptr: ptr, self: ptr, pack: ptr,
                          target: ptr) : ptr {
@@ -31450,7 +31493,9 @@ fn __aster_cn_t_submit_7(fn_ptr: ptr, self: ptr, pack: ptr,
     let runnable: ptr = p7_submit_prepare(fn_ptr, self, pack,
                                           target);
     if (runnable == z) { return z; }
-    return p7_submit_pool(g_p7_submit_env, runnable, 7);
+    let done: ptr = p7_submit_pool(g_p7_submit_env, runnable, 7);
+    p7_delete_local(g_p7_submit_env, runnable);
+    return done;
 }
 fn __aster_cn_t_join_thread(handle: ptr) : void {
     let z: ptr = 0;
@@ -31475,9 +31520,8 @@ fn __aster_cn_t_join_thread(handle: ptr) : void {
             }
         }
     }
-    let del: fn(ptr, ptr) : void = p4_fn(env, 176);
-    del(env, handle);
-    let bad: i32 = p4_check(env);
+    if (cls != z) { p7_delete_local(env, cls); }
+    let rel: i32 = p7_release_global_ref(env, handle);
 }
 fn __aster_cn_t_monitor_enter(obj: ptr) : void {
     let z: ptr = 0;
@@ -31573,33 +31617,22 @@ __CLASS_MAP__
     }
     let cls: ptr = p4_find_class(env, binary);
     if (cls == z) { return z; }
-    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-    let ref: ptr = new_global(env, cls);
-    if (ref == z || p7_exc_pending(env) != 0) {
-        p7_note_exc(env);
-        return z;
-    }
-    return p7_note_known_ref(ref);
+    // Shared refcounted ref: repeated class-of for the same
+    // class acquires the one global ref instead of minting
+    // (and leaking) a fresh one per call.
+    return p7_global_ref(env, cls);
 }
 // 对象/变体型 slot conversions (template device crash
 // 2026-12-13): the slot holds a jobject. A converted value may
 // be stored in a field/tag across native calls, so results are
-// global refs (leaked, matching the arena/no-free model), never
-// local refs. With no JNIEnv yet (static initializers run at
+// global refs, never local refs. p7_global_ref itself lives
+// with the refcounted global-ref cache in the carrier
+// bootstrap (one shared ref per distinct Java object; the
+// acquisition rides the slot, owners with an end of life
+// release). With no JNIEnv yet (static initializers run at
 // load time, before the carrier captures the VM) the conversion
 // logs and yields null instead of a raw native pointer that
 // would crash ART DecodeGlobal at the first leaf pack.
-fn p7_global_ref(env: ptr, obj: ptr) : ptr {
-    let z: ptr = 0;
-    if (obj == z) { return z; }
-    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-    let ref: ptr = new_global(env, obj);
-    if (ref == z || p7_exc_pending(env) != 0) {
-        p7_note_exc(env);
-        return z;
-    }
-    return p7_note_known_ref(ref);
-}
 fn p7_is_instance(env: ptr, obj: ptr, class_name: ptr) : i32 {
     let z: ptr = 0;
     if (env == z || obj == z || class_name == z) { return 0; }
@@ -31628,7 +31661,10 @@ fn __aster_cn_t_text_to_object(text: ptr) : ptr {
         p4_show_log("p7 text-to-object: no JNIEnv, null");
         return z;
     }
-    return p7_global_ref(env, p7_jstring(env, text));
+    let local: ptr = p7_jstring(env, text);
+    let ref: ptr = p7_global_ref(env, local);
+    if (local != z) { p7_delete_local(env, local); }
+    return ref;
 }
 // Transient form for an erased generic leaf argument
 // (集合<文本>.添加成员): a local ref the caller deletes after
@@ -31656,6 +31692,10 @@ fn __aster_cn_t_text_to_object_local(text: ptr) : ptr {
     }
     if (g_p7_intern_ref != z &&
         p7_str_eq(g_p7_intern_text, text) != 0) {
+        // The caller deletes after the leaf call; that delete
+        // releases this retain, so a concurrent intern
+        // replacement cannot delete the ref mid-call.
+        let kept: i32 = p7_retain_global_ref(env, g_p7_intern_ref);
         return g_p7_intern_ref;
     }
     let local: ptr = p7_jstring(env, text);
@@ -31665,9 +31705,10 @@ fn __aster_cn_t_text_to_object_local(text: ptr) : ptr {
     del(env, local);
     if (ref == z) { return z; }
     if (g_p7_intern_ref != z) {
-        let delg: fn(ptr, ptr) : void = p4_fn(env, 176);
-        delg(env, g_p7_intern_ref);
+        let released: i32 =
+            p7_release_global_ref(env, g_p7_intern_ref);
     }
+    let kept2: i32 = p7_retain_global_ref(env, ref);
     let nbytes: i64 = 0;
     while (load_u8(text + i32(nbytes)) != 0) {
         nbytes = nbytes + 1;
@@ -31686,13 +31727,27 @@ fn __aster_cn_t_text_to_object_local(text: ptr) : ptr {
 fn __aster_cn_t_delete_local_ref(obj: ptr) : void {
     let z: ptr = 0;
     if (obj == z) { return; }
-    if (obj == g_p7_intern_ref) { return; }
     let env: ptr = p7_env_current();
     if (env == z) { return; }
-    // DeleteLocalRef index 23 offset 184 (NDK jni.h, asserted by
+    // A cache-owned global ref (the intern retain above, a
+    // boxed transient that deduped) releases its acquisition;
+    // anything else is a true local ref. DeleteLocalRef index
+    // 23 offset 184 (NDK jni.h, asserted by
     // check-p4-jni-offsets.py).
+    if (p7_release_global_ref(env, obj) != 0) { return; }
     let del: fn(ptr, ptr) : void = p4_fn(env, 184);
     del(env, obj);
+}
+// Lowering entry (await wrapper): drop one acquisition of a
+// cache-owned global ref (the captured throwable). A ref the
+// cache does not own is left alone, never DeleteGlobalRef'd
+// blind.
+fn __aster_cn_t_delete_global_ref(obj: ptr) : void {
+    let z: ptr = 0;
+    if (obj == z) { return; }
+    let env: ptr = p7_env_current();
+    if (env == z) { return; }
+    let released: i32 = p7_release_global_ref(env, obj);
 }
 // 对象[] array crossing (FIX-LOG deviation, 14 leaves with a
 // [Ljava/lang/Object; parameter: 反射 执行/创建实例, 格式化,
@@ -31801,8 +31856,8 @@ fn p7_object_array_to_java(env: ptr, native: ptr) : ptr {
     return jarr;
 }
 // Java Object[] -> native 对象[] (arena array, header +
-// element slots). Elements become global refs (they outlive
-// the call in native slots, arena/no-free model). The caller
+// element slots). Elements acquire shared global refs (they
+// outlive the call in native slots). The caller
 // obtained jarr from JNI (leaf return, forwarding/accessor
 // argument); it is noted here before any probe. A noted
 // non-array or an unnoted value that is not a native array
@@ -31846,6 +31901,14 @@ fn p7_object_array_from_java(env: ptr, jarr: ptr) : ptr {
         let jelem: ptr = get_elem(env, jarr, i32(i));
         if (p7_exc_pending(env) != 0) {
             p7_note_exc(env);
+            // Release the element acquisitions already taken
+            // for the abandoned native array.
+            let j: i64 = 0;
+            while (j < i) {
+                let rel: i32 = p7_release_global_ref(
+                    env, load_ptr(native + i32(j * 8)));
+                j = j + 1;
+            }
             return z;
         }
         let elem: ptr = p7_global_ref(env, jelem);
@@ -31890,7 +31953,14 @@ fn p7_object_array_copy_back(env: ptr, jarr: ptr,
         if (jelem != z) {
             p7_delete_local(env, jelem);
         }
+        // The slot's previous acquisition ends here (acquire
+        // first, so a same-object write-back nets zero).
+        let old_elem: ptr = load_ptr(native + i32(i * 8));
         *(native + i32(i * 8)) = elem;
+        if (old_elem != z) {
+            let rel: i32 =
+                p7_release_global_ref(env, old_elem);
+        }
         i = i + 1;
     }
 }
@@ -32058,11 +32128,11 @@ fn p7_textlist_throw(binary: ptr, msg: ptr) : void {
     if (obj == z) { return; }
     let old_ref: ptr = __aster_cn_t_exc_object_peek();
     if (old_ref != z) {
-        let del_global: fn(ptr, ptr) : void = p4_fn(env, 176);
-        del_global(env, old_ref);
+        let rel: i32 = p7_release_global_ref(env, old_ref);
         __aster_cn_t_exc_clear();
     }
     let ref: ptr = p7_global_ref(env, obj);
+    p7_delete_local(env, obj);
     if (ref != z) { __aster_cn_t_exc_set(ref); }
     __aster_cn_t_exc_set_message(msg);
 }
@@ -32483,6 +32553,7 @@ fn p7_new_proxy_object(binary: ptr) : ptr {
         return z;
     }
     let ref: ptr = p7_global_ref(env, obj);
+    p7_delete_local(env, obj);
     // Native 集合<文本> shadow: an auto-created ArrayList is
     // owned by .t until it escapes to Java, so its text
     // elements can live natively (see p7_textlist_escape).
@@ -32603,7 +32674,10 @@ fn __aster_cn_t_box_int(v: i64, kind: i32) : ptr {
         p4_show_log("p7 box-int: no JNIEnv, null");
         return z;
     }
-    return p7_global_ref(env, p7_box_int_obj(env, v, kind));
+    let local: ptr = p7_box_int_obj(env, v, kind);
+    let ref: ptr = p7_global_ref(env, local);
+    if (local != z) { p7_delete_local(env, local); }
+    return ref;
 }
 // Transient form for an erased generic leaf argument, like
 // __aster_cn_t_text_to_object_local: local ref, caller deletes.
@@ -32655,7 +32729,10 @@ fn __aster_cn_t_box_float(v: f64, kind: i32) : ptr {
         p4_show_log("p7 box-float: no JNIEnv, null");
         return z;
     }
-    return p7_global_ref(env, p7_box_float_obj(env, v, kind));
+    let local: ptr = p7_box_float_obj(env, v, kind);
+    let ref: ptr = p7_global_ref(env, local);
+    if (local != z) { p7_delete_local(env, local); }
+    return ref;
 }
 fn __aster_cn_t_box_float_local(v: f64, kind: i32) : ptr {
     let z: ptr = 0;
@@ -32774,7 +32851,12 @@ fn __aster_cn_t_pack_get(pack: ptr, index: i32) : ptr {
                 p4_show_log("p7 pack-get: index out of range, null");
                 return z;
             }
-            return load_ptr(pack + index * 8);
+            let elem: ptr = load_ptr(pack + index * 8);
+            // The caller may store the element past the pack's
+            // life: take its own acquisition when cache-owned.
+            let kept: i32 = p7_retain_global_ref(
+                p7_env_current(), elem);
+            return elem;
         }
         let ref: ptr = p7_ref_of_native(pack);
         if (ref == z || p7_is_known_ref(ref) == 0) {
@@ -33059,7 +33141,10 @@ fn p7_exc_string(env: ptr, method_cls: ptr, receiver: ptr,
     if (p4_check(env) != 0 || str_obj == z) { return; }
     let get_chars: fn(ptr, ptr, ptr) : ptr = p4_fn(env, 1352);
     let chars: ptr = get_chars(env, str_obj, z);
-    if (p4_check(env) != 0 || chars == z) { return; }
+    if (p4_check(env) != 0 || chars == z) {
+        p7_delete_local(env, str_obj);
+        return;
+    }
     let i: i32 = 0;
     while (i < cap - 1 && load_u8(chars + i) != 0) {
         let c: i32 = i32(load_u8(chars + i));
@@ -33071,6 +33156,7 @@ fn p7_exc_string(env: ptr, method_cls: ptr, receiver: ptr,
     let release: fn(ptr, ptr, ptr) : void = p4_fn(env, 1360);
     release(env, str_obj, chars);
     let bad: i32 = p4_check(env);
+    p7_delete_local(env, str_obj);
 }
 // Capture the pending exception's class name into g_p7_exc
 // ("none" if no exception, "unknown" if the name lookup fails)
@@ -33095,29 +33181,31 @@ fn p7_note_exc(env: ptr) : void {
     // P7e: keep the throwable in the pending-exception slot
     // (global ref) so a paired try/catch segment and
     // 取俘获异常 observe it after the JNI exception clears.
-    // The slot owns its global ref: overwriting it without
-    // DeleteGlobalRef leaked one ref per throw (bench
-    // 2026-12-15: 50,792 NPE global refs, table overflow
-    // abort). Release the previous slot ref first, then
-    // clear the slot so a failed NewGlobalRef cannot leave
-    // a dangling ref behind. Clear the JNI exception before
-    // NewGlobalRef (not in the pending-exception safe list);
-    // the local throwable ref stays valid after the clear.
+    // The slot owns one acquisition of the shared ref:
+    // overwriting it without releasing leaked one ref per
+    // throw (bench 2026-12-15: 50,792 NPE global refs, table
+    // overflow abort). Release the previous slot acquisition
+    // first, then clear the slot so a failed acquire cannot
+    // leave a dangling ref behind. Clear the JNI exception
+    // before acquiring (NewGlobalRef is not in the
+    // pending-exception safe list); the local throwable ref
+    // stays valid after the clear.
     let clear: fn(ptr) : void = p4_fn(env, 136);
     clear(env);
     let old_ref: ptr = __aster_cn_t_exc_object_peek();
     if (old_ref != z) {
-        let del_global: fn(ptr, ptr) : void = p4_fn(env, 176);
-        del_global(env, old_ref);
+        let rel: i32 = p7_release_global_ref(env, old_ref);
         __aster_cn_t_exc_clear();
     }
-    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-    let exc_ref: ptr = new_global(env, exc);
-    if (exc_ref != z) { __aster_cn_t_exc_set(p7_note_known_ref(exc_ref)); }
+    let exc_ref: ptr = p7_global_ref(env, exc);
+    if (exc_ref != z) { __aster_cn_t_exc_set(exc_ref); }
     pos = p7_copy_str(g_p7_exc, 0, "unknown");
     let get_class: fn(ptr, ptr) : ptr = p4_fn(env, 248);
     let exc_cls: ptr = get_class(env, exc);
-    if (p4_check(env) != 0 || exc_cls == z) { return; }
+    if (p4_check(env) != 0 || exc_cls == z) {
+        p7_delete_local(env, exc);
+        return;
+    }
     let cls_cls: ptr = p4_find_class(env, "java/lang/Class");
     if (cls_cls != z) {
         p7_exc_string(env, cls_cls, exc_cls, "getName",
@@ -33126,6 +33214,8 @@ fn p7_note_exc(env: ptr) : void {
     p7_exc_string(env, exc_cls, exc, "getMessage",
                   g_p7_exc_msg, 400);
     let bad: i32 = p4_check(env);
+    p7_delete_local(env, exc_cls);
+    p7_delete_local(env, exc);
     // P7g: publish "class: message" (or the class alone when
     // getMessage was empty) into the TLS exception slot, so a
     // 等待 synchronous-call failure carries the message in the
@@ -33215,9 +33305,7 @@ fn p7_release_handle(env: ptr, handle: i64) : void {
     let ref: ptr = load_ptr(g_p7_ref + i32(slot * 8));
     store_i64(g_p7_ref + i32(slot * 8), 0);
     if (ref != z) {
-        let del: fn(ptr, ptr) : void = p4_fn(env, 176);
-        del(env, ref);
-        let bad: i32 = p4_check(env);
+        let rel: i32 = p7_release_global_ref(env, ref);
     }
 }
 fn p7_native_release(env: ptr, clazz: ptr, handle: i64) : void {
@@ -33276,17 +33364,14 @@ fn p7_ensure_native(env: ptr, self: ptr, make: ptr) : ptr {
     let create: fn() : ptr = make;
     native = create();
     if (native == z) { return z; }
-    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-    let ref: ptr = new_global(env, self);
-    if (ref == z || p7_exc_pending(env) != 0) {
-        p7_note_exc(env);
+    let ref: ptr = p7_global_ref(env, self);
+    if (ref == z) {
         p4_show_log("p7 ensure-native: global ref failed, null");
         return z;
     }
     let handle: i64 = p7_alloc_slot(native, ref);
     if (handle == 0) {
-        let del: fn(ptr, ptr) : void = p4_fn(env, 176);
-        del(env, ref);
+        let rel: i32 = p7_release_global_ref(env, ref);
         p4_show_log("p7 ensure-native: no free slot, null");
         return z;
     }
@@ -33423,12 +33508,8 @@ fn p7_register_common(env: ptr, class_slot: ptr, binary: ptr,
             return 0;
         }
     }
-    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-    let gcls: ptr = new_global(env, cls);
-    if (gcls == z || p7_exc_pending(env) != 0) {
-        p7_note_exc(env);
-        return 0;
-    }
+    let gcls: ptr = p7_global_ref(env, cls);
+    if (gcls == z) { return 0; }
     // Publish the class slot before RegisterNatives: if
     // registration (or the first leaf call it enables) runs
     // the peer <clinit>, its nativeRegister export re-enters
@@ -33443,6 +33524,7 @@ fn p7_register_common(env: ptr, class_slot: ptr, binary: ptr,
         let tn: i32 = p7_fill_common(table, blob, addrs, count);
         if (p7_register(env, gcls, table, tn) == 0) {
             *(class_slot) = z;
+            let rel: i32 = p7_release_global_ref(env, gcls);
             p4_show_log(binary);
             return 0;
         }
@@ -34034,17 +34116,16 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                "        return p7_create_fail(" + failName +
                ", \"native-alloc\");\n"
                "    }\n"
-               "    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);\n"
-               "    let ref: ptr = new_global(env, peer);\n"
-               "    if (ref == z || p7_exc_pending(env) != 0) {\n"
-               "        p7_note_exc(env);\n"
+               "    let ref: ptr = p7_global_ref(env, peer);\n"
+               "    if (ref == z) {\n"
+               "        p7_delete_local(env, peer);\n"
                "        return p7_create_fail(" + failName +
                ", \"global-ref\");\n"
                "    }\n"
                "    let handle: i64 = p7_alloc_slot(native, ref);\n"
                "    if (handle == 0) {\n"
-               "        let del: fn(ptr, ptr) : void = p4_fn(env, 176);\n"
-               "        del(env, ref);\n"
+               "        let rel: i32 = p7_release_global_ref(env, ref);\n"
+               "        p7_delete_local(env, peer);\n"
                "        p7_note_exc(env);\n"
                "        return p7_create_fail(" + failName +
                ", \"slot\");\n"
@@ -34053,11 +34134,17 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     ? std::string("")
                     : "    if (p7_set_handle(env, peer, handle) == 0) {\n"
                       "        p7_release_handle(env, handle);\n"
+                      "        p7_delete_local(env, peer);\n"
                       "        return p7_create_fail(" + failName +
                       ", \"set-handle\");\n"
                       "    }\n") +
                "    p7_seed_context_field(env, peer, cls);\n"
-               "    return peer;\n"
+               // Return the slot-owned shared global ref, not
+               // the local peer ref (which leaked one local
+               // ref per creation and died with the JNI frame
+               // anyway).
+               "    p7_delete_local(env, peer);\n"
+               "    return ref;\n"
                "}\n";
         // Lazy-registration entry (deep-gc): the peer class
         // <clinit> loadLibrary + nativeRegister()V binds here by
@@ -34600,11 +34687,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     // shared Paint stored in a static field was
                     // a dead local ref 0xdead10c0 on the next
                     // draw, SIGSEGV in the setter leaf).
-                    // p7_global_ref also notes the ref (round-3
-                    // known-ref registry); the local ref is
-                    // then released. Leaked global, matching
-                    // the arena/no-free model of slot
-                    // conversions. Scalar returns are not refs.
+                    // p7_global_ref acquires the shared
+                    // refcounted global ref (and notes it in
+                    // the round-3 known-ref registry); the
+                    // local ref is then released. Repeated
+                    // returns of the same object share the one
+                    // ref. Scalar returns are not refs.
                     out += "    let result: ptr = "
                            "p7_global_ref(env, got);\n"
                            "    p7_delete_local(env, got);\n"
@@ -39724,10 +39812,12 @@ static int runBuildTApk(int argc,char**argv){
         // the jobject itself (leaf glue resolves it through
         // p7_proxy_receiver once noted in the known-ref
         // registry, exactly the Java->native forwarding
-        // shape). A global ref is taken so a handler that
-        // stores the value keeps a live reference; one ref
-        // per dispatched event, never deleted (the .t model
-        // has no finaliser for proxy values). 文本[]/整数[]
+        // shape). One acquisition of the shared global ref is
+        // taken so a handler that stores the value keeps a
+        // live reference; repeated events for the same object
+        // share the one ref (the .t model has no finaliser
+        // for proxy values, so the count is not released).
+        // 文本[]/整数[]
         // convert to .t heap arrays (16-byte header: magic
         // 0x4153545241525231 + count, elements after it --
         // the t_lowering array shape), strings as owned
@@ -39750,13 +39840,12 @@ fn p4_window_global_ref(env: ptr, obj: ptr) : ptr {
     if (obj == z) { return z; }
     let noted: ptr = p7_note_known_ref(obj);
     if (env == z) { return obj; }
-    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-    let global: ptr = new_global(env, obj);
-    if (p4_check(env) != 0 || global == z) {
+    let global: ptr = p7_global_ref(env, obj);
+    if (global == z) {
         p4_show_log("p4 window event: global ref FAILED, passing local ref");
         return obj;
     }
-    return p7_note_known_ref(global);
+    return global;
 }
 fn p4_window_string_dup(env: ptr, str_obj: ptr) : ptr {
     let z: ptr = 0;
@@ -39975,15 +40064,15 @@ let g_p4_itoa_idx: i32 = 0;
 // p7_is_instance resolved the class by name on every call,
 // so each collection add/get paid a FindClass (receiver
 // type probe) plus one per object-to-text (String probe).
-// 8 direct-mapped slots keyed by the name bytes; the cached
-// value is a global ref (callers never delete the result --
-// audited 2026-12-15) noted in the known-ref registry. A
-// collision evicts by overwrite; the evicted global ref is
-// deliberately not deleted (another thread may be using it;
-// at most one leaked ref per eviction, bounded by distinct
-// class names probed). Names over 255 bytes bypass.
-let g_p4_class_cache_names: u8[2048] = 0;
-let g_p4_class_cache_refs: u8[64] = 0;
+// 64 direct-mapped slots keyed by the name bytes; the cached
+// value is one acquisition of the refcounted global-ref
+// cache below (callers borrow it and never delete it). A
+// collision releases the evicted acquisition instead of
+// leaking it (2026-12-25); an object another owner acquired
+// stays alive through its own count. Names over 255 bytes
+// bypass.
+let g_p4_class_cache_names: u8[16384] = 0;
+let g_p4_class_cache_refs: u8[512] = 0;
 // Known-jobject registry (template device crash round 3,
 // 2026-12-13): IsInstanceOf on a native heap pointer is NOT
 // safe -- round 2 assumed ART decodes an invalid indirect
@@ -40128,6 +40217,352 @@ fn p7_is_known_ref(ref: ptr) : i32 {
     if (ref == z) { return 0; }
     let header: ptr = p7_known_header();
     return p7_known_contains(header, p7_known_cap(header), ref);
+}
+
+// Refcounted global-ref cache (2026-12-25, JNI global-ref
+// leak): every p7_global_ref used to mint a fresh global ref
+// and leak it, so repeated leaf returns of the same Java
+// object (Paint/Canvas/View/Menu/class), class-of, pack-get
+// and object-array elements each burned one slot of ART's
+// 51200-entry global table per call. Now one global ref per
+// distinct Java object is shared: p7_global_ref acquires
+// (count++ on an identity hit), p7_release_global_ref drops
+// one acquisition and DeleteGlobalRefs at zero, and owners
+// with a real end of life (class-cache eviction, exception
+// slot overwrite, peer slot release, intern replacement,
+// activity recapture, thread join) release theirs. A value
+// stored in a .t slot keeps its acquisition (the arena model
+// has no finaliser), so distinct transient objects still
+// pin one ref each -- but never more than one per object,
+// and the hot same-object paths are bounded. Identity is
+// System.identityHashCode + IsSameObject (index 24, offset
+// 192; CallStaticIntMethodA index 131, offset 1048; NDK
+// jni.h). The System class is resolved with raw FindClass
+// (boot class, visible on every thread) rather than
+// p4_find_class, whose adopt step would recurse into the
+// identity lookup. Table: open addressing, header
+// [cap][live][used], entries [ref][identity hash][count];
+// a count-0 entry is a tombstone (its ref is already
+// deleted and must never be probed). Ticket lock guards the
+// table; NewGlobalRef/DeleteGlobalRef run outside it (the
+// failure path clears the exception inline).
+let g_p7_global_lock_next: i32 = 0;
+let g_p7_global_lock_serving: i32 = 0;
+let g_p7_global_refs: u8[12312] = 0;
+let g_p7_global_table: ptr = ptr(0);
+let g_p7_system_class: ptr = ptr(0);
+let g_p7_identity_mid: ptr = ptr(0);
+let g_p7_identity_failed: i32 = 0;
+fn p7_global_lock() : i32 {
+    let ticket: i32 =
+        atomic_add_fetch_i32(ptr(&g_p7_global_lock_next), 1) - 1;
+    while (atomic_load_i32(ptr(&g_p7_global_lock_serving)) !=
+           ticket) { }
+    return ticket;
+}
+fn p7_global_unlock(ticket: i32) : void {
+    atomic_store_i32(ptr(&g_p7_global_lock_serving), ticket + 1);
+}
+fn p7_identity_hash(env: ptr, obj: ptr) : i64 {
+    let z: ptr = 0;
+    if (env == z || obj == z) { return 0; }
+    if (g_p7_identity_mid == z) {
+        if (g_p7_identity_failed != 0) { return 0; }
+        let find_class: fn(ptr, ptr) : ptr = p4_fn(env, 48);
+        let cls: ptr = find_class(env, "java/lang/System");
+        if (p4_check(env) != 0 || cls == z) {
+            g_p7_identity_failed = 1;
+            return 0;
+        }
+        let get_static: fn(ptr, ptr, ptr, ptr) : ptr =
+            p4_fn(env, 904);
+        let mid: ptr = get_static(
+            env, cls, "identityHashCode",
+            "(Ljava/lang/Object;)I");
+        if (p4_check(env) != 0 || mid == z) {
+            g_p7_identity_failed = 1;
+            let del_local: fn(ptr, ptr) : void = p4_fn(env, 184);
+            del_local(env, cls);
+            return 0;
+        }
+        let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+        let gcls: ptr = new_global(env, cls);
+        let del_local2: fn(ptr, ptr) : void = p4_fn(env, 184);
+        del_local2(env, cls);
+        if (p4_check(env) != 0 || gcls == z) {
+            g_p7_identity_failed = 1;
+            return 0;
+        }
+        g_p7_system_class = p7_note_known_ref(gcls);
+        g_p7_identity_mid = mid;
+    }
+    let args: i64[1] = 0;
+    args[0] = i64(obj);
+    let call_static_int: fn(ptr, ptr, ptr, ptr) : i32 =
+        p4_fn(env, 1048);
+    let r: i32 = call_static_int(env, g_p7_system_class,
+                                 g_p7_identity_mid,
+                                 ptr(&args[0]));
+    if (p4_check(env) != 0) { return 0; }
+    return i64(r);
+}
+fn p7_global_header() : ptr {
+    let z: ptr = 0;
+    if (g_p7_global_table != z) { return g_p7_global_table; }
+    return g_p7_global_refs;
+}
+fn p7_global_cap(header: ptr) : i64 {
+    let cap: i64 = load_i64(header);
+    if (cap == 0) { return 512; }
+    return cap;
+}
+fn p7_global_slot(hash: i64, cap: i64) : i64 {
+    let h: i64 = hash ^ (hash >> 16);
+    h = h * 1099511628211;
+    h = h ^ (h >> 29);
+    let slot: i64 = h % cap;
+    if (slot < 0) { slot = slot + cap; }
+    return slot;
+}
+fn p7_global_entry(header: ptr, slot: i64) : ptr {
+    return header + 24 + i32(slot * 24);
+}
+// Lock held. Returns the live entry slot for obj, or -1.
+fn p7_global_find(env: ptr, header: ptr, obj: ptr,
+                  hash: i64) : i64 {
+    let z: ptr = 0;
+    let cap: i64 = p7_global_cap(header);
+    let slot: i64 = p7_global_slot(hash, cap);
+    let is_same: fn(ptr, ptr, ptr) : i32 = p4_fn(env, 192);
+    let i: i64 = 0;
+    while (i < cap) {
+        let entry: ptr = p7_global_entry(header, slot);
+        let ref: ptr = load_ptr(entry);
+        if (ref == z) { return 0 - 1; }
+        if (load_i64(entry + 16) > 0 &&
+            load_i64(entry + 8) == hash &&
+            is_same(env, ref, obj) != 0) {
+            return slot;
+        }
+        slot = slot + 1;
+        if (slot >= cap) { slot = 0; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+// Lock held; the entry must not already be present.
+fn p7_global_insert(header: ptr, ref: ptr, hash: i64) : void {
+    let z: ptr = 0;
+    let cap: i64 = p7_global_cap(header);
+    let slot: i64 = p7_global_slot(hash, cap);
+    let i: i64 = 0;
+    while (i < cap) {
+        let entry: ptr = p7_global_entry(header, slot);
+        if (load_ptr(entry) == z) {
+            *(entry) = ref;
+            store_i64(entry + 8, hash);
+            store_i64(entry + 16, 1);
+            store_i64(header + 8, load_i64(header + 8) + 1);
+            store_i64(header + 16, load_i64(header + 16) + 1);
+            return;
+        }
+        if (load_i64(entry + 16) == 0) {
+            *(entry) = ref;
+            store_i64(entry + 8, hash);
+            store_i64(entry + 16, 1);
+            store_i64(header + 8, load_i64(header + 8) + 1);
+            return;
+        }
+        slot = slot + 1;
+        if (slot >= cap) { slot = 0; }
+        i = i + 1;
+    }
+}
+// Lock held. Doubles the table when the next insert would
+// pass 50% used (tombstones included); the old table is
+// leaked like the known-ref registry's (geometric bound).
+fn p7_global_maybe_grow(header: ptr) : ptr {
+    let z: ptr = 0;
+    let cap: i64 = p7_global_cap(header);
+    let used: i64 = load_i64(header + 16);
+    if ((used + 1) * 2 <= cap) { return header; }
+    let new_cap: i64 = cap * 2;
+    let fresh: ptr = malloc(24 + new_cap * 24);
+    if (fresh == z) { return header; }
+    store_i64(fresh, new_cap);
+    store_i64(fresh + 8, 0);
+    store_i64(fresh + 16, 0);
+    let i: i64 = 0;
+    while (i < new_cap) {
+        let entry: ptr = p7_global_entry(fresh, i);
+        *(entry) = z;
+        store_i64(entry + 8, 0);
+        store_i64(entry + 16, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < cap) {
+        let entry: ptr = p7_global_entry(header, i);
+        if (load_ptr(entry) != z && load_i64(entry + 16) > 0) {
+            p7_global_insert(fresh, load_ptr(entry),
+                             load_i64(entry + 8));
+            let fresh_slot: i64 = p7_global_slot(
+                load_i64(entry + 8), new_cap);
+            // Restore the real count (insert wrote 1): walk
+            // to the just-inserted entry by ref value.
+            let j: i64 = 0;
+            while (j < new_cap) {
+                let fe: ptr = p7_global_entry(fresh, fresh_slot);
+                if (load_ptr(fe) == load_ptr(entry)) {
+                    store_i64(fe + 16, load_i64(entry + 16));
+                    j = new_cap;
+                } else {
+                    fresh_slot = fresh_slot + 1;
+                    if (fresh_slot >= new_cap) { fresh_slot = 0; }
+                    j = j + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    g_p7_global_table = fresh;
+    return fresh;
+}
+fn p7_delete_global(env: ptr, ref: ptr) : void {
+    let z: ptr = 0;
+    if (env == z || ref == z) { return; }
+    let del: fn(ptr, ptr) : void = p4_fn(env, 176);
+    del(env, ref);
+    let bad: i32 = p4_check(env);
+}
+// Acquire one ownership count on the shared global ref for
+// obj, minting it on first sight. The caller owns the
+// acquisition: store it, or release it with
+// p7_release_global_ref.
+fn p7_global_ref(env: ptr, obj: ptr) : ptr {
+    let z: ptr = 0;
+    if (env == z || obj == z) { return z; }
+    let hash: i64 = p7_identity_hash(env, obj);
+    let ticket: i32 = p7_global_lock();
+    let header: ptr = p7_global_header();
+    let slot: i64 = p7_global_find(env, header, obj, hash);
+    if (slot >= 0) {
+        let entry: ptr = p7_global_entry(header, slot);
+        store_i64(entry + 16, load_i64(entry + 16) + 1);
+        let ref: ptr = load_ptr(entry);
+        p7_global_unlock(ticket);
+        return p7_note_known_ref(ref);
+    }
+    p7_global_unlock(ticket);
+    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
+    let ref: ptr = new_global(env, obj);
+    let exc_check: fn(ptr) : i32 = p4_fn(env, 1824);
+    if (ref == z || exc_check(env) != 0) {
+        if (ref != z) { p7_delete_global(env, ref); }
+        // Clear inline, not via p7_note_exc: that helper lives
+        // in the conditional peer bootstrap chunk, while this
+        // cache is in the always-present chunk (a no-peer
+        // program failed to compile, check-hui-p0 probe 1).
+        // NewGlobalRef only fails on OOM/table-full, where
+        // capturing the throwable would need another global
+        // ref anyway. ExceptionCheck index 228 offset 1824,
+        // ExceptionClear index 17 offset 136 (NDK jni.h).
+        let clear: fn(ptr) : void = p4_fn(env, 136);
+        clear(env);
+        return z;
+    }
+    ticket = p7_global_lock();
+    header = p7_global_header();
+    slot = p7_global_find(env, header, obj, hash);
+    if (slot >= 0) {
+        // Another thread minted first: drop our duplicate
+        // global ref and share theirs.
+        let entry2: ptr = p7_global_entry(header, slot);
+        store_i64(entry2 + 16, load_i64(entry2 + 16) + 1);
+        let existing: ptr = load_ptr(entry2);
+        p7_global_unlock(ticket);
+        p7_delete_global(env, ref);
+        return p7_note_known_ref(existing);
+    }
+    header = p7_global_maybe_grow(header);
+    p7_global_insert(header, ref, hash);
+    p7_global_unlock(ticket);
+    return p7_note_known_ref(ref);
+}
+// Adopt a global ref minted outside the cache (the
+// FindClass cache): if the object already has a shared ref,
+// the duplicate is deleted and the shared one acquired.
+fn p7_adopt_global_ref(env: ptr, ref: ptr) : ptr {
+    let z: ptr = 0;
+    if (env == z || ref == z) { return z; }
+    let hash: i64 = p7_identity_hash(env, ref);
+    let ticket: i32 = p7_global_lock();
+    let header: ptr = p7_global_header();
+    let slot: i64 = p7_global_find(env, header, ref, hash);
+    if (slot >= 0) {
+        let entry: ptr = p7_global_entry(header, slot);
+        store_i64(entry + 16, load_i64(entry + 16) + 1);
+        let existing: ptr = load_ptr(entry);
+        p7_global_unlock(ticket);
+        if (existing != ref) { p7_delete_global(env, ref); }
+        return p7_note_known_ref(existing);
+    }
+    header = p7_global_maybe_grow(header);
+    p7_global_insert(header, ref, hash);
+    p7_global_unlock(ticket);
+    return p7_note_known_ref(ref);
+}
+// Retain an already-shared ref (a borrowed value the caller
+// is about to store). Answers 1 when ref is the cache's own
+// ref value and the count was taken, 0 otherwise.
+fn p7_retain_global_ref(env: ptr, ref: ptr) : i32 {
+    let z: ptr = 0;
+    if (env == z || ref == z) { return 0; }
+    let hash: i64 = p7_identity_hash(env, ref);
+    let ticket: i32 = p7_global_lock();
+    let header: ptr = p7_global_header();
+    let slot: i64 = p7_global_find(env, header, ref, hash);
+    if (slot >= 0) {
+        let entry: ptr = p7_global_entry(header, slot);
+        if (load_ptr(entry) == ref) {
+            store_i64(entry + 16, load_i64(entry + 16) + 1);
+            p7_global_unlock(ticket);
+            return 1;
+        }
+    }
+    p7_global_unlock(ticket);
+    return 0;
+}
+// Drop one acquisition. Answers 1 when ref was cache-owned
+// (the count was dropped, DeleteGlobalRef at zero), 0 when
+// it is not the cache's ref value (a local ref or a ref
+// minted outside the cache: never deleted here).
+fn p7_release_global_ref(env: ptr, ref: ptr) : i32 {
+    let z: ptr = 0;
+    if (env == z || ref == z) { return 0; }
+    let hash: i64 = p7_identity_hash(env, ref);
+    let ticket: i32 = p7_global_lock();
+    let header: ptr = p7_global_header();
+    let slot: i64 = p7_global_find(env, header, ref, hash);
+    if (slot < 0) {
+        p7_global_unlock(ticket);
+        return 0;
+    }
+    let entry: ptr = p7_global_entry(header, slot);
+    if (load_ptr(entry) != ref) {
+        p7_global_unlock(ticket);
+        return 0;
+    }
+    let count: i64 = load_i64(entry + 16) - 1;
+    store_i64(entry + 16, count);
+    if (count > 0) {
+        p7_global_unlock(ticket);
+        return 1;
+    }
+    store_i64(header + 8, load_i64(header + 8) - 1);
+    p7_global_unlock(ticket);
+    p7_delete_global(env, ref);
+    return 1;
 }
 fn p4_log(msg: ptr) : void { let r: i32 = __android_log_print(4, "AsterP4", msg); }
 // Signed decimal i32 -> text in a rotating 16-slot buffer (the
@@ -40319,8 +40754,8 @@ fn p4_find_class(env: ptr, name: ptr) : ptr {
             return r0;
         }
     }
-    let slot: i32 = i32(h % 8);
-    if (slot < 0) { slot = slot + 8; }
+    let slot: i32 = i32(h % 64);
+    if (slot < 0) { slot = slot + 64; }
     let cached_name: ptr = g_p4_class_cache_names + slot * 256;
     let hit: i32 = 1;
     let i: i32 = 0;
@@ -40351,15 +40786,28 @@ fn p4_find_class(env: ptr, name: ptr) : ptr {
         if (r == z) { return z; }
     }
     let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-    let g: ptr = new_global(env, r);
-    if (p4_check(env) != 0 || g == z) { return r; }
+    let minted: ptr = new_global(env, r);
+    if (p4_check(env) != 0 || minted == z) { return r; }
+    // Inline DeleteLocalRef (offset 184): p7_delete_local is
+    // in the conditional peer chunk, this cache is not.
+    let del_local: fn(ptr, ptr) : void = p4_fn(env, 184);
+    del_local(env, r);
+    // Adopt into the refcounted cache: if another owner
+    // already holds this class, the duplicate global ref is
+    // deleted and the shared one acquired for this slot.
+    let g: ptr = p7_adopt_global_ref(env, minted);
+    if (g == z) { return z; }
     i = 0;
     while (i <= n) {
         store_u8(cached_name + i, load_u8(name + i));
         i = i + 1;
     }
+    let evicted: ptr = load_ptr(g_p4_class_cache_refs + slot * 8);
     *(g_p4_class_cache_refs + slot * 8) = g;
-    return p7_note_known_ref(g);
+    if (evicted != z) {
+        let rel: i32 = p7_release_global_ref(env, evicted);
+    }
+    return g;
 }
 fn p4_method(env: ptr, cls: ptr, name: ptr, sig: ptr) : ptr {
     let f: fn(ptr, ptr, ptr, ptr) : ptr = p4_fn(env, 264);
@@ -40552,19 +41000,22 @@ fn p4_capture_activity(env: ptr, activity: ptr) : void {
         if (r == 0) { g_p4_vm = vm_slot; }
         let bad_vm: i32 = p4_check(env);
     }
-    let new_global: fn(ptr, ptr) : ptr = p4_fn(env, 168);
-    let global: ptr = new_global(env, activity);
-    if (p4_check(env) != 0 || global == z) {
+    let global: ptr = p7_global_ref(env, activity);
+    if (global == z) {
         p4_show_log("p4 show: activity global ref FAILED, keeping local ref");
-        g_p4_activity = p7_note_known_ref(activity);
+        if (g_p4_activity == z) {
+            g_p4_activity = p7_note_known_ref(activity);
+        }
         return;
     }
-    if (g_p4_activity != z) {
-        let del_global: fn(ptr, ptr) : void = p4_fn(env, 176);
-        del_global(env, g_p4_activity);
-        let bad_del: i32 = p4_check(env);
+    let old_activity: ptr = g_p4_activity;
+    g_p4_activity = global;
+    if (old_activity != z) {
+        // Release the previous capture's acquisition (a
+        // local-ref fallback is not cache-owned and is left
+        // alone; a same-Activity recapture nets zero).
+        let rel: i32 = p7_release_global_ref(env, old_activity);
     }
-    g_p4_activity = p7_note_known_ref(global);
     p4_show_log("p4 show: activity captured as global ref");
 }
 fn p4_show_text(text: ptr) : void {

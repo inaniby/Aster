@@ -428,8 +428,17 @@ fn td_ui_handler_create(env: ptr) : void {
         return;
     }
     pthread_mutex_lock(td_rt_sched_lock());
-    g_td_ui_handler = handler_global;
+    let existing_handler: ptr = g_td_ui_handler;
+    if (existing_handler == ptr(0)) {
+        g_td_ui_handler = handler_global;
+    }
     pthread_mutex_unlock(td_rt_sched_lock());
+    if (existing_handler != ptr(0)) {
+        // Lost the create race: the published handler wins,
+        // our duplicate global ref is deleted, not leaked.
+        td_jni_delete_global_ref(env, handler_global);
+        return;
+    }
     td_log(0, "ui handler created");
 }
 
@@ -683,10 +692,19 @@ fn td_activity_init(env: ptr, activity: ptr) : i32 {
     }
     pthread_mutex_lock(td_rt_sched_lock());
     let old_activity_ref: ptr = g_td_activity_jobject;
-    g_td_activity_jobject = new_activity_ref;
+    if (old_activity_ref == ptr(0) ||
+        td_jni_is_same_object(env, old_activity_ref, activity) == 0) {
+        g_td_activity_jobject = new_activity_ref;
+    }
     pthread_mutex_unlock(td_rt_sched_lock());
     if (old_activity_ref != ptr(0)) {
-        td_jni_delete_global_ref(env, old_activity_ref);
+        if (td_jni_is_same_object(env, old_activity_ref, activity) != 0) {
+            // Same Activity re-init: keep the published ref,
+            // delete the duplicate instead of churning.
+            td_jni_delete_global_ref(env, new_activity_ref);
+        } else {
+            td_jni_delete_global_ref(env, old_activity_ref);
+        }
     }
     td_jni_init_cache();
     td_register_carrier_natives();
