@@ -4045,8 +4045,13 @@ build_verify perfprobe examples/hui-perf/main.t
 # 多边形/矩形边) + 描边圆环, 实测计数器 91834/120109、
 # 设置 152596/183061、perf 111986/135770 (对毛玻璃轮
 # native +2.7KB/activity +0.9KB), 预算留约 2% 头寸。
+# 2026-12-25 打磨二轮改线 (仅 settings): 底栏悬浮
+# 胶囊/键盘垫底/抽屉玻璃代码自底栏+抽屉可达, 设置
+# 页实测 154955->155699 (+744) / 185676->186427
+# (+751), 计数器 92908/120804 不变 (未用底栏裁剪
+# 证明); 旧线头寸只剩 1B, 按约 2% 头寸惯例改线。
 for spec in "counter-activity 93600" "counter-native 122500" \
-    "settings-activity 155700" "settings-native 186700" \
+    "settings-activity 158800" "settings-native 190200" \
     "perfprobe-activity 114200" "perfprobe-native 138500"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
@@ -5004,5 +5009,220 @@ grep -q "不存在" "$TMP/bad-meta.err" || {
     echo "FAIL G unknown metadata key not named"
     cat "$TMP/bad-meta.err"; exit 1; }
 echo "PASS G unknown metadata key rejected by name"
+
+# 打磨二 (2026-12-25): HUI 底栏悬浮胶囊 (上游
+# NavigationBarStyle Huxer 工厂 outer_margin 8/4、
+# bar_padding 5、高62、图标20、圆角 full、浮层玻璃+
+# 边框+shadow_float、整槽主色药丸; MD 贴底不变) +
+# 键盘上移口径 (上游 KeyboardAvoidance Resize 默认:
+# viewport 收缩、safe_area.bottom=0, 底栏随布局上移
+# 不隐藏, 导航垫底归零) + 抽屉玻璃透彩 (导航面板
+# HUI 表面透明照上游、抽屉子根背景绘制期透明化、
+# MD 抽屉补表面容器低不透明底)。记录画布探针只用
+# 既有 API, 旧树同探针 FAIL (测高88/玻璃整宽 r0/
+# 边距命中/键盘测高88/抽屉子红底遮玻璃), 新树 PASS。
+cat >"$TMP/hui-polish2.t" <<'TEOF'
+包名 探针.打磨二
+
+类 记录画布 : HUI画布
+	方法 打印形(名 : 文本, 左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 半径 : 小数, 色 : 整数)
+		控制台.输出行(名 + [[ ]] + (左位 : 整数).到文本() + [[ ]] + (上位 : 整数).到文本() + [[ ]] + (宽 : 整数).到文本() + [[ ]] + (高 : 整数).到文本() + [[ ]] + (半径 : 整数).到文本() + [[ ]] + 色.到文本())
+	结束 方法
+	方法 画矩形(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 画笔 : HUI画笔)
+		打印形([[矩形]], 左位, 上位, 宽, 高, 0.0, 画笔.颜色值)
+	结束 方法
+	方法 画圆角矩形(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 横半径 : 小数, 纵半径 : 小数, 画笔 : HUI画笔)
+		打印形([[圆角]], 左位, 上位, 宽, 高, 横半径, 画笔.颜色值)
+	结束 方法
+	方法 画毛玻璃(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 半径 : 小数, 模糊 : 小数, 面色 : 整数)
+		打印形([[玻璃]], 左位, 上位, 宽, 高, 半径, 面色)
+	结束 方法
+结束 类
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			打印整数(名, 1)
+		否则
+			打印整数(名, 0)
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 新底栏() : 底栏
+		变量 栏 : 底栏 = 创建 底栏
+		栏.选项文本 = [[首页|发现|我的]]
+		栏.图标名数组 = {[[主页]], [[搜索]], [[人物]]}
+		栏.选中索引 = 0
+		返回 栏
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 画布 : 记录画布 = 创建 记录画布
+		// HUI 家族 + 导航 inset 24 + 无键盘: 悬浮胶囊
+		主题.设置家族(主题.HUI亮)
+		HUI平台.设置边距(HUI平台.边距_导航栏, 0.0, 0.0, 0.0, 24.0)
+		HUI平台.设置边距(HUI平台.边距_键盘, 0.0, 0.0, 0.0, 0.0)
+		变量 栏 : 底栏 = 新底栏()
+		打印整数([[HUI测高]], (栏.测量内容高度(914.0) : 整数))
+		栏.排布(0.0, 820.0, 411.0, 94.0)
+		控制台.输出行([[段=HUI胶囊]])
+		栏.绘制(画布)
+		打印整数([[HUI语义首左]], (栏.取语义子项左(0) : 整数))
+		打印整数([[HUI语义槽宽]], (栏.取语义子项宽(0) : 整数))
+		打印整数([[HUI边距命中]], 栏.取索引(4.0, 850.0))
+		打印整数([[HUI顶边距命中]], 栏.取索引(200.0, 822.0))
+		打印整数([[HUI首槽命中]], 栏.取索引(30.0, 850.0))
+		打印整数([[HUI底边距命中]], 栏.取索引(200.0, 910.0))
+		变量 样式一 : 底栏样式 = 主题样式.取底栏样式()
+		打印整数([[HUI样式高]], (样式一.高度 : 整数))
+		打印整数([[HUI样式图标]], (样式一.图标尺寸 : 整数))
+		打印逻辑([[HUI样式指示主色]], 样式一.选中指示色 == 主题.主色)
+		// 键盘打开: 上移口径, 导航垫底归零
+		HUI平台.设置边距(HUI平台.边距_键盘, 0.0, 0.0, 0.0, 320.0)
+		打印整数([[键盘测高]], (栏.测量内容高度(594.0) : 整数))
+		HUI平台.设置边距(HUI平台.边距_键盘, 0.0, 0.0, 0.0, 0.0)
+		// MD 家族: 贴底整条不变
+		主题.设置家族(主题.MD亮)
+		变量 栏二 : 底栏 = 新底栏()
+		打印整数([[MD测高]], (栏二.测量内容高度(914.0) : 整数))
+		栏二.排布(0.0, 826.0, 411.0, 88.0)
+		控制台.输出行([[段=MD底栏]])
+		栏二.绘制(画布)
+		打印整数([[MD语义首左]], (栏二.取语义子项左(0) : 整数))
+		打印整数([[MD边距命中]], 栏二.取索引(4.0, 850.0))
+		HUI平台.设置边距(HUI平台.边距_键盘, 0.0, 0.0, 0.0, 320.0)
+		打印整数([[MD键盘测高]], (栏二.测量内容高度(594.0) : 整数))
+		HUI平台.设置边距(HUI平台.边距_键盘, 0.0, 0.0, 0.0, 0.0)
+		HUI平台.设置边距(HUI平台.边距_导航栏, 0.0, 0.0, 0.0, 0.0)
+		// 抽屉玻璃: 子布局不透明背景不得遮玻璃面
+		主题.设置家族(主题.HUI亮)
+		变量 抽屉 : 抽屉布局 = 创建 抽屉布局
+		变量 内容 : 文本组件 = 创建 文本组件
+		内容.文本 = [[内容]]
+		内容.槽位 = 0
+		抽屉.添加组件(内容)
+		变量 屉体 : 纵向布局 = 创建 纵向布局
+		屉体.槽位 = 1
+		屉体.背景色 = 0XFFFF0000
+		变量 屉文 : 文本组件 = 创建 文本组件
+		屉文.文本 = [[抽屉]]
+		屉体.添加组件(屉文)
+		抽屉.添加组件(屉体)
+		抽屉.打开 = 真
+		抽屉.排布(0.0, 0.0, 411.0, 914.0)
+		控制台.输出行([[段=HUI抽屉]])
+		抽屉.绘制(画布)
+		打印逻辑([[抽屉子背景恢复]], 屉体.背景色 == -65536)
+		// 抽屉子为导航面板: HUI 不绘不透明底, MD 绘
+		变量 抽屉二 : 抽屉布局 = 创建 抽屉布局
+		变量 内容二 : 文本组件 = 创建 文本组件
+		内容二.文本 = [[内容]]
+		内容二.槽位 = 0
+		抽屉二.添加组件(内容二)
+		变量 面板 : 导航面板 = 创建 导航面板
+		面板.槽位 = 1
+		面板.选项 = [[首页|文件|设置]]
+		抽屉二.添加组件(面板)
+		抽屉二.打开 = 真
+		抽屉二.排布(0.0, 0.0, 411.0, 914.0)
+		控制台.输出行([[段=HUI抽屉面板]])
+		抽屉二.绘制(画布)
+		主题.设置家族(主题.MD亮)
+		控制台.输出行([[段=MD抽屉面板]])
+		抽屉二.绘制(画布)
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-polish2.t" -o "$TMP/hui-polish2" \
+    >"$TMP/hui-polish2.build.log" 2>&1 || {
+    echo "FAIL polish2 probe build"; tail -5 "$TMP/hui-polish2.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-polish2" >"$TMP/hui-polish2.out" 2>&1 || {
+    echo "FAIL polish2 probe run"; cat "$TMP/hui-polish2.out"; exit 1; }
+python3 - "$TMP/hui-polish2.out" <<'PYEOF' || {
+import sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+kv = {}
+secs = {}
+cur = None
+for ln in lines:
+    if ln.startswith('段='):
+        cur = ln[2:]; secs[cur] = []
+    elif '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+    elif cur:
+        p = ln.split()
+        if len(p) == 7:
+            secs[cur].append((p[0],) + tuple(int(x) for x in p[1:]))
+fails = []
+def eq(k, want):
+    if kv.get(k) != str(want):
+        fails.append(f'{k}={kv.get(k)} want {want}')
+for k, w in [('HUI测高',94),('HUI语义首左',13),('HUI语义槽宽',128),
+             ('HUI边距命中',-1),('HUI顶边距命中',-1),('HUI首槽命中',0),
+             ('HUI底边距命中',-1),('HUI样式高',62),('HUI样式图标',20),
+             ('HUI样式指示主色',1),('键盘测高',70),('MD测高',88),
+             ('MD语义首左',0),('MD边距命中',0),('MD键盘测高',64),
+             ('抽屉子背景恢复',1)]:
+    eq(k, w)
+def has(sec, kind, x, y, w, h, r=None):
+    return any(s[0]==kind and s[1]==x and s[2]==y and s[3]==w and s[4]==h
+               and (r is None or s[5]==r) for s in secs.get(sec, []))
+def alpha(c):
+    return (c >> 24) & 255
+# HUI capsule: glass 8,824,395,62 r31; shadow rounded offset below capsule
+# with translucent black; border stroke inset 0.5 (int-truncated 8,824,394,61);
+# selected pill full slot inside bar_padding: 13,829,128,52
+if not has('HUI胶囊','玻璃',8,824,395,62,31):
+    fails.append(f"HUI胶囊玻璃 {secs.get('HUI胶囊')}")
+if not any(s[0]=='圆角' and s[3]>=380 and s[4]==62 and s[2]>824
+           and alpha(s[6])<255 and (s[6]&0xffffff)==0
+           for s in secs.get('HUI胶囊',[])):
+    fails.append('HUI胶囊阴影缺失')
+if not has('HUI胶囊','圆角',8,824,394,61):
+    fails.append('HUI胶囊边框缺失')
+if not has('HUI胶囊','圆角',13,829,128,52,26):
+    fails.append(f"HUI选中药丸 {secs.get('HUI胶囊')}")
+if has('HUI胶囊','矩形',0,820,411,1):
+    fails.append('HUI胶囊仍有贴底分隔线')
+# MD bar: full-width opaque, no glass
+if not has('MD底栏','矩形',0,826,411,88):
+    fails.append(f"MD底栏非贴底 {secs.get('MD底栏')}")
+if any(s[0]=='玻璃' for s in secs.get('MD底栏',[])):
+    fails.append('MD底栏不应玻璃')
+# Drawer HUI: glass present, no opaque red child rect after it
+if not has('HUI抽屉','玻璃',0,0,280,914):
+    fails.append('HUI抽屉玻璃缺失')
+if any(s[6]==-65536 and s[3]>=280 for s in secs.get('HUI抽屉',[])):
+    fails.append('HUI抽屉子背景遮玻璃')
+# Nav pane in drawer: HUI no opaque 280-wide fill; MD has opaque fill
+if any(s[0]=='矩形' and s[3]>=280 and s[4]>=900 and alpha(s[6])==255
+       for s in secs.get('HUI抽屉面板',[])):
+    fails.append(f"HUI导航面板不透明底 {secs.get('HUI抽屉面板')}")
+if not any(s[0]=='矩形' and s[3]>=280 and s[4]>=900 and alpha(s[6])==255
+           for s in secs.get('MD抽屉面板',[])):
+    fails.append('MD抽屉不透明底缺失')
+if fails:
+    print('FAIL polish2 probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS polish2 probe (capsule/keyboard/drawer-glass)')
+PYEOF
+    echo "FAIL polish2 probe assertions"; cat "$TMP/hui-polish2.out"; exit 1; }
+echo "PASS polish2 floating capsule/keyboard-resize/drawer-glass probe"
 
 echo "check-hui-p1 PASS"
