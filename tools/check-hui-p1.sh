@@ -5207,7 +5207,7 @@ if not has('MD底栏','矩形',0,826,411,88):
 if any(s[0]=='玻璃' for s in secs.get('MD底栏',[])):
     fails.append('MD底栏不应玻璃')
 # Drawer HUI: glass present, no opaque red child rect after it
-if not has('HUI抽屉','玻璃',0,0,280,914):
+if not has('HUI抽屉','玻璃',-20,0,300,914,20):  # 单边圆角扩展矩形
     fails.append('HUI抽屉玻璃缺失')
 if any(s[6]==-65536 and s[3]>=280 for s in secs.get('HUI抽屉',[])):
     fails.append('HUI抽屉子背景遮玻璃')
