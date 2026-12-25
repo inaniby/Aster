@@ -20,8 +20,8 @@
     },
     {
       "path": "源代码/光栅.t",
-      "bytes": 102564,
-      "sha256": "64210721c4848a14e4cbd84e086f643d14a53fa02514bfadf08a3fd986d9227d"
+      "bytes": 102597,
+      "sha256": "918d4f8ea2b8bfb7015dd583951741e63cafbdf000677355fe4f01f63cf2c7a0"
     },
     {
       "path": "源代码/动画.t",
@@ -65,8 +65,8 @@
     },
     {
       "path": "源代码/平台桥.t",
-      "bytes": 152594,
-      "sha256": "05f12194bea49373704724528b595f88956841398300f024f8a83d631ce77fdd"
+      "bytes": 152627,
+      "sha256": "0fb25b94b3db9b58a60514b1b5cdf2421fd51b2720c15efdcd18292af5833140"
     },
     {
       "path": "源代码/扩展.t",
@@ -75,8 +75,8 @@
     },
     {
       "path": "源代码/按钮.t",
-      "bytes": 22249,
-      "sha256": "b7741c027c6a09f50ac7d235f12ebd8aa2d54bb6dd8fd352401c08671d5745fb"
+      "bytes": 22277,
+      "sha256": "246fa4e7896ccfe10b51df644f00f319edba4fc2f3f4311fb845fb1750b2e302"
     },
     {
       "path": "源代码/文本.t",
@@ -85,13 +85,13 @@
     },
     {
       "path": "源代码/样式.t",
-      "bytes": 34313,
-      "sha256": "d18061da20c27c71bce5b4633bc2c2338c34beae25c27c968e6742f8534a9848"
+      "bytes": 34325,
+      "sha256": "3414469e3d6f7136decdeb701dcb7d941b316c57f8d01a1eb702a4d07a97507a"
     },
     {
       "path": "源代码/核心.t",
-      "bytes": 105741,
-      "sha256": "bd922c573fac30132e5ea7dabdc346405fe4c432a53e21547bcca27cf0336a12"
+      "bytes": 106432,
+      "sha256": "75fdf2ef35e68c4633d489da6180210cef1625a4d1b4cce2a6a6b50d95b1d13e"
     },
     {
       "path": "源代码/桥传输.t",
@@ -100,8 +100,8 @@
     },
     {
       "path": "源代码/滚动.t",
-      "bytes": 86068,
-      "sha256": "0506137ed70ab55d7c85d1119af3aea4793e9fb139fffe9b6d61e87d26f17ec4"
+      "bytes": 86101,
+      "sha256": "f63bcef917326bdee5403e36db5c54dff20660002edbae9725ddeedc124f8b36"
     },
     {
       "path": "源代码/语义.t",
@@ -121,7 +121,7 @@
     {
       "path": "组件元数据.json",
       "bytes": 887710,
-      "sha256": "e1c688ea32164bd874963851e808e0c7240967b1872c28aa4054fea9417fef7b"
+      "sha256": "dfffd34fe248f643c8507c6bf6cf878fac670db42bfc833f78cec826334f0480"
     },
     {
       "path": "组件目录.md",

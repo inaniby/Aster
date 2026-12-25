@@ -101,6 +101,21 @@ grep -A1 "^	@静态" stdlib-t-hui/平台桥.t | \
     grep -q "方法 安装宿主视图" || {
     echo "FAIL 安装宿主视图 is not a static leaf"; exit 1; }
 echo "PASS platform bridge host install is static"
+# 2c2b. ARGB 通道不得有符号直除提取（旧败: FF1763EB
+# /16777216 向零截断 alpha=0, HUI 模板按钮渐变全透明
+# 只剩 20% 阴影层呈淡蓝; 须 HUI颜色 先掩码再除法）
+if grep -Eq '(顶色|底色|填充色|主题\.主色|滑块色) / (16777216|65536|256)' \
+    stdlib-t-hui/核心.t stdlib-t-hui/平台桥.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/按钮.t \
+    stdlib-t-hui/样式.t stdlib-t-hui/滚动.t; then
+    echo "FAIL signed ARGB channel extraction by direct division"
+    grep -En '(顶色|底色|填充色|主题\.主色|滑块色) / (16777216|65536|256)' \
+        stdlib-t-hui/核心.t stdlib-t-hui/平台桥.t \
+        stdlib-t-hui/光栅.t stdlib-t-hui/按钮.t \
+        stdlib-t-hui/样式.t stdlib-t-hui/滚动.t
+    exit 1
+fi
+echo "PASS ARGB channels extracted mask-first"
 # 2c3. 子组件表不能用 集合<组件基类>（旧败: 集合是
 # ArrayList 指代代理，纯 .t 组件入表变 null，测量
 # 虚分发 SIGSEGV 2026-12-21；须定长数组存 native 半）
@@ -1151,6 +1166,18 @@ cat >"$TMP/hui-raster.t" <<'TEOF'
 		结束 循环
 		控制台.输出行([[渐变角中间色=]] + 渐变中间数.到文本())
 		断言(渐变中间数 > 5, [[渐变角AA中间色]])
+		// 主色渐变 alpha 不得误算为 0 (HUI 模板按钮淡蓝:
+		// 有符号 ARGB 直接 /16777216 向零截断, FF1763EB
+		// 得 0, 安卓只剩 20% 预混合阴影层; 原生靠不透明
+		// 底色遮住, 中心只剩底色而非渐变中色)。
+		画布.填充(0XFFFFFFFF)
+		画布.画渐变圆角矩形(20.0, 20.0, 160.0, 60.0, 10.0, 0XFF3E7EEC, 0XFF1763EB)
+		变量 渐变中色 : 整数 = 像素(数据, 240, 100, 50)
+		变量 渐变中红 : 整数 = 渐变中色 & 255
+		变量 渐变中绿 : 整数 = (渐变中色 / 256) & 255
+		变量 渐变中蓝 : 整数 = (渐变中色 / 65536) & 255
+		控制台.输出行([[主色渐变中色=]] + 渐变中红.到文本() + [[,]] + 渐变中绿.到文本() + [[,]] + 渐变中蓝.到文本())
+		断言(渐变中红 > 35 且 渐变中红 < 50 且 渐变中绿 > 105 且 渐变中绿 < 120 且 渐变中蓝 > 225, [[主色渐变alpha不透明]])
 		// MD 家族玻璃面须绘不透明表面 (用户视频 MD亮
 		// 对话框/下拉卡面透明只剩文字): 灰底上绘 MD
 		// 对话框同参玻璃面, 中心须表面色 FFFBFE
