@@ -4132,7 +4132,12 @@ build_verify perfprobe examples/hui-perf/main.t
 # 按约 2% 头寸惯例具名上调至 128600。其余五线实测
 # 在线内不改 (settings 168718/198108, perfprobe
 # 121456/143846, counter-activity 98480)。
-for spec in "counter-activity 98800" "counter-native 128600" \
+# 合并 device136+137 改线 (2026-12-26, 仅 counter-
+# activity): 抽屉模糊线单线 98343、帧时/收键盘线单线
+# 98480 均在线内, 两线合并实测 98893 超线 93, 增量为
+# 呈现自愈采样+捕获节流+点位守卫代码叠加非回归膨胀;
+# 按约 2% 头寸惯例具名上调至 100900。
+for spec in "counter-activity 100900" "counter-native 128600" \
     "settings-activity 169000" "settings-native 198500" \
     "perfprobe-activity 122000" "perfprobe-native 145100"; do
     set -- $spec
