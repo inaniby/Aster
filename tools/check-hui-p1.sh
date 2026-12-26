@@ -5747,6 +5747,9 @@ cat >"$TMP/hui-lens.t" <<'TEOF'
 	方法 画液态透镜(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 强度 : 小数, 面色 : 整数, 快照左 : 小数, 快照上 : 小数, 快照宽 : 小数, 快照高 : 小数)
 		控制台.输出行([[透镜 ]] + (左位 : 整数).到文本() + [[ ]] + (上位 : 整数).到文本() + [[ ]] + (宽 : 整数).到文本() + [[ ]] + (高 : 整数).到文本() + [[ ]] + ((强度 * 1000.0) : 整数).到文本() + [[ ]] + HUI颜色.取透明度(面色).到文本())
 	结束 方法
+	方法 画文字(左位 : 小数, 上位 : 小数, 文本内容 : 文本, 画笔 : HUI画笔)
+		控制台.输出行([[文 ]] + (左位 : 整数).到文本() + [[ ]] + 画笔.颜色值.到文本() + [[ ]] + 文本内容)
+	结束 方法
 结束 类
 类 启动类
 	@静态
@@ -5856,10 +5859,14 @@ qemu-aarch64 "$TMP/hui-lens" >"$TMP/hui-lens.out" 2>&1 || {
 python3 - "$TMP/hui-lens.out" <<'PYEOF' || {
 import sys
 lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
-kv = {}; secs = {}; cur = None
+kv = {}; secs = {}; texts = {}; cur = None
 for ln in lines:
     if ln.startswith('段='):
-        cur = ln[2:]; secs[cur] = []
+        cur = ln[2:]; secs[cur] = []; texts[cur] = []
+    elif ln.startswith('文 ') and cur:
+        p = ln.split()
+        if len(p) == 4:
+            texts[cur].append((int(p[1]), int(p[2]), p[3]))
     elif '=' in ln and ' ' not in ln:
         k, v = ln.split('=', 1); kv[k] = v
     elif cur:
@@ -5869,6 +5876,22 @@ for ln in lines:
 fails = []
 def lens(sec):
     return [s for s in secs.get(sec, []) if s[0] == '透镜']
+# 图标/标签不跟随透镜 (2026-12-26 用户截图: 主色图标
+# 文字随胶囊走 + 底下原图标折射双影): 每槽标签固定
+# 槽位只绘一次; 膨胀途中无主色标签 (主色只在落定
+# 静止出现于选中槽), 透镜只折射其下固定内容。
+PRIMARY = -15244309  # 0xFF1763EB 有符号
+for sec in ('静止', '按下', '拖动', '吸附', '切换途中', '切换落定'):
+    names = [t[2] for t in texts.get(sec, [])]
+    if sorted(names) != sorted(['首页', '发现', '我的']):
+        fails.append(f'{sec} 标签绘制 {texts.get(sec)} want 每槽各一次')
+for sec in ('按下', '拖动', '切换途中'):
+    if any(t[1] == PRIMARY for t in texts.get(sec, [])):
+        fails.append(f'{sec} 膨胀途中主色标签跟随 {texts.get(sec)}')
+for sec, want in (('静止', '首页'), ('吸附', '发现'), ('切换落定', '我的')):
+    prim = [t for t in texts.get(sec, []) if t[1] == PRIMARY]
+    if len(prim) != 1 or prim[0][2] != want:
+        fails.append(f'{sec} 主色标签 {prim} want 仅 {want} 一次')
 # 静止: 整槽浅透镜 13,829,128,52 强度150 面透34
 ps = lens('静止')
 if not ps or ps[0][1:5] != (13, 829, 128, 52) or ps[0][5] != 150 or ps[0][6] != 34:

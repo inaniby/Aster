@@ -50,8 +50,8 @@
     },
     {
       "path": "源代码/导航.t",
-      "bytes": 71599,
-      "sha256": "9b1de26056a864ab8b9558fe2f6e4ac9cff2028e35095c7983ef07c79819085e"
+      "bytes": 69388,
+      "sha256": "2bbfa909912a48de990d447100caf6dd70674a3c49a6277d8436085687350881"
     },
     {
       "path": "源代码/展示.t",
@@ -121,7 +121,7 @@
     {
       "path": "组件元数据.json",
       "bytes": 887710,
-      "sha256": "e81f44231dab2b71049fbf06a0ea195d4840afd9d4485f74362cce5f15badf4e"
+      "sha256": "c226871fa6711a6b1ee4f7fff39c1f11dfb1fdbb382bcda891f8e27801ce4d88"
     },
     {
       "path": "组件目录.md",
