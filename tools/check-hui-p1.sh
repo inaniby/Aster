@@ -3932,6 +3932,10 @@ if command -v strings >/dev/null 2>&1; then
     grep -aq "hui glass cache hit activity" "$TMP/theme-activity.dex" || {
         echo "FAIL perf activity dex missing glass cache needle"; exit 1; }
     echo "PASS perf glass cache needle activity"
+    # 帧时 (2026-12-26): 滚动捕获节流日志针 (旧包无此串)
+    grep -aq "hui glass capture throttle activity" "$TMP/theme-activity.dex" || {
+        echo "FAIL frame activity dex missing glass throttle needle"; exit 1; }
+    echo "PASS frame glass capture throttle needle activity"
     # device129 白帧/OOM 回归针: 两遍呈现诊断串在、
     # 软件层翻转串不在 (旧 dex 反之即旧 FAIL)。
     grep -aq "hui glass pass count=" "$TMP/theme-activity.dex" || {
@@ -4121,7 +4125,14 @@ build_verify perfprobe examples/hui-perf/main.t
 # 168467/197815 (基 162253/191938, 增量 +6214/+5877),
 # 具名上调至 169000/198500。perfprobe 两线实测在线内
 # 不改。
-for spec in "counter-activity 98800" "counter-native 125700" \
+# 帧时/收键盘改线 (2026-12-26, 仅 counter-native):
+# 原生玻璃内区内联合成 (逐像素方法调用消除) + 收键盘
+# 点位守卫进所有包, 实测 counter-native 126120
+# (基线线 125700, 超 420 为内联代码非回归膨胀),
+# 按约 2% 头寸惯例具名上调至 128600。其余五线实测
+# 在线内不改 (settings 168718/198108, perfprobe
+# 121456/143846, counter-activity 98480)。
+for spec in "counter-activity 98800" "counter-native 128600" \
     "settings-activity 169000" "settings-native 198500" \
     "perfprobe-activity 122000" "perfprobe-native 145100"; do
     set -- $spec
@@ -4606,7 +4617,13 @@ build_verify animprobe examples/hui-animation/main.t
 # 白帧/OOM 两遍呈现+诊断实测 activity 127546, 上调至 128000。
 # drawer-kb 陈旧槽+祖先守卫实测 128070 超 70, 上调至 129000。
 # drawer-blur2 呈现自愈采样+宽松陈旧+诊断实测 129026 超 26, 上调至 130000。
-for spec in "animprobe-activity 130000" "animprobe-native 156000"; do
+# 帧时/收键盘 (2026-12-26): 捕获节流+点位守卫实测
+# activity 129198 超 198, 具名上调至 131800 (约 2%
+# 头寸); native 155924 在线内不改 (头寸仅 76)。
+# 合并 device136+137 (2026-12-26): 两增量叠加取 B 线
+# 131800 容纳合并增量 (A 线 130000 不足), 合并实测
+# 见 hui-merge136137 报告; counter-native 取 B 线 128600。
+for spec in "animprobe-activity 131800" "animprobe-native 156000"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -6239,20 +6256,38 @@ cat >"$TMP/hui-kbpanel.t" <<'TEOF'
 		输入一.确保初始化()
 		输入二.确保初始化()
 		窗口.设置焦点(输入一)
-		打印逻辑([[点空收键盘]], 组件基类.点非输入区收键盘(窗口, 空, 输入一, 窗口.取焦点组件()))
+		打印逻辑([[点空收键盘]], 组件基类.点非输入区收键盘(窗口, 空, 输入一, 窗口.取焦点组件(), -100.0, -100.0))
 		打印逻辑([[点空后焦点空]], 窗口.取焦点组件() == 空)
 		窗口.设置焦点(输入一)
-		打印逻辑([[点自身不收]], 组件基类.点非输入区收键盘(窗口, 输入一, 输入一, 窗口.取焦点组件()) == 假 且 窗口.取焦点组件() == 输入一)
-		打印逻辑([[点他输入不收]], 组件基类.点非输入区收键盘(窗口, 输入二, 输入一, 窗口.取焦点组件()) == 假 且 窗口.取焦点组件() == 输入一)
+		打印逻辑([[点自身不收]], 组件基类.点非输入区收键盘(窗口, 输入一, 输入一, 窗口.取焦点组件(), -100.0, -100.0) == 假 且 窗口.取焦点组件() == 输入一)
+		打印逻辑([[点他输入不收]], 组件基类.点非输入区收键盘(窗口, 输入二, 输入一, 窗口.取焦点组件(), -100.0, -100.0) == 假 且 窗口.取焦点组件() == 输入一)
 		窗口.设置焦点(按钮一)
-		打印逻辑([[点击已转移不收]], 组件基类.点非输入区收键盘(窗口, 空, 输入一, 窗口.取焦点组件()) == 假 且 窗口.取焦点组件() == 按钮一)
-		打印逻辑([[非输入焦点不收]], 组件基类.点非输入区收键盘(窗口, 空, 按钮一, 窗口.取焦点组件()) == 假 且 窗口.取焦点组件() == 按钮一)
+		打印逻辑([[点击已转移不收]], 组件基类.点非输入区收键盘(窗口, 空, 输入一, 窗口.取焦点组件(), -100.0, -100.0) == 假 且 窗口.取焦点组件() == 按钮一)
+		打印逻辑([[非输入焦点不收]], 组件基类.点非输入区收键盘(窗口, 空, 按钮一, 窗口.取焦点组件(), -100.0, -100.0) == 假 且 窗口.取焦点组件() == 按钮一)
 		窗口.设置焦点(输入一)
-		打印逻辑([[点非输入组件收]], 组件基类.点非输入区收键盘(窗口, 按钮一, 输入一, 窗口.取焦点组件()) 且 窗口.取焦点组件() == 空)
+		打印逻辑([[点非输入组件收]], 组件基类.点非输入区收键盘(窗口, 按钮一, 输入一, 窗口.取焦点组件(), -100.0, -100.0) 且 窗口.取焦点组件() == 空)
 		变量 容器一 : 纵向布局 = 创建 纵向布局
 		容器一.添加组件(输入一)
+		变量 状态文 : 文本组件 = 创建 文本组件
+		状态文.文本 = [[就绪]]
+		容器一.添加组件(状态文)
+		容器一.测量(400.0, 400.0)
+		容器一.排布(0.0, 0.0, 400.0, 400.0)
 		窗口.设置焦点(输入一)
-		打印逻辑([[点祖先容器不收]], 组件基类.点非输入区收键盘(窗口, 容器一, 输入一, 窗口.取焦点组件()) == 假 且 窗口.取焦点组件() == 输入一)
+		// 点位在输入 bounds 内+命中祖先不收 (device131)
+		打印逻辑([[点祖先容器不收]], 组件基类.点非输入区收键盘(窗口, 容器一, 输入一, 窗口.取焦点组件(), 输入一.左 + 1.0, 输入一.上 + 1.0) == 假 且 窗口.取焦点组件() == 输入一)
+		// 点位在 bounds 外+命中祖先收: 状态文本/容器
+		// 空白 (device132-135 dismissed False 旧败:
+		// 旧守卫不分点位恒不收)
+		打印逻辑([[点祖先容器外收]], 组件基类.点非输入区收键盘(窗口, 容器一, 输入一, 窗口.取焦点组件(), 200.0, 380.0) 且 窗口.取焦点组件() == 空)
+		窗口.设置焦点(输入一)
+		打印逻辑([[点状态文本收]], 组件基类.点非输入区收键盘(窗口, 状态文, 输入一, 窗口.取焦点组件(), 状态文.左 + 1.0, 状态文.上 + 1.0) 且 窗口.取焦点组件() == 空)
+		变量 底栏一 : 底栏 = 创建 底栏
+		底栏一.选项文本 = [[首页|发现|我的]]
+		窗口.设置焦点(输入一)
+		打印逻辑([[点底栏收]], 组件基类.点非输入区收键盘(窗口, 底栏一, 输入一, 窗口.取焦点组件(), 200.0, 850.0) 且 窗口.取焦点组件() == 空)
+		窗口.设置焦点(输入一)
+		打印逻辑([[点空内不收]], 组件基类.点非输入区收键盘(窗口, 空, 输入一, 窗口.取焦点组件(), 输入一.左 + 1.0, 输入一.上 + 1.0) == 假 且 窗口.取焦点组件() == 输入一)
 		// 面板纵向药丸拖动 (展开 HUI): 跟手/液态/吸附。
 		变量 面板 : 导航面板 = 创建 导航面板
 		面板.选项 = [[首页|文件|设置|关于]]
@@ -6346,7 +6381,8 @@ for ln in lines:
             secs[cur].append((p[0],) + tuple(int(x) for x in p[1:]))
 fails = []
 for k in ['点空收键盘','点空后焦点空','点自身不收','点他输入不收',
-          '点击已转移不收','非输入焦点不收','点非输入组件收','点祖先容器不收']:
+          '点击已转移不收','非输入焦点不收','点非输入组件收','点祖先容器不收',
+          '点祖先容器外收','点状态文本收','点底栏收','点空内不收']:
     if kv.get(k) != '1':
         fails.append(f'{k}={kv.get(k)} want 1')
 for k, w in [('面板拖后选中','1'),('面板取消后选中','1'),
@@ -6379,13 +6415,33 @@ s = pathlib.Path('stdlib-t-hui/平台桥.t').read_text()
 body = s[s.index('方法 处理触摸坐标'):]
 snap = body.index('按下焦点组件 = 焦点组件')
 up = body.index('识别器.抬起')
-dismiss = body.index('点非输入区收键盘(本对象, 按下捕获, 按下焦点组件, 焦点组件)')
+dismiss = body.index('点非输入区收键盘(本对象, 按下捕获, 按下焦点组件, 焦点组件, 按下横, 按下纵)')
 gate = body.index('结果点按', up)
 core = pathlib.Path('stdlib-t-hui/核心.t').read_text()
 helper = core[core.index('方法 点非输入区收键盘'):]
-sys.exit(0 if snap < up < gate < dismiss and '窗口.设置焦点(空)' in helper[:800] else 1)
+sys.exit(0 if snap < up < gate < dismiss and '窗口.设置焦点(空)' in helper[:1600] else 1)
 PYEOF
     echo "FAIL kb-dismiss dispatch order/gate needle"; exit 1; }
 echo "PASS kb-dismiss dispatch needle (tap-only, after click)"
+# 帧时/重弹源码针: 原生玻璃内区内联 (旧树逐像素调用
+# 玻璃合成像素 即 FAIL)、滚动捕获节流守卫、原生 IME
+# 延迟强制无 restartInput (旧树有即 FAIL, device132-135
+# 原生 reshown False 对齐安卓路)。
+python3 - <<'PYEOF' || {
+import pathlib, sys
+raster = pathlib.Path('stdlib-t-hui/光栅.t').read_text()
+glass = raster[raster.index('方法 画毛玻璃'):]
+glass = glass[:glass.index('方法 画液态透镜')]
+bridge = pathlib.Path('stdlib-t-hui/平台桥.t').read_text()
+forced = bridge[bridge.index('native ime forced')-600:bridge.index('native ime forced')]
+ok = ('玻璃合成像素(数据, 纵 * 内部宽 + 横, 横, 4)' not in glass
+      and '槽像素行[槽行基 + 横] = 出色' in glass
+      and '玻璃节流中 = 真' in bridge
+      and '节流现在 - 上次捕获毫秒 < 100' in bridge
+      and 'imm.restartInput' not in forced)
+sys.exit(0 if ok else 1)
+PYEOF
+    echo "FAIL frame/kb source needles (glass inline/throttle/native forced)"; exit 1; }
+echo "PASS frame/kb source needles (glass inline/throttle/native forced no-restart)"
 
 echo "check-hui-p1 PASS"
