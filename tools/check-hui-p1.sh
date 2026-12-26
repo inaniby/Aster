@@ -4094,7 +4094,14 @@ build_verify perfprobe examples/hui-perf/main.t
 # 缓存 (双载体) + 安卓硬件直绘出口 + 无障碍门控 +
 # 画笔 diff + 度量缓存进设置包, 实测 settings
 # 161647/191725, 预算留约 2% 头寸具名上调。
-for spec in "counter-activity 96700" "counter-native 124600" \
+# polish5 合并改线 (2026-12-26, 仅 counter-activity):
+# 抽屉模糊线单线 96670 (同帧放行+presentmiss 诊断),
+# 键盘面板线单线未超 96700 (收键盘守卫/分发+面板液态
+# 拖动), 两线合并实测 96872 超线 172, 增量为两功能
+# 代码叠加非回归膨胀; 按约 2% 头寸惯例具名上调至
+# 98800。其余五线合并实测均在线内不改 (counter-native
+# 124019/124600 头寸仅 581, 下轮增量须留意)。
+for spec in "counter-activity 98800" "counter-native 124600" \
     "settings-activity 165000" "settings-native 195600" \
     "perfprobe-activity 122000" "perfprobe-native 145100"; do
     set -- $spec
@@ -5423,10 +5430,16 @@ if not ps or not (14 <= ps[0][1] <= 268):
 if not any(s[0]=='圆角' and s[1]==36 and s[2]==824 and s[3]==64 and s[4]==32
            for s in secs.get('MD底栏三', [])):
     fails.append(f"MD指示 {secs.get('MD底栏三')}")
-for sec, lo, hi in [('面板初始',2,2),('面板途中',3,81),('面板落定',82,82)]:
+for sec, lo, hi in [('面板初始',2,2),('面板落定',82,82)]:
     ps = pill(sec,256,36)
     if not ps or not (lo <= ps[0][2] <= hi) or ps[0][1] != 12:
         fails.append(f'{sec} 药丸 {ps} want y {lo}..{hi} x12')
+# kbpanel 纵向液态后途中为拉伸形 (宽<256 高>36, y 在
+# 途中), 同底栏途中口径; 实测 212x49 x33 y19。
+ps = [s for s in secs.get('面板途中', [])
+      if s[0]=='圆角' and s[3]<256 and s[4]>36]
+if not ps or not (3 <= ps[0][2] <= 81):
+    fails.append(f'面板途中 液态药丸 {ps} want stretched y 3..81')
 if not any(s[0]=='圆角' and s[1]==12 and s[2]==4 and s[3]==256 and s[4]==48
            for s in secs.get('MD面板', [])):
     fails.append(f"MD面板药丸 {secs.get('MD面板')}")
@@ -5914,5 +5927,197 @@ print('PASS drawer-blur probe (gen-stable/glass-hit)')
 PYEOF
     echo "FAIL drawer-blur probe assertions"; cat "$TMP/hui-drawer-blur.out"; exit 1; }
 echo "PASS drawer-blur gen-stable glass-cache probe"
+
+# 键盘面板 (2026-12-26): 点非输入区收键盘 + 导航
+# 面板展开态纵向药丸拖动液态。旧树同探针 FAIL:
+# 核心无点非输入区收键盘 (编译未定义符号), 面板
+# 纵移药丸不动 12,2,256,36 且拖后选中恒 0。键盘
+# 守卫经窗口桩焦点断言 (真窗口清焦点触发双载体
+# 显示输入法(假) wanted 门控), 分发顺序/点按门控
+# 源码针在探针后。MD/紧凑不拖同探针断言。
+cat >"$TMP/hui-kbpanel.t" <<'TEOF'
+包名 探针.键盘面板
+
+类 记录画布三 : HUI画布
+	方法 打印形(名 : 文本, 左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 色 : 整数)
+		控制台.输出行(名 + [[ ]] + (左位 : 整数).到文本() + [[ ]] + (上位 : 整数).到文本() + [[ ]] + (宽 : 整数).到文本() + [[ ]] + (高 : 整数).到文本() + [[ ]] + 色.到文本())
+	结束 方法
+	方法 画圆角矩形(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 横半径 : 小数, 纵半径 : 小数, 画笔 : HUI画笔)
+		打印形([[圆角]], 左位, 上位, 宽, 高, 画笔.颜色值)
+	结束 方法
+	方法 画毛玻璃(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 半径 : 小数, 模糊 : 小数, 面色 : 整数)
+		打印形([[玻璃]], 左位, 上位, 宽, 高, 面色)
+	结束 方法
+结束 类
+
+类 启动类
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			控制台.输出行(名 + [[=1]])
+		否则
+			控制台.输出行(名 + [[=0]])
+		结束 如果
+	结束 方法
+
+	@静态
+	方法 启动方法() : 整数
+		变量 画布 : 记录画布三 = 创建 记录画布三
+		HUI动画时钟.设置虚拟模式(真)
+		主题.设置家族(主题.HUI亮)
+		// 键盘: 点非输入区收键盘守卫 (窗口桩焦点即
+		// 真窗口设置焦点落点; 真窗口经此清焦点触发
+		// 显示输入法(假) wanted 门控)。
+		变量 窗口 : HUI窗口 = 创建 HUI窗口
+		变量 输入一 : 输入框 = 创建 输入框
+		变量 输入二 : 输入框 = 创建 输入框
+		变量 按钮一 : 按钮组件 = 创建 按钮组件
+		输入一.确保初始化()
+		输入二.确保初始化()
+		窗口.设置焦点(输入一)
+		打印逻辑([[点空收键盘]], 组件基类.点非输入区收键盘(窗口, 空, 输入一, 窗口.取焦点组件()))
+		打印逻辑([[点空后焦点空]], 窗口.取焦点组件() == 空)
+		窗口.设置焦点(输入一)
+		打印逻辑([[点自身不收]], 组件基类.点非输入区收键盘(窗口, 输入一, 输入一, 窗口.取焦点组件()) == 假 且 窗口.取焦点组件() == 输入一)
+		打印逻辑([[点他输入不收]], 组件基类.点非输入区收键盘(窗口, 输入二, 输入一, 窗口.取焦点组件()) == 假 且 窗口.取焦点组件() == 输入一)
+		窗口.设置焦点(按钮一)
+		打印逻辑([[点击已转移不收]], 组件基类.点非输入区收键盘(窗口, 空, 输入一, 窗口.取焦点组件()) == 假 且 窗口.取焦点组件() == 按钮一)
+		打印逻辑([[非输入焦点不收]], 组件基类.点非输入区收键盘(窗口, 空, 按钮一, 窗口.取焦点组件()) == 假 且 窗口.取焦点组件() == 按钮一)
+		窗口.设置焦点(输入一)
+		打印逻辑([[点非输入组件收]], 组件基类.点非输入区收键盘(窗口, 按钮一, 输入一, 窗口.取焦点组件()) 且 窗口.取焦点组件() == 空)
+		// 面板纵向药丸拖动 (展开 HUI): 跟手/液态/吸附。
+		变量 面板 : 导航面板 = 创建 导航面板
+		面板.选项 = [[首页|文件|设置|关于]]
+		面板.选中索引 = 0
+		面板.排布(0.0, 0.0, 280.0, 160.0)
+		面板.绘制(画布)
+		面板.处理触摸(HUI触摸.按下, 140.0, 20.0)
+		HUI动画时钟.推进(16.0)
+		面板.处理触摸(HUI触摸.移动, 140.0, 35.0)
+		HUI动画时钟.推进(16.0)
+		面板.处理触摸(HUI触摸.移动, 140.0, 50.0)
+		控制台.输出行([[段=面板拖动中]])
+		面板.绘制(画布)
+		HUI动画时钟.推进(300.0)
+		面板.处理触摸(HUI触摸.移动, 140.0, 50.0)
+		HUI动画时钟.推进(300.0)
+		面板.处理触摸(HUI触摸.移动, 140.0, 50.0)
+		面板.处理触摸(HUI触摸.抬起, 140.0, 50.0)
+		控制台.输出行([[面板拖后选中=]] + 面板.选中索引.到文本())
+		HUI动画时钟.推进(2000.0)
+		控制台.输出行([[段=面板吸附落定]])
+		面板.绘制(画布)
+		面板.处理触摸(HUI触摸.按下, 140.0, 60.0)
+		HUI动画时钟.推进(16.0)
+		面板.处理触摸(HUI触摸.移动, 140.0, -40.0)
+		控制台.输出行([[段=面板橡皮筋]])
+		面板.绘制(画布)
+		面板.处理触摸(HUI触摸.取消, 140.0, -40.0)
+		HUI动画时钟.推进(2000.0)
+		控制台.输出行([[段=面板取消回行]])
+		面板.绘制(画布)
+		控制台.输出行([[面板取消后选中=]] + 面板.选中索引.到文本())
+		// 紧凑态不拖: 纵移跨行抬起不选、药丸不动。
+		变量 紧凑 : 导航面板 = 创建 导航面板
+		紧凑.选项 = [[首页|文件|设置|关于]]
+		紧凑.展开 = 假
+		紧凑.选中索引 = 0
+		紧凑.排布(0.0, 200.0, 72.0, 160.0)
+		紧凑.绘制(画布)
+		紧凑.处理触摸(HUI触摸.按下, 36.0, 220.0)
+		HUI动画时钟.推进(16.0)
+		紧凑.处理触摸(HUI触摸.移动, 36.0, 260.0)
+		控制台.输出行([[段=紧凑拖动中]])
+		紧凑.绘制(画布)
+		紧凑.处理触摸(HUI触摸.抬起, 36.0, 260.0)
+		控制台.输出行([[紧凑拖后选中=]] + 紧凑.选中索引.到文本())
+		// MD 展开不拖: 纵移跨行抬起不选、药丸不动。
+		主题.设置家族(主题.MD亮)
+		变量 面板MD : 导航面板 = 创建 导航面板
+		面板MD.选项 = [[首页|文件|设置|关于]]
+		面板MD.选中索引 = 0
+		面板MD.排布(0.0, 400.0, 280.0, 224.0)
+		面板MD.绘制(画布)
+		面板MD.处理触摸(HUI触摸.按下, 140.0, 428.0)
+		HUI动画时钟.推进(16.0)
+		面板MD.处理触摸(HUI触摸.移动, 140.0, 484.0)
+		控制台.输出行([[段=MD拖动中]])
+		面板MD.绘制(画布)
+		面板MD.处理触摸(HUI触摸.抬起, 140.0, 484.0)
+		控制台.输出行([[MD拖后选中=]] + 面板MD.选中索引.到文本())
+		主题.设置家族(主题.HUI亮)
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-kbpanel.t" -o "$TMP/hui-kbpanel" \
+    >"$TMP/hui-kbpanel.build.log" 2>&1 || {
+    echo "FAIL kbpanel probe build"; tail -5 "$TMP/hui-kbpanel.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-kbpanel" >"$TMP/hui-kbpanel.out" 2>&1 || {
+    echo "FAIL kbpanel probe run"; cat "$TMP/hui-kbpanel.out"; exit 1; }
+python3 - "$TMP/hui-kbpanel.out" <<'PYEOF' || {
+import sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+kv = {}; secs = {}; cur = None
+for ln in lines:
+    if ln.startswith('段='):
+        cur = ln[2:]; secs[cur] = []
+    elif '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+    elif cur:
+        p = ln.split()
+        if len(p) == 6:
+            secs[cur].append((p[0],) + tuple(int(x) for x in p[1:]))
+fails = []
+for k in ['点空收键盘','点空后焦点空','点自身不收','点他输入不收',
+          '点击已转移不收','非输入焦点不收','点非输入组件收']:
+    if kv.get(k) != '1':
+        fails.append(f'{k}={kv.get(k)} want 1')
+for k, w in [('面板拖后选中','1'),('面板取消后选中','1'),
+             ('紧凑拖后选中','0'),('MD拖后选中','0')]:
+    if kv.get(k) != w:
+        fails.append(f'{k}={kv.get(k)} want {w}')
+drag = [s for s in secs.get('面板拖动中', []) if s[0]=='圆角']
+if not drag or not (10 <= drag[0][2] <= 35 and drag[0][3] < 256 and drag[0][4] > 36):
+    fails.append(f'面板拖动中药丸 {drag} want 跟手y10..35 挤压宽<256 拉伸高>36')
+for sec, want in [('面板吸附落定',(12,42,256,36)),('面板取消回行',(12,42,256,36)),
+                  ('紧凑拖动中',(12,202,48,36)),('MD拖动中',(12,404,256,48))]:
+    ps = [s for s in secs.get(sec, []) if s[0]=='圆角']
+    if not ps or ps[0][1:5] != want:
+        fails.append(f'{sec} 药丸 {ps} want {want}')
+rub = [s for s in secs.get('面板橡皮筋', []) if s[0]=='圆角']
+if not rub or not rub[0][2] < 2:
+    fails.append(f'面板橡皮筋药丸 {rub} want y<2')
+if fails:
+    print('FAIL kbpanel probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS kbpanel probe (kb-dismiss guards/panel liquid/MD+compact no-drag)')
+PYEOF
+    echo "FAIL kbpanel probe assertions"; cat "$TMP/hui-kbpanel.out"; exit 1; }
+echo "PASS kb-dismiss + panel liquid drag probe"
+# 分发针: 按下记录焦点快照、点按抬起且点击处理完
+# 后才收键盘 (不吞点击/拖动滚动不收); 旧树无此
+# 调用与快照字段即 FAIL。
+python3 - <<'PYEOF' || {
+import pathlib, sys
+s = pathlib.Path('stdlib-t-hui/平台桥.t').read_text()
+body = s[s.index('方法 处理触摸坐标'):]
+snap = body.index('按下焦点组件 = 焦点组件')
+up = body.index('识别器.抬起')
+dismiss = body.index('点非输入区收键盘(本对象, 按下捕获, 按下焦点组件, 焦点组件)')
+gate = body.index('结果点按', up)
+core = pathlib.Path('stdlib-t-hui/核心.t').read_text()
+helper = core[core.index('方法 点非输入区收键盘'):]
+sys.exit(0 if snap < up < gate < dismiss and '窗口.设置焦点(空)' in helper[:800] else 1)
+PYEOF
+    echo "FAIL kb-dismiss dispatch order/gate needle"; exit 1; }
+echo "PASS kb-dismiss dispatch needle (tap-only, after click)"
 
 echo "check-hui-p1 PASS"
