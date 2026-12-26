@@ -3944,6 +3944,14 @@ if command -v strings >/dev/null 2>&1; then
     grep -aq "presentmiss=" "$TMP/theme-activity.dex" || {
         echo "FAIL drawer-blur activity dex missing presentmiss needle"; exit 1; }
     echo "PASS drawer-blur presentmiss needle activity"
+    # drawer-blur2 (2026-12-26 device130-135 抽屉面色
+    # 帧): 呈现遍带捕获位图自愈采样+面色回退诊断串
+    # (旧 dex 无此二串即旧 FAIL)。
+    for needle in "hui glass present sample activity" "hui glass face fallback activity"; do
+        grep -aq "$needle" "$TMP/theme-activity.dex" || {
+            echo "FAIL drawer-blur2 activity dex missing $needle"; exit 1; }
+    done
+    echo "PASS drawer-blur2 present-sample needles activity"
 fi
 cat >"$TMP/hui-theme.t" <<'TEOF'
 包名 探针.主题
@@ -4597,7 +4605,8 @@ build_verify animprobe examples/hui-animation/main.t
 # 实测 activity 123415, 上调至 124000 留约 0.5% 头寸。
 # 白帧/OOM 两遍呈现+诊断实测 activity 127546, 上调至 128000。
 # drawer-kb 陈旧槽+祖先守卫实测 128070 超 70, 上调至 129000。
-for spec in "animprobe-activity 129000" "animprobe-native 156000"; do
+# drawer-blur2 呈现自愈采样+宽松陈旧+诊断实测 129026 超 26, 上调至 130000。
+for spec in "animprobe-activity 130000" "animprobe-native 156000"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
