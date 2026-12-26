@@ -1344,6 +1344,7 @@
 	public static boolean huiDensityLogged = false;
 	public static boolean huiGlassLogged = false;
 	public static boolean huiGlassCacheLogged = false;
+	public static boolean huiGlassThrottleLogged = false;
 	public static int huiGlassPassDiagCount = 0;
 	public static boolean huiLensLogged = false;
 	public static boolean huiLensSnapLogged = false;
@@ -1561,6 +1562,17 @@
 	变量 玻璃硬件滚动代次 : 整数 = -1
 	变量 玻璃硬件子滚动代次 : 整数 = -1
 	变量 玻璃硬件布局代次 : 整数 = -1
+	// 滚动中捕获节流 (帧时 2026-12-26): 仅滚动代次
+	// 变化且距上次捕获 <100ms、滚动仍在动 (<50ms
+	// 内变过) 时本帧不捕获, 硬件单遍+陈旧槽贴回
+	// (backdrop 模糊低频, 陈旧 ≤100ms); 停滚后
+	// 节流帧已排刷新, 滚动稳定 ≥50ms 的帧补捕获
+	// 刷新 backdrop 不冻结。内容/子滚动/布局代次
+	// 变化不节流 (新内容/抽屉/浮层立即捕获)。
+	变量 上次捕获毫秒 : 整数 = 0
+	变量 滚动变化毫秒 : 整数 = 0
+	变量 上见滚动代次 : 整数 = -1
+	变量 玻璃节流中 : 逻辑型 = 假
 	变量 上帧毫秒 : 整数 = 0
 	变量 已安装 : 逻辑型 = 假
 	@静态
@@ -1968,6 +1980,18 @@
 		@end
 	结束 方法
 
+	// 滚动捕获节流首次日志 (帧时判定针, 旧包无此串):
+	// 节流帧硬件单遍+陈旧槽贴回时打。
+	@静态
+	方法 记录玻璃节流()
+		@code
+		if (!huiGlassThrottleLogged) {
+			huiGlassThrottleLogged = true;
+			android.util.Log.i("HUI", "hui glass capture throttle activity");
+		}
+		@end
+	结束 方法
+
 	// 液态透镜首次生效日志 (判定针, 旧包 dex 无此串):
 	// 安卓透镜小图贴回首帧打; 快照日志带采样非空计数
 	// 实证采样源非空 (device131/132 诊断日志为空教训)。
@@ -2073,6 +2097,23 @@
 		如果 本帧捕获 且 玻璃硬件可绘 且 玻璃硬件内容代次 == 组件基类.内容代次 且 玻璃硬件滚动代次 == 组件基类.滚动代次 且 玻璃硬件子滚动代次 == 组件基类.子滚动代次 且 玻璃硬件布局代次 == 组件基类.布局代次 则
 			本帧捕获 = 假
 		结束 如果
+		// 滚动中捕获节流: 见字段注。滚动代次变化时刻
+		// 每帧跟踪 (惯性步进在排布期改代次, 本帧排布
+		// 在绘制一遍内, 故变化时刻滞后一帧口径)。
+		变量 节流现在 : 整数 = 取当前毫秒()
+		如果 组件基类.滚动代次 != 上见滚动代次 则
+			上见滚动代次 = 组件基类.滚动代次
+			滚动变化毫秒 = 节流现在
+		结束 如果
+		玻璃节流中 = 假
+		如果 本帧捕获 且 玻璃硬件可绘 且 上次捕获毫秒 > 0 且 节流现在 - 上次捕获毫秒 < 100 且 节流现在 - 滚动变化毫秒 < 50 且 玻璃硬件内容代次 == 组件基类.内容代次 且 玻璃硬件子滚动代次 == 组件基类.子滚动代次 且 玻璃硬件布局代次 == 组件基类.布局代次 且 玻璃硬件滚动代次 != 组件基类.滚动代次 则
+			本帧捕获 = 假
+			玻璃节流中 = 真
+			HUI安卓宿主.记录玻璃节流()
+		结束 如果
+		如果 本帧捕获 则
+			上次捕获毫秒 = 节流现在
+		结束 如果
 		变量 目标 : 画布对象 = 画布
 		变量 本帧位图 : 位图对象 = 离屏位图
 		如果 本帧捕获 则
@@ -2151,7 +2192,13 @@
 			结束 如果
 		否则
 			绘制一遍(画布, 空, 密度, 状态顶dp, 宽, 高)
-			如果 当前适配器.玻璃待捕获 == 真 则
+			如果 当前适配器.玻璃待捕获 == 真 且 玻璃节流中 则
+				// 节流帧: 保硬件代次供下帧节流判定,
+				// 排刷新使停滚后补捕获帧必到 (滚动
+				// 稳定 ≥50ms 或捕获龄 ≥100ms 即捕获)。
+				玻璃捕获中 = 真
+				刷新当前()
+			否则 当前适配器.玻璃待捕获 == 真
 				玻璃捕获中 = 真
 				玻璃硬件可绘 = 假
 				HUI安卓宿主.记录玻璃()
@@ -3461,9 +3508,10 @@
 			// 点非输入区收键盘: 只认点按 (拖动滚动/长按
 			// 结果无点按位不收), 命中点击已先处理完
 			// 不吞语义; 空命中 (点空白) 同路。守卫在
-			// 核心, 焦点已转移/点输入框不收。
+			// 核心, 焦点已转移/点输入框不收; 按下点位
+			// 供祖先守卫分辨点输入框/点容器空白。
 			如果 动作 == HUI触摸.抬起 且 抑制激活 == 假 且 已转移滚动 == 假 且 (结果 & HUI手势.结果点按) != 0 则
-				组件基类.点非输入区收键盘(本对象, 按下捕获, 按下焦点组件, 焦点组件)
+				组件基类.点非输入区收键盘(本对象, 按下捕获, 按下焦点组件, 焦点组件, 按下横, 按下纵)
 			结束 如果
 			如果 已转移滚动 == 假 且 按下捕获 != 空 则
 				如果 按下捕获.启用拖动 且 (结果 & HUI手势.结果拖动结束) != 0 则
@@ -4424,11 +4472,14 @@
 			huiNativeImeView.postDelayed(new Runnable() {
 				@Override public void run() {
 					if (huiNativeImeView == null || generation != huiNativeImeGeneration || !huiNativeImeWanted) return;
-					boolean focused = huiNativeImeView.requestFocus();
-					imm.restartInput(huiNativeImeView);
+					// 对齐安卓窗口宿主 (device132-135 安卓
+					// reshown True/原生 False 双载体差异):
+					// 延迟强制只 showSoftInput, 不再
+					// requestFocus+restartInput——显示后
+					// 350ms restartInput 拆编辑绑定可把
+					// 刚弹起/待弹键盘打掉, 安卓路无此步。
 					boolean shown = imm.showSoftInput(huiNativeImeView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
-					android.util.Log.i("HUI", "native ime forced focus=" + focused
-						+ " shown=" + shown
+					android.util.Log.i("HUI", "native ime forced shown=" + shown
 						+ " hasFocus=" + huiNativeImeView.hasFocus());
 				}
 			}, 350);
