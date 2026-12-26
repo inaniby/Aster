@@ -5867,6 +5867,7 @@ for ln in lines:
         p = ln.split()
         if len(p) == 4:
             texts[cur].append((int(p[1]), int(p[2]), p[3]))
+            secs[cur].append(('文', int(p[1]), int(p[2]), 0, 0, 0, 0))
     elif '=' in ln and ' ' not in ln:
         k, v = ln.split('=', 1); kv[k] = v
     elif cur:
@@ -5892,6 +5893,18 @@ for sec, want in (('静止', '首页'), ('吸附', '发现'), ('切换落定', '
     prim = [t for t in texts.get(sec, []) if t[1] == PRIMARY]
     if len(prim) != 1 or prim[0][2] != want:
         fails.append(f'{sec} 主色标签 {prim} want 仅 {want} 一次')
+# 层序 (device134 原生静止透镜糊住主色图标): 静止/
+# 落定透镜在标签之前 (浅透镜底, 主色锐利在上), 膨胀
+# 途中透镜在标签之后折射其下固定内容。旧代码透镜恒
+# 在标签之后, 静止三段 FAIL。
+for sec in ('静止', '吸附', '切换落定'):
+    kinds = [x[0] for x in secs.get(sec, [])]
+    if '透镜' not in kinds or '文' not in kinds or kinds.index('透镜') > kinds.index('文'):
+        fails.append(f'{sec} 静止透镜层序 {kinds} want 透镜在标签前')
+for sec in ('按下', '拖动', '切换途中'):
+    kinds = [x[0] for x in secs.get(sec, [])]
+    if '透镜' not in kinds or '文' not in kinds or kinds.index('透镜') < kinds.index('文'):
+        fails.append(f'{sec} 膨胀透镜层序 {kinds} want 透镜在标签后')
 # 静止: 整槽浅透镜 13,829,128,52 强度150 面透34
 ps = lens('静止')
 if not ps or ps[0][1:5] != (13, 829, 128, 52) or ps[0][5] != 150 or ps[0][6] != 34:
