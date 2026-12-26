@@ -3939,6 +3939,11 @@ if command -v strings >/dev/null 2>&1; then
     if grep -aq "hui glass software layer=" "$TMP/theme-activity.dex"; then
         echo "FAIL white-oom activity dex still toggles software layer"; exit 1; fi
     echo "PASS white-oom two-pass no software layer activity"
+    # device130 抽屉模糊回归针: 呈现遍未命中诊断串
+    # (旧 dex 无 presentmiss 即旧 FAIL)。
+    grep -aq "presentmiss=" "$TMP/theme-activity.dex" || {
+        echo "FAIL drawer-blur activity dex missing presentmiss needle"; exit 1; }
+    echo "PASS drawer-blur presentmiss needle activity"
 fi
 cat >"$TMP/hui-theme.t" <<'TEOF'
 包名 探针.主题
@@ -5813,5 +5818,101 @@ print('PASS perf probe (content-gen/gate/metric/glass-cache)')
 PYEOF
     echo "FAIL perf probe assertions"; cat "$TMP/hui-perf.out"; exit 1; }
 echo "PASS perf content-gen/gate/glass-cache probe"
+
+# drawer-blur (2026-12-26 device130): 抽屉打开整树
+# 连绘三遍, 内容代次绘制期不得递增 (旧: 抽屉子背景
+# 临时透明化走属性 setter 每遍 +2, 玻璃缓存永不命中,
+# 安卓呈现遍恒回退面色抽屉梯度 19.3 锐口径), 第二遍
+# 起三面玻璃全命中。旧树同探针 内容增=6/命中=0 FAIL。
+cat >"$TMP/hui-drawer-blur.t" <<'TEOF'
+包名 探针.抽屉模糊
+类 启动类
+	@静态
+	方法 启动方法() : 整数
+		HUI动画时钟.设置虚拟模式(真)
+		主题.设置家族(主题.HUI亮)
+		HUI平台.设置边距(HUI平台.边距_导航栏, 0.0, 0.0, 0.0, 24.0)
+		变量 根 : 纵向布局 = 创建 纵向布局
+		变量 顶 : 顶栏 = 创建 顶栏
+		顶.标题 = [[HUI 性能]]
+		根.添加组件(顶)
+		变量 抽屉 : 抽屉布局 = 创建 抽屉布局
+		抽屉.抽屉宽度 = 280.0
+		抽屉.权重 = 1.0
+		根.添加组件(抽屉)
+		变量 滚动区 : 滚动容器 = 创建 滚动容器
+		滚动区.槽位 = 0
+		抽屉.添加组件(滚动区)
+		变量 内容 : 纵向布局 = 创建 纵向布局
+		内容.间距 = 12.0
+		内容.内边距 = 16.0
+		滚动区.添加组件(内容)
+		变量 色组 : 整数[] = {0XFFE53935, 0XFFFB8C00, 0XFF43A047, 0XFF1E88E5, 0XFF8E24AA, 0XFF00ACC1}
+		变量 i : 整数 = 0
+		循环(i < 6)
+			变量 条 : 间隔 = 创建 间隔
+			条.高度 = 72.0
+			条.背景色 = 色组[i]
+			条.圆角 = 12.0
+			内容.添加组件(条)
+			i = i + 1
+		结束 循环
+		变量 面板 : 导航面板 = 创建 导航面板
+		面板.槽位 = 1
+		面板.选项 = [[首页|文件|设置|关于]]
+		抽屉.添加组件(面板)
+		抽屉.打开 = 真
+		变量 底 : 底栏 = 创建 底栏
+		底.选项文本 = [[首页|发现|我的]]
+		底.图标名数组 = {[[主页]], [[搜索]], [[人物]]}
+		根.添加组件(底)
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(411, 914, 1.0, 0, 0)
+		变量 内容0 : 整数 = 组件基类.内容代次
+		变量 帧 : 整数 = 0
+		循环(帧 < 3)
+			根.测量(411.0, 914.0)
+			根.排布(0.0, 0.0, 411.0, 914.0)
+			画布.填充(主题.背景色)
+			根.绘制呈现(画布)
+			HUI动画时钟.推进(16.0)
+			帧 = 帧 + 1
+		结束 循环
+		控制台.输出行([[内容增=]] + (组件基类.内容代次 - 内容0).到文本())
+		控制台.输出行([[玻璃命中=]] + 画布.玻璃缓存命中数.到文本())
+		控制台.输出行([[玻璃未命中=]] + 画布.玻璃缓存未命中数.到文本())
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-drawer-blur.t" -o "$TMP/hui-drawer-blur" \
+    >"$TMP/hui-drawer-blur.build.log" 2>&1 || {
+    echo "FAIL drawer-blur probe build"; tail -5 "$TMP/hui-drawer-blur.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-drawer-blur" >"$TMP/hui-drawer-blur.out" 2>&1 || {
+    echo "FAIL drawer-blur probe run"; cat "$TMP/hui-drawer-blur.out"; exit 1; }
+python3 - "$TMP/hui-drawer-blur.out" <<'PYEOF' || {
+import sys
+kv = {}
+for ln in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+fails = []
+for k, w in [('内容增', '0'), ('玻璃命中', '6'), ('玻璃未命中', '3')]:
+    if kv.get(k) != w:
+        fails.append(f'{k}={kv.get(k)} want {w}')
+if fails:
+    print('FAIL drawer-blur probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS drawer-blur probe (gen-stable/glass-hit)')
+PYEOF
+    echo "FAIL drawer-blur probe assertions"; cat "$TMP/hui-drawer-blur.out"; exit 1; }
+echo "PASS drawer-blur gen-stable glass-cache probe"
 
 echo "check-hui-p1 PASS"
