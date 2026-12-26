@@ -4101,8 +4101,20 @@ build_verify perfprobe examples/hui-perf/main.t
 # 代码叠加非回归膨胀; 按约 2% 头寸惯例具名上调至
 # 98800。其余五线合并实测均在线内不改 (counter-native
 # 124019/124600 头寸仅 581, 下轮增量须留意)。
-for spec in "counter-activity 98800" "counter-native 124600" \
-    "settings-activity 165000" "settings-native 195600" \
+# 液态透镜改线 (2026-12-26 用户放行 iOS Liquid Glass,
+# 仅 counter-native): 画液态透镜双载体真折射 (核心合成
+# +光栅贴回+安卓栏区快照) +底栏膨胀弹簧, 实测
+# counter 98071/125490 (基 96962/124046, 增量
+# +1109/+1444), perfprobe 120991/143431 (基
+# 119905/142426, +1086/+1005)。counter-native 超线
+# 890 为透镜功能代码非回归膨胀, 具名上调至 125700
+# (头寸 210)。settings 含底栏吃全透镜栈 (导航膨胀+
+# 核心合成+双载体贴回/快照+玻璃 rim): 实测
+# 168467/197815 (基 162253/191938, 增量 +6214/+5877),
+# 具名上调至 169000/198500。perfprobe 两线实测在线内
+# 不改。
+for spec in "counter-activity 98800" "counter-native 125700" \
+    "settings-activity 169000" "settings-native 198500" \
     "perfprobe-activity 122000" "perfprobe-native 145100"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
@@ -5249,8 +5261,11 @@ if not any(s[0]=='圆角' and s[3]>=380 and s[4]==62 and s[2]>824
            and alpha(s[6])<255 and (s[6]&0xffffff)==0
            for s in secs.get('HUI胶囊',[])):
     fails.append('HUI胶囊阴影缺失')
-if not has('HUI胶囊','圆角',8,824,394,61):
-    fails.append('HUI胶囊边框缺失')
+# 液态透镜轮改线: 玻璃边框整圈描边改方向 rim (线/弧,
+# 记录画布不记), rim 像素断言在透镜探针; 此处断言整圈
+# 边框形不再出现 (实白框回归针)。
+if has('HUI胶囊','圆角',8,824,394,61):
+    fails.append('HUI胶囊整圈边框回归')
 if not has('HUI胶囊','圆角',13,829,128,52,26):
     fails.append(f"HUI选中药丸 {secs.get('HUI胶囊')}")
 if has('HUI胶囊','矩形',0,820,411,1):
@@ -5422,12 +5437,12 @@ for sec, lo, hi in [('底栏初始',13,13),
     ps = pill(sec,128,52)
     if not ps or not (lo <= ps[0][1] <= hi):
         fails.append(f'{sec} 药丸 {ps} want x {lo}..{hi}')
-# perf 合并液态后途中为拉伸形 (宽>128 高<52, x 在途中),
-# liquid 分支同探针实测 177x43 x66, 旧 128x52 断言失效。
+# 液态透镜轮改线: 弹簧途中透镜膨胀 (宽>128 高>52 向
+# 栏高1.38倍, x 在途中), 旧拉伸挤压高<52 断言失效。
 ps = [s for s in secs.get('底栏途中', [])
-      if s[0]=='圆角' and s[3]>128 and s[4]<52 and s[3]<300]
+      if s[0]=='圆角' and s[3]>128 and s[4]>58 and s[3]<300]
 if not ps or not (14 <= ps[0][1] <= 268):
-    fails.append(f'底栏途中 液态药丸 {ps} want stretched x 14..268')
+    fails.append(f'底栏途中 透镜药丸 {ps} want inflated x 14..268')
 if not any(s[0]=='圆角' and s[1]==36 and s[2]==824 and s[3]==64 and s[4]==32
            for s in secs.get('MD底栏三', [])):
     fails.append(f"MD指示 {secs.get('MD底栏三')}")
@@ -5638,6 +5653,7 @@ cat >"$TMP/hui-liquid.t" <<'TEOF'
 		栏.处理触摸(HUI触摸.移动, 107.0, 855.0)
 		HUI动画时钟.推进(16.0)
 		栏.处理触摸(HUI触摸.移动, 141.0, 855.0)
+		HUI动画时钟.推进(96.0)
 		控制台.输出行([[段=拖动中]])
 		栏.绘制(画布)
 		HUI动画时钟.推进(300.0)
@@ -5687,12 +5703,14 @@ for ln in lines:
         if len(p) == 6:
             secs[cur].append((p[0],) + tuple(int(x) for x in p[1:]))
 fails = []
-# 药丸 = 主色圆角形中高 30..60 者 (胶囊玻璃另列)
+# 药丸 = 圆角形中高 30..95 且宽<200 者 (栏影 383x62
+# 排除, 胶囊玻璃另列; 液态透镜轮拖动膨胀高>52,
+# 旧挤压高<52 断言改线)
 def pills(sec):
-    return [s for s in secs.get(sec, []) if s[0]=='圆角' and 30 <= s[4] <= 60]
+    return [s for s in secs.get(sec, []) if s[0]=='圆角' and 30 <= s[4] <= 95 and s[3] < 200]
 drag = pills('拖动中')
-if not drag or not (30 <= drag[0][1] <= 90 and drag[0][3] > 140 and drag[0][4] < 52):
-    fails.append(f'拖动中药丸 {drag} want 跟手x30..90 拉伸宽>140 挤压高<52')
+if not drag or not (30 <= drag[0][1] <= 90 and drag[0][3] > 140 and drag[0][4] > 56):
+    fails.append(f'拖动中药丸 {drag} want 跟手x30..90 膨胀宽>140 高>56')
 for sec, x in [('吸附落定',141),('取消回槽',141)]:
     ps = [s for s in pills(sec) if s[3]==128 and s[4]==52]
     if not ps or ps[0][1] != x:
@@ -5709,6 +5727,206 @@ print('PASS liquid probe (drag follow/stretch/rubber/snap)')
 PYEOF
     echo "FAIL liquid probe assertions"; cat "$TMP/hui-liquid.out"; exit 1; }
 echo "PASS liquid capsule drag probe"
+
+# 液态透镜探针 (2026-12-26 用户放行 iOS Liquid Glass):
+# 胶囊药丸改透明透镜: 静止浅透镜+主色图标/按下微胀/
+# 拖动膨胀成泡 (高约栏高1.38倍) 真折射其下 backdrop
+# (边缘位移强/中心近零/RB 色散/上左 rim 高光下暗边)/
+# 松手吸附缩回/MD 不变。记录画布几何 + 原生光栅像素
+# 断言, 虚拟时钟。旧树无 画液态透镜/透镜采样非空数,
+# 同探针编译失败即旧 FAIL。
+cat >"$TMP/hui-lens.t" <<'TEOF'
+包名 探针.液态透镜
+类 透镜记录画布 : HUI画布
+	方法 画圆角矩形(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 横半径 : 小数, 纵半径 : 小数, 画笔 : HUI画笔)
+		控制台.输出行([[圆角 ]] + (左位 : 整数).到文本() + [[ ]] + (上位 : 整数).到文本() + [[ ]] + (宽 : 整数).到文本() + [[ ]] + (高 : 整数).到文本() + [[ ]] + 画笔.颜色值.到文本())
+	结束 方法
+	方法 画毛玻璃(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 半径 : 小数, 模糊 : 小数, 面色 : 整数)
+		控制台.输出行([[玻璃 ]] + (左位 : 整数).到文本() + [[ ]] + (上位 : 整数).到文本() + [[ ]] + (宽 : 整数).到文本() + [[ ]] + (高 : 整数).到文本() + [[ ]] + 面色.到文本())
+	结束 方法
+	方法 画液态透镜(左位 : 小数, 上位 : 小数, 宽 : 小数, 高 : 小数, 强度 : 小数, 面色 : 整数, 快照左 : 小数, 快照上 : 小数, 快照宽 : 小数, 快照高 : 小数)
+		控制台.输出行([[透镜 ]] + (左位 : 整数).到文本() + [[ ]] + (上位 : 整数).到文本() + [[ ]] + (宽 : 整数).到文本() + [[ ]] + (高 : 整数).到文本() + [[ ]] + ((强度 * 1000.0) : 整数).到文本() + [[ ]] + HUI颜色.取透明度(面色).到文本())
+	结束 方法
+结束 类
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 通道(数据 : 整数[], 宽 : 整数, 横 : 整数, 纵 : 整数, 除数 : 整数) : 整数
+		返回 ((数据[纵 * 宽 + 横] & (255 * 除数)) / 除数) & 255
+	结束 方法
+	@静态
+	方法 启动方法() : 整数
+		变量 画布 : 透镜记录画布 = 创建 透镜记录画布
+		HUI动画时钟.设置虚拟模式(真)
+		主题.设置家族(主题.HUI亮)
+		HUI平台.设置边距(HUI平台.边距_导航栏, 0.0, 0.0, 0.0, 24.0)
+		HUI平台.设置边距(HUI平台.边距_键盘, 0.0, 0.0, 0.0, 0.0)
+		变量 栏 : 底栏 = 创建 底栏
+		栏.选项文本 = [[首页|发现|我的]]
+		栏.图标名数组 = {[[主页]], [[搜索]], [[人物]]}
+		栏.选中索引 = 0
+		栏.排布(0.0, 820.0, 411.0, 94.0)
+		控制台.输出行([[段=静止]])
+		栏.绘制(画布)
+		栏.处理触摸(HUI触摸.按下, 77.0, 855.0)
+		HUI动画时钟.推进(400.0)
+		控制台.输出行([[段=按下]])
+		栏.绘制(画布)
+		HUI动画时钟.推进(16.0)
+		栏.处理触摸(HUI触摸.移动, 141.0, 855.0)
+		HUI动画时钟.推进(400.0)
+		栏.处理触摸(HUI触摸.移动, 143.0, 855.0)
+		控制台.输出行([[段=拖动]])
+		栏.绘制(画布)
+		栏.处理触摸(HUI触摸.抬起, 143.0, 855.0)
+		打印整数([[拖后选中]], 栏.选中索引)
+		HUI动画时钟.推进(2000.0)
+		控制台.输出行([[段=吸附]])
+		栏.绘制(画布)
+		栏.选中索引 = 2
+		HUI动画时钟.推进(60.0)
+		控制台.输出行([[段=切换途中]])
+		栏.绘制(画布)
+		HUI动画时钟.推进(2000.0)
+		控制台.输出行([[段=切换落定]])
+		栏.绘制(画布)
+		主题.设置家族(主题.MD亮)
+		变量 栏二 : 底栏 = 创建 底栏
+		栏二.选项文本 = [[首页|发现|我的]]
+		栏二.图标名数组 = {[[主页]], [[搜索]], [[人物]]}
+		栏二.选中索引 = 0
+		栏二.排布(0.0, 810.0, 411.0, 104.0)
+		控制台.输出行([[段=MD]])
+		栏二.绘制(画布)
+		HUI平台.设置边距(HUI平台.边距_导航栏, 0.0, 0.0, 0.0, 0.0)
+		// 原生光栅像素: 红上/蓝下条纹 backdrop, 透镜
+		// 中心 (180,80) 宽148高86, 条纹界 y=95。
+		主题.设置家族(主题.HUI亮)
+		变量 光栅 : HUI光栅画布 = 创建 HUI光栅画布
+		光栅.设置表面(360, 160, 1.0, 0, 0)
+		变量 数据 : 整数[] = 光栅.取像素()
+		变量 红笔 : HUI画笔 = HUI绘制工具.配置画笔(0XFFE53935, 12.0, 假)
+		光栅.画矩形(0.0, 0.0, 360.0, 95.0, 红笔)
+		变量 蓝笔 : HUI画笔 = HUI绘制工具.配置画笔(0XFF1E88E5, 12.0, 假)
+		光栅.画矩形(0.0, 95.0, 360.0, 65.0, 蓝笔)
+		光栅.画液态透镜(106.0, 37.0, 148.0, 86.0, 1.0, HUI颜色.修改透明度(主题.主色, 12), 0.0, 0.0, 360.0, 160.0)
+		打印整数([[透镜绘制次数]], 光栅.透镜绘制次数)
+		打印整数([[透镜采样非空]], 光栅.透镜采样非空数)
+		// 中心列界下仍蓝 (中心位移近零), 边缘列界下被
+		// 折射拉入红区 (边缘位移强)。
+		打印整数([[中心红]], 通道(数据, 360, 180, 102, 1))
+		打印整数([[中心蓝]], 通道(数据, 360, 180, 102, 65536))
+		打印整数([[边缘红]], 通道(数据, 360, 246, 102, 1))
+		打印整数([[边缘蓝]], 通道(数据, 360, 246, 102, 65536))
+		打印整数([[外侧蓝]], 通道(数据, 360, 300, 102, 65536))
+		// 灰底 rim: 上缘高光/下缘暗边/左缘强于右缘。
+		光栅.填充(0XFF808080)
+		光栅.画液态透镜(106.0, 37.0, 148.0, 86.0, 1.0, HUI颜色.修改透明度(主题.主色, 12), 0.0, 0.0, 360.0, 160.0)
+		打印整数([[rim上]], 通道(数据, 360, 180, 38, 256))
+		打印整数([[rim下]], 通道(数据, 360, 180, 121, 256))
+		打印整数([[rim左]], 通道(数据, 360, 108, 80, 256))
+		打印整数([[rim右]], 通道(数据, 360, 251, 80, 256))
+		打印整数([[rim中心]], 通道(数据, 360, 180, 80, 256))
+		// 静止低强度: 边缘列界下仍蓝 (位移弱)。
+		光栅.画矩形(0.0, 0.0, 360.0, 95.0, 红笔)
+		光栅.画矩形(0.0, 95.0, 360.0, 65.0, 蓝笔)
+		光栅.画液态透镜(116.0, 54.0, 128.0, 52.0, 0.15, HUI颜色.修改透明度(主题.主色, 34), 0.0, 0.0, 360.0, 160.0)
+		打印整数([[静止边缘红]], 通道(数据, 360, 236, 102, 1))
+		打印整数([[静止边缘蓝]], 通道(数据, 360, 236, 102, 65536))
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-lens.t" -o "$TMP/hui-lens" \
+    >"$TMP/hui-lens.build.log" 2>&1 || {
+    echo "FAIL lens probe build"; tail -5 "$TMP/hui-lens.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-lens" >"$TMP/hui-lens.out" 2>&1 || {
+    echo "FAIL lens probe run"; cat "$TMP/hui-lens.out"; exit 1; }
+python3 - "$TMP/hui-lens.out" <<'PYEOF' || {
+import sys
+lines = open(sys.argv[1], encoding='utf-8').read().splitlines()
+kv = {}; secs = {}; cur = None
+for ln in lines:
+    if ln.startswith('段='):
+        cur = ln[2:]; secs[cur] = []
+    elif '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+    elif cur:
+        p = ln.split()
+        if len(p) >= 6:
+            secs[cur].append((p[0],) + tuple(int(x) for x in p[1:]))
+fails = []
+def lens(sec):
+    return [s for s in secs.get(sec, []) if s[0] == '透镜']
+# 静止: 整槽浅透镜 13,829,128,52 强度150 面透34
+ps = lens('静止')
+if not ps or ps[0][1:5] != (13, 829, 128, 52) or ps[0][5] != 150 or ps[0][6] != 34:
+    fails.append(f'静止透镜 {ps} want 13,829,128,52 强度150 面透34')
+# 按下微胀: 高 64..76 (0.55 膨胀), 强度 >450
+ps = lens('按下')
+if not ps or not (64 <= ps[0][4] <= 76 and ps[0][5] > 450):
+    fails.append(f'按下透镜 {ps} want 高64..76 强度>450')
+# 拖动膨胀成泡: 高 >=80 (栏高62x1.38=85.6), 宽 >140,
+# 面透降至 <=16 (趋透明), 强度 >=900
+ps = lens('拖动')
+if not ps or not (ps[0][4] >= 80 and ps[0][3] > 140 and ps[0][5] >= 900 and ps[0][6] <= 16):
+    fails.append(f'拖动透镜 {ps} want 高>=80 宽>140 强度>=900 面透<=16')
+if kv.get('拖后选中') != '1':
+    fails.append(f"拖后选中={kv.get('拖后选中')} want 1")
+# 松手吸附缩回整槽 x141
+ps = lens('吸附')
+if not ps or ps[0][1:5] != (141, 829, 128, 52):
+    fails.append(f'吸附透镜 {ps} want 141,829,128,52')
+# 点选切换途中膨胀, 落定整槽 x269
+ps = lens('切换途中')
+if not ps or not (ps[0][4] > 58 and 141 < ps[0][1] < 269):
+    fails.append(f'切换途中透镜 {ps} want 高>58 x在途中')
+ps = lens('切换落定')
+if not ps or ps[0][1:5] != (269, 829, 128, 52):
+    fails.append(f'切换落定透镜 {ps} want 269,829,128,52')
+# MD 不变: 无透镜, 次容器指示胶囊在
+if lens('MD'):
+    fails.append(f"MD 不应透镜 {lens('MD')}")
+if not any(s[0] == '圆角' and s[3] == 64 and s[4] == 32 for s in secs.get('MD', [])):
+    fails.append(f"MD 指示缺失 {secs.get('MD')}")
+def iv(k):
+    return int(kv.get(k, '-9999'))
+if iv('透镜绘制次数') < 1 or iv('透镜采样非空') <= 0:
+    fails.append(f"透镜采样 次数={kv.get('透镜绘制次数')} 非空={kv.get('透镜采样非空')}")
+# 折射: 中心列界下蓝>红, 边缘列界下红>蓝 (位移拉入红区)
+if not (iv('中心蓝') > iv('中心红') + 40):
+    fails.append(f"中心折射 红={kv.get('中心红')} 蓝={kv.get('中心蓝')} want 蓝>红+40")
+if not (iv('边缘红') > iv('边缘蓝')):
+    fails.append(f"边缘折射 红={kv.get('边缘红')} 蓝={kv.get('边缘蓝')} want 红>蓝")
+if iv('外侧蓝') < 150:
+    fails.append(f"透镜外 backdrop 被改 蓝={kv.get('外侧蓝')}")
+# rim: 上高光>中心+30, 下暗边<中心-8, 左>右
+if not (iv('rim上') > iv('rim中心') + 30):
+    fails.append(f"rim上={kv.get('rim上')} 中心={kv.get('rim中心')} want 上>中心+30")
+if not (iv('rim下') < iv('rim中心') - 8):
+    fails.append(f"rim下={kv.get('rim下')} 中心={kv.get('rim中心')} want 下<中心-8")
+if not (iv('rim左') > iv('rim右')):
+    fails.append(f"rim左={kv.get('rim左')} 右={kv.get('rim右')} want 左>右")
+# 静止低强度边缘位移弱: 界下仍蓝>红
+if not (iv('静止边缘蓝') > iv('静止边缘红')):
+    fails.append(f"静止边缘 红={kv.get('静止边缘红')} 蓝={kv.get('静止边缘蓝')} want 蓝>红")
+if fails:
+    print('FAIL lens probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS lens probe (rest/press/drag-inflate/refract/rim/snap/MD)')
+PYEOF
+    echo "FAIL lens probe assertions"; cat "$TMP/hui-lens.out"; exit 1; }
+echo "PASS liquid lens probe"
 
 
 # perf (2026-12-25 卡顿轮): 内容代次动画/内容分离 +

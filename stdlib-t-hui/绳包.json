@@ -15,18 +15,18 @@
     },
     {
       "path": "源代码/主题.t",
-      "bytes": 37939,
-      "sha256": "094ce4343b705e604af7871af6e37c036c2ee14e101c995ba4691f14ca2daf8f"
+      "bytes": 41081,
+      "sha256": "99c6497afad763268f383bfb0580a051131c497d905189ba261e3da3d3324a4d"
     },
     {
       "path": "源代码/光栅.t",
-      "bytes": 111847,
-      "sha256": "0331367284999ab4a5ffae378a4b438e6f794e80cedc4295bab6aa07ed4baa5a"
+      "bytes": 121903,
+      "sha256": "06bdf8e1bd52709982aced75e8b372ecab9dd2c8ba5a1dbe03755f95b2a0f7ab"
     },
     {
       "path": "源代码/动画.t",
-      "bytes": 27990,
-      "sha256": "03bb80df6a07124329e4dcb337905d038e801621d55d7a6afde1e52c613f5873"
+      "bytes": 28100,
+      "sha256": "c2ef90a9c7ade7cfad07bcaf9c0d5641a3a8c744658aaf33efc02cae10c86eb7"
     },
     {
       "path": "源代码/呈现.t",
@@ -50,8 +50,8 @@
     },
     {
       "path": "源代码/导航.t",
-      "bytes": 65996,
-      "sha256": "3ca1f79f229cc8a3a6a3bae4947b9e52f370afee07f95738336456092fcb8812"
+      "bytes": 71599,
+      "sha256": "9b1de26056a864ab8b9558fe2f6e4ac9cff2028e35095c7983ef07c79819085e"
     },
     {
       "path": "源代码/展示.t",
@@ -65,8 +65,8 @@
     },
     {
       "path": "源代码/平台桥.t",
-      "bytes": 174012,
-      "sha256": "f90175ecc92ebdfc36ee2c2264041b3046997291c089ac78c7ec939dec0019c2"
+      "bytes": 184261,
+      "sha256": "3431b705fa7f0d072a9e00a8251eaa83255d0635fb46c76309ecb2c52939b685"
     },
     {
       "path": "源代码/扩展.t",
@@ -90,8 +90,8 @@
     },
     {
       "path": "源代码/核心.t",
-      "bytes": 113599,
-      "sha256": "37f97f987b09eacbd6fd8521e80c90f81de29cdfb4826a380764304dd36e9a32"
+      "bytes": 131217,
+      "sha256": "7b43af8842c3148c727dd8f5e4888c81c08afb03340dd112221cfebffe6e9d88"
     },
     {
       "path": "源代码/桥传输.t",
@@ -121,7 +121,7 @@
     {
       "path": "组件元数据.json",
       "bytes": 887710,
-      "sha256": "85c65e60528e7637031fc9f7d4795befeba0f4ea5bd2a701bd1c2f77690d8be7"
+      "sha256": "e81f44231dab2b71049fbf06a0ea195d4840afd9d4485f74362cce5f15badf4e"
     },
     {
       "path": "组件目录.md",
