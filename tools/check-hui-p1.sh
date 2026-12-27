@@ -4215,6 +4215,15 @@ build_verify perfprobe examples/hui-perf/main.t
 # 208100/151400。其余四条实测在线内不改 (counter
 # 103398/130358、settings-activity 174406、
 # perfprobe-activity 126684)。
+# kb4 改线 (2026-12-28, 仅 settings-native): 合并
+# main c12bd82 (静态 @code 常量/holder) + mask 守卫
+# 前镜像进包, 实测 203467 超线 167 (merge144
+# 203041), 为主线修复代码非回归膨胀, 按约 2%
+# 头寸具名上调至 207500。
+# merge145 预算取并集 (2026-12-28): settings-native
+# 取 frame6 208100 (高于 kb4 207500), perfprobe-
+# native 取 frame6 151400; 两线功能代码叠加实测
+# 复核见 merge145 报告, 超线才再具名上调。
 for spec in "counter-activity 103900" "counter-native 131300" \
     "settings-activity 176200" "settings-native 208100" \
     "perfprobe-activity 126700" "perfprobe-native 151400"; do
@@ -4733,6 +4742,13 @@ build_verify animprobe examples/hui-animation/main.t
 # main c12bd82 + 节拍/三缓冲/路由诊断进原生包实测
 # 160671 超 871, 功能代码非回归膨胀, 按约 2% 头寸
 # 具名上调至 163900; activity 134122 在线内不改。
+# kb4 改线 (2026-12-28, 仅 animprobe-native): 合并
+# main c12bd82 + mask 守卫前镜像进包, 实测 160109
+# 超线 309 (merge144 159698), 主线修复代码非回归
+# 膨胀, 按约 2% 头寸具名上调至 163300。
+# merge145 预算取并集 (2026-12-28): animprobe-native
+# 取 frame6 163900 (高于 kb4 163300), 两线叠加实测
+# 复核见 merge145 报告, 超线才再具名上调。
 for spec in "animprobe-activity 135200" "animprobe-native 163900"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
@@ -7521,7 +7537,9 @@ dismiss = body.index('点非输入区收键盘(本对象, 按下捕获, 按下�
 gate = body.index('结果点按', up)
 core = pathlib.Path('stdlib-t-hui/核心.t').read_text()
 helper = core[core.index('方法 点非输入区收键盘'):]
-sys.exit(0 if snap < snapkb < up < gate < dismiss
+premirror = body.index('变量 守卫前镜像 : 逻辑型 = 键盘想要显示')
+sys.exit(0 if snap < snapkb < up < gate < premirror < dismiss
+         and '(守卫前镜像 : 整数) * 2' in body
          and s.count('键盘想要显示 = ') >= 2
          and s.count('hui ime retry forced') >= 2
          and 'hui kb guard mask=' in body
