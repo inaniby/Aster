@@ -161,17 +161,57 @@ grep -q "^PASS verify-t-apk" "$WORK/verify.out" \
     || fail "probe verify PASS line missing"
 pass "behavior: 基本库 probe DEX carries SDK_INT + CHINESE, verify PASS"
 
+# --- deferred leg (2026-12-27 device round, 0/83): inline
+# --- = code initializers reach JNI glue, but __aster_init
+# --- runs from INIT_ARRAY at dlopen, before JNI_OnLoad/env
+# --- capture, so the glue answered zero/null into the native
+# --- global (`p7 leaf ...: no JNIEnv` x83 on device) even
+# --- though the DEX carried SDK_INT/CHINESE. JNI-reaching
+# --- owners must defer behind
+# --- __aster_cn_run_deferred_static_inits, flushed by the
+# --- bootstrap wrapper once env/vm are captured. Old-fail:
+# --- the 5fcf960 binary groups them as load-time dispatchers
+# --- (no deferred line, no runner in the mapping).
+grep -q "deferred JNI init" "$WORK/probe.out" \
+    || { cat "$WORK/probe.out"; fail "probe build has no deferred JNI init (load-time glue shape, old-fail)"; }
+grep -aq "__aster_cn_run_deferred_static_inits" \
+    "$WORK/probe.apk.mapping" \
+    || fail "probe mapping lacks deferred runner"
+grep -aq "p7_run_deferred_static_inits" \
+    "$WORK/probe.apk.mapping" \
+    || fail "probe mapping lacks bootstrap deferred wrapper"
+pass "deferred: JNI static inits deferred behind runner, wrapper present"
+
 if [ -n "${ASTER_OLD:-}" ]; then
-    if ! "$ASTER_OLD" build-t-apk --carrier activity \
+    if "$ASTER_OLD" build-t-apk --carrier activity \
         --placeholder-externals \
         --runtime-dir "$REPO/src/runtime" \
         --package com.example.statictrap --label statictrap \
         --so-name statictrap \
         "$WORK/trap.t" -o "$WORK/trap-old.apk" \
         > "$WORK/trap-old.out" 2>&1; then
-        cat "$WORK/trap-old.out"
-        fail "old binary refuses trap; not the old-fail shape"
+        pass "old binary: trap accepted silently (old-fail shape)"
+    else
+        # ASTER_OLD may be the 5fcf960 binary (diagnostic in,
+        # deferral not yet): trap leg is the pre-fix shape
+        # only, deferred leg below is its old-fail.
+        echo "SKIP: old binary already refuses trap (diagnostic present)"
     fi
-    pass "old binary: trap accepted silently (old-fail shape)"
+    # Deferred old-fail: the pre-deferral binary (5fcf960)
+    # builds the same probe with load-time dispatchers only;
+    # on device every glue call answered no-JNIEnv zero/null.
+    "$ASTER_OLD" build-t-apk --carrier activity \
+        --runtime-dir "$REPO/src/runtime" \
+        --package com.example.staticprobe --label staticprobe \
+        --so-name staticprobe \
+        "stdlib-t/配置/安卓_设备信息.t" \
+        "stdlib-t/Java/JVM_工具类.t" \
+        "$WORK/probe.t" -o "$WORK/probe-old.apk" \
+        > "$WORK/probe-old.out" 2>&1 \
+        || { cat "$WORK/probe-old.out"; fail "old probe build"; }
+    if grep -q "deferred JNI init" "$WORK/probe-old.out"; then
+        fail "old binary defers JNI inits; not the old-fail shape"
+    fi
+    pass "old binary: JNI static inits load-time only (deferred old-fail shape)"
 fi
 echo "check-t-static-code-const: all PASS"
