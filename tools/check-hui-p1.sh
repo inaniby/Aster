@@ -4176,7 +4176,11 @@ build_verify perfprobe examples/hui-perf/main.t
 # +982、settings-activity +170、perfprobe-native +228)
 # 为跨界功能代码非回归膨胀, 按约 2% 头寸具名上调至
 # 103900/176200/148200。其余三条在线内不改。
-for spec in "counter-activity 103900" "counter-native 128600" \
+# frame5 改线 (2026-12-27, 仅 counter-native): 原生
+# 渐变底色候选带+字形裁剪跳过进包, 实测 128752
+# 超线 152 为帧时功能代码非回归膨胀, 按约 2% 头寸
+# 具名上调至 131300。counter-activity 102116 在线内。
+for spec in "counter-activity 103900" "counter-native 131300" \
     "settings-activity 176200" "settings-native 203300" \
     "perfprobe-activity 125700" "perfprobe-native 148200"; do
     set -- $spec
@@ -6783,6 +6787,197 @@ print(f'PASS frame4-shadow probe (diff={diff} band={band} writes {ref}->{ring})'
 PYEOF
     echo "FAIL frame4-shadow probe assertions"; cat "$TMP/hui-frame4-shadow.out"; exit 1; }
 echo "PASS frame4 native button shadow ring probe $(grep 参考写入 "$TMP/hui-frame4-shadow.out") $(grep 环带写入 "$TMP/hui-frame4-shadow.out")"
+
+# frame5 (2026-12-27 device143): 原生渐变底色双绘
+# 消除 (批量写入 187067->125315, 全屏像素和与旧
+# 整块底色路逐值同, 基线 2b5c1ee 同探针实测)、
+# 光栅字形裁剪跳过 (带外整字不光栅, 带内像素
+# 同)、虚拟列表预热增量+条目带测量短路 (同偏移
+# 二次全绘宽缓存命中/未命中增量 0, 旧约 +28)、
+# 无障碍门控 66->100ms (90ms 延后/100ms 同步)。
+# 旧树无字形裁剪跳过数同探针编译失败, 渐变写入/
+# 列表命中增/门控90 均为旧 FAIL 行为针。
+cat >"$TMP/hui-frame5-stub.t" <<'TEOF'
+包名 探针.语义桩
+
+@全局类
+类 探针记录
+	@静态
+	变量 开关事件 : 整数 = 0
+	@静态
+	变量 按钮事件 : 整数 = 0
+	@静态
+	变量 姓名事件 : 整数 = 0
+	@静态
+	变量 滑杆事件 : 整数 = 0
+	@静态
+	变量 下拉事件 : 整数 = 0
+	@静态
+	变量 列表事件 : 整数 = 0
+结束 类
+TEOF
+cat >"$TMP/hui-frame5.t" <<'TEOF'
+包名 探针.帧时五
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 像素差(甲 : 整数[], 乙 : 整数[]) : 整数
+		变量 差 : 整数 = 0
+		变量 i : 整数 = 0
+		循环(i < 1080 * 2400)
+			如果 甲[i] != 乙[i] 则
+				差 = 差 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		返回 差
+	结束 方法
+	@静态
+	方法 启动方法() : 整数
+		主题.设置家族(主题.HUI亮)
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(1080, 2400, 2.625, 0, 0)
+		变量 数据 : 整数[] = 画布.取像素()
+		变量 快照 : 整数[1080 * 2400]
+		// 渐变快路: 批量写入旧 187067 -> 新 125315,
+		// 全屏像素和与旧整块底色路逐值同 (基线
+		// 2b5c1ee 同探针实测和=576210339/318339918)。
+		画布.填充(主题.背景色)
+		变量 写前 : 整数 = 画布.批量像素写入数
+		画布.画渐变圆角矩形(16.3, 100.7, 379.0, 48.0, 12.0, 0XFF3D7EF0, 0XFF1763EB)
+		打印整数([[渐变写入]], 画布.批量像素写入数 - 写前)
+		变量 和 : 整数 = 0
+		变量 i : 整数 = 0
+		循环(i < 1080 * 2400)
+			和 = 和 * 31 + 数据[i]
+			i = i + 1
+		结束 循环
+		打印整数([[渐变和]], 和)
+		画布.填充(主题.背景色)
+		画布.画渐变圆角矩形(16.0, 100.0, 379.0, 48.0, 12.0, 0XFF3D7EF0, 0XFF1763EB)
+		和 = 0
+		i = 0
+		循环(i < 1080 * 2400)
+			和 = 和 * 31 + 数据[i]
+			i = i + 1
+		结束 循环
+		打印整数([[渐变整和]], 和)
+		// 字形裁剪跳过: 右带裁剪下左部文字整字跳过,
+		// 带内像素与无裁剪同, 带外不写。
+		画布.填充(主题.背景色)
+		变量 笔 : HUI画笔 = HUI绘制工具.配置画笔(0XFF000000, 16.0, 假)
+		画布.画文字(16.0, 200.0, [[打开抽屉看玻璃透彩拖导航药丸]], 笔)
+		i = 0
+		循环(i < 1080 * 2400)
+			快照[i] = 数据[i]
+			i = i + 1
+		结束 循环
+		画布.填充(主题.背景色)
+		变量 跳前 : 整数 = 画布.字形裁剪跳过数
+		画布.保存状态()
+		画布.裁剪矩形(200.0, 190.0, 211.0, 40.0)
+		画布.画文字(16.0, 200.0, [[打开抽屉看玻璃透彩拖导航药丸]], 笔)
+		画布.恢复状态()
+		打印整数([[字形跳过]], 画布.字形裁剪跳过数 - 跳前)
+		变量 带内差 : 整数 = 0
+		变量 纵 : 整数 = 0
+		循环(纵 < 2400)
+			变量 横 : 整数 = 0
+			循环(横 < 1080)
+				如果 横 >= 525 且 横 < 1080 且 纵 >= 498 且 纵 < 604 则
+					如果 数据[纵 * 1080 + 横] != 快照[纵 * 1080 + 横] 则
+						带内差 = 带内差 + 1
+					结束 如果
+				结束 如果
+				横 = 横 + 1
+			结束 循环
+			纵 = 纵 + 1
+		结束 循环
+		打印整数([[字形带内差]], 带内差)
+		// 虚拟列表预热增量+条目带短路: 同偏移二次全绘
+		// 宽缓存命中/未命中增量应为零 (旧路预热+逐项
+		// 测量每帧命中约 28 次)。
+		变量 列表 : 虚拟列表 = 创建 虚拟列表
+		列表.项目数量 = 200
+		列表.项目高度 = 56.0
+		列表.测量(411.428, 778.0)
+		组件基类.滚动容器数 = 0
+		列表.排布(0.0, 56.0, 411.428, 778.0)
+		画布.填充(主题.背景色)
+		列表.绘制(画布)
+		变量 命中前 : 整数 = HUI绘制工具.宽缓存命中
+		变量 未命中前 : 整数 = HUI绘制工具.宽缓存未命中
+		画布.填充(主题.背景色)
+		列表.绘制(画布)
+		打印整数([[列表命中增]], HUI绘制工具.宽缓存命中 - 命中前)
+		打印整数([[列表未命中增]], HUI绘制工具.宽缓存未命中 - 未命中前)
+		// 无障碍门控 100ms
+		打印整数([[门控90延后]], HUI无障碍门控.判定(真, 真, 1000, 1090))
+		打印整数([[门控100同步]], HUI无障碍门控.判定(真, 真, 1000, 1100))
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static --placeholder-externals "$TMP/hui-frame5-stub.t" \
+    stdlib-t/图像/安卓_图像类.t stdlib-t/工具类/安卓_像素单位转换.t \
+    stdlib-t/环境/安卓_窗口.t stdlib-t/组件/安卓_可视化组件.t \
+    stdlib-t/组件/安卓_画板.t stdlib-t/组件/安卓_窗口组件基础类.t \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t \
+    stdlib-t-hui/主题.t stdlib-t-hui/样式.t stdlib-t-hui/文本.t \
+    stdlib-t-hui/按钮.t stdlib-t-hui/输入.t stdlib-t-hui/选择.t \
+    stdlib-t-hui/展示.t stdlib-t-hui/滚动.t stdlib-t-hui/导航.t \
+    stdlib-t-hui/呈现.t stdlib-t-hui/语义.t stdlib-t-hui/光栅.t \
+    stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t stdlib-t-hui/平台桥.t \
+    "$TMP/hui-frame5.t" -o "$TMP/hui-frame5" \
+    >"$TMP/hui-frame5.build.log" 2>&1 || {
+    echo "FAIL frame5 probe build"; tail -5 "$TMP/hui-frame5.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-frame5" >"$TMP/hui-frame5.out" 2>&1 || {
+    echo "FAIL frame5 probe run"; cat "$TMP/hui-frame5.out"; exit 1; }
+python3 - "$TMP/hui-frame5.out" <<'PYEOF' || {
+import sys
+kv = {}
+for ln in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+fails = []
+def chk(key, want):
+    if kv.get(key) != str(want):
+        fails.append(f"{key}={kv.get(key)} want {want}")
+writes = int(kv.get('渐变写入', '999999999'))
+if writes >= 150000:
+    fails.append(f'渐变写入={writes} want <150000 (old 187067)')
+chk('渐变和', 576210339)
+chk('渐变整和', 318339918)
+if int(kv.get('字形跳过', '0')) <= 0:
+    fails.append(f"字形跳过={kv.get('字形跳过')} want >0")
+chk('字形带内差', 0)
+chk('列表命中增', 0)
+chk('列表未命中增', 0)
+chk('门控90延后', 2)
+chk('门控100同步', 1)
+chk('探针', '完成')
+if fails:
+    print('FAIL frame5 probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print(f"PASS frame5 probe (gradient writes={writes} glyph-skip={kv.get('字形跳过')})")
+PYEOF
+    echo "FAIL frame5 probe assertions"; cat "$TMP/hui-frame5.out"; exit 1; }
+echo "PASS frame5 gradient/glyph-clip/list-warm/gate probe"
+# frame5 日志限频针: 延迟呈现种类 5/6/7 不打日志
+# (双载体两处守卫), 无障碍发布日志只在数量/焦点
+# 变化时打; 日志串本身保留 (dex 针在前段)。
+test "$(grep -c 'if (kind <= 4)' stdlib-t-hui/平台桥.t)" = "2" || {
+    echo "FAIL frame5 timer log rate-limit guards"; exit 1; }
+grep -q "huiSemLoggedCount" stdlib-t-hui/平台桥.t || {
+    echo "FAIL frame5 a11y log rate-limit"; exit 1; }
+grep -q "排呈现计时(6, 1, 110)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL frame5 a11y trailing 110ms"; exit 1; }
+echo "PASS frame5 log rate-limit needles"
 
 # 合并139 语义对账针: 待捕获优先守卫须同时挂在冻结
 # 跳捕获与捕获节流两条件上 (drawer-blur3 待捕获不得

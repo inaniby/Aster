@@ -1314,6 +1314,8 @@
 	public static int[] huiSemSelection = new int[1024];
 	public static int huiSemCount = 0;
 	public static int huiSemFocused = -1;
+	public static int huiSemLoggedCount = -1;
+	public static int huiSemLoggedFocused = -2;
 	// 角色->Android className 映射双载体共用一份
 	// (S4): 编号口径见 HUI语义, Java 侧只读编号。
 	public static String huiRoleClassName(int role) {
@@ -1537,9 +1539,17 @@
 				? HUI原生输入法宿主.huiNativeA11yView
 				: HUI原生输入法宿主.huiNativeImeView)
 			: HUI安卓宿主.huiHostView;
-		android.util.Log.i("HUI", "hui a11y sync count=" + #数量
-			+ " focused=" + #焦点索引
-			+ " carrier=" + (#载体 == 1 ? "native" : "activity"));
+		// frame5: 同步日志只在数量/焦点变化时打 (滚动
+		// 期同值同步逐次日志是拖动帧固定开销); 发布
+		// 事件照发, 日志串保留。
+		if (#数量 != huiSemLoggedCount
+				|| #焦点索引 != huiSemLoggedFocused) {
+			huiSemLoggedCount = #数量;
+			huiSemLoggedFocused = #焦点索引;
+			android.util.Log.i("HUI", "hui a11y sync count=" + #数量
+				+ " focused=" + #焦点索引
+				+ " carrier=" + (#载体 == 1 ? "native" : "activity"));
+		}
 		if (host == null) { huiSemFocused = #焦点索引; return; }
 		host.sendAccessibilityEvent(
 			android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
@@ -2044,10 +2054,16 @@
 		if (huiHostView == null) return;
 		final int kind = #种类;
 		final int generation = #代次;
-		android.util.Log.i("HUI", (kind == 1
-			? "hui toast timer ms=" : kind == 2
-			? "hui snackbar timer ms=" : "hui gesture timer ms=")
-			+ #毫秒);
+		// frame5: 种类 5/6/7 (滚动条唤醒/无障碍尾随/
+		// 玻璃补采样) 滚动期高频排计时, 逐次日志是
+		// 拖动帧固定开销; 只打提示/手势类低频种类,
+		// 日志串保留 (dex 针不变)。
+		if (kind <= 4) {
+			android.util.Log.i("HUI", (kind == 1
+				? "hui toast timer ms=" : kind == 2
+				? "hui snackbar timer ms=" : "hui gesture timer ms=")
+				+ #毫秒);
+		}
 		huiHostView.postDelayed(new Runnable() {
 			@Override public void run() {
 				#mem<HUI窗口.静态呈现到时>(kind, generation);
@@ -3220,7 +3236,7 @@
 		结束 如果
 		HUI窗口.无障碍窗口 = 本对象
 		// 门控 (perf): 键未变不生成帧; 滚动/动画连续
-		// 变化 66ms 内延后并排尾随计时 (种类 6) 补帧
+		// 变化 100ms 内延后并排尾随计时 (种类 6) 补帧
 		// 同步, 静止后 bounds 必新鲜。
 		变量 动画中 : 逻辑型 = HUI动画时钟.需要帧()
 		变量 滚动变化 : 逻辑型 = 无障碍键滚动 != 组件基类.滚动代次 或 无障碍键子滚动 != 组件基类.子滚动代次
@@ -3240,7 +3256,7 @@
 			无障碍延后数 = 无障碍延后数 + 1
 			如果 无障碍计时已排 == 假 则
 				无障碍计时已排 = 真
-				排呈现计时(6, 1, 70)
+				排呈现计时(6, 1, 110)
 			结束 如果
 			返回()
 		结束 如果
@@ -4820,10 +4836,16 @@
 		if (huiNativeImeView == null) return;
 		final int kind = #种类;
 		final int generation = #代次;
-		android.util.Log.i("HUI", (kind == 1
-			? "hui toast timer ms=" : kind == 2
-			? "hui snackbar timer ms=" : "hui gesture timer ms=")
-			+ #毫秒);
+		// frame5: 种类 5/6/7 (滚动条唤醒/无障碍尾随/
+		// 玻璃补采样) 滚动期高频排计时, 逐次日志是
+		// 拖动帧固定开销; 只打提示/手势类低频种类,
+		// 日志串保留 (dex 针不变)。
+		if (kind <= 4) {
+			android.util.Log.i("HUI", (kind == 1
+				? "hui toast timer ms=" : kind == 2
+				? "hui snackbar timer ms=" : "hui gesture timer ms=")
+				+ #毫秒);
+		}
 		huiNativeImeView.postDelayed(new Runnable() {
 			@Override public void run() {
 				#mem<HUI窗口.静态呈现到时>(kind, generation);
