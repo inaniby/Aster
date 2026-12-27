@@ -6,43 +6,43 @@
 @指代类("java.util.Locale")
 类 语言环境
 	@静态
-	常量 中文 : 语言环境?
+	常量 中文 : 语言环境? = code java.util.Locale.CHINESE
 
 	@静态
-	常量 简体中文 : 语言环境?
+	常量 简体中文 : 语言环境? = code java.util.Locale.SIMPLIFIED_CHINESE
 
 	@静态
-	常量 繁体中文 : 语言环境?
+	常量 繁体中文 : 语言环境? = code java.util.Locale.TRADITIONAL_CHINESE
 
 	@静态
-	常量 英语 : 语言环境?
+	常量 英语 : 语言环境? = code java.util.Locale.ENGLISH
 
 	@静态
-	常量 法语 : 语言环境?
+	常量 法语 : 语言环境? = code java.util.Locale.FRENCH
 
 	@静态
-	常量 日语 : 语言环境?
+	常量 日语 : 语言环境? = code java.util.Locale.JAPANESE
 
 	@静态
-	常量 意大利语 : 语言环境?
+	常量 意大利语 : 语言环境? = code java.util.Locale.ITALIAN
 
 	@静态
-	常量 朝鲜语 : 语言环境?
+	常量 朝鲜语 : 语言环境? = code java.util.Locale.KOREAN
 
 	@静态
-	常量 德语 : 语言环境?
+	常量 德语 : 语言环境? = code java.util.Locale.GERMAN
 
 	@静态
-	常量 英语_英国 : 语言环境?
+	常量 英语_英国 : 语言环境? = code java.util.Locale.UK
 
 	@静态
-	常量 英语_美国 : 语言环境?
+	常量 英语_美国 : 语言环境? = code java.util.Locale.US
 
 	@静态
-	常量 英语_加拿大 : 语言环境?
+	常量 英语_加拿大 : 语言环境? = code java.util.Locale.CANADA
 
 	@静态
-	常量 法语_加拿大 : 语言环境?
+	常量 法语_加拿大 : 语言环境? = code java.util.Locale.CANADA_FRENCH
 
 	@静态
 	@运算符重载
@@ -55,23 +55,6 @@
 		code return new java.util.Locale(#语言代码, #国家或地区代码);
 	结束 方法
 
-	@code
-	static {
-		#中文 = java.util.Locale.CHINESE;
-		#简体中文 = java.util.Locale.SIMPLIFIED_CHINESE;
-		#繁体中文 = java.util.Locale.TRADITIONAL_CHINESE;
-		#英语 = java.util.Locale.ENGLISH;
-		#法语 = java.util.Locale.FRENCH;
-		#日语 = java.util.Locale.JAPANESE;
-		#意大利语 = java.util.Locale.ITALIAN;
-		#朝鲜语 = java.util.Locale.KOREAN;
-		#德语 = java.util.Locale.GERMAN;
-		#英语_英国 = java.util.Locale.UK;
-		#英语_美国 = java.util.Locale.US;
-		#英语_加拿大 = java.util.Locale.CANADA;
-		#法语_加拿大 = java.util.Locale.CANADA_FRENCH;
-	}
-	@end
 结束 类
 
 

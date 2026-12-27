@@ -30128,6 +30128,27 @@ static std::vector<P7Peer> p7DerivePeers(
                     if (deltaOut && rewritten > before)
                         rewrittenIndices.insert(fi);
                 }
+                // Static-field initializer code expressions
+                // (`常量 X: T? = code Java表达式`, 2026-12-27
+                // static-const fix): the placeholder call sits
+                // in the global's initExpr, not in any function
+                // body, so the site scan above never sees it
+                // and the glue was dropped ("found no
+                // placeholder call site"), leaving the native
+                // global zero/null forever. Rewrite globals
+                // too; a static initializer has no self and
+                // no captures, so an empty Function suffices.
+                {
+                    Function noFn;
+                    for (auto& global : result.globals) {
+                        if (global.initExpr)
+                            rewritten += p7RewriteExpr(
+                                global.initExpr, glue, noFn);
+                        rewritten += p7RewriteList(
+                            global.runtimeInitStatements, glue,
+                            noFn);
+                    }
+                }
                 if (rewritten > 0 && glue.packReturn) {
                     conversionExternals.insert(
                         "__aster_cn_t_pack_get");

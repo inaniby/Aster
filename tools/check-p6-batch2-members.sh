@@ -150,12 +150,22 @@ LIB="$HOME/workspace/tiecode-compiler-public/stdlibs/安卓基本库/源代码"
 for rel in $MIGRATED28; do
     "$ASTER" diagnose-t "stdlib-t/$rel" >/dev/null 2>&1 \
         || fail "migrated $rel does not parse"
-    if [ -d "$LIB" ]; then
-        cmp -s "stdlib-t/$rel" "$LIB/$rel" \
-            || fail "stdlib-t/$rel differs from upstream"
-    fi
+    # 2026-12-27 static-@code const fix deliberately diverges
+    # from upstream in 3 of these files (inline = code
+    # initializers; upstream static-block form reads null/0
+    # from .t). Parse still checked above; verbatim cmp
+    # skipped by name. See tools/check-t-static-code-const.sh.
+    case "$rel" in
+    Java/JVM_工具类.t|图像/安卓_图像类.t|配置/安卓_设备信息.t) ;;
+    *)
+        if [ -d "$LIB" ]; then
+            cmp -s "stdlib-t/$rel" "$LIB/$rel" \
+                || fail "stdlib-t/$rel differs from upstream"
+        fi
+        ;;
+    esac
 done
-pass "28 files parse PASS, byte-identical to upstream"
+pass "28 files parse PASS, 25 byte-identical to upstream, 3 named static-const divergence"
 
 echo "== lowering: program 23 PASS, AN-2/AN-9 5 pass-through =="
 # P6 fifth segment: AN-2/AN-9 pass-through registration; the

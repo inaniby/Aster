@@ -12170,16 +12170,131 @@ std::string methodSymbol(const std::string& ownerHex,
     return out;
 }
 
+// Fail-closed diagnostic for the static-@code constant trap
+// (2026-12-27 audit, device140 位图配置恒空同病): a .t static
+// field with no .t initializer whose only assignment is
+// `#字段 = Java表达式;` inside a class-level @code `static {}`
+// block. The @code block only reaches the Java peer <clinit>
+// (or is dropped entirely for @指代类, which has no peer),
+// while .t reads go to the native global
+// __aster_cn_static_field_*, whose initial value comes solely
+// from the .t initializer (lowerStaticGlobals). The field
+// therefore reads as null/0/"" forever -- silently (基本库
+// 设备信息.安卓版本号恒 0 made 申请所有权限() return before
+// ever requesting). Reject the pattern by name; the fix is an
+// inline `= code Java表达式` initializer, which lowers through
+// runtimeInit into the native global (位图压缩格式形态).
+// Pure-Java @code fields (no matching .t field, e.g.
+// 控制台.scanner) and fields with a .t initializer are not
+// this pattern and stay legal.
+void collectStaticInitFieldAssigns(
+    const TJStmtPtr& stmt,
+    std::vector<std::pair<std::string, TNodePos>>& out) {
+    if (!stmt) return;
+    auto scanExpr = [&](const TJExprPtr& e, auto&& self) -> void {
+        if (!e) return;
+        if (e->kind == TJExprKind::Assign && e->lhs &&
+            e->lhs->kind == TJExprKind::Ref &&
+            e->lhs->refKind == TJRefKind::Name)
+            out.emplace_back(e->lhs->refText, e->lhs->pos);
+        self(e->object, self);
+        self(e->lhs, self);
+        self(e->rhs, self);
+        self(e->ternaryElse, self);
+        self(e->index, self);
+        self(e->refInner, self);
+        for (const auto& a : e->args) self(a, self);
+        for (const auto& a : e->arraySizes) self(a, self);
+        for (const auto& a : e->arrayInit) self(a, self);
+        self(e->lambdaExpr, self);
+        if (e->lambdaBlock)
+            collectStaticInitFieldAssigns(e->lambdaBlock, out);
+    };
+    scanExpr(stmt->expr, scanExpr);
+    scanExpr(stmt->cond, scanExpr);
+    scanExpr(stmt->forCond, scanExpr);
+    scanExpr(stmt->iterable, scanExpr);
+    for (const auto& d : stmt->declarators)
+        scanExpr(d.init, scanExpr);
+    for (const auto& s : stmt->stmts)
+        collectStaticInitFieldAssigns(s, out);
+    collectStaticInitFieldAssigns(stmt->thenBranch, out);
+    for (const auto& e : stmt->elseIfs) {
+        scanExpr(e.first, scanExpr);
+        collectStaticInitFieldAssigns(e.second, out);
+    }
+    collectStaticInitFieldAssigns(stmt->elseBranch, out);
+    for (const auto& s : stmt->inits)
+        collectStaticInitFieldAssigns(s, out);
+    for (const auto& s : stmt->updates)
+        collectStaticInitFieldAssigns(s, out);
+    collectStaticInitFieldAssigns(stmt->enhancedVar, out);
+    collectStaticInitFieldAssigns(stmt->body, out);
+    collectStaticInitFieldAssigns(stmt->tryBody, out);
+    for (const auto& c : stmt->catches)
+        collectStaticInitFieldAssigns(c.body, out);
+    collectStaticInitFieldAssigns(stmt->finallyBody, out);
+    for (const auto& s : stmt->resources)
+        collectStaticInitFieldAssigns(s, out);
+    for (const auto& c : stmt->switchCases) {
+        scanExpr(c.label, scanExpr);
+        for (const auto& s : c.stmts)
+            collectStaticInitFieldAssigns(s, out);
+    }
+}
+
+void checkStaticCodeConstTrap(const TClassDecl& cls) {
+    // .t static fields with no .t initializer, by name.
+    std::map<std::string, const TFieldDecl*> uninitStatic;
+    for (const auto& member : cls.members) {
+        if (member.kind != TMemberKind::Field) continue;
+        const TFieldDecl& field = member.field;
+        if (annSkipsDecl(field.annotations)) continue;
+        if (!hasAnn(field.annotations, "静态")) continue;
+        if (field.hasInit) continue;
+        if (hasAnn(field.annotations, "外部变量")) continue;
+        uninitStatic[field.name] = &field;
+    }
+    if (uninitStatic.empty()) return;
+    for (const auto& member : cls.members) {
+        if (member.kind != TMemberKind::CodeBlock) continue;
+        for (const auto& stmt : member.javaStmts) {
+            if (!stmt || stmt->kind != TJStmtKind::Member ||
+                stmt->member.kind != TJMemberKind::StaticInit)
+                continue;
+            std::vector<std::pair<std::string, TNodePos>> assigns;
+            collectStaticInitFieldAssigns(stmt->member.body, assigns);
+            for (const auto& assign : assigns) {
+                auto it = uninitStatic.find(assign.first);
+                if (it == uninitStatic.end()) continue;
+                failSugg(
+                    assign.second,
+                    "静态字段 '" + cls.name + "." + assign.first +
+                        "' 靠 @code 静态块赋值，但 .t 侧读的是 "
+                        "native 全局（初值只来自 .t 初值表达式），"
+                        "@code 静态块只进 Java peer <clinit>"
+                        "（指代类连 peer 都没有），该字段恒为 "
+                        "null/0/空文本",
+                    "把赋值改成字段行内初值：常量 " + assign.first +
+                        ": 类型? = code <Java 表达式>，并删掉 @code "
+                        "静态块里的 #" + assign.first + " 赋值");
+            }
+        }
+    }
+}
+
 void registerClass(TLoweringContext& ctx, const TClassDecl& cls,
                    const std::string& registryName,
                    const std::map<std::string, std::string>& subst,
                    bool isTemplate) {
     if (ctx.classes.count(registryName)) return;
-    if (!cls.sourceFile.empty()) ctx.currentFile = cls.sourceFile; g_tLowerFile = ctx.currentFile;
+    if (!cls.sourceFile.empty()) ctx.currentFile = cls.sourceFile;
+    g_tLowerFile = ctx.currentFile;
     if (annSkipsDecl(cls.annotations)) {
         ctx.note("class '" + cls.name + "' skipped by @编译条件");
         return;
     }
+    checkStaticCodeConstTrap(cls);
     checkAnnotations(ctx, cls.annotations, registryName, "", nullptr,
                      "", true);
     TClassInfo info;
@@ -15580,7 +15695,8 @@ void lowerClassInternal(TLoweringContext& ctx, const std::string& owner) {
     it->second.bodiesLowered = true;
     segNoteClass(ctx, owner);
     if (it->second.decl && !it->second.decl->sourceFile.empty())
-        ctx.currentFile = it->second.decl->sourceFile; g_tLowerFile = ctx.currentFile;
+        ctx.currentFile = it->second.decl->sourceFile;
+    g_tLowerFile = ctx.currentFile;
     TClassInfo cls = it->second;
     if (!cls.isGenericTemplate &&
         cls.baseName.find('<') != std::string::npos)
@@ -29699,7 +29815,8 @@ void lowerConstructorInternal(TLoweringContext& ctx,
     it->second.ctorLowered = true;
     segNoteClass(ctx, owner);
     if (it->second.decl && !it->second.decl->sourceFile.empty())
-        ctx.currentFile = it->second.decl->sourceFile; g_tLowerFile = ctx.currentFile;
+        ctx.currentFile = it->second.decl->sourceFile;
+    g_tLowerFile = ctx.currentFile;
     TClassInfo cls = it->second;
     if (cls.isGenericTemplate || cls.isProxy ||
         !cls.valueTypeName.empty() || cls.noCreate || cls.sid < 0)

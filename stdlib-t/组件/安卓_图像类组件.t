@@ -140,34 +140,22 @@
 @指代类("android.widget.ImageView.ScaleType")
 类 图像缩放类型
 	@静态
-	常量 矩阵:图像缩放类型?
+	常量 矩阵:图像缩放类型? = code ScaleType.MATRIX
 	@静态
-	常量 完全拉伸:图像缩放类型?
+	常量 完全拉伸:图像缩放类型? = code ScaleType.FIT_XY
 	@静态
-	常量 左上:图像缩放类型?
+	常量 左上:图像缩放类型? = code ScaleType.FIT_START
 	@静态
-	常量 自适应居中:图像缩放类型?
+	常量 自适应居中:图像缩放类型? = code ScaleType.FIT_CENTER
 	@静态
-	常量 右下:图像缩放类型?
+	常量 右下:图像缩放类型? = code ScaleType.FIT_END
 	@静态
-	常量 居中:图像缩放类型?
+	常量 居中:图像缩放类型? = code ScaleType.CENTER
 	@静态
-	常量 裁切居中:图像缩放类型?
+	常量 裁切居中:图像缩放类型? = code ScaleType.CENTER_CROP
 	@静态
-	常量 内置居中:图像缩放类型?
+	常量 内置居中:图像缩放类型? = code ScaleType.CENTER_INSIDE
 
-	@code
-	static {
-	#矩阵=ScaleType.MATRIX;
-	#完全拉伸=ScaleType.FIT_XY;
-	#左上=ScaleType.FIT_START;
-	#自适应居中=ScaleType.FIT_CENTER;
-	#右下=ScaleType.FIT_END;
-	#居中=ScaleType.CENTER;
-	#裁切居中=ScaleType.CENTER_CROP;
-	#内置居中=ScaleType.CENTER_INSIDE;
-	}
-	@end
 
 结束 类
 

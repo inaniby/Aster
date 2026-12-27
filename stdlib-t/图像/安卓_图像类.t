@@ -830,22 +830,22 @@
 类 位图配置
 
 	@静态
-	常量 ALPHA_8:位图配置?
+	常量 ALPHA_8:位图配置? = code Config.ALPHA_8
 
 	@静态
-	常量 RGB_565:位图配置?
+	常量 RGB_565:位图配置? = code Config.RGB_565
 
 	@静态
-	常量 ARGB_4444:位图配置?
+	常量 ARGB_4444:位图配置? = code Config.ARGB_4444
 
 	@静态
-	常量 ARGB_8888:位图配置?
+	常量 ARGB_8888:位图配置? = code Config.ARGB_8888
 
 	@静态
-	常量 RGBA_F16:位图配置?
+	常量 RGBA_F16:位图配置? = code Config.RGBA_F16
 
 	@静态
-	常量 HARDWARE:位图配置?
+	常量 HARDWARE:位图配置? = code Config.HARDWARE
 
 	@静态
 	方法 到配置(配置名:文本):位图配置
@@ -857,16 +857,6 @@
 		code return Config.values();
 	结束 方法
 
-	@code
-	static {
-		#ALPHA_8=Config.ALPHA_8;
-		#RGB_565=Config.RGB_565;
-		#ARGB_4444=Config.ARGB_4444;
-		#ARGB_8888=Config.ARGB_8888;
-		#RGBA_F16=Config.RGBA_F16;
-		#HARDWARE=Config.HARDWARE;
-	}
-	@end
 结束 类
 
 //=============================================================
@@ -895,44 +885,28 @@
 @禁止创建对象
 类 绘制和形状
 	@静态
-	常量 绘制_从上往下 : 绘制和形状?
+	常量 绘制_从上往下 : 绘制和形状? = code GradientDrawable.Orientation.TOP_BOTTOM
 	@静态
-	常量 绘制_从右上角到左下角 : 绘制和形状?
+	常量 绘制_从右上角到左下角 : 绘制和形状? = code GradientDrawable.Orientation.TR_BL
 	@静态
-	常量 绘制_从右往左 : 绘制和形状?
+	常量 绘制_从右往左 : 绘制和形状? = code GradientDrawable.Orientation.RIGHT_LEFT
 	@静态
-	常量 绘制_从右下角到左上角 : 绘制和形状?
+	常量 绘制_从右下角到左上角 : 绘制和形状? = code GradientDrawable.Orientation.BR_TL
 	@静态
-	常量 绘制_从下往上 : 绘制和形状?
+	常量 绘制_从下往上 : 绘制和形状? = code GradientDrawable.Orientation.BOTTOM_TOP
 	@静态
-	常量 绘制_从左下角到右上角 : 绘制和形状?
+	常量 绘制_从左下角到右上角 : 绘制和形状? = code GradientDrawable.Orientation.BL_TR
 	@静态
-	常量 绘制_从左往右 : 绘制和形状?
+	常量 绘制_从左往右 : 绘制和形状? = code GradientDrawable.Orientation.LEFT_RIGHT
 	@静态
-	常量 绘制_从左上角到右下角 : 绘制和形状?
+	常量 绘制_从左上角到右下角 : 绘制和形状? = code GradientDrawable.Orientation.TL_BR
 	@静态
-	常量 形状_矩形 : 整数?
+	常量 形状_矩形 : 整数? = code GradientDrawable.RECTANGLE
 	@静态
-	常量 形状_圆形 : 整数?
+	常量 形状_圆形 : 整数? = code GradientDrawable.OVAL
 	@静态
-	常量 形状_线 : 整数?
+	常量 形状_线 : 整数? = code GradientDrawable.LINE
 	@静态
-	常量 形状_环 : 整数?
+	常量 形状_环 : 整数? = code GradientDrawable.RING
 
-	@code
-	static {
-		#绘制_从上往下 = GradientDrawable.Orientation.TOP_BOTTOM;
-		#绘制_从右上角到左下角 = GradientDrawable.Orientation.TR_BL;
-		#绘制_从右往左 = GradientDrawable.Orientation.RIGHT_LEFT;
-		#绘制_从右下角到左上角 = GradientDrawable.Orientation.BR_TL;
-		#绘制_从下往上 = GradientDrawable.Orientation.BOTTOM_TOP;
-		#绘制_从左下角到右上角 = GradientDrawable.Orientation.BL_TR;
-		#绘制_从左往右 = GradientDrawable.Orientation.LEFT_RIGHT;
-		#绘制_从左上角到右下角 = GradientDrawable.Orientation.TL_BR;
-		#形状_矩形 = GradientDrawable.RECTANGLE;
-		#形状_圆形 = GradientDrawable.OVAL;
-		#形状_线 = GradientDrawable.LINE;
-		#形状_环 = GradientDrawable.RING;
-	}
-	@end
 结束 类
