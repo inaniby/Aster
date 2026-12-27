@@ -283,9 +283,36 @@ EOF
     || { cat "$WORK/cfg.out"; fail "cfg fixture build"; }
 mkdir -p "$WORK/unzip-cfg"
 unzip -o -q "$WORK/cfg.apk" -d "$WORK/unzip-cfg"
-grep -aqF "Landroid/graphics/Bitmap\$Config;" \
-    "$WORK/unzip-cfg/classes.dex" \
-    || fail "cfg DEX lacks Bitmap\$Config reference (holder sget shape)"
-pass "config: proxy constant DEX references real Bitmap\$Config"
+# Independent DEX field_ids parse (DEX spec): the ARGB_8888
+# field reference's owner must be the real enum class, not
+# the proxy holder peer (descriptor alone is present either
+# way; the holder sget was the device NoSuchFieldError).
+python3 - "$WORK/unzip-cfg/classes.dex" <<'PYEOF' \
+    || fail "cfg DEX ARGB_8888 field owner is not Bitmap\$Config (holder sget shape, old-fail)"
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+def u32(o): return struct.unpack_from("<I", d, o)[0]
+def u16(o): return struct.unpack_from("<H", d, o)[0]
+sids_size, sids_off = u32(56), u32(60)
+tids_size, tids_off = u32(64), u32(68)
+fids_size, fids_off = u32(80), u32(84)
+def string(i):
+    off = u32(sids_off + 4 * i)
+    # uleb128 length, then MUTF-8 bytes
+    while d[off] & 0x80: off += 1
+    off += 1
+    end = d.index(b"\0", off)
+    return d[off:end].decode()
+def type_desc(i): return string(u32(tids_off + 4 * i))
+owners = []
+for i in range(fids_size):
+    o = fids_off + 8 * i
+    cls, typ, name = u16(o), u16(o + 2), u32(o + 4)
+    if string(name) == "ARGB_8888":
+        owners.append(type_desc(cls))
+print("ARGB_8888 field owners:", owners)
+sys.exit(0 if owners == ["Landroid/graphics/Bitmap$Config;"] else 1)
+PYEOF
+pass "config: proxy constant field owner is real Bitmap\$Config"
 
 echo "check-t-static-code-const: all PASS"

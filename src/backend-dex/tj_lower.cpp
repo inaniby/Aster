@@ -1194,9 +1194,6 @@ struct Compiler {
         }
         std::vector<std::string> order;
         auto holderIt = ctx.holderByTargetOrEmpty().find(binary);
-        if (holderIt != ctx.holderByTargetOrEmpty().end() &&
-            holderIt->second != binary)
-            order.push_back(holderIt->second);
         for (const std::string& c : chain) order.push_back(c);
         for (const std::string& i : ifaces) {
             auto hier = hierarchy(i);
@@ -1205,6 +1202,18 @@ struct Compiler {
                     order.end())
                     order.push_back(anc);
         }
+        // Holder last: a proxy owner's .t statics ride the
+        // holder view, but a member the target itself declares
+        // must win -- 位图配置.ARGB_8888's initializer leaf
+        // `android.graphics.Bitmap.Config.ARGB_8888` resolved
+        // to the holder's synthetic static field (sget-object
+        // on P<hash>, NoSuchFieldError on device 2026-12-27)
+        // because the holder came first and callers take the
+        // first match. .t-only statics (no target namesake)
+        // still resolve through the holder below.
+        if (holderIt != ctx.holderByTargetOrEmpty().end() &&
+            holderIt->second != binary)
+            order.push_back(holderIt->second);
         std::string holderBinary =
             holderIt != ctx.holderByTargetOrEmpty().end() ? holderIt->second
                                                  : "";
@@ -1231,11 +1240,14 @@ struct Compiler {
                 }
                 key += m.isStatic ? "|S" : "|I";
                 if (c == holderBinary) {
+                    // Skip a holder member shadowed by a target
+                    // member already collected (same descriptor
+                    // + static-ness, any owner): the target's
+                    // own declaration is the real one.
                     bool duplicate = false;
                     for (const MemberInfo& have : out)
                         if (have.descriptor == m.descriptor &&
-                            have.isStatic == m.isStatic &&
-                            have.owner == m.owner)
+                            have.isStatic == m.isStatic)
                             duplicate = true;
                     if (!duplicate) out.push_back(m);
                     continue;
