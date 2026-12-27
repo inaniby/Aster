@@ -4149,9 +4149,14 @@ build_verify perfprobe examples/hui-perf/main.t
 # 收键盘线单线 168718 在线内, 合并实测 169175 超线
 # 175 (呈现自愈采样进设置包), 按约 2% 头寸具名上调
 # 至 172600; settings-native 合并增量小在线内不改。
+# drawer-blur3 改线 (2026-12-27, 仅 perfprobe-activity):
+# 大玻璃面路径诊断+面色回退黏滞修复进安卓包, 实测
+# 122624 超线 624 (settings-activity 169997 在线内,
+# 增量 +822 为诊断日志方法+六路径调用非回归膨胀);
+# 按约 2% 头寸惯例具名上调至 124500。
 for spec in "counter-activity 100900" "counter-native 128600" \
     "settings-activity 172600" "settings-native 198500" \
-    "perfprobe-activity 122000" "perfprobe-native 145100"; do
+    "perfprobe-activity 124500" "perfprobe-native 145100"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
