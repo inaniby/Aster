@@ -1611,6 +1611,10 @@
 	public static int huiImeInsetPx = 0;
 	public static int huiImePendingPx = 0;
 	public static int huiImeInsetGeneration = 0;
+	// kb3: 本代次显示请求见过键盘 inset>0 的代次;
+	// 二次强制只补首显失败 (从未见 inset), 键盘已
+	// 弹起又被 BACK 收掉不复活。
+	public static int huiImeInsetSeenGeneration = -1;
 	// B7 inset tokens: last published status/nav/cutout
 	// px quads, log only on change (listener fires per
 	// IME animation frame). Kinds match HUI平台 边距_*.
@@ -1906,6 +1910,7 @@
 				// B7: status/nav/cutout tokens (keyboard
 				// token only on debounced applied value).
 				huiPublishInsets(v, insets, "activity");
+				if (bottom > 0) huiImeInsetSeenGeneration = huiImeGeneration;
 				huiImePendingPx = bottom;
 				huiImeInsetGeneration = huiImeInsetGeneration + 1;
 				if (bottom == 0) {
@@ -2096,6 +2101,20 @@
 					imm.showSoftInput(huiHostView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
 				}
 			}, 350);
+			// kb3/device143 安卓首点不弹: wanted=true
+			// 两点均无 inset, 约 12s 后第三点才弹
+			// (系统绑定虚拟屏 IME 迟滞)。900ms 二次
+			// 强制补首显失败; 只认本代次从未见 inset
+			// 且当前 inset=0, 已弹起被 BACK 收掉
+			// (seen 已记) 不复活, 显隐代次变化作废。
+			huiHostView.postDelayed(new Runnable() {
+				@Override public void run() {
+					if (huiHostView == null || generation != huiImeGeneration || !huiImeWanted) return;
+					if (huiImeInsetPx != 0 || huiImeInsetSeenGeneration == generation) return;
+					boolean shown = imm.showSoftInput(huiHostView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
+					android.util.Log.i("HUI", "hui ime retry forced shown=" + shown + " carrier=activity");
+				}
+			}, 900);
 		} else {
 			huiImeWanted = false;
 			imm.hideSoftInputFromWindow(huiHostView.getWindowToken(), 0);
@@ -2193,6 +2212,14 @@
 	方法 取键盘高px() : 整数
 		@code
 		return huiImeInsetPx;
+		@end
+	结束 方法
+
+	// kb3 收键盘判定日志叶子 (双载体同串)。
+	@静态
+	方法 记录判定日志(文本内容 : 文本)
+		@code
+		android.util.Log.i("HUI", #文本内容);
 		@end
 	结束 方法
 
@@ -2734,6 +2761,10 @@
 	// 重点输入框靠点位在焦点内/命中自身守卫不收,
 	// 点非输入区照常清焦点不复活。
 	变量 键盘想要显示 : 逻辑型 = 假
+	// 镜像置真时刻 (kb3): 按下快照据镜像真龄分辨
+	// 刚请求显示 (inset 未到) 与镜像残留 (键盘物理
+	// 已关), 见核心按下键盘视为开着。
+	变量 键盘想要显示时刻 : 整数 = 0
 	变量 按下键盘开着 : 逻辑型 = 假
 	变量 按下横 : 小数 = 0.0
 	变量 按下纵 : 小数 = 0.0
@@ -2905,6 +2936,9 @@
 						HUI安卓宿主.同步编辑器(组件.取编辑文本(), 组件.取编辑光标())
 					结束 如果
 				结束 如果
+				如果 组件.需要输入法() 且 键盘想要显示 == 假 则
+					键盘想要显示时刻 = 取当前毫秒()
+				结束 如果
 				键盘想要显示 = 组件.需要输入法()
 				如果 原生表面是否启用() 则
 					HUI原生输入法宿主.显示输入法(组件.需要输入法())
@@ -2930,6 +2964,9 @@
 			否则
 				HUI安卓宿主.同步编辑器(焦点组件.取编辑文本(), 焦点组件.取编辑光标())
 			结束 如果
+		结束 如果
+		如果 需要输入 且 键盘想要显示 == 假 则
+			键盘想要显示时刻 = 取当前毫秒()
 		结束 如果
 		键盘想要显示 = 需要输入
 		如果 原生表面是否启用() 则
@@ -3846,7 +3883,14 @@
 			触摸捕获 = 空
 			按下捕获 = 空
 			按下焦点组件 = 焦点组件
-			按下键盘开着 = 键盘想要显示
+			// kb3 物理快照: 镜像+键盘边距实证+镜像
+			// 真龄, 镜像残留而键盘物理已关时视为
+			// 本关 (device143 原生 reshown 自收)。
+			变量 镜像真龄 : 整数 = 999999
+			如果 键盘想要显示时刻 > 0 则
+				镜像真龄 = 取当前毫秒() - 键盘想要显示时刻
+			结束 如果
+			按下键盘开着 = 组件基类.按下键盘视为开着(键盘想要显示, HUI平台.键盘高, HUI平台.键盘边距已证实, 镜像真龄)
 			抑制激活 = 假
 			已转移滚动 = 假
 			按下横 = 横
@@ -3986,7 +4030,24 @@
 			// 供祖先守卫分辨点输入框/点容器空白; 按下
 			// 键盘开着快照分辨重点输入框 (device142)。
 			如果 动作 == HUI触摸.抬起 且 抑制激活 == 假 且 已转移滚动 == 假 且 (结果 & HUI手势.结果点按) != 0 则
-				组件基类.点非输入区收键盘(本对象, 按下捕获, 按下焦点组件, 焦点组件, 按下横, 按下纵, 按下键盘开着)
+				变量 按下焦点同当前 : 逻辑型 = 按下焦点组件 == 焦点组件 且 按下焦点组件 != 空
+				变量 命中同焦点 : 逻辑型 = 按下捕获 == 焦点组件 且 按下捕获 != 空
+				变量 收了 : 逻辑型 = 组件基类.点非输入区收键盘(本对象, 按下捕获, 按下焦点组件, 焦点组件, 按下横, 按下纵, 按下键盘开着)
+				// kb3 判定日志: 只记键盘相关点按
+				// (按下焦点需输入法或快照/镜像真),
+				// 下轮真机据此分辨镜像/焦点/命中/
+				// 点位哪项与物理不符, 不再靠猜。
+				如果 按下键盘开着 或 键盘想要显示 或 (按下焦点组件 != 空 且 按下焦点组件.需要输入法()) 则
+					// 位掩码: snap1 mirror2 proven4
+					// downfocus8 hitfocus16 dismissed32
+					变量 判定掩码 : 整数 = (按下键盘开着 : 整数) + (键盘想要显示 : 整数) * 2 + (HUI平台.键盘边距已证实 : 整数) * 4 + (按下焦点同当前 : 整数) * 8 + (命中同焦点 : 整数) * 16 + (收了 : 整数) * 32
+					变量 判定文 : 文本 = [[hui kb guard mask=]] + 判定掩码.到文本()
+					如果 原生表面是否启用() 则
+						HUI原生输入法宿主.记录判定日志(判定文)
+					否则
+						HUI安卓宿主.记录判定日志(判定文)
+					结束 如果
+				结束 如果
 			结束 如果
 			如果 已转移滚动 == 假 且 按下捕获 != 空 则
 				如果 按下捕获.启用拖动 且 (结果 & HUI手势.结果拖动结束) != 0 则
@@ -4477,6 +4538,9 @@
 	public static int huiNativeImeInsetPx = 0;
 	public static int huiNativeImePendingPx = 0;
 	public static int huiNativeImeInsetGeneration = 0;
+	// kb3: 同安卓宿主, 本代次见过 inset>0 才记;
+	// 二次强制不复活 BACK 已收键盘。
+	public static int huiNativeImeInsetSeenGeneration = -1;
 	// B7 inset tokens, same口径 as activity host; kinds
 	// match HUI平台 边距_*. Read-only via minimal IME
 	// view, drawing/touch stay on native surface.
@@ -4705,6 +4769,7 @@
 					bottom = insets.getInsets(
 						android.view.WindowInsets.Type.ime()).bottom;
 				huiNativePublishInsets(v, insets);
+				if (bottom > 0) huiNativeImeInsetSeenGeneration = huiNativeImeGeneration;
 				huiNativeImePendingPx = bottom;
 				huiNativeImeInsetGeneration =
 					huiNativeImeInsetGeneration + 1;
@@ -4861,6 +4926,14 @@
 		@end
 	结束 方法
 
+	// kb3 收键盘判定日志叶子 (双载体同串)。
+	@静态
+	方法 记录判定日志(文本内容 : 文本)
+		@code
+		android.util.Log.i("HUI", #文本内容);
+		@end
+	结束 方法
+
 	@静态
 	方法 取状态栏偏移px() : 整数
 		@code
@@ -4972,6 +5045,16 @@
 						+ " hasFocus=" + huiNativeImeView.hasFocus());
 				}
 			}, 350);
+			// kb3 二次强制同安卓宿主: 只补首显失败
+			// (本代次从未见 inset), BACK 已收不复活。
+			huiNativeImeView.postDelayed(new Runnable() {
+				@Override public void run() {
+					if (huiNativeImeView == null || generation != huiNativeImeGeneration || !huiNativeImeWanted) return;
+					if (huiNativeImeInsetPx != 0 || huiNativeImeInsetSeenGeneration == generation) return;
+					boolean shown = imm.showSoftInput(huiNativeImeView, android.view.inputmethod.InputMethodManager.SHOW_FORCED);
+					android.util.Log.i("HUI", "hui ime retry forced shown=" + shown + " carrier=native");
+				}
+			}, 900);
 		} else {
 			huiNativeImeWanted = false;
 			imm.hideSoftInputFromWindow(huiNativeImeView.getWindowToken(), 0);
