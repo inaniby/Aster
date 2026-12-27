@@ -1,9 +1,14 @@
 #!/bin/sh
 # #mem<类.成员> audit (2026-12-27 residual): 申请文件管理权限 once
 # built its Settings URI from #mem<安卓环境.取自身包名>(#this) and
-# logcat showed dat=package: (empty/redacted undetermined), raising
-# the question whether class-instance #mem calls silently answer
-# empty elsewhere. Audit result: of 146 #mem sites in stdlib-t{,-linux,
+# logcat showed dat=package:, raising the question whether
+# class-instance #mem calls silently answer empty elsewhere.
+# Device proof 2026-12-27 (NX789J, virtual display 591):
+# mem=direct=tcall=com.example.memprobe, and the same intent
+# prints dat=package: via Intent.toString (SSP redacted) while
+# getData()=package:com.example.memprobe -- neither was ever
+# empty; dumpsys shows the full dat=package:com.example.memprobe
+# on the Resumed Settings activity. Audit result: of 146 #mem sites in stdlib-t{,-linux,
 # -webpage,-hui}+examples, 104 are class static methods, 21 class
 # static fields, 21 value-form (parameter/local/field receiver);
 # zero class-instance sites remain. This suite keeps it that way
