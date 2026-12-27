@@ -4380,7 +4380,10 @@ build_verify p2probe examples/hui-p2/main.t
 # 毛玻璃轮改线: p2 实测 139784/165179。
 # AA 轮改线: p2 实测 140644/168701, 预算约 2% 头寸。
 # perf 轮改线: p2 实测 146850/175122 (玻璃缓存等增量)。
-for spec in "p2probe-activity 149800" "p2probe-native 178700"; do
+# drawer-blur3 改线 (2026-12-27, 仅 p2probe-activity):
+# 大玻璃面诊断+黏滞修复实测 149930 超线 130, 具名
+# 上调至 152800 (约 2% 头寸); native 177805 在线内。
+for spec in "p2probe-activity 152800" "p2probe-native 178700"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
