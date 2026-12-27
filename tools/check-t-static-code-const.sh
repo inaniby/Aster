@@ -48,6 +48,43 @@ done
     || fail "inline = code initializers $inline < 88 (old-fail)"
 pass "grep: 5 files, no static block, $inline inline = code initializers"
 
+# --- residual legs (2026-12-27 second device round, activity
+# --- 77/83 + native 0/83 + setScaleType 0/8):
+# --- (a) 位图配置/位图压缩格式 bare `Config.X` /
+# --- `CompressFormat.X` resolved to the proxy holder peer
+# --- (sget-object on P<hash>, NoSuchFieldError x6 on device);
+# --- the fully-qualified android.graphics.Bitmap.Config.X
+# --- form resolves to the real enum (绘制和形状 precedent).
+# --- (b) 图片框.拉伸方式 assigned through the unresolved
+# --- namespace path 结绳.安卓.图像缩放类型.X (TD-F-301
+# --- placeholder -> null -> setScaleType(null) NPE x8, readback
+# --- stuck at FIT_CENTER); same-file 图像缩放类型.X resolves.
+# --- (c) p4_capture_activity flushed deferred inits before
+# --- capturing the Activity global ref; on the native carrier
+# --- register then failed for every peer (system-loader
+# --- FindClass + no activity for the loader fallback).
+# --- Old-fail: pre-fix tree matches all three greps / order.
+if grep -q "= code Config\." stdlib-t/图像/安卓_图像类.t; then
+    fail "bare Config. constant remains (holder sget shape, old-fail)"
+fi
+if grep -q "= code CompressFormat\." stdlib-t/图像/安卓_图像类.t; then
+    fail "bare CompressFormat. constant remains (old-fail)"
+fi
+if grep -q "结绳\.安卓\.图像缩放类型\." \
+    stdlib-t/组件/安卓_图像类组件.t; then
+    fail "unresolved 结绳.安卓.图像缩放类型 path remains (old-fail)"
+fi
+python3 - <<'PYEOF' || fail "capture order: activity global ref must precede deferred flush (native 0/83 shape, old-fail)"
+import pathlib, sys
+src = pathlib.Path("src/aster.cpp").read_text()
+i = src.index("fn p4_capture_activity")
+body = src[i:i + 4000]
+cap = body.index("g_p4_activity = global")
+flush = body.index("p7_run_deferred_static_inits(env)")
+sys.exit(0 if cap < flush else 1)
+PYEOF
+pass "residuals: fully-qualified Config, resolved scale path, capture-before-flush"
+
 # --- diagnostic leg: trap fixture refused by name, safe
 # --- shapes (pure-Java @code field, inline code const) pass.
 cat > "$WORK/trap.t" <<'EOF'
@@ -214,4 +251,41 @@ if [ -n "${ASTER_OLD:-}" ]; then
     fi
     pass "old binary: JNI static inits load-time only (deferred old-fail shape)"
 fi
+# --- config leg: a 位图配置-shaped proxy constant must sget
+# --- the real enum class, not the holder peer. DEX string
+# --- pool carries Landroid/graphics/Bitmap$Config; only when
+# --- the leaf references it (bare Config.X referenced the
+# --- holder P<hash> instead, NoSuchFieldError on device).
+cat > "$WORK/cfg.t" <<'EOF'
+包名 示例.位图配置探针
+@指代类("android.graphics.Bitmap.Config")
+@导入Java("android.graphics.Bitmap.Config")
+@禁止创建对象
+类 配置探针
+    @静态
+    常量 ARGB_8888: 配置探针? = code android.graphics.Bitmap.Config.ARGB_8888
+结束 类
+类 主窗口
+    事件 主窗口:创建完毕()
+        变量 配置 : 配置探针? = 配置探针.ARGB_8888
+        如果 配置 == 空 则
+            返回()
+        结束 如果
+    结束 事件
+结束 类
+EOF
+"$ASTER" build-t-apk --carrier activity \
+    --runtime-dir "$REPO/src/runtime" \
+    --package com.example.staticcfg --label staticcfg \
+    --so-name staticcfg \
+    "$WORK/cfg.t" -o "$WORK/cfg.apk" \
+    > "$WORK/cfg.out" 2>&1 \
+    || { cat "$WORK/cfg.out"; fail "cfg fixture build"; }
+mkdir -p "$WORK/unzip-cfg"
+unzip -o -q "$WORK/cfg.apk" -d "$WORK/unzip-cfg"
+grep -aqF "Landroid/graphics/Bitmap\$Config;" \
+    "$WORK/unzip-cfg/classes.dex" \
+    || fail "cfg DEX lacks Bitmap\$Config reference (holder sget shape)"
+pass "config: proxy constant DEX references real Bitmap\$Config"
+
 echo "check-t-static-code-const: all PASS"

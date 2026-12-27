@@ -41060,27 +41060,41 @@ fn p4_capture_activity(env: ptr, activity: ptr) : void {
         if (r == 0) { g_p4_vm = vm_slot; }
         let bad_vm: i32 = p4_check(env);
     }
-    // Env/vm are captured: deferred JNI static initializers run
-    // now, before 创建完毕 or any user code reads a constant.
-    p7_run_deferred_static_inits(env);
-    if (activity == z) { return; }
-    let global: ptr = p7_global_ref(env, activity);
-    if (global == z) {
-        p4_show_log("p4 show: activity global ref FAILED, keeping local ref");
-        if (g_p4_activity == z) {
-            g_p4_activity = p7_note_known_ref(activity);
+    // Capture the Activity BEFORE flushing deferred JNI static
+    // initializers: on the native carrier the flush runs from
+    // ANativeActivity_onCreate, whose env FindClass uses the
+    // system loader and cannot see app peer classes, so
+    // p7_register_common falls back to p4_find_class_via_loader,
+    // which needs g_p4_activity. Flushing first (98e1e70) made
+    // every register fail on native (class-binary log per leaf,
+    // constants stayed null/0, device 2026-12-27 native 0/83
+    // while activity 77/83); the activity carrier masked it
+    // because n0's env carries the app loader.
+    if (activity != z) {
+        let global: ptr = p7_global_ref(env, activity);
+        if (global == z) {
+            p4_show_log("p4 show: activity global ref FAILED, keeping local ref");
+            if (g_p4_activity == z) {
+                g_p4_activity = p7_note_known_ref(activity);
+            }
+        } else {
+            let old_activity: ptr = g_p4_activity;
+            g_p4_activity = global;
+            if (old_activity != z) {
+                // Release the previous capture's acquisition (a
+                // local-ref fallback is not cache-owned and is
+                // left alone; a same-Activity recapture nets
+                // zero).
+                let rel: i32 =
+                    p7_release_global_ref(env, old_activity);
+            }
+            p4_show_log("p4 show: activity captured as global ref");
         }
-        return;
     }
-    let old_activity: ptr = g_p4_activity;
-    g_p4_activity = global;
-    if (old_activity != z) {
-        // Release the previous capture's acquisition (a
-        // local-ref fallback is not cache-owned and is left
-        // alone; a same-Activity recapture nets zero).
-        let rel: i32 = p7_release_global_ref(env, old_activity);
-    }
-    p4_show_log("p4 show: activity captured as global ref");
+    // Env/vm/activity are captured: deferred JNI static
+    // initializers run now, before 创建完毕 or any user code
+    // reads a constant.
+    p7_run_deferred_static_inits(env);
 }
 fn p4_show_text(text: ptr) : void {
     // The shown verdict text itself goes to test-log.txt, so a

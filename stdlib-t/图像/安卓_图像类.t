@@ -830,31 +830,31 @@
 类 位图配置
 
 	@静态
-	常量 ALPHA_8:位图配置? = code Config.ALPHA_8
+	常量 ALPHA_8:位图配置? = code android.graphics.Bitmap.Config.ALPHA_8
 
 	@静态
-	常量 RGB_565:位图配置? = code Config.RGB_565
+	常量 RGB_565:位图配置? = code android.graphics.Bitmap.Config.RGB_565
 
 	@静态
-	常量 ARGB_4444:位图配置? = code Config.ARGB_4444
+	常量 ARGB_4444:位图配置? = code android.graphics.Bitmap.Config.ARGB_4444
 
 	@静态
-	常量 ARGB_8888:位图配置? = code Config.ARGB_8888
+	常量 ARGB_8888:位图配置? = code android.graphics.Bitmap.Config.ARGB_8888
 
 	@静态
-	常量 RGBA_F16:位图配置? = code Config.RGBA_F16
+	常量 RGBA_F16:位图配置? = code android.graphics.Bitmap.Config.RGBA_F16
 
 	@静态
-	常量 HARDWARE:位图配置? = code Config.HARDWARE
+	常量 HARDWARE:位图配置? = code android.graphics.Bitmap.Config.HARDWARE
 
 	@静态
 	方法 到配置(配置名:文本):位图配置
-		code return Config.valueOf(#配置名);
+		code return android.graphics.Bitmap.Config.valueOf(#配置名);
 	结束 方法
 
 	@静态
 	方法 配置列表():位图配置[]
-		code return Config.values();
+		code return android.graphics.Bitmap.Config.values();
 	结束 方法
 
 结束 类
@@ -865,19 +865,19 @@
 @禁止创建对象
 类 位图压缩格式
 	@静态
-	常量 JPEG:位图压缩格式? = code CompressFormat.JPEG
+	常量 JPEG:位图压缩格式? = code android.graphics.Bitmap.CompressFormat.JPEG
 
 	@静态
-	常量 PNG:位图压缩格式? = code CompressFormat.PNG
+	常量 PNG:位图压缩格式? = code android.graphics.Bitmap.CompressFormat.PNG
 
 	@静态
-	常量 WEBP:位图压缩格式? = code CompressFormat.WEBP
+	常量 WEBP:位图压缩格式? = code android.graphics.Bitmap.CompressFormat.WEBP
 
 	@静态
-	常量 WEBP_有损:位图压缩格式? = code CompressFormat.WEBP_LOSSY
+	常量 WEBP_有损:位图压缩格式? = code android.graphics.Bitmap.CompressFormat.WEBP_LOSSY
 
 	@静态
-	常量 WEBP_无损:位图压缩格式? = code CompressFormat.WEBP_LOSSLESS
+	常量 WEBP_无损:位图压缩格式? = code android.graphics.Bitmap.CompressFormat.WEBP_LOSSLESS
 
 结束 类
 @导入Java("android.graphics.drawable.GradientDrawable")
