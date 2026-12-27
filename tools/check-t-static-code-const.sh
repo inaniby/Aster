@@ -83,7 +83,15 @@ cap = body.index("g_p4_activity = global")
 flush = body.index("p7_run_deferred_static_inits(env)")
 sys.exit(0 if cap < flush else 1)
 PYEOF
-pass "residuals: fully-qualified Config, resolved scale path, capture-before-flush"
+# --- (d) 申请文件管理权限 built its Settings data URI from
+# --- #mem<安卓环境.取自身包名>(#this), which answered ""
+# --- on device (START ... MANAGE_APP_ALL_FILES dat=package:
+# --- with an empty package, 2026-12-27); #this is the
+# --- Activity in the leaf, getPackageName() directly.
+if grep -q "#mem<安卓环境.取自身包名>" stdlib-t/环境/安卓_窗口.t; then
+    fail "#mem<安卓环境.取自身包名> remains (empty package URI shape, old-fail)"
+fi
+pass "residuals: fully-qualified Config, resolved scale path, capture-before-flush, package URI"
 
 # --- diagnostic leg: trap fixture refused by name, safe
 # --- shapes (pure-Java @code field, inline code const) pass.
