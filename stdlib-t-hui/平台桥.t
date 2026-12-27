@@ -977,6 +977,21 @@
 			模糊半径 = 1
 		结束 如果
 		HUI画布.玻璃模糊三遍(甲, 乙, 目标宽, 目标高, 模糊半径)
+		// 玻璃小图诊断 (drawer-blur6, device141 抽屉透明/
+		// 透镜 nonzero=0): 面色混合前采样源非空计数,
+		// 分辨取像素未落地 (恒 0) 与贴回未落地 (非空但
+		// 帧透明)。每 8 像素采样, 宿主限 16 行。
+		变量 小图非空 : 整数 = 0
+		变量 小图采样 : 整数 = 0
+		变量 采样序 : 整数 = 0
+		循环(采样序 < 目标宽 * 目标高)
+			如果 (甲[采样序] & 16777215) != 0 则
+				小图非空 = 小图非空 + 1
+			结束 如果
+			小图采样 = 小图采样 + 1
+			采样序 = 采样序 + 8
+		结束 循环
+		HUI安卓宿主.记录玻璃小图(小图非空, 小图采样, 目标宽, 目标高, 甲[(目标高 / 2) * 目标宽 + 目标宽 / 2])
 		// 面色预混合进降采样小图 (perf): backdrop 离屏
 		// 底不透明, 混合结果不透明; 命中帧只贴小图,
 		// 不再叠面色圆角矩形。ARGB 通道序。
@@ -1537,6 +1552,7 @@
 	public static boolean huiGlassFrozenLogged = false;
 	public static int huiGlassPassDiagCount = 0;
 	public static int huiGlassLargeDiagCount = 0;
+	public static int huiGlassSmallDiagCount = 0;
 	public static int huiGlassFrameDiagCount = 0;
 	public static boolean huiGlassFrozenNativeLogged = false;
 	public static boolean huiFrameRoute2Logged = false;
@@ -2239,6 +2255,22 @@
 
 	// 滚动冻结跳捕获首次日志 (帧时判定针, 旧包无此串):
 	// 滚动帧硬件单遍且玻璃冻结命中时打。
+	// 玻璃小图采样诊断 (drawer-blur6 判定针): src 为
+	// 面色混合前降采样模糊图每 8 像素非空/采样数,
+	// center 为中心像素原值 (十进制 ARGB)。限 16 行。
+	@静态
+	方法 记录玻璃小图(非空数 : 整数, 采样数 : 整数, 宽 : 整数, 高 : 整数, 中心像素 : 整数)
+		@code
+		if (huiGlassSmallDiagCount < 16) {
+			huiGlassSmallDiagCount++;
+			android.util.Log.i("HUI", "hui glass small srcnonzero="
+				+ #非空数 + "/" + #采样数
+				+ " size=" + #宽 + "x" + #高
+				+ " center=" + #中心像素);
+		}
+		@end
+	结束 方法
+
 	@静态
 	方法 记录玻璃冻结()
 		@code

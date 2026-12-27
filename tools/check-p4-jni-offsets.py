@@ -84,6 +84,14 @@ JNI_INDEX = {
     "SetObjectArrayElement": 174,
     "GetIntArrayElements": 187,
     "ReleaseIntArrayElements": 195,
+    # Primitive-array crossing family bases (drawer-blur6):
+    # kind Z=0..D=7 adds to each base index.
+    "NewBooleanArray": 175,
+    "NewDoubleArray": 182,
+    "GetBooleanArrayRegion": 199,
+    "GetDoubleArrayRegion": 206,
+    "SetBooleanArrayRegion": 207,
+    "SetDoubleArrayRegion": 214,
     "ExceptionCheck": 228,
 }
 # Functions the bootstrap is expected to call.
@@ -113,6 +121,9 @@ EXPECTED = {
     "GetArrayLength", "NewObjectArray",
     "GetObjectArrayElement", "SetObjectArrayElement",
     "GetIntArrayElements", "ReleaseIntArrayElements",
+    "NewBooleanArray", "NewDoubleArray",
+    "GetBooleanArrayRegion", "GetDoubleArrayRegion",
+    "SetBooleanArrayRegion", "SetDoubleArrayRegion",
     "RegisterNatives", "ExceptionCheck", "MonitorEnter",
     "MonitorExit", "GetJavaVM", "GetStaticFieldID",
     "GetStaticObjectField", "GetStaticIntField",
@@ -218,6 +229,15 @@ def main():
         calls += [int(m.group(1)), int(m.group(2))]
     for m in re.finditer(r"\b(?:inst|stat) = (\d+)", src):
         calls.append(int(m.group(1)))
+    # Primitive-array crossing (drawer-blur6) selects the
+    # family member arithmetically: p4_fn(env, (BASE + kind)
+    # * 8) with kind Z=0..D=7. The base and base+7 offsets
+    # are the call sites; both must be table entries (the
+    # jni.h recount above pins every family index between).
+    for m in re.finditer(
+            r"p4_fn\(env, \((\d+) \+ kind\) \* 8\)", src):
+        base = int(m.group(1))
+        calls += [base * 8, (base + 7) * 8]
     # P7a peer glue calls the same offsets from many generated
     # sites: every call offset must be in the table, and every
     # table entry must be used at least once (not an exact

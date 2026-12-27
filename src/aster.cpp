@@ -31964,6 +31964,177 @@ fn p7_object_array_copy_back(env: ptr, jarr: ptr,
         i = i + 1;
     }
 }
+// Primitive-array crossing (drawer-blur6 2026-12-27,
+// device141: 安卓抽屉 grad_in 76.0 面近全透明、透镜快照
+// nonzero=0): the leaf pack converted only String and
+// [Ljava/lang/Object;; a [I argument (玻璃取像素/玻璃置像素/
+// 从颜色组创建位图叶子) fell through to p7_java_of_native,
+// which fails closed to null for the unnoted native heap
+// array, so getPixels/setPixels/createBitmap(int[]) all
+// threw NPE inside the leaf and were swallowed -- capture
+// pixels never landed, the blurred small bitmap stayed
+// transparent, and the drawer drew that transparent bitmap
+// over sharp backdrop. Same family as the 对象[] crossing
+// above, for primitive element descriptors. Kind is the
+// JNI primitive-array family index (jni.h JNINativeInterface:
+// NewBooleanArray 175 .. NewDoubleArray 182,
+// GetBooleanArrayRegion 199 .. GetDoubleArrayRegion 206,
+// SetBooleanArrayRegion 207 .. SetDoubleArrayRegion 214;
+// offsets are index*8, asserted by check-p4-jni-offsets.py):
+// Z=0 B=1 C=2 S=3 I=4 J=5 F=6 D=7.
+// NewBooleanArray index 175 offset 1400
+// NewDoubleArray index 182 offset 1456
+// GetBooleanArrayRegion index 199 offset 1592
+// GetDoubleArrayRegion index 206 offset 1648
+// SetBooleanArrayRegion index 207 offset 1656
+// SetDoubleArrayRegion index 214 offset 1712
+// Native element width
+// equals the Java width only for B/S/I/J/F/D (1/2/4/8/4/8),
+// so those cross as one region copy each way; Z (native
+// 逻辑型 slot 4 B vs jboolean 1 B) and C (native 字符 1 B
+// vs jchar 2 B) fail closed with a named log instead of
+// packing null silently. Round-3 rule as above: only
+// known refs are probed; an unnoted value is read as a
+// native array only after the header magic matches.
+fn p7_prim_array_elem_size(kind: i32) : i64 {
+    if (kind == 1) { return 1; }
+    if (kind == 3) { return 2; }
+    if (kind == 4) { return 4; }
+    if (kind == 5) { return 8; }
+    if (kind == 6) { return 4; }
+    if (kind == 7) { return 8; }
+    return 0;
+}
+fn p7_prim_array_to_java(env: ptr, native: ptr, kind: i32,
+                         desc: ptr) : ptr {
+    let z: ptr = 0;
+    if (native == z) { return z; }
+    if (env == z) {
+        p4_show_log("p7 prim-array-to-java: no JNIEnv, null");
+        return z;
+    }
+    let elem_size: i64 = p7_prim_array_elem_size(kind);
+    if (elem_size == 0) {
+        p4_show_log("p7 prim-array-to-java: [Z/[C native element width differs from Java, unsupported, null");
+        return z;
+    }
+    if (p7_is_known_ref(native) != 0) {
+        if (p7_is_instance(env, native, desc) == 0) {
+            p4_show_log("p7 prim-array-to-java: noted value is not the Java primitive array, null");
+            return z;
+        }
+        let new_local: fn(ptr, ptr) : ptr = p4_fn(env, 200);
+        let local: ptr = new_local(env, native);
+        if (local == z || p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            return z;
+        }
+        return p7_note_known_ref(local);
+    }
+    let n: i64 = p7_object_array_native_len(native);
+    if (n < 0) {
+        p4_show_log("p7 prim-array-to-java: unnoted value is not a native array (bad header), null");
+        return z;
+    }
+    let new_array: fn(ptr, i32) : ptr =
+        p4_fn(env, (175 + kind) * 8);
+    let jarr: ptr = new_array(env, i32(n));
+    if (jarr == z || p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return z;
+    }
+    jarr = p7_note_known_ref(jarr);
+    if (n > 0) {
+        let set_region: fn(ptr, ptr, i32, i32, ptr) : void =
+            p4_fn(env, (207 + kind) * 8);
+        set_region(env, jarr, 0, i32(n), native);
+        if (p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            p7_delete_local(env, jarr);
+            return z;
+        }
+    }
+    return jarr;
+}
+fn p7_prim_array_from_java(env: ptr, jarr: ptr, kind: i32,
+                           desc: ptr) : ptr {
+    let z: ptr = 0;
+    if (jarr == z) { return z; }
+    if (env == z) {
+        p4_show_log("p7 prim-array-from-java: no JNIEnv, null");
+        return z;
+    }
+    let elem_size: i64 = p7_prim_array_elem_size(kind);
+    if (elem_size == 0) {
+        p4_show_log("p7 prim-array-from-java: [Z/[C native element width differs from Java, unsupported, null");
+        return z;
+    }
+    if (p7_is_known_ref(jarr) == 0) {
+        if (p7_object_array_native_len(jarr) >= 0) {
+            return jarr;
+        }
+        p4_show_log("p7 prim-array-from-java: unnoted value is not a native array, null");
+        return z;
+    }
+    if (p7_is_instance(env, jarr, desc) == 0) {
+        p4_show_log("p7 prim-array-from-java: noted value is not the Java primitive array, null");
+        return z;
+    }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1368);
+    let n: i64 = i64(get_len(env, jarr));
+    if (p7_exc_pending(env) != 0 || n < 0 || n > 16777216) {
+        p7_note_exc(env);
+        return z;
+    }
+    let base: ptr = td_alloc(16 + n * elem_size);
+    if (base == z) {
+        p4_show_log("p7 prim-array-from-java: allocation failed, null");
+        return z;
+    }
+    store_i64(base, 4707198747792265777);  // 0x4153545241525231
+    store_i64(base + 8, n);
+    let native: ptr = base + 16;
+    if (n > 0) {
+        let get_region: fn(ptr, ptr, i32, i32, ptr) : void =
+            p4_fn(env, (199 + kind) * 8);
+        get_region(env, jarr, 0, i32(n), native);
+        if (p7_exc_pending(env) != 0) {
+            p7_note_exc(env);
+            return z;
+        }
+    }
+    return native;
+}
+// Copy Java-side element writes back into the native array
+// after a leaf call (getPixels into a 整数[] target):
+// without this the leaf would fill only the transient Java
+// copy and the native buffer would stay zero -- the
+// device141 lens snapshot nonzero=0 shape.
+fn p7_prim_array_copy_back(env: ptr, jarr: ptr, native: ptr,
+                           kind: i32) : void {
+    let z: ptr = 0;
+    if (env == z || jarr == z || native == z) { return; }
+    if (p7_prim_array_elem_size(kind) == 0) { return; }
+    if (p7_is_known_ref(native) != 0) { return; }
+    let n: i64 = p7_object_array_native_len(native);
+    if (n <= 0) { return; }
+    if (p7_is_known_ref(jarr) == 0) { return; }
+    let get_len: fn(ptr, ptr) : i32 = p4_fn(env, 1368);
+    let jn: i64 = i64(get_len(env, jarr));
+    if (p7_exc_pending(env) != 0 || jn < 0) {
+        p7_note_exc(env);
+        return;
+    }
+    if (jn < n) { n = jn; }
+    if (n <= 0) { return; }
+    let get_region: fn(ptr, ptr, i32, i32, ptr) : void =
+        p4_fn(env, (199 + kind) * 8);
+    get_region(env, jarr, 0, i32(n), native);
+    if (p7_exc_pending(env) != 0) {
+        p7_note_exc(env);
+        return;
+    }
+}
 // 对象[] <-> 对象 slot wrappers (t_lowering convertValue).
 // The 对象 form is a global ref: it may be stored in a
 // field/tag across calls, like the scalar conversions.
@@ -32964,6 +33135,39 @@ fn __aster_cn_t_pack_get(pack: ptr, index: i32) : ptr {
     return out;
 }
 
+// Primitive-array descriptor -> JNI family kind for the
+// p7_prim_array_* crossing helpers (drawer-blur6, see the
+// bootstrap comment): Z=0 B=1 C=2 S=3 I=4 J=5 F=6 D=7,
+// -1 for anything else (object/String arrays keep their
+// own paths; multi-dim arrays are object arrays in Java
+// and stay on the fail-closed pack path).
+static int p7PrimArrayKind(const std::string& desc) {
+    if (desc.size() != 2 || desc[0] != '[') return -1;
+    switch (desc[1]) {
+        case 'Z': return 0;
+        case 'B': return 1;
+        case 'C': return 2;
+        case 'S': return 3;
+        case 'I': return 4;
+        case 'J': return 5;
+        case 'F': return 6;
+        case 'D': return 7;
+        default: return -1;
+    }
+}
+static std::string p7PrimArrayToJava(const std::string& desc,
+                                     const std::string& expr) {
+    return "p7_prim_array_to_java(env, " + expr + ", " +
+           std::to_string(p7PrimArrayKind(desc)) + ", \"" + desc +
+           "\")";
+}
+static std::string p7PrimArrayFromJava(const std::string& desc,
+                                       const std::string& expr) {
+    return "p7_prim_array_from_java(env, " + expr + ", " +
+           std::to_string(p7PrimArrayKind(desc)) + ", \"" + desc +
+           "\")";
+}
+
 // Register-table slim (2026-12-14): p7_register_<i> and its
 // class/table globals live in their own TU (registerOut) so the
 // driver can regenerate them after the joint peer fixpoint
@@ -33766,6 +33970,17 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                "p7_object_array_from_java(env, " +
                                arg + ");\n";
                         arg = "s" + std::to_string(i);
+                    } else if (i < pm.paramDescs.size() &&
+                               p7PrimArrayKind(pm.paramDescs[i]) >=
+                                   0) {
+                        // Java primitive array -> native
+                        // heap array (drawer-blur6).
+                        out += "    let s" + std::to_string(i) +
+                               ": ptr = " +
+                               p7PrimArrayFromJava(
+                                   pm.paramDescs[i], arg) +
+                               ";\n";
+                        arg = "s" + std::to_string(i);
                     }
                     callArgs += ", " + arg;
                 }
@@ -33784,6 +33999,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    return "
                            "p7_object_array_to_java(env, "
                            "call_handler(" + callArgs + "));\n";
+                } else if (p7PrimArrayKind(pm.retDesc) >= 0) {
+                    out += "    return " +
+                           p7PrimArrayToJava(
+                               pm.retDesc,
+                               "call_handler(" + callArgs + ")") +
+                           ";\n";
                 } else if (pm.astRet == "ptr") {
                     out += "    return p7_java_of_native("
                            "call_handler(" + callArgs + "));\n";
@@ -33817,6 +34038,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                             out += "    return "
                                    "p7_object_array_to_java(env, " +
                                    field->globalName + ");\n";
+                        else if (p7PrimArrayKind(d) >= 0)
+                            out += "    return " +
+                                   p7PrimArrayToJava(
+                                       d, field->globalName) +
+                                   ";\n";
                         else if (!d.empty() &&
                                  (d[0] == 'L' || d[0] == '['))
                             // Object field read by Java: flush
@@ -33834,6 +34060,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                             out += "    " + field->globalName +
                                    " = p7_object_array_from_java"
                                    "(env, a0);\n";
+                        else if (p7PrimArrayKind(d) >= 0)
+                            out += "    " + field->globalName +
+                                   " = " +
+                                   p7PrimArrayFromJava(d, "a0") +
+                                   ";\n";
                         else
                             out += "    " + field->globalName +
                                    " = a0;\n";
@@ -33875,6 +34106,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                "p7_object_array_to_java(env, "
                                "load_ptr(native + " + off +
                                "));\n";
+                    else if (p7PrimArrayKind(d) >= 0)
+                        out += "    return " +
+                               p7PrimArrayToJava(
+                                   d, "load_ptr(native + " + off +
+                                          ")") +
+                               ";\n";
                     else if (d == "Z")
                         out += "    if (load_u8(native + " + off +
                                ") != 0) { return true; }\n"
@@ -33907,6 +34144,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                         out += "    *(native + " + off +
                                ") = p7_object_array_from_java"
                                "(env, a0);\n";
+                    else if (p7PrimArrayKind(d) >= 0)
+                        out += "    *(native + " + off +
+                               ") = " +
+                               p7PrimArrayFromJava(d, "a0") +
+                               ";\n";
                     else if (d == "Z")
                         out += "    if (a0) { store_u8(native + " + off +
                                ", 1); } else { store_u8(native + " + off +
@@ -33954,6 +34196,17 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                                "p7_object_array_from_java(env, " +
                                arg + ");\n";
                         arg = "s" + std::to_string(i);
+                    } else if (i < pm.paramDescs.size() &&
+                               p7PrimArrayKind(pm.paramDescs[i]) >=
+                                   0) {
+                        // Java primitive array -> native
+                        // heap array (drawer-blur6).
+                        out += "    let s" + std::to_string(i) +
+                               ": ptr = " +
+                               p7PrimArrayFromJava(
+                                   pm.paramDescs[i], arg) +
+                               ";\n";
+                        arg = "s" + std::to_string(i);
                     }
                     if (!callArgs.empty()) callArgs += ", ";
                     callArgs += arg;
@@ -33983,6 +34236,12 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    return "
                            "p7_object_array_to_java(env, "
                            "call_fwd(" + callArgs + "));\n";
+                } else if (p7PrimArrayKind(pm.retDesc) >= 0) {
+                    out += "    return " +
+                           p7PrimArrayToJava(
+                               pm.retDesc,
+                               "call_fwd(" + callArgs + ")") +
+                           ";\n";
                 } else if (pm.astRet == "ptr") {
                     // Object return to Java: resolve a peer
                     // native half and flush a native
@@ -34316,7 +34575,15 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             // writes by the leaf copy back into the native
             // array after a non-throwing call. The native
             // expression per slot is kept for the copy-back.
-            std::vector<std::pair<int, std::string>> arraySlots;
+            // Primitive arrays ([I/[B/... drawer-blur6) ride
+            // the same owned-local + copy-back shape; the
+            // descriptor per slot selects the helper.
+            struct ArraySlot {
+                int slot;
+                std::string expr;
+                std::string desc;
+            };
+            std::vector<ArraySlot> arraySlots;
             {
                 int slotIdx = 0;
                 // Mirror the pack site below exactly: a proxy
@@ -34336,10 +34603,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     dp.size() == glue.paramDescs.size() + 1) {
                     if (dp[0] == "Ljava/lang/String;")
                         stringSlots.push_back(slotIdx);
-                    if (dp[0] == "[Ljava/lang/Object;")
+                    if (dp[0] == "[Ljava/lang/Object;" ||
+                        p7PrimArrayKind(dp[0]) >= 0)
                         arraySlots.push_back(
                             {slotIdx,
-                             glue.hasSelf ? "self" : "z"});
+                             glue.hasSelf ? "self" : "z", dp[0]});
                     slotIdx++;
                 }
                 for (size_t i = 0; i < glue.paramDescs.size();
@@ -34347,9 +34615,11 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     const std::string& pd = glue.paramDescs[i];
                     if (pd == "Ljava/lang/String;")
                         stringSlots.push_back(slotIdx);
-                    if (pd == "[Ljava/lang/Object;")
+                    if (pd == "[Ljava/lang/Object;" ||
+                        p7PrimArrayKind(pd) >= 0)
                         arraySlots.push_back(
-                            {slotIdx, "a" + std::to_string(i)});
+                            {slotIdx, "a" + std::to_string(i),
+                             pd});
                     slotIdx++;
                 }
             }
@@ -34359,13 +34629,22 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                               std::to_string(s) + "); ";
             for (const auto& as : arraySlots)
                 deleteArgs += "p7_delete_local(env, a_arr_" +
-                              std::to_string(as.first) + "); ";
+                              std::to_string(as.slot) + "); ";
             std::string copyBackArgs;
-            for (const auto& as : arraySlots)
-                copyBackArgs +=
-                    "p7_object_array_copy_back(env, a_arr_" +
-                    std::to_string(as.first) + ", " + as.second +
-                    "); ";
+            for (const auto& as : arraySlots) {
+                if (as.desc == "[Ljava/lang/Object;")
+                    copyBackArgs +=
+                        "p7_object_array_copy_back(env, a_arr_" +
+                        std::to_string(as.slot) + ", " + as.expr +
+                        "); ";
+                else
+                    copyBackArgs +=
+                        "p7_prim_array_copy_back(env, a_arr_" +
+                        std::to_string(as.slot) + ", " + as.expr +
+                        ", " +
+                        std::to_string(p7PrimArrayKind(as.desc)) +
+                        "); ";
+            }
             auto failRet = [&]() {
                 return deleteArgs +
                        (astRet == "void"
@@ -34404,7 +34683,7 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                            ": ptr = z;\n";
                 for (const auto& as : arraySlots)
                     out += "    let a_arr_" +
-                           std::to_string(as.first) +
+                           std::to_string(as.slot) +
                            ": ptr = z;\n";
                 out += "    if (env == z) { p4_show_log(\"p7 leaf " +
                        p4EscapeAstString(glue.owner + "." +
@@ -34486,6 +34765,27 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     return "    " + local +
                            " = p7_object_array_to_java(env, " +
                            expr + ");\n"
+                           "    if (" + local + " == z && " +
+                           expr + " != z) { " + failRet() +
+                           " }\n"
+                           "    *(" + at + ") = " + local +
+                           ";\n";
+                }
+                if (p7PrimArrayKind(desc) >= 0) {
+                    // Primitive-array crossing (drawer-blur6):
+                    // native heap array -> Java primitive
+                    // array, copy-back after the call (the
+                    // getPixels shape). Before this the [I
+                    // argument fell through to
+                    // p7_java_of_native, which returned null
+                    // for the unnoted native array and the
+                    // leaf threw NPE (device141 drawer
+                    // transparent / lens nonzero=0).
+                    std::string local = "a_arr_" +
+                                        std::to_string(slot - 1);
+                    return "    " + local + " = " +
+                           p7PrimArrayToJava(desc, expr) +
+                           ";\n"
                            "    if (" + local + " == z && " +
                            expr + " != z) { " + failRet() +
                            " }\n"
@@ -34667,6 +34967,17 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
                     out += "    let result: ptr = "
                            "p7_object_array_from_java(env, "
                            "p7_note_known_ref(got));\n"
+                           "    p7_delete_local(env, got);\n"
+                           "    " + copyBackArgs + deleteArgs +
+                           "return result;\n";
+                else if (p7PrimArrayKind(rd) >= 0)
+                    // Java primitive-array result -> native
+                    // heap array (drawer-blur6, same note-
+                    // before-probe shape as Object[] above).
+                    out += "    let result: ptr = " +
+                           p7PrimArrayFromJava(
+                               rd, "p7_note_known_ref(got)") +
+                           ";\n"
                            "    p7_delete_local(env, got);\n"
                            "    " + copyBackArgs + deleteArgs +
                            "return result;\n";

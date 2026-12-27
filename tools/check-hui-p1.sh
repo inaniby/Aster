@@ -4169,9 +4169,16 @@ build_verify perfprobe examples/hui-perf/main.t
 # settings 171102/199428、perfprobe-native 144381、
 # p2probe 150414/178437 (native 头寸仅 263 须留意)、
 # animprobe 131126/156671。
-for spec in "counter-activity 100900" "counter-native 128600" \
-    "settings-activity 172600" "settings-native 203300" \
-    "perfprobe-activity 125700" "perfprobe-native 145100"; do
+# drawer-blur6 改线 (2026-12-27): 原始数组跨界助手
+# (to/from/copy-back) + 玻璃小图诊断双载体进包, 实测
+# counter 101882/127611、settings 172770/200901、
+# perfprobe 124885/145328; 超线三条 (counter-activity
+# +982、settings-activity +170、perfprobe-native +228)
+# 为跨界功能代码非回归膨胀, 按约 2% 头寸具名上调至
+# 103900/176200/148200。其余三条在线内不改。
+for spec in "counter-activity 103900" "counter-native 128600" \
+    "settings-activity 176200" "settings-native 203300" \
+    "perfprobe-activity 125700" "perfprobe-native 148200"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4670,7 +4677,10 @@ build_verify animprobe examples/hui-animation/main.t
 # native): 冻结/透镜缓存代码进动画包, 实测 156649
 # 超 649 (原头寸仅 32), 按约 2% 头寸具名上调至
 # 159800; animprobe-activity 130240 在线内不改。
-for spec in "animprobe-activity 131800" "animprobe-native 159800"; do
+# drawer-blur6 改线 (2026-12-27, 仅 animprobe-activity):
+# 原始数组跨界助手进包实测 132577 超 777, 按约 2%
+# 头寸具名上调至 135200; native 157513 在线内不改。
+for spec in "animprobe-activity 135200" "animprobe-native 159800"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -6560,6 +6570,173 @@ if [ -f "$TMP/theme-activity.dex" ]; then
     fi
 fi
 echo "PASS drawer-blur4 bitmap config leaf (capture bitmap non-null path)"
+
+# drawer-blur6 (2026-12-27 device141): 位图叶子生效后
+# 大面 path=5/3 bmp=1080x2400, 但抽屉面近全透明
+# grad_in 76.0、透镜快照 nonzero=0。定因: 叶子 pack
+# 只转换 String/[Ljava/lang/Object;, [I 参数
+# (玻璃取像素/玻璃置像素/从颜色组创建位图叶子) 落
+# p7_java_of_native 对未登记原生堆数组返 null,
+# getPixels/setPixels/createBitmap(int[]) 在叶子内
+# NPE 被吞: 捕获像素不落地、模糊小图恒透明贴回。
+# 修复: 原始数组描述符跨界 (New<Prim>Array+SetRegion
+# 入、GetRegion 写回/返回, [B[S[I[J[F[D 整段拷贝,
+# [Z[C 宽不一致具名 fail-closed), 含转发/访问器/事件。
+# 针 (执行级, 非含串): fake-JNI harness 跑 fixture
+# 事件, 叶子验入参内容 {11,22,33} 后写 99, 写回与
+# 返回 int[] {7,8,9} 全对才 Toast 精确文本; 旧包
+# [I 恒 null 叶子 NPE、Toast 不出即旧 FAIL。
+cat >"$TMP/prim-array.t" <<'TEOF'
+@导入Java("android.content.Context")
+@指代类("android.content.Context")
+@禁止创建对象
+类 演示环境
+	方法 弹出提示(内容 : 对象, 长时显示 : 逻辑型 = 假)
+		code android.widget.Toast.makeText(#this, String.valueOf(#内容), #长时显示 ? 1 : 0).show();
+	结束 方法
+结束 类
+类 演示像素
+	方法 填充演示(目标 : 整数[])
+		code #目标[0] = 99;
+	结束 方法
+	方法 取像素演示() : 整数[]
+		code return new int[] { 7, 8, 9 };
+	结束 方法
+结束 类
+类 启动演示
+	变量 环境 : 演示环境
+	事件 启动演示:创建完毕()
+		变量 演示 : 演示像素 = 创建 演示像素()
+		变量 像素 : 整数[3]
+		像素[0] = 11
+		像素[1] = 22
+		像素[2] = 33
+		演示.填充演示(像素)
+		变量 返回像素 : 整数[] = 演示.取像素演示()
+		如果 像素[0] == 99 且 像素[1] == 22 且 像素[2] == 33 且 返回像素[0] == 7 且 返回像素[1] == 8 且 返回像素[2] == 9 则
+			环境.弹出提示([[99/22/33/7/8/9]], 真)
+		否则
+			环境.弹出提示([[bad]], 真)
+		结束 如果
+	结束 事件
+结束 类
+TEOF
+"$BIN" build-t-apk --carrier activity --export-all \
+    --placeholder-externals --runtime-dir src/runtime \
+    --package com.example.primarray --label primarray \
+    --so-name tpl "$TMP/prim-array.t" \
+    -o "$TMP/prim-array-activity.apk" \
+    >"$TMP/prim-array-build.log" 2>&1 || {
+    echo "FAIL drawer-blur6 prim-array fixture build"
+    tail -5 "$TMP/prim-array-build.log"; exit 1; }
+"$BIN" verify-t-apk "$TMP/prim-array-activity.apk" >/dev/null 2>&1 || {
+    echo "FAIL drawer-blur6 prim-array fixture verify"; exit 1; }
+python3 - "$TMP/prim-array-activity.apk" "$TMP/prim-array.so" <<'PYEOF'
+import struct, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+so = z.read("lib/arm64-v8a/libtpl.so")
+open(sys.argv[2], "wb").write(so)
+# Independent ELF parse: conversion helpers must exist as
+# symbols with real BL call sites (old .so: no helper, the
+# [I argument packed null). Log strings are release-
+# stripped, so symbols+calls are the host evidence.
+for desc in (b"([I)V", b"()[I"):
+    assert desc in so, desc
+e_shoff = struct.unpack_from("<Q", so, 0x28)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", so, 0x3A)
+secs = []
+for i in range(e_shnum):
+    off = e_shoff + i * e_shentsize
+    name, typ = struct.unpack_from("<II", so, off)
+    addr, offset, size = struct.unpack_from("<QQQ", so, off + 16)
+    link, entsize = struct.unpack_from("<I", so, off + 40)[0], \
+        struct.unpack_from("<Q", so, off + 56)[0]
+    secs.append((name, typ, addr, offset, size, link, entsize))
+shstr = secs[e_shstrndx]
+def sec_name(sec):
+    start = shstr[3] + sec[0]
+    end = so.index(b"\0", start)
+    return so[start:end].decode()
+syms = {}
+text = None
+for sec in secs:
+    if sec_name(sec) == ".text":
+        text = sec
+    if sec[1] in (2, 11):
+        strsec = secs[sec[5]]
+        for j in range(sec[4] // sec[6]):
+            off = sec[3] + j * sec[6]
+            nm = struct.unpack_from("<I", so, off)[0]
+            shndx = struct.unpack_from("<H", so, off + 6)[0]
+            val = struct.unpack_from("<Q", so, off + 8)[0]
+            if nm and shndx:
+                start = strsec[3] + nm
+                end = so.index(b"\0", start)
+                syms[so[start:end].decode()] = val
+assert text is not None
+def bl_calls(target):
+    n = 0
+    for k in range(0, text[4] - 3, 4):
+        w = struct.unpack_from("<I", so, text[3] + k)[0]
+        if w & 0xFC000000 == 0x94000000:
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            if text[2] + k + imm * 4 == target:
+                n += 1
+    return n
+for name in ("p7_prim_array_to_java", "p7_prim_array_from_java",
+             "p7_prim_array_copy_back"):
+    assert name in syms, name
+    calls = bl_calls(syms[name])
+    assert calls >= 1, (name, calls)
+    print("%s: %d BL call site(s)" % (name, calls))
+PYEOF
+[ $? -eq 0 ] || { echo "FAIL drawer-blur6 prim-array .so call sites"; exit 1; }
+if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 && \
+   [ -x /usr/bin/qemu-aarch64 ] && \
+   [ -e /usr/aarch64-linux-gnu/lib/libc.so.6 ]; then
+    mkdir -p "$TMP/prim-fakejni-stubs"
+    cat >"$TMP/prim-fakejni-logstub.c" <<'EOF'
+#include <stdio.h>
+#include <stdarg.h>
+int __android_log_print(int prio, const char *tag, const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    fprintf(stderr, "[log %s] ", tag);
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+    (void)prio;
+    return 0;
+}
+EOF
+    aarch64-linux-gnu-gcc -shared -fPIC \
+        -o "$TMP/prim-fakejni-stubs/liblog.so" \
+        "$TMP/prim-fakejni-logstub.c"
+    ln -sf /usr/aarch64-linux-gnu/lib/libc.so.6 \
+        "$TMP/prim-fakejni-stubs/libc.so"
+    ln -sf /usr/aarch64-linux-gnu/lib/libdl.so.2 \
+        "$TMP/prim-fakejni-stubs/libdl.so"
+    aarch64-linux-gnu-gcc -O1 -Wall -Wextra \
+        -o "$TMP/fake-jni-prim-array" \
+        "$ROOT/tools/fake-jni-prim-array.c" -ldl
+    if ! /usr/bin/qemu-aarch64 -L /usr/aarch64-linux-gnu \
+            -E LD_LIBRARY_PATH="$TMP/prim-fakejni-stubs" \
+            "$TMP/fake-jni-prim-array" "$TMP/prim-array.so" \
+            >"$TMP/prim-fakejni.out" 2>&1; then
+        cat "$TMP/prim-fakejni.out"
+        echo "FAIL drawer-blur6 fake-jni prim-array event"; exit 1
+    fi
+    grep -q "PASS: toast exact" "$TMP/prim-fakejni.out" || {
+        cat "$TMP/prim-fakejni.out"
+        echo "FAIL drawer-blur6 fake-jni prim-array toast"; exit 1; }
+    echo "PASS drawer-blur6 prim-array crossing fake-jni (in/copy-back/return)"
+else
+    echo "SKIP drawer-blur6 fake-jni run (aarch64 gcc/qemu/sysroot missing)"
+fi
+grep -q "hui glass small srcnonzero=" stdlib-t-hui/平台桥.t || {
+    echo "FAIL drawer-blur6 small-glass diag needle"; exit 1; }
+echo "PASS drawer-blur6 prim-array leaf crossing + small-glass diag"
 
 # merge140 语义针 (2026-12-27): 捕获位图真非空后真
 # 采样入槽, 冻结跳捕获须在待捕获优先守卫下成立
