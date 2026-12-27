@@ -6540,6 +6540,24 @@ grep -q "Bitmap.Config.ARGB_8888" stdlib-t-hui/平台桥.t || {
 if [ -f "$TMP/theme-activity.dex" ]; then
     grep -aq "ARGB_8888" "$TMP/theme-activity.dex" || {
         echo "FAIL drawer-blur4 activity dex missing ARGB_8888 field"; exit 1; }
+    # drawer-blur5 (2026-12-27 device140): 叶子 dex 虽含
+    # ARGB_8888 串, sget owner 却是位图配置 peer holder
+    # (无此字段, NoSuchFieldError 被吞叶子仍返空,
+    # bmp=0x0 grad_in 23.0)。@code 是 Java 语义:
+    # Bitmap.Config.ARGB_8888 须 sget 真枚举类, holder
+    # 同名 .t 常量不得遮蔽目标类真实字段。旧包 dexdump
+    # sget owner 为 .../p/P<hash>; 新包须为 Bitmap$Config。
+    DEX141="$HOME/workspace/aster-tiecode-plugin/tools/android-14/dexdump"
+    if [ -x "$DEX141" ]; then
+        "$DEX141" -d "$TMP/theme-activity.dex" > "$TMP/theme-dexdump.txt" 2>&1 || {
+            echo "FAIL drawer-blur5 dexdump run"; exit 1; }
+        grep -q "sget-object.*Landroid/graphics/Bitmap\$Config;.ARGB_8888" \
+            "$TMP/theme-dexdump.txt" || {
+            echo "FAIL drawer-blur5 ARGB_8888 sget owner not Bitmap Config"; exit 1; }
+        if grep -qE "sget-object.*Lcom/.*/p/P[0-9a-f]+;.ARGB_8888" \
+            "$TMP/theme-dexdump.txt"; then
+            echo "FAIL drawer-blur5 ARGB_8888 sget on peer holder"; exit 1; fi
+    fi
 fi
 echo "PASS drawer-blur4 bitmap config leaf (capture bitmap non-null path)"
 

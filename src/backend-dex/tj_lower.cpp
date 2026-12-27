@@ -1244,6 +1244,44 @@ struct Compiler {
                 out.push_back(m);
             }
         }
+        // Holder members ride first in `order` (proxy statics
+        // must be reachable), but a holder member that mirrors
+        // a real member of the target class must not shadow
+        // it: @code is Java, so Bitmap.Config.ARGB_8888 is
+        // the enum field on android/graphics/Bitmap$Config,
+        // not the .t const of the same name on the 位图配置
+        // peer holder -- the holder declares no such DEX
+        // field, so sget on it threw NoSuchFieldError and the
+        // leaf returned null (device140: capture bitmap still
+        // empty, drawer grad_in 23.0). Drop holder duplicates
+        // of a target member (same name, descriptor/params,
+        // static-ness); proxy-only members stay.
+        if (!holderBinary.empty() && out.size() > 1) {
+            auto sigKey = [wantField](const MemberInfo& m) {
+                std::string key = m.descriptor;
+                if (!wantField) {
+                    size_t close = key.rfind(')');
+                    if (close != std::string::npos)
+                        key = key.substr(0, close + 1);
+                }
+                key += m.isStatic ? "|S" : "|I";
+                return key;
+            };
+            std::vector<MemberInfo> filtered;
+            for (const MemberInfo& m : out) {
+                if (m.owner == holderBinary) {
+                    bool mirrored = false;
+                    for (const MemberInfo& other : out)
+                        if (other.owner != holderBinary &&
+                            other.name == m.name &&
+                            sigKey(other) == sigKey(m))
+                            mirrored = true;
+                    if (mirrored) continue;
+                }
+                filtered.push_back(m);
+            }
+            out = std::move(filtered);
+        }
         return out;
     }
 
