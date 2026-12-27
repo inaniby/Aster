@@ -253,8 +253,17 @@
 		玻璃状态顶 = 状态顶
 		玻璃本帧数 = 0
 		玻璃本帧未命中数 = 0
-		玻璃本帧冻结命中数 = 0
-		玻璃本帧非分离未命中数 = 0
+		// 冻结/非分离计数跨遍累积 (frame3): 捕获遍
+		// 冻结命中后呈现遍同槽已更新滚动代次只算
+		// 普通命中, 每遍重置使宿主上帧冻结恒 0,
+		// 冻结跳捕获永不触发 (device139 frozen 日志
+		// 空)。呈现遍不重置, 非呈现遍 (捕获/硬件
+		// 单遍) 为帧首重置。待捕获仍每遍重置:
+		// 呈现遍命中即已解决, 不得黏滞阻冻结。
+		如果 呈现遍 == 假 则
+			玻璃本帧冻结命中数 = 0
+			玻璃本帧非分离未命中数 = 0
+		结束 如果
 		玻璃待捕获 = 假
 		变换深度 = 0
 		累缩放 = 1.0
@@ -1528,6 +1537,9 @@
 	public static boolean huiGlassFrozenLogged = false;
 	public static int huiGlassPassDiagCount = 0;
 	public static int huiGlassLargeDiagCount = 0;
+	public static int huiGlassFrameDiagCount = 0;
+	public static boolean huiGlassFrozenNativeLogged = false;
+	public static boolean huiFrameRoute2Logged = false;
 	public static boolean huiLensLogged = false;
 	public static boolean huiLensSnapLogged = false;
 	// IME inset (device81): targetSdk 35 edge-to-edge 下
@@ -2240,6 +2252,48 @@
 	// 液态透镜首次生效日志 (判定针, 旧包 dex 无此串):
 	// 安卓透镜小图贴回首帧打; 快照日志带采样非空计数
 	// 实证采样源非空 (device131/132 诊断日志为空教训)。
+	// 滚动帧捕获决策诊断 (frame3): 滚动代次变化帧
+	// 限 32 行, 分辨冻结跳捕获未触发是待捕获黏滞/
+	// 硬件不可绘/非分离未命中哪一口 (device139
+	// frozen/throttle 双空无从分辨)。
+	@静态
+	方法 记录玻璃帧决策(捕获值 : 整数, 冻结值 : 整数, 非分离值 : 整数, 待捕获值 : 整数, 硬件值 : 整数, 代次值 : 整数)
+		@code
+		if (huiGlassFrameDiagCount < 32) {
+			huiGlassFrameDiagCount++;
+			android.util.Log.i("HUI", "hui glass frame cap=" + #捕获值
+				+ " frozen=" + #冻结值 + " nonsep=" + #非分离值
+				+ " pending=" + #待捕获值 + " hw=" + #硬件值
+				+ " scrollgen=" + #代次值);
+		}
+		@end
+	结束 方法
+
+	// 原生冻结命中首次日志 (frame3): 光栅冻结计数
+	// 变化时平台桥原生帧打, 与安卓 frozen 针同串
+	// 前缀供判定统一提取 (旧原生无此行)。
+	@静态
+	方法 记录玻璃冻结原生()
+		@code
+		if (!huiGlassFrozenNativeLogged) {
+			huiGlassFrozenNativeLogged = true;
+			android.util.Log.i("HUI", "hui glass scroll frozen native");
+		}
+		@end
+	结束 方法
+
+	// 原生滚动帧路由首次日志 (frame3): route2 命中
+	// 实证, 旧包无此串; 未命中时靠帧决策/代次另判。
+	@静态
+	方法 记录帧路由二()
+		@code
+		if (!huiFrameRoute2Logged) {
+			huiFrameRoute2Logged = true;
+			android.util.Log.i("HUI", "hui frame route=2 native");
+		}
+		@end
+	结束 方法
+
 	@静态
 	方法 记录透镜()
 		@code
@@ -2377,6 +2431,21 @@
 			本帧捕获 = 假
 			玻璃节流中 = 真
 			HUI安卓宿主.记录玻璃节流()
+		结束 如果
+		如果 组件基类.滚动代次 != 玻璃硬件滚动代次 则
+			变量 决策捕获 : 整数 = 0
+			如果 本帧捕获 则
+				决策捕获 = 1
+			结束 如果
+			变量 决策待捕获 : 整数 = 0
+			如果 待捕获优先 则
+				决策待捕获 = 1
+			结束 如果
+			变量 决策硬件 : 整数 = 0
+			如果 玻璃硬件可绘 则
+				决策硬件 = 1
+			结束 如果
+			HUI安卓宿主.记录玻璃帧决策(决策捕获, 上帧冻结命中数, 上帧非分离未命中数, 决策待捕获, 决策硬件, 组件基类.滚动代次)
 		结束 如果
 		如果 本帧捕获 则
 			上次捕获毫秒 = 节流现在
@@ -4054,6 +4123,12 @@
 		光栅.记录呈现帧(有浮层呈现())
 		如果 光栅.玻璃绘制次数 > 0 则
 			HUI安卓宿主.记录玻璃原生()
+		结束 如果
+		如果 光栅.玻璃冻结命中数 > 0 则
+			HUI安卓宿主.记录玻璃冻结原生()
+		结束 如果
+		如果 帧路由 == 2 则
+			HUI安卓宿主.记录帧路由二()
 		结束 如果
 		如果 光栅.透镜绘制次数 > 0 则
 			HUI安卓宿主.记录透镜原生(光栅.透镜采样非空数)

@@ -4398,7 +4398,10 @@ build_verify p2probe examples/hui-p2/main.t
 # drawer-blur3 改线 (2026-12-27, 仅 p2probe-activity):
 # 大玻璃面诊断+黏滞修复实测 149930 超线 130, 具名
 # 上调至 152800 (约 2% 头寸); native 177805 在线内。
-for spec in "p2probe-activity 152800" "p2probe-native 178700"; do
+# frame3 改线 (2026-12-27, 仅 p2probe-native): 透镜
+# 全分辨率贴回缓存+冻结计数/日志实测 178833 超线
+# 133 (合并139 头寸仅 263), 具名上调至 179500。
+for spec in "p2probe-activity 152800" "p2probe-native 179500"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -6445,11 +6448,15 @@ cat >"$TMP/hui-scroll-freeze.t" <<'TEOF'
 		打印整数([[补采样像素差]], 像素差(快照, 数据))
 		// 静止透镜: 首绘合成, 滚动后命中, 移位重算
 		画布.画液态透镜(13.0, 833.0, 128.0, 52.0, 0.25, 主题.浮层背景色, 8.0, 828.0, 395.0, 62.0)
+		拷贝像素(数据, 快照)
 		组件基类.标记滚动变化()
 		绘场景(画布)
 		画布.画液态透镜(13.0, 833.0, 128.0, 52.0, 0.25, 主题.浮层背景色, 8.0, 828.0, 395.0, 62.0)
 		打印整数([[透镜合成一]], 画布.透镜合成次数)
 		打印整数([[透镜命中一]], 画布.透镜缓存命中数)
+		打印整数([[透镜贴回像素差]], 像素差(快照, 数据))
+		打印整数([[透镜贴回命中]], 画布.透镜贴回命中数)
+		打印整数([[玻璃冻结命中]], 画布.玻璃冻结命中数)
 		画布.画液态透镜(53.0, 833.0, 128.0, 52.0, 0.25, 主题.浮层背景色, 8.0, 828.0, 395.0, 62.0)
 		打印整数([[透镜移位合成]], 画布.透镜合成次数)
 		控制台.输出行([[探针=完成]])
@@ -6480,12 +6487,14 @@ for k, w in [('首帧未命中', '3'), ('滚动后命中', '2'),
              ('滚动后未命中', '4'), ('冻结像素差', '0'),
              ('冻结待刷', '1'), ('补采样后未命中', '7'),
              ('补采样像素差', '0'), ('透镜合成一', '1'),
-             ('透镜命中一', '1'), ('透镜移位合成', '2')]:
+             ('透镜命中一', '1'), ('透镜移位合成', '2'),
+             ('透镜贴回像素差', '0'), ('透镜贴回命中', '1'),
+             ('玻璃冻结命中', '5')]:
     if kv.get(k) != w:
         fails.append(f'{k}={kv.get(k)} want {w}')
 if fails:
     print('FAIL scroll-freeze probe:'); [print(' -', f) for f in fails]; sys.exit(1)
-print('PASS scroll-freeze probe (bar-hit/overlap-miss/settle/lens-cache)')
+print('PASS scroll-freeze probe (bar-hit/overlap-miss/settle/lens-cache/blit-cache)')
 PYEOF
     echo "FAIL scroll-freeze probe assertions"; cat "$TMP/hui-scroll-freeze.out"; exit 1; }
 echo "PASS scroll-freeze glass/lens cache probe"
@@ -6498,6 +6507,18 @@ grep -q "本帧捕获 且 待捕获优先 == 假 且 玻璃硬件可绘 且 上�
     stdlib-t-hui/平台桥.t || { echo "FAIL merge139 freeze pending guard"; exit 1; }
 grep -q "本帧捕获 且 待捕获优先 == 假 且 玻璃硬件可绘 且 上次捕获毫秒" \
     stdlib-t-hui/平台桥.t || { echo "FAIL merge139 throttle pending guard"; exit 1; }
+# frame3 针: 冻结计数跨遍累积 (呈现遍不重置, 旧每遍
+# 重置使上帧冻结恒 0 冻结跳捕获永不触发) + 双载体
+# frozen/route 日志针落地 (device139 双空)。
+grep -q "如果 呈现遍 == 假 则" stdlib-t-hui/平台桥.t || {
+    echo "FAIL frame3 frozen count accumulate"; exit 1; }
+grep -q "hui glass scroll frozen native" stdlib-t-hui/平台桥.t || {
+    echo "FAIL frame3 native frozen log"; exit 1; }
+grep -q "hui frame route=2 native" stdlib-t-hui/平台桥.t || {
+    echo "FAIL frame3 route2 log"; exit 1; }
+grep -q "hui glass frame cap=" stdlib-t-hui/平台桥.t || {
+    echo "FAIL frame3 frame decision log"; exit 1; }
+echo "PASS frame3 frozen-accumulate/log needles"
 grep -q "hui glass large path=" stdlib-t-hui/平台桥.t || {
     echo "FAIL merge139 large diag needle"; exit 1; }
 grep -q "hui glass scroll frozen activity" stdlib-t-hui/平台桥.t || {
@@ -6521,6 +6542,22 @@ if [ -f "$TMP/theme-activity.dex" ]; then
         echo "FAIL drawer-blur4 activity dex missing ARGB_8888 field"; exit 1; }
 fi
 echo "PASS drawer-blur4 bitmap config leaf (capture bitmap non-null path)"
+
+# merge140 语义针 (2026-12-27): 捕获位图真非空后真
+# 采样入槽, 冻结跳捕获须在待捕获优先守卫下成立
+# (待捕获帧不跳捕获/节流, 冻结命中帧待捕获为假
+# 正常跳); 透镜贴回缓存 (光栅原生) 与叶子位图
+# (安卓透镜小图/离屏) 分载体共存。单线树各缺一针
+# 即旧 FAIL。
+grep -q "本帧捕获 且 待捕获优先 == 假 且 玻璃硬件可绘 且 上帧冻结命中数" \
+    stdlib-t-hui/平台桥.t || { echo "FAIL merge140 freeze pending guard"; exit 1; }
+grep -q "如果 呈现遍 == 假 则" stdlib-t-hui/平台桥.t || {
+    echo "FAIL merge140 frozen accumulate"; exit 1; }
+grep -q "Bitmap.Config.ARGB_8888" stdlib-t-hui/平台桥.t || {
+    echo "FAIL merge140 bitmap leaf"; exit 1; }
+grep -q "透镜贴回命中数" stdlib-t-hui/光栅.t || {
+    echo "FAIL merge140 lens blit cache"; exit 1; }
+echo "PASS merge140 capture-freeze priority + leaf/blit coexist"
 
 # 键盘面板 (2026-12-26): 点非输入区收键盘 + 导航
 # 面板展开态纵向药丸拖动液态。旧树同探针 FAIL:
