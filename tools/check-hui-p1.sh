@@ -6525,6 +6525,21 @@ grep -q "hui glass scroll frozen activity" stdlib-t-hui/平台桥.t || {
     echo "FAIL merge139 frozen needle"; exit 1; }
 echo "PASS merge139 pending-capture priority + dual needles"
 
+# frame2 (2026-12-27 device141): 透镜快照矩形伸出
+# 屏外时存储钳后矩形与未钳请求差恒 >1dp, 旧比较
+# 每帧重取快照+呈现遍恒置待捕获, 冻结/节流被待
+# 捕获优先挡死 (cap=1 pending=1 frozen=2 两遍整
+# 树每滚动帧, 安卓 26/44ms)。有效性比较须用请求
+# 矩形字段, 采样映射仍用钳后矩形。旧树无此字段
+# 即 FAIL。
+grep -q "透镜快照请求左 = 根快左" stdlib-t-hui/平台桥.t || {
+    echo "FAIL frame2 lens snapshot request rect store"; exit 1; }
+grep -q "绝对值(根快左 - 透镜快照请求左)" stdlib-t-hui/平台桥.t || {
+    echo "FAIL frame2 lens snapshot request rect compare"; exit 1; }
+if grep -q "绝对值(根快左 - 透镜快照左)" stdlib-t-hui/平台桥.t; then
+    echo "FAIL frame2 lens snapshot clamped compare remains"; exit 1; fi
+echo "PASS frame2 lens snapshot request-rect needles"
+
 # drawer-blur4 (2026-12-27 device139): 大面 80 行全
 # path=1 bmp=0x0, 捕获位图恒空。定因: 基本库
 # 位图配置.ARGB_8888 指代类静态常量 peer holder 无
