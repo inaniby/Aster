@@ -1603,6 +1603,7 @@
 	public static int huiGlassFrameDiagCount = 0;
 	public static boolean huiGlassFrozenNativeLogged = false;
 	public static boolean huiFrameRoute2Logged = false;
+	public static int huiNativeRouteDiagCount = 0;
 	public static boolean huiLensLogged = false;
 	public static boolean huiLensSnapLogged = false;
 	// IME inset (device81): targetSdk 35 edge-to-edge 下
@@ -2407,6 +2408,23 @@
 		if (!huiFrameRoute2Logged) {
 			huiFrameRoute2Logged = true;
 			android.util.Log.i("HUI", "hui frame route=2 native");
+		}
+		@end
+	结束 方法
+
+	// 原生帧路由诊断 (frame6): 滚动代次变化帧限 32 行,
+	// 分辨 route2 未命中是全绘/玻璃代次/容器数哪一口
+	// (device144 只有 route=2 首次行, 命中率无从判)。
+	@静态
+	方法 记录原生帧路由(路由 : 整数, 滚动代次值 : 整数, 全绘代次值 : 整数, 玻璃代次值 : 整数, 容器数值 : 整数)
+		@code
+		if (huiNativeRouteDiagCount < 32) {
+			huiNativeRouteDiagCount++;
+			android.util.Log.i("HUI", "hui native route=" + #路由
+				+ " scrollgen=" + #滚动代次值
+				+ " fullgen=" + #全绘代次值
+				+ " glassgen=" + #玻璃代次值
+				+ " containers=" + #容器数值);
 		}
 		@end
 	结束 方法
@@ -4312,6 +4330,9 @@
 		结束 如果
 		如果 帧路由 == 2 则
 			HUI安卓宿主.记录帧路由二()
+		结束 如果
+		如果 组件基类.滚动代次 != 上帧滚动代次 则
+			HUI安卓宿主.记录原生帧路由(帧路由, 组件基类.滚动代次, 组件基类.全绘代次, 组件基类.玻璃刷新代次, 组件基类.滚动容器数)
 		结束 如果
 		如果 光栅.透镜绘制次数 > 0 则
 			HUI安卓宿主.记录透镜原生(光栅.透镜采样非空数)

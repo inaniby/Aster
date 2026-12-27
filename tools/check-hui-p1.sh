@@ -835,6 +835,24 @@ grep -q "原生表面提交区域" stdlib-t-hui/平台桥.t || {
     echo "FAIL scroll frame region present missing (device67 ghost)"; exit 1; }
 echo "PASS adaptive pacing 120 vote + vsync grid + region present (device67 ghost)"
 
+# frame6 (2026-12-28 device144): 原生 scroll 中位 32/p95
+# 72, 安卓同场景 17/25。定因: 节拍 ceil 刷新数把
+# 17-25ms 绘制量化成均匀 33.3ms (60Hz 虚拟屏), 迟到
+# 回调按 frame_time 门控再加一刷新, present lock 等待
+# 计入绘制成本喂门控。修复: floor 刷新数 + 门控看执行
+# 时刻 + 节拍成本扣 present + 三缓冲减 lock 等待。
+# 旧树含 ceil 公式/无 last_present/setBufferCount 必 FAIL。
+if grep -q "g_td_hui_vsync_ns - 1" src/runtime/td_runtime_r5.ast; then
+    echo "FAIL pacing still ceil refreshes (frame6 device144)"; exit 1
+fi
+for needle in g_td_hui_last_present_ns pace_ns \
+    ANativeWindow_setBufferCount \
+    "now_ns < g_td_hui_next_slot_ns"; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL frame6 pacing missing $needle (device144)"; exit 1; }
+done
+echo "PASS frame6 pacing floor + late-cb + present-excluded + triple buffer (device144)"
+
 # 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
 # 帧成本大头是逐行 .t 调用——圆角矩形逐行跨度、alpha
 # 状态层逐行跨度、弧固定 72 步盖圆。修复: 圆角内区/
@@ -4189,9 +4207,17 @@ build_verify perfprobe examples/hui-perf/main.t
 # 取 frame5 线 131300 (kb3 线 129400 并入其内, 叠加
 # 实测复核见 merge144 报告, 超线才再具名上调),
 # perfprobe-activity 取 kb3 线 126700。
+# frame6 改线 (2026-12-28, settings-native/perfprobe-
+# native): 合 main c12bd82 (静态 @code 胶水) + 节拍
+# floor/三缓冲/路由诊断进原生包, 实测 settings-native
+# 203999 超 699、perfprobe-native 148382 超 182, 为
+# 功能代码非回归膨胀, 按约 2% 头寸具名上调至
+# 208100/151400。其余四条实测在线内不改 (counter
+# 103398/130358、settings-activity 174406、
+# perfprobe-activity 126684)。
 for spec in "counter-activity 103900" "counter-native 131300" \
-    "settings-activity 176200" "settings-native 203300" \
-    "perfprobe-activity 126700" "perfprobe-native 148200"; do
+    "settings-activity 176200" "settings-native 208100" \
+    "perfprobe-activity 126700" "perfprobe-native 151400"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4703,7 +4729,11 @@ build_verify animprobe examples/hui-animation/main.t
 # drawer-blur6 改线 (2026-12-27, 仅 animprobe-activity):
 # 原始数组跨界助手进包实测 132577 超 777, 按约 2%
 # 头寸具名上调至 135200; native 157513 在线内不改。
-for spec in "animprobe-activity 135200" "animprobe-native 159800"; do
+# frame6 改线 (2026-12-28, 仅 animprobe-native): 合
+# main c12bd82 + 节拍/三缓冲/路由诊断进原生包实测
+# 160671 超 871, 功能代码非回归膨胀, 按约 2% 头寸
+# 具名上调至 163900; activity 134122 在线内不改。
+for spec in "animprobe-activity 135200" "animprobe-native 163900"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
