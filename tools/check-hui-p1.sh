@@ -4163,11 +4163,15 @@ build_verify perfprobe examples/hui-perf/main.t
 # 170252、perfprobe-native 144360)。
 # 合并139 改线 (2026-12-27, 仅 perfprobe-activity):
 # 两线增量叠加 (诊断六路径+冻结/透镜缓存+待捕获优先
-# 守卫), 合并实测见本轮日志 PASS D 行, 预算取容纳
-# 叠加值 126100 (约 2% 头寸惯例, 非回归膨胀)。
+# 守卫), 合并实测 123243 (单线 122624/122427), 预算
+# 取容纳叠加值 125700 (约 2% 头寸惯例, 非回归膨胀)。
+# 其余合并实测在线内不改: counter 100298/126742、
+# settings 171102/199428、perfprobe-native 144381、
+# p2probe 150414/178437 (native 头寸仅 263 须留意)、
+# animprobe 131126/156671。
 for spec in "counter-activity 100900" "counter-native 128600" \
     "settings-activity 172600" "settings-native 203300" \
-    "perfprobe-activity 126100" "perfprobe-native 145100"; do
+    "perfprobe-activity 125700" "perfprobe-native 145100"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
