@@ -3956,6 +3956,14 @@ if command -v strings >/dev/null 2>&1; then
             echo "FAIL drawer-blur2 activity dex missing $needle"; exit 1; }
     done
     echo "PASS drawer-blur2 present-sample needles activity"
+    # drawer-blur3 (2026-12-27 device138 抽屉面色黏滞):
+    # 大玻璃面路径诊断串 (旧 dex 无此串即旧 FAIL),
+    # 原生载体不得含 (安卓宿主日志, 裁剪口径)。
+    grep -aq "hui glass large path=" "$TMP/theme-activity.dex" || {
+        echo "FAIL drawer-blur3 activity dex missing large-glass needle"; exit 1; }
+    if grep -aq "hui glass large path=" "$TMP/theme-native.dex"; then
+        echo "FAIL drawer-blur3 native dex contains large-glass needle"; exit 1; fi
+    echo "PASS drawer-blur3 large-glass needle activity"
 fi
 cat >"$TMP/hui-theme.t" <<'TEOF'
 包名 探针.主题
@@ -6233,6 +6241,105 @@ print('PASS drawer-blur probe (gen-stable/glass-hit)')
 PYEOF
     echo "FAIL drawer-blur probe assertions"; cat "$TMP/hui-drawer-blur.out"; exit 1; }
 echo "PASS drawer-blur gen-stable glass-cache probe"
+
+# drawer-blur3 (2026-12-27 device138): 硬件单遍抽屉
+# 大面旋转早退面色旧路不置待捕获, 宿主永不切捕获,
+# 面色帧黏滞 (grad_in 23.0 与基线同); 采样矩形空
+# 面色旧路不计未命中不置待捕获同黏滞。探针以安卓
+# 适配器子类复现 device138 时序 (无捕获位图+旋转
+# 深度残留+抽屉矩形), 旧树 旋转待捕获=0 FAIL,
+# 新树 =1 且模糊令牌关不置待捕获 (防捕获空转)。
+cat >"$TMP/hui-drawer-blur3-stub.t" <<'TEOF'
+包名 探针.语义桩
+
+@全局类
+类 探针记录
+	@静态
+	变量 开关事件 : 整数 = 0
+	@静态
+	变量 按钮事件 : 整数 = 0
+	@静态
+	变量 姓名事件 : 整数 = 0
+	@静态
+	变量 滑杆事件 : 整数 = 0
+	@静态
+	变量 下拉事件 : 整数 = 0
+	@静态
+	变量 列表事件 : 整数 = 0
+结束 类
+TEOF
+cat >"$TMP/hui-drawer-blur3.t" <<'TEOF'
+包名 探针.抽屉模糊三
+
+类 探针安卓画布 : HUI安卓画布
+	变量 面色次数 : 整数 = 0
+	方法 画圆角矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 横半径 : 小数, 纵半径 : 小数, 画笔 : HUI画笔)
+		面色次数 = 面色次数 + 1
+	结束 方法
+	方法 画矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 画笔 : HUI画笔)
+		面色次数 = 面色次数 + 1
+	结束 方法
+结束 类
+
+类 启动类
+	@静态
+	方法 打印逻辑(名 : 文本, 值 : 逻辑型)
+		如果 值 则
+			控制台.输出行(名 + [[=1]])
+		否则
+			控制台.输出行(名 + [[=0]])
+		结束 如果
+	结束 方法
+	@静态
+	方法 启动方法() : 整数
+		变量 画布 : 探针安卓画布 = 创建 探针安卓画布
+		画布.设置玻璃帧(空, 2.625, 24.0, 假)
+		画布.旋转深度 = 1
+		画布.画毛玻璃(-20.0, 56.0, 300.0, 800.0, 20.0, 12.0, 0XB8F9FBFE)
+		打印逻辑([[旋转待捕获]], 画布.玻璃待捕获)
+		控制台.输出行([[旋转未命中=]] + 画布.玻璃本帧未命中数.到文本())
+		控制台.输出行([[旋转面色=]] + 画布.面色次数.到文本())
+		画布.设置玻璃帧(空, 2.625, 24.0, 假)
+		画布.画毛玻璃(-20.0, 56.0, 300.0, 800.0, 20.0, 0.0, 0XB8F9FBFE)
+		打印逻辑([[无模糊待捕获]], 画布.玻璃待捕获)
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static --placeholder-externals \
+    "$TMP/hui-drawer-blur3-stub.t" \
+    stdlib-t/图像/安卓_图像类.t stdlib-t/工具类/安卓_像素单位转换.t \
+    stdlib-t/环境/安卓_窗口.t stdlib-t/组件/安卓_可视化组件.t \
+    stdlib-t/组件/安卓_画板.t stdlib-t/组件/安卓_窗口组件基础类.t \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t stdlib-t-hui/平台桥.t \
+    "$TMP/hui-drawer-blur3.t" -o "$TMP/hui-drawer-blur3" \
+    >"$TMP/hui-drawer-blur3.build.log" 2>&1 || {
+    echo "FAIL drawer-blur3 probe build"; tail -5 "$TMP/hui-drawer-blur3.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-drawer-blur3" >"$TMP/hui-drawer-blur3.out" 2>&1 || {
+    echo "FAIL drawer-blur3 probe run"; cat "$TMP/hui-drawer-blur3.out"; exit 1; }
+python3 - "$TMP/hui-drawer-blur3.out" <<'PYEOF' || {
+import sys
+kv = {}
+for ln in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+fails = []
+for k, w in [('旋转待捕获', '1'), ('旋转未命中', '1'),
+             ('旋转面色', '1'), ('无模糊待捕获', '0')]:
+    if kv.get(k) != w:
+        fails.append(f'{k}={kv.get(k)} want {w}')
+if fails:
+    print('FAIL drawer-blur3 probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS drawer-blur3 probe (sticky-face/capture-request)')
+PYEOF
+    echo "FAIL drawer-blur3 probe assertions"; cat "$TMP/hui-drawer-blur3.out"; exit 1; }
+echo "PASS drawer-blur3 sticky face-fallback probe"
 
 # 键盘面板 (2026-12-26): 点非输入区收键盘 + 导航
 # 面板展开态纵向药丸拖动液态。旧树同探针 FAIL:
