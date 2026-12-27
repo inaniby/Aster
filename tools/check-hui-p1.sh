@@ -4408,7 +4408,14 @@ build_verify p2probe examples/hui-p2/main.t
 # frame3 改线 (2026-12-27, 仅 p2probe-native): 透镜
 # 全分辨率贴回缓存+冻结计数/日志实测 178833 超线
 # 133 (合并139 头寸仅 263), 具名上调至 179500。
-for spec in "p2probe-activity 152800" "p2probe-native 179500"; do
+# frame4 改线 (2026-12-27, 仅 p2probe-native): 分离
+# 面登记+停滚延后+阴影环带+写入计数进包实测
+# 179777 超线 277 (基 merge142 179256, 增量 +521
+# 为帧时功能代码非回归膨胀), 按约 2% 头寸惯例
+# 具名上调至 183400。其余预算线实测在线内不改
+# (counter 102040/128117、settings 173011/201453、
+# perfprobe 125107/145822、p2probe-activity 152232)。
+for spec in "p2probe-activity 152800" "p2probe-native 183400"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -6508,6 +6515,274 @@ print('PASS scroll-freeze probe (bar-hit/overlap-miss/settle/lens-cache/blit-cac
 PYEOF
     echo "FAIL scroll-freeze probe assertions"; cat "$TMP/hui-scroll-freeze.out"; exit 1; }
 echo "PASS scroll-freeze glass/lens cache probe"
+
+# frame4 (2026-12-27 device142 帧时): 安卓 cap 周期逼
+# 两遍根因是同代次动画帧清零冻结命中后跳捕获资格
+# 丢失, 约 100ms 节流到期逼捕获遍; 分离面登记使全
+# 分离资格跨动画帧保持, 压视口面在场仍不跳。停滚
+# 补采样种类7 在滚动中延后, 不再每 250ms 逼两遍/
+# 全量重模糊。旧树无分离面字段, 同探针编译失败。
+cat >"$TMP/hui-frame4-android.t" <<'TEOF'
+包名 探针.帧时四安卓
+
+类 探针安卓画布 : HUI安卓画布
+	变量 面色次数 : 整数 = 0
+	方法 画圆角矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 横半径 : 小数, 纵半径 : 小数, 画笔 : HUI画笔)
+		面色次数 = 面色次数 + 1
+	结束 方法
+	方法 画矩形(左 : 小数, 上 : 小数, 宽 : 小数, 高 : 小数, 画笔 : HUI画笔)
+		面色次数 = 面色次数 + 1
+	结束 方法
+结束 类
+
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 启动方法() : 整数
+		组件基类.滚动容器数 = 1
+		组件基类.滚动视口左 = 0.0
+		组件基类.滚动视口上 = 56.0
+		组件基类.滚动视口宽 = 411.0
+		组件基类.滚动视口高 = 764.0
+		变量 画布 : 探针安卓画布 = 创建 探针安卓画布
+		// 栏面分离 + 抽屉面压视口同帧: 分离2 压1
+		画布.设置玻璃帧(空, 2.625, 24.0, 假)
+		画布.画毛玻璃(0.0, 0.0, 411.0, 56.0, 0.0, 12.0, 0XB8F9FBFE)
+		画布.画毛玻璃(8.0, 828.0, 395.0, 62.0, 31.0, 12.0, 0XB8F9FBFE)
+		画布.画毛玻璃(0.0, 56.0, 280.0, 764.0, 16.0, 12.0, 0XB8F9FBFE)
+		打印整数([[分离面]], 画布.玻璃本帧分离面数)
+		打印整数([[压视口面]], 画布.玻璃本帧压视口面数)
+		// 同代次动画帧只绘栏面: 计数重置后分离2 压0,
+		// 跳捕获资格不靠冻结命中 (本帧冻结恒0)。
+		画布.设置玻璃帧(空, 2.625, 24.0, 假)
+		画布.画毛玻璃(0.0, 0.0, 411.0, 56.0, 0.0, 12.0, 0XB8F9FBFE)
+		画布.画毛玻璃(8.0, 828.0, 395.0, 62.0, 31.0, 12.0, 0XB8F9FBFE)
+		打印整数([[动画帧分离面]], 画布.玻璃本帧分离面数)
+		打印整数([[动画帧压视口面]], 画布.玻璃本帧压视口面数)
+		打印整数([[动画帧冻结]], 画布.玻璃本帧冻结命中数)
+		// 模糊关面不登记不挡跳捕获
+		画布.设置玻璃帧(空, 2.625, 24.0, 假)
+		画布.画毛玻璃(0.0, 56.0, 280.0, 764.0, 16.0, 0.0, 0XB8F9FBFE)
+		打印整数([[无模糊压视口面]], 画布.玻璃本帧压视口面数)
+		// 停滚补采样延后: 排计时后滚动代次又变, 到时
+		// 不刷新不清待刷; 代次稳定到时照旧刷新。
+		组件基类.玻璃冻结待刷 = 真
+		组件基类.玻璃冻结计时已排 = 真
+		变量 刷新前 : 整数 = 组件基类.玻璃刷新代次
+		变量 代次 : 整数 = 组件基类.滚动代次
+		HUI窗口.静态呈现到时(7, 代次 - 1)
+		打印整数([[滚动中刷新增]], 组件基类.玻璃刷新代次 - 刷新前)
+		打印整数([[滚动中待刷]], 组件基类.玻璃冻结待刷 : 整数)
+		HUI窗口.静态呈现到时(7, 代次)
+		打印整数([[停滚刷新增]], 组件基类.玻璃刷新代次 - 刷新前)
+		打印整数([[停滚待刷]], 组件基类.玻璃冻结待刷 : 整数)
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static --placeholder-externals \
+    "$TMP/hui-drawer-blur3-stub.t" \
+    stdlib-t/图像/安卓_图像类.t stdlib-t/工具类/安卓_像素单位转换.t \
+    stdlib-t/环境/安卓_窗口.t stdlib-t/组件/安卓_可视化组件.t \
+    stdlib-t/组件/安卓_画板.t stdlib-t/组件/安卓_窗口组件基础类.t \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t stdlib-t-hui/平台桥.t \
+    "$TMP/hui-frame4-android.t" -o "$TMP/hui-frame4-android" \
+    >"$TMP/hui-frame4-android.build.log" 2>&1 || {
+    echo "FAIL frame4-android probe build"; tail -5 "$TMP/hui-frame4-android.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-frame4-android" >"$TMP/hui-frame4-android.out" 2>&1 || {
+    echo "FAIL frame4-android probe run"; cat "$TMP/hui-frame4-android.out"; exit 1; }
+python3 - "$TMP/hui-frame4-android.out" <<'PYEOF' || {
+import sys
+kv = {}
+for ln in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+fails = []
+for k, w in [('分离面', '2'), ('压视口面', '1'),
+             ('动画帧分离面', '2'), ('动画帧压视口面', '0'),
+             ('动画帧冻结', '0'), ('无模糊压视口面', '0'),
+             ('滚动中刷新增', '0'), ('滚动中待刷', '1'),
+             ('停滚刷新增', '1'), ('停滚待刷', '0')]:
+    if kv.get(k) != w:
+        fails.append(f'{k}={kv.get(k)} want {w}')
+if fails:
+    print('FAIL frame4-android probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS frame4-android probe (separated-face/settle-defer)')
+PYEOF
+    echo "FAIL frame4-android probe assertions"; cat "$TMP/hui-frame4-android.out"; exit 1; }
+echo "PASS frame4 android capture-skip persistence + settle defer probe"
+
+# frame4 原生按钮阴影环带: 6 层不透明预混合阴影旧路
+# 逐层全矩形填充后被不透明渐变覆盖内区, 写入量约
+# 一屏/按钮; 环带只绘层矩形减内区 (含内缘 1dp 与
+# 角弧), 像素差仅 AA 一阶 (探针实测 42/2592000),
+# 带裁剪逐像素同, 批量写入降至约 1/3。旧树无
+# 画阴影层/批量像素写入数, 同探针编译失败。
+cat >"$TMP/hui-frame4-shadow.t" <<'TEOF'
+包名 探针.帧时四阴影
+
+类 启动类
+	@静态
+	方法 影色(层 : 整数) : 整数
+		变量 填充色 : 整数 = 0XFF1763EB
+		变量 影比 : 小数 = 0.20 * ((层 : 小数) + 1.0) / 21.0 * 3.5
+		变量 底色 : 整数 = 主题.背景色
+		变量 红 : 整数 = (((HUI颜色.取红色(填充色) : 小数) * 影比 + (HUI颜色.取红色(底色) : 小数) * (1.0 - 影比)) : 整数)
+		变量 绿 : 整数 = (((HUI颜色.取绿色(填充色) : 小数) * 影比 + (HUI颜色.取绿色(底色) : 小数) * (1.0 - 影比)) : 整数)
+		变量 蓝 : 整数 = ((((填充色 & 255) : 小数) * 影比 + ((底色 & 255) : 小数) * (1.0 - 影比)) : 整数)
+		返回 (255 * 16777216) | (红 * 65536) | (绿 * 256) | 蓝
+	结束 方法
+	@静态
+	方法 绘参考(画布 : HUI光栅画布)
+		画布.填充(主题.背景色)
+		变量 层 : 整数 = 0
+		循环(层 < 6)
+			变量 扩 : 小数 = 4.0 - (层 : 小数)
+			变量 笔 : HUI画笔 = HUI绘制工具.配置画笔(影色(层), 12.0, 真)
+			画布.画圆角矩形(16.0 - 扩, 100.0 + 2.0 - 扩, 379.0 + 扩 * 2.0, 48.0 + 扩 * 2.0, 12.0 + 扩, 12.0 + 扩, 笔)
+			层 = 层 + 1
+		结束 循环
+		画布.画渐变圆角矩形(16.0, 100.0, 379.0, 48.0, 12.0, 0XFF3D7EF0, 0XFF1763EB)
+	结束 方法
+	@静态
+	方法 绘环带(画布 : HUI光栅画布)
+		画布.填充(主题.背景色)
+		变量 层 : 整数 = 0
+		循环(层 < 6)
+			变量 扩 : 小数 = 4.0 - (层 : 小数)
+			画布.画阴影层(16.0, 100.0, 379.0, 48.0, 12.0, 扩, 2.0, 影色(层))
+			层 = 层 + 1
+		结束 循环
+		画布.画渐变圆角矩形(16.0, 100.0, 379.0, 48.0, 12.0, 0XFF3D7EF0, 0XFF1763EB)
+	结束 方法
+	@静态
+	方法 启动方法() : 整数
+		主题.设置家族(主题.HUI亮)
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(1080, 2400, 2.625, 0, 0)
+		变量 数据 : 整数[] = 画布.取像素()
+		变量 快照 : 整数[1080 * 2400]
+		变量 写前 : 整数 = 画布.批量像素写入数
+		绘参考(画布)
+		变量 参考写入 : 整数 = 画布.批量像素写入数 - 写前
+		变量 i : 整数 = 0
+		循环(i < 1080 * 2400)
+			快照[i] = 数据[i]
+			i = i + 1
+		结束 循环
+		写前 = 画布.批量像素写入数
+		绘环带(画布)
+		变量 环带写入 : 整数 = 画布.批量像素写入数 - 写前
+		变量 差异 : 整数 = 0
+		i = 0
+		循环(i < 1080 * 2400)
+			如果 数据[i] != 快照[i] 则
+				差异 = 差异 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		控制台.输出行([[像素差=]] + 差异.到文本())
+		控制台.输出行([[参考写入=]] + 参考写入.到文本())
+		控制台.输出行([[环带写入=]] + 环带写入.到文本())
+		控制台.输出行([[环带次数=]] + 画布.阴影环带次数.到文本())
+		// 带裁剪下同等价 (滚动缘带重绘口径): 同一起点
+		// 清带底后全层参考 vs 环带, 逐像素对照。
+		绘参考(画布)
+		i = 0
+		循环(i < 1080 * 2400)
+			快照[i] = 数据[i]
+			i = i + 1
+		结束 循环
+		画布.保存状态()
+		画布.裁剪矩形(0.0, 110.0, 403.0, 20.0)
+		变量 底笔 : HUI画笔 = HUI绘制工具.配置画笔(主题.背景色, 12.0, 假)
+		画布.画矩形(0.0, 110.0, 403.0, 20.0, 底笔)
+		变量 层二 : 整数 = 0
+		循环(层二 < 6)
+			变量 扩二 : 小数 = 4.0 - (层二 : 小数)
+			变量 笔二 : HUI画笔 = HUI绘制工具.配置画笔(影色(层二), 12.0, 真)
+			画布.画圆角矩形(16.0 - 扩二, 100.0 + 2.0 - 扩二, 379.0 + 扩二 * 2.0, 48.0 + 扩二 * 2.0, 12.0 + 扩二, 12.0 + 扩二, 笔二)
+			层二 = 层二 + 1
+		结束 循环
+		画布.画渐变圆角矩形(16.0, 100.0, 379.0, 48.0, 12.0, 0XFF3D7EF0, 0XFF1763EB)
+		画布.恢复状态()
+		变量 带快照 : 整数[1080 * 2400]
+		i = 0
+		循环(i < 1080 * 2400)
+			带快照[i] = 数据[i]
+			数据[i] = 快照[i]
+			i = i + 1
+		结束 循环
+		画布.保存状态()
+		画布.裁剪矩形(0.0, 110.0, 403.0, 20.0)
+		底笔 = HUI绘制工具.配置画笔(主题.背景色, 12.0, 假)
+		画布.画矩形(0.0, 110.0, 403.0, 20.0, 底笔)
+		层二 = 0
+		循环(层二 < 6)
+			变量 扩三 : 小数 = 4.0 - (层二 : 小数)
+			画布.画阴影层(16.0, 100.0, 379.0, 48.0, 12.0, 扩三, 2.0, 影色(层二))
+			层二 = 层二 + 1
+		结束 循环
+		画布.画渐变圆角矩形(16.0, 100.0, 379.0, 48.0, 12.0, 0XFF3D7EF0, 0XFF1763EB)
+		画布.恢复状态()
+		变量 带差异 : 整数 = 0
+		i = 0
+		循环(i < 1080 * 2400)
+			如果 数据[i] != 带快照[i] 则
+				带差异 = 带差异 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		控制台.输出行([[带像素差=]] + 带差异.到文本())
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-blit-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t \
+    stdlib-t-hui/主题.t stdlib-t-hui/样式.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/按钮.t stdlib-t-hui/文本.t stdlib-t-hui/光栅.t \
+    stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    "$TMP/hui-frame4-shadow.t" -o "$TMP/hui-frame4-shadow" \
+    >"$TMP/hui-frame4-shadow.build.log" 2>&1 || {
+    echo "FAIL frame4-shadow probe build"; tail -5 "$TMP/hui-frame4-shadow.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-frame4-shadow" >"$TMP/hui-frame4-shadow.out" 2>&1 || {
+    echo "FAIL frame4-shadow probe run"; cat "$TMP/hui-frame4-shadow.out"; exit 1; }
+python3 - "$TMP/hui-frame4-shadow.out" <<'PYEOF' || {
+import sys
+kv = {}
+for ln in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+fails = []
+diff = int(kv.get('像素差', '999999'))
+band = int(kv.get('带像素差', '999999'))
+ref = int(kv.get('参考写入', '0'))
+ring = int(kv.get('环带写入', '999999999'))
+if diff > 100:
+    fails.append(f'像素差={diff} want <=100')
+if band != 0:
+    fails.append(f'带像素差={band} want 0')
+if kv.get('环带次数') != '6':
+    fails.append(f"环带次数={kv.get('环带次数')} want 6")
+if ring * 2 >= ref:
+    fails.append(f'环带写入={ring} 参考写入={ref} want ring*2<ref')
+if fails:
+    print('FAIL frame4-shadow probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print(f'PASS frame4-shadow probe (diff={diff} band={band} writes {ref}->{ring})')
+PYEOF
+    echo "FAIL frame4-shadow probe assertions"; cat "$TMP/hui-frame4-shadow.out"; exit 1; }
+echo "PASS frame4 native button shadow ring probe $(grep 参考写入 "$TMP/hui-frame4-shadow.out") $(grep 环带写入 "$TMP/hui-frame4-shadow.out")"
 
 # 合并139 语义对账针: 待捕获优先守卫须同时挂在冻结
 # 跳捕获与捕获节流两条件上 (drawer-blur3 待捕获不得
