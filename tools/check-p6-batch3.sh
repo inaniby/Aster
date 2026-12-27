@@ -160,12 +160,20 @@ echo "== migrated 25 files verbatim + parse =="
 for rel in $BATCH3_25; do
     "$ASTER" diagnose-t "stdlib-t/$rel" >/dev/null 2>&1 \
         || fail "migrated $rel does not parse"
-    if [ -d "$LIB" ]; then
-        cmp -s "stdlib-t/$rel" "$LIB/$rel" \
-            || fail "stdlib-t/$rel differs from upstream"
-    fi
+    # 2026-12-27 static-@code const fix deliberately diverges
+    # from upstream in 2 of these files (inline = code
+    # initializers). See tools/check-t-static-code-const.sh.
+    case "$rel" in
+    组件/安卓_可视化组件_用户事件.t|组件/安卓_图像类组件.t) ;;
+    *)
+        if [ -d "$LIB" ]; then
+            cmp -s "stdlib-t/$rel" "$LIB/$rel" \
+                || fail "stdlib-t/$rel differs from upstream"
+        fi
+        ;;
+    esac
 done
-pass "25 files parse PASS, byte-identical to upstream"
+pass "25 files parse PASS, 23 byte-identical to upstream, 2 named static-const divergence"
 if [ -d "$HOME/workspace/tiecode-compiler-public/stdlibs/安卓基本库" ]; then
     UP="$HOME/workspace/tiecode-compiler-public/stdlibs/安卓基本库"
     for f in $(cd 依赖库 && find . -type f); do

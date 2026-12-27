@@ -488,7 +488,7 @@
 		结束 如果
 		@code
 		#ncls<启动信息> it = new #ncls<启动信息>(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
-		it.setData(android.net.Uri.parse("package:" + #mem<安卓环境.取自身包名>(#this)));
+		it.setData(android.net.Uri.parse("package:" + #this.getPackageName()));
 		#this.startActivity(it);
 		@end
 	结束 方法
