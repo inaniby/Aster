@@ -4141,9 +4141,16 @@ build_verify perfprobe examples/hui-perf/main.t
 # 收键盘线单线 168718 在线内, 合并实测 169175 超线
 # 175 (呈现自愈采样进设置包), 按约 2% 头寸具名上调
 # 至 172600; settings-native 合并增量小在线内不改。
+# 滚动冻结改线 (2026-12-27 帧时 B 线): 玻璃滚动冻结
+# 豁免+停滚补采样+透镜合成缓存双载体进包, 实测
+# settings-native 199351 (超 851)、perfprobe-activity
+# 122427 (超 427) 为冻结/缓存功能代码非回归膨胀;
+# 按约 2% 头寸惯例具名上调至 203300/124900。其余
+# 四线实测在线内不改 (counter 99596/126738、
+# settings-activity 170252、perfprobe-native 144360)。
 for spec in "counter-activity 100900" "counter-native 128600" \
-    "settings-activity 172600" "settings-native 198500" \
-    "perfprobe-activity 122000" "perfprobe-native 145100"; do
+    "settings-activity 172600" "settings-native 203300" \
+    "perfprobe-activity 124900" "perfprobe-native 145100"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4632,7 +4639,11 @@ build_verify animprobe examples/hui-animation/main.t
 # 合并 device136+137 (2026-12-26): 两增量叠加取 B 线
 # 131800 容纳合并增量 (A 线 130000 不足), 合并实测
 # 见 hui-merge136137 报告; counter-native 取 B 线 128600。
-for spec in "animprobe-activity 131800" "animprobe-native 156000"; do
+# 滚动冻结改线 (2026-12-27 帧时 B 线, 仅 animprobe-
+# native): 冻结/透镜缓存代码进动画包, 实测 156649
+# 超 649 (原头寸仅 32), 按约 2% 头寸具名上调至
+# 159800; animprobe-activity 130240 在线内不改。
+for spec in "animprobe-activity 131800" "animprobe-native 159800"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -6233,6 +6244,128 @@ print('PASS drawer-blur probe (gen-stable/glass-hit)')
 PYEOF
     echo "FAIL drawer-blur probe assertions"; cat "$TMP/hui-drawer-blur.out"; exit 1; }
 echo "PASS drawer-blur gen-stable glass-cache probe"
+
+# 滚动冻结 (2026-12-27 帧时): 栏玻璃与滚动视口分离
+# 时滚动代次变化仍命中 (旧: 每滚动帧未命中逼安卓捕获
+# 遍/原生重模糊), 压视口玻璃照旧未命中, 停滚补采样
+# 刷新代次递增后全未命中重采样; 静止透镜合成缓存
+# 命中免重算, 移位重算。旧树无 玻璃刷新代次/
+# 透镜合成次数 字段, 同探针编译失败即旧 FAIL。
+cat >"$TMP/hui-scroll-freeze.t" <<'TEOF'
+包名 探针.滚动冻结
+类 启动类
+	@静态
+	方法 打印整数(名 : 文本, 值 : 整数)
+		控制台.输出行(名 + [[=]] + 值.到文本())
+	结束 方法
+	@静态
+	方法 拷贝像素(源 : 整数[], 目标 : 整数[])
+		变量 i : 整数 = 0
+		循环(i < 取数组长度(源))
+			目标[i] = 源[i]
+			i = i + 1
+		结束 循环
+	结束 方法
+	@静态
+	方法 像素差(甲 : 整数[], 乙 : 整数[]) : 整数
+		变量 差 : 整数 = 0
+		变量 i : 整数 = 0
+		循环(i < 取数组长度(甲))
+			如果 甲[i] != 乙[i] 则
+				差 = 差 + 1
+			结束 如果
+			i = i + 1
+		结束 循环
+		返回 差
+	结束 方法
+	@静态
+	方法 绘场景(画布 : HUI光栅画布)
+		变量 笔 : HUI画笔 = HUI绘制工具.配置画笔(0XFFE53935, 12.0, 假)
+		变量 笔二 : HUI画笔 = HUI绘制工具.配置画笔(0XFF1E88E5, 12.0, 假)
+		画布.填充(主题.背景色)
+		画布.画矩形(0.0, 0.0, 411.0, 56.0, 笔)
+		画布.画矩形(0.0, 820.0, 411.0, 94.0, 笔二)
+		画布.画矩形(0.0, 200.0, 280.0, 400.0, 笔)
+		画布.画毛玻璃(0.0, 0.0, 411.0, 56.0, 0.0, 主题.玻璃模糊栏, 主题.栏背景色)
+		画布.画毛玻璃(8.0, 828.0, 395.0, 62.0, 31.0, 主题.玻璃模糊栏, 主题.浮层背景色)
+		画布.画毛玻璃(0.0, 200.0, 280.0, 400.0, 16.0, 主题.玻璃模糊栏, 主题.浮层背景色)
+	结束 方法
+	@静态
+	方法 启动方法() : 整数
+		HUI动画时钟.设置虚拟模式(真)
+		主题.设置家族(主题.HUI亮)
+		组件基类.滚动容器数 = 1
+		组件基类.滚动视口左 = 0.0
+		组件基类.滚动视口上 = 56.0
+		组件基类.滚动视口宽 = 411.0
+		组件基类.滚动视口高 = 764.0
+		变量 画布 : HUI光栅画布 = 创建 HUI光栅画布
+		画布.设置表面(411, 914, 1.0, 0, 0)
+		变量 数据 : 整数[] = 画布.取像素()
+		变量 快照 : 整数[411 * 914]
+		绘场景(画布)
+		拷贝像素(数据, 快照)
+		打印整数([[首帧未命中]], 画布.玻璃缓存未命中数)
+		变量 滚 : 整数 = 0
+		循环(滚 < 5)
+			组件基类.标记滚动变化()
+			滚 = 滚 + 1
+		结束 循环
+		绘场景(画布)
+		打印整数([[滚动后命中]], 画布.玻璃缓存命中数)
+		打印整数([[滚动后未命中]], 画布.玻璃缓存未命中数)
+		打印整数([[冻结像素差]], 像素差(快照, 数据))
+		打印整数([[冻结待刷]], 组件基类.玻璃冻结待刷 : 整数)
+		组件基类.玻璃刷新代次 = 组件基类.玻璃刷新代次 + 1
+		绘场景(画布)
+		打印整数([[补采样后未命中]], 画布.玻璃缓存未命中数)
+		打印整数([[补采样像素差]], 像素差(快照, 数据))
+		// 静止透镜: 首绘合成, 滚动后命中, 移位重算
+		画布.画液态透镜(13.0, 833.0, 128.0, 52.0, 0.25, 主题.浮层背景色, 8.0, 828.0, 395.0, 62.0)
+		组件基类.标记滚动变化()
+		绘场景(画布)
+		画布.画液态透镜(13.0, 833.0, 128.0, 52.0, 0.25, 主题.浮层背景色, 8.0, 828.0, 395.0, 62.0)
+		打印整数([[透镜合成一]], 画布.透镜合成次数)
+		打印整数([[透镜命中一]], 画布.透镜缓存命中数)
+		画布.画液态透镜(53.0, 833.0, 128.0, 52.0, 0.25, 主题.浮层背景色, 8.0, 828.0, 395.0, 62.0)
+		打印整数([[透镜移位合成]], 画布.透镜合成次数)
+		控制台.输出行([[探针=完成]])
+		返回 0
+	结束 方法
+结束 类
+TEOF
+"$BIN" build-t --linux-static "$TMP/hui-sem-stub.t" \
+    stdlib-t-hui/动画.t stdlib-t-hui/核心.t stdlib-t-hui/布局.t stdlib-t-hui/主题.t stdlib-t-hui/样式.t \
+    stdlib-t-hui/文本.t stdlib-t-hui/按钮.t stdlib-t-hui/输入.t \
+    stdlib-t-hui/选择.t stdlib-t-hui/展示.t stdlib-t-hui/滚动.t \
+    stdlib-t-hui/导航.t stdlib-t-hui/呈现.t stdlib-t-hui/语义.t \
+    stdlib-t-hui/光栅.t stdlib-t-hui/字形.t stdlib-t-hui/图片.t stdlib-t-hui/图标.t \
+    stdlib-t-hui/扩展.t \
+    "$TMP/hui-scroll-freeze.t" -o "$TMP/hui-scroll-freeze" \
+    >"$TMP/hui-scroll-freeze.build.log" 2>&1 || {
+    echo "FAIL scroll-freeze probe build"; tail -5 "$TMP/hui-scroll-freeze.build.log"; exit 1; }
+qemu-aarch64 "$TMP/hui-scroll-freeze" >"$TMP/hui-scroll-freeze.out" 2>&1 || {
+    echo "FAIL scroll-freeze probe run"; cat "$TMP/hui-scroll-freeze.out"; exit 1; }
+python3 - "$TMP/hui-scroll-freeze.out" <<'PYEOF' || {
+import sys
+kv = {}
+for ln in open(sys.argv[1], encoding='utf-8').read().splitlines():
+    if '=' in ln and ' ' not in ln:
+        k, v = ln.split('=', 1); kv[k] = v
+fails = []
+for k, w in [('首帧未命中', '3'), ('滚动后命中', '2'),
+             ('滚动后未命中', '4'), ('冻结像素差', '0'),
+             ('冻结待刷', '1'), ('补采样后未命中', '7'),
+             ('补采样像素差', '0'), ('透镜合成一', '1'),
+             ('透镜命中一', '1'), ('透镜移位合成', '2')]:
+    if kv.get(k) != w:
+        fails.append(f'{k}={kv.get(k)} want {w}')
+if fails:
+    print('FAIL scroll-freeze probe:'); [print(' -', f) for f in fails]; sys.exit(1)
+print('PASS scroll-freeze probe (bar-hit/overlap-miss/settle/lens-cache)')
+PYEOF
+    echo "FAIL scroll-freeze probe assertions"; cat "$TMP/hui-scroll-freeze.out"; exit 1; }
+echo "PASS scroll-freeze glass/lens cache probe"
 
 # 键盘面板 (2026-12-26): 点非输入区收键盘 + 导航
 # 面板展开态纵向药丸拖动液态。旧树同探针 FAIL:
