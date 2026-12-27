@@ -6504,6 +6504,24 @@ grep -q "hui glass scroll frozen activity" stdlib-t-hui/平台桥.t || {
     echo "FAIL merge139 frozen needle"; exit 1; }
 echo "PASS merge139 pending-capture priority + dual needles"
 
+# drawer-blur4 (2026-12-27 device139): 大面 80 行全
+# path=1 bmp=0x0, 捕获位图恒空。定因: 基本库
+# 位图配置.ARGB_8888 指代类静态常量 peer holder 无
+# Java 字段、静态 @code 初始化块被丢弃, 原生静态槽
+# 只读无写恒空, createBitmap(w,h,null) 返回空。
+# 修复走平台桥 @code 叶子直构。旧树源码含六处
+# 位图配置.ARGB_8888) 调用且 theme dex 无 ARGB_8888
+# 串即旧 FAIL; 新树源码零调用且 dex 含真枚举字段串。
+if grep -q "位图配置.ARGB_8888)" stdlib-t-hui/平台桥.t; then
+    echo "FAIL drawer-blur4 platform bridge reads null config constant"; exit 1; fi
+grep -q "Bitmap.Config.ARGB_8888" stdlib-t-hui/平台桥.t || {
+    echo "FAIL drawer-blur4 bitmap leaf needle"; exit 1; }
+if [ -f "$TMP/theme-activity.dex" ]; then
+    grep -aq "ARGB_8888" "$TMP/theme-activity.dex" || {
+        echo "FAIL drawer-blur4 activity dex missing ARGB_8888 field"; exit 1; }
+fi
+echo "PASS drawer-blur4 bitmap config leaf (capture bitmap non-null path)"
+
 # 键盘面板 (2026-12-26): 点非输入区收键盘 + 导航
 # 面板展开态纵向药丸拖动液态。旧树同探针 FAIL:
 # 核心无点非输入区收键盘 (编译未定义符号), 面板
