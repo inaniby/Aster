@@ -159,125 +159,92 @@
 @禁止创建对象
 类 按键代码
 	@静态
-	常量 A : 整数?
+	常量 A : 整数? = code android.view.KeyEvent.KEYCODE_A
 
 	@静态
-	常量 B : 整数?
+	常量 B : 整数? = code android.view.KeyEvent.KEYCODE_B
 
 	@静态
-	常量 C : 整数?
+	常量 C : 整数? = code android.view.KeyEvent.KEYCODE_C
 
 	@静态
-	常量 D : 整数?
+	常量 D : 整数? = code android.view.KeyEvent.KEYCODE_D
 
 	@静态
-	常量 E : 整数?
+	常量 E : 整数? = code android.view.KeyEvent.KEYCODE_E
 
 	@静态
-	常量 F : 整数?
+	常量 F : 整数? = code android.view.KeyEvent.KEYCODE_F
 
 	@静态
-	常量 G : 整数?
+	常量 G : 整数? = code android.view.KeyEvent.KEYCODE_G
 
 	@静态
-	常量 H : 整数?
+	常量 H : 整数? = code android.view.KeyEvent.KEYCODE_H
 
 	@静态
-	常量 I : 整数?
+	常量 I : 整数? = code android.view.KeyEvent.KEYCODE_I
 
 	@静态
-	常量 J : 整数?
+	常量 J : 整数? = code android.view.KeyEvent.KEYCODE_J
 
 	@静态
-	常量 K : 整数?
+	常量 K : 整数? = code android.view.KeyEvent.KEYCODE_K
 
 	@静态
-	常量 L : 整数?
+	常量 L : 整数? = code android.view.KeyEvent.KEYCODE_L
 
 	@静态
-	常量 M : 整数?
+	常量 M : 整数? = code android.view.KeyEvent.KEYCODE_M
 
 	@静态
-	常量 N : 整数?
+	常量 N : 整数? = code android.view.KeyEvent.KEYCODE_N
 
 	@静态
-	常量 O : 整数?
+	常量 O : 整数? = code android.view.KeyEvent.KEYCODE_O
 
 	@静态
-	常量 P : 整数?
+	常量 P : 整数? = code android.view.KeyEvent.KEYCODE_P
 
 	@静态
-	常量 Q : 整数?
+	常量 Q : 整数? = code android.view.KeyEvent.KEYCODE_Q
 
 	@静态
-	常量 R : 整数?
+	常量 R : 整数? = code android.view.KeyEvent.KEYCODE_R
 
 	@静态
-	常量 S : 整数?
+	常量 S : 整数? = code android.view.KeyEvent.KEYCODE_S
 
 	@静态
-	常量 T : 整数?
+	常量 T : 整数? = code android.view.KeyEvent.KEYCODE_T
 
 	@静态
-	常量 U : 整数?
+	常量 U : 整数? = code android.view.KeyEvent.KEYCODE_U
 
 	@静态
-	常量 V : 整数?
+	常量 V : 整数? = code android.view.KeyEvent.KEYCODE_V
 
 	@静态
-	常量 W : 整数?
+	常量 W : 整数? = code android.view.KeyEvent.KEYCODE_W
 
 	@静态
-	常量 X : 整数?
+	常量 X : 整数? = code android.view.KeyEvent.KEYCODE_X
 
 	@静态
-	常量 Y : 整数?
+	常量 Y : 整数? = code android.view.KeyEvent.KEYCODE_Y
 
 	@静态
-	常量 Z : 整数?
+	常量 Z : 整数? = code android.view.KeyEvent.KEYCODE_Z
 
 	@静态
-	常量 CTRL_左 : 整数?
+	常量 CTRL_左 : 整数? = code android.view.KeyEvent.KEYCODE_CTRL_LEFT
 
 	@静态
-	常量 CTRL_右 : 整数?
+	常量 CTRL_右 : 整数? = code android.view.KeyEvent.KEYCODE_CTRL_RIGHT
 
 	@静态
-	常量 回车 : 整数?
+	常量 回车 : 整数? = code android.view.KeyEvent.KEYCODE_ENTER
 
-	@code
-	static {
-		#A = android.view.KeyEvent.KEYCODE_A;
-		#B = android.view.KeyEvent.KEYCODE_B;
-		#C = android.view.KeyEvent.KEYCODE_C;
-		#D = android.view.KeyEvent.KEYCODE_D;
-		#E = android.view.KeyEvent.KEYCODE_E;
-		#F = android.view.KeyEvent.KEYCODE_F;
-		#G = android.view.KeyEvent.KEYCODE_G;
-		#H = android.view.KeyEvent.KEYCODE_H;
-		#I = android.view.KeyEvent.KEYCODE_I;
-		#J = android.view.KeyEvent.KEYCODE_J;
-		#K = android.view.KeyEvent.KEYCODE_K;
-		#L = android.view.KeyEvent.KEYCODE_L;
-		#M = android.view.KeyEvent.KEYCODE_M;
-		#N = android.view.KeyEvent.KEYCODE_N;
-		#O = android.view.KeyEvent.KEYCODE_O;
-		#P = android.view.KeyEvent.KEYCODE_P;
-		#Q = android.view.KeyEvent.KEYCODE_Q;
-		#R = android.view.KeyEvent.KEYCODE_R;
-		#S = android.view.KeyEvent.KEYCODE_S;
-		#T = android.view.KeyEvent.KEYCODE_T;
-		#U = android.view.KeyEvent.KEYCODE_U;
-		#V = android.view.KeyEvent.KEYCODE_V;
-		#W = android.view.KeyEvent.KEYCODE_W;
-		#X = android.view.KeyEvent.KEYCODE_X;
-		#Y = android.view.KeyEvent.KEYCODE_Y;
-		#Z = android.view.KeyEvent.KEYCODE_Z;
-		#CTRL_左 = android.view.KeyEvent.KEYCODE_CTRL_LEFT;
-		#CTRL_右 = android.view.KeyEvent.KEYCODE_CTRL_RIGHT;
-		#回车 = android.view.KeyEvent.KEYCODE_ENTER;
-	}
-	@end
 结束 类
 
 

@@ -30128,6 +30128,27 @@ static std::vector<P7Peer> p7DerivePeers(
                     if (deltaOut && rewritten > before)
                         rewrittenIndices.insert(fi);
                 }
+                // Static-field initializer code expressions
+                // (`常量 X: T? = code Java表达式`, 2026-12-27
+                // static-const fix): the placeholder call sits
+                // in the global's initExpr, not in any function
+                // body, so the site scan above never sees it
+                // and the glue was dropped ("found no
+                // placeholder call site"), leaving the native
+                // global zero/null forever. Rewrite globals
+                // too; a static initializer has no self and
+                // no captures, so an empty Function suffices.
+                {
+                    Function noFn;
+                    for (auto& global : result.globals) {
+                        if (global.initExpr)
+                            rewritten += p7RewriteExpr(
+                                global.initExpr, glue, noFn);
+                        rewritten += p7RewriteList(
+                            global.runtimeInitStatements, glue,
+                            noFn);
+                    }
+                }
                 if (rewritten > 0 && glue.packReturn) {
                     conversionExternals.insert(
                         "__aster_cn_t_pack_get");
@@ -33235,6 +33256,11 @@ static std::string p7PeerBootstrap(
     // capture (P7g), not only by string duplication.
     out += "extern fn td_alloc(size: i64) : ptr;\n";
     out += "extern fn td_task_is_ui_thread() : i32;\n";
+    // Deferred JNI static initializers: forwarding entries
+    // flush them before user code runs. The wrapper
+    // p7_run_deferred_static_inits is defined in the main
+    // bootstrap ahead of this peer section (same TU), so no
+    // extern declaration here -- it would duplicate.
     // P7e lowering-defined primitives the bootstrap references:
     // pending-exception slot + by-name event registry.
     out += "extern fn __aster_cn_t_exc_set(obj: ptr) : void;\n"
@@ -33904,6 +33930,10 @@ fn p7_string_dup(env: ptr, str_obj: ptr) : ptr {
             for (size_t i = 0; i < pm.astParams.size(); ++i)
                 out += ", a" + std::to_string(i) + ": " + pm.astParams[i];
             out += ") : " + pm.astRet + " {\n";
+            // Java->native entry: deferred JNI static
+            // initializers run before user code (once; the
+            // runner guards reentry and completion).
+            out += "    p7_run_deferred_static_inits(env);\n";
             // Java->native entry: self and reference arguments
             // are real jobjects; note them so a later
             // Context-family pack / conversion may probe them
@@ -41288,6 +41318,36 @@ fn p4_install_root_insets(env: ptr, activity: ptr, view: ptr) : void {
     }
     p4_show_log("p4 layout root insets listener installed");
 }
+// Deferred static-field initializers (2026-12-27 static-const
+// device round): a static field whose initializer reaches JNI
+// glue (`常量 X: T? = code Java表达式`, or a .t method that
+// does) cannot run from __aster_init -- INIT_ARRAY runs at
+// dlopen, before JNI_OnLoad and before any env capture, so
+// p7_env_current() is null and every glue call answered
+// zero/null into the native global (83 基本库 constants read
+// null/0 on device, `p7 leaf ...: no JNIEnv` x83 in logcat).
+// build-t-apk groups such owners into deferred init functions
+// behind __aster_cn_run_deferred_static_inits (always defined,
+// empty when none); this wrapper captures env/vm if this entry
+// is the first to see them, then runs the deferred inits once.
+// Called from p4_capture_activity (both carriers, before
+// 创建完毕) and from every Java->native forwarding entry, so
+// peer-first entries (Application/Service/receiver methods)
+// also initialize before user code reads a constant.
+extern fn __aster_cn_run_deferred_static_inits() : void;
+fn p7_run_deferred_static_inits(env: ptr) : void {
+    let z: ptr = 0;
+    if (env == z) { return; }
+    if (g_p4_env == z) { g_p4_env = env; }
+    if (g_p4_vm == z) {
+        let get_vm: fn(ptr, ptr) : i32 = p4_fn(env, 1752);
+        let vm_slot: ptr = 0;
+        let r: i32 = get_vm(env, ptr(&vm_slot));
+        if (r == 0) { g_p4_vm = vm_slot; }
+        let bad_vm: i32 = p4_check(env);
+    }
+    __aster_cn_run_deferred_static_inits();
+}
 // Capture the Activity as a GLOBAL ref (NewGlobalRef, offset
 // 168) plus the JavaVM (GetJavaVM, offset 1752). The jobject
 // handed to n0 is a local ref: it dies when
@@ -41303,7 +41363,7 @@ fn p4_install_root_insets(env: ptr, activity: ptr, view: ptr) : void {
 fn p4_capture_activity(env: ptr, activity: ptr) : void {
     let z: ptr = 0;
     g_p4_env = env;
-    if (env == z || activity == z) { return; }
+    if (env == z) { return; }
     if (g_p4_vm == z) {
         let get_vm: fn(ptr, ptr) : i32 = p4_fn(env, 1752);
         let vm_slot: ptr = 0;
@@ -41311,23 +41371,41 @@ fn p4_capture_activity(env: ptr, activity: ptr) : void {
         if (r == 0) { g_p4_vm = vm_slot; }
         let bad_vm: i32 = p4_check(env);
     }
-    let global: ptr = p7_global_ref(env, activity);
-    if (global == z) {
-        p4_show_log("p4 show: activity global ref FAILED, keeping local ref");
-        if (g_p4_activity == z) {
-            g_p4_activity = p7_note_known_ref(activity);
+    // Capture the Activity BEFORE flushing deferred JNI static
+    // initializers: on the native carrier the flush runs from
+    // ANativeActivity_onCreate, whose env FindClass uses the
+    // system loader and cannot see app peer classes, so
+    // p7_register_common falls back to p4_find_class_via_loader,
+    // which needs g_p4_activity. Flushing first (98e1e70) made
+    // every register fail on native (class-binary log per leaf,
+    // constants stayed null/0, device 2026-12-27 native 0/83
+    // while activity 77/83); the activity carrier masked it
+    // because n0's env carries the app loader.
+    if (activity != z) {
+        let global: ptr = p7_global_ref(env, activity);
+        if (global == z) {
+            p4_show_log("p4 show: activity global ref FAILED, keeping local ref");
+            if (g_p4_activity == z) {
+                g_p4_activity = p7_note_known_ref(activity);
+            }
+        } else {
+            let old_activity: ptr = g_p4_activity;
+            g_p4_activity = global;
+            if (old_activity != z) {
+                // Release the previous capture's acquisition (a
+                // local-ref fallback is not cache-owned and is
+                // left alone; a same-Activity recapture nets
+                // zero).
+                let rel: i32 =
+                    p7_release_global_ref(env, old_activity);
+            }
+            p4_show_log("p4 show: activity captured as global ref");
         }
-        return;
     }
-    let old_activity: ptr = g_p4_activity;
-    g_p4_activity = global;
-    if (old_activity != z) {
-        // Release the previous capture's acquisition (a
-        // local-ref fallback is not cache-owned and is left
-        // alone; a same-Activity recapture nets zero).
-        let rel: i32 = p7_release_global_ref(env, old_activity);
-    }
-    p4_show_log("p4 show: activity captured as global ref");
+    // Env/vm/activity are captured: deferred JNI static
+    // initializers run now, before 创建完毕 or any user code
+    // reads a constant.
+    p7_run_deferred_static_inits(env);
 }
 fn p4_show_text(text: ptr) : void {
     // The shown verdict text itself goes to test-log.txt, so a
@@ -44230,26 +44308,103 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
     // owner's init, fields and strings prune together. The
     // semantic deviation is the R1(b) one: a dead class's
     // static initializer side effects no longer run at load.
+    //
+    // Deferred JNI initializers (2026-12-27 static-const
+    // device round, 0/83): an owner whose initializer reaches
+    // JNI glue -- inline `= code Java表达式` lowered to a
+    // p7_leaf_* call, or a .t method that reaches one -- cannot
+    // run from __aster_init at all. INIT_ARRAY runs at dlopen,
+    // before JNI_OnLoad and before any env capture, so
+    // p7_env_current() is null and the glue answered zero/null
+    // into the native global (logcat `p7 leaf ...: no JNIEnv`
+    // x83; DEX carried SDK_INT/CHINESE, .t read 0/null).
+    // Such owners get no load-time dispatcher; their init fn
+    // is listed in __aster_cn_run_deferred_static_inits,
+    // weak-called there (dead owners still prune; the
+    // fixpoint roots kept owners exactly as before), and the
+    // bootstrap wrapper p7_run_deferred_static_inits runs it
+    // once env/vm are captured -- p4_capture_activity (both
+    // carriers, before 创建完毕) and every Java->native
+    // forwarding entry. A 文本 field whose glue still answers
+    // null coalesces to "" (a null 文本 passed onward NPE'd
+    // the probe's log leaf and the line vanished). Stray
+    // non-field globals with a JNI initializer defer the same
+    // way, rooted outright (no owner for the fixpoint to
+    // scan). --no-gc-sections groups only the deferred
+    // owners; native-only initializers keep load order there.
     std::map<std::string,std::string> staticInitByOwner;
-    if(!noGcSections){
-        // Phase 4: single pass. The original rescanned all
-        // globals per owner (owners x 34k prefix checks with a
-        // fresh prefix string per global) and inserted each
-        // dispatcher into the globals vector (O(n) memmove per
-        // owner). Collect per-owner field indices first, build
-        // the init functions, then rebuild the globals vector
-        // once with dispatchers at the same positions.
+    std::vector<std::string> strayDeferredInits;
+    {
+        // Does this expression/statement/function reach JNI
+        // glue? Direct p7_* calls (leaf/peer/create/register
+        // glue all need an env) plus the object-to-text
+        // conversion; transitively through program functions.
+        std::unordered_map<std::string,size_t> fnByName;
+        for(size_t i=0;i<result.functions.size();++i)
+            fnByName.emplace(result.functions[i].name,i);
+        std::unordered_map<std::string,char> fnJniMemo;
+        std::function<bool(const Expr*)> exprJni;
+        std::function<bool(const std::vector<Stmt>&)> stmtsJni;
+        std::function<bool(const std::string&)> fnJni =
+            [&](const std::string& name)->bool{
+            if(name.rfind("p7_",0)==0||
+               name=="__aster_cn_t_object_to_text")
+                return true;
+            auto memo=fnJniMemo.find(name);
+            if(memo!=fnJniMemo.end())return memo->second!=0;
+            auto it=fnByName.find(name);
+            if(it==fnByName.end())return false;
+            fnJniMemo[name]=0;  // cycle guard
+            bool hit=stmtsJni(result.functions[it->second].body);
+            fnJniMemo[name]=hit?1:0;
+            return hit;
+        };
+        exprJni=[&](const Expr* e)->bool{
+            if(!e)return false;
+            if(e->k==Expr::Call&&fnJni(e->name))return true;
+            if(exprJni(e->a.get())||exprJni(e->b.get()))
+                return true;
+            for(const auto& arg:e->args)
+                if(exprJni(arg.get()))return true;
+            return false;
+        };
+        stmtsJni=[&](const std::vector<Stmt>& body)->bool{
+            for(const auto& st:body){
+                if(exprJni(st.expr.get())||
+                   exprJni(st.idx.get()))return true;
+                for(const auto& ce:st.caseExprs)
+                    if(exprJni(ce.get()))return true;
+                if(stmtsJni(st.thenBody)||
+                   stmtsJni(st.elseBody)||
+                   stmtsJni(st.forInit)||
+                   stmtsJni(st.forStep))return true;
+                for(const auto& cb:st.caseBodies)
+                    if(stmtsJni(cb))return true;
+            }
+            return false;
+        };
+        auto globalJni=[&](const Global& g)->bool{
+            return exprJni(g.initExpr.get())||
+                   stmtsJni(g.runtimeInitStatements);
+        };
         const std::string kField="__aster_cn_static_field_";
         std::map<std::string,size_t> ownerFirst;
         std::vector<std::string> ownerOrder;
         std::map<std::string,std::vector<size_t>> ownerFields;
+        std::vector<size_t> strayFields;
         for(size_t gi=0;gi<result.globals.size();++gi){
             const auto& g=result.globals[gi];
             if(g.external||!g.runtimeInit)continue;
-            if(g.name.rfind(kField,0)!=0)continue;
+            if(g.name.rfind(kField,0)!=0){
+                if(globalJni(g))strayFields.push_back(gi);
+                continue;
+            }
             std::string rest=g.name.substr(kField.size());
             size_t cut=rest.find('_');
-            if(cut==std::string::npos)continue;
+            if(cut==std::string::npos){
+                if(globalJni(g))strayFields.push_back(gi);
+                continue;
+            }
             std::string owner=rest.substr(0,cut);
             if(!ownerFirst.count(owner)){
                 ownerFirst[owner]=gi;
@@ -44257,14 +44412,15 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             }
             ownerFields[owner].push_back(gi);
         }
-        std::map<size_t,Global> dispatchAt;
-        for(const std::string& owner:ownerOrder){
-            std::string initFn="__aster_cn_init_static_"+owner;
-            staticInitByOwner[owner]=initFn;
+        std::vector<std::string> deferredInits;
+        bool needEmptyText=false;
+        auto buildInitFn=[&](const std::string& initFn,
+                             const std::vector<size_t>& fields){
             Function fn;fn.name=initFn;fn.external=false;
             fn.retType=Ty::Void;
-            for(size_t gi:ownerFields[owner]){
+            for(size_t gi:fields){
                 auto& g=result.globals[gi];
+                bool textField=g.ty.isString;
                 if(!g.runtimeInitStatements.empty()){
                     for(auto& statement:g.runtimeInitStatements)
                         fn.body.push_back(std::move(statement));
@@ -44274,12 +44430,46 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
                     st.expr=std::move(g.initExpr);
                     fn.body.push_back(std::move(st));
                 }
+                if(textField){
+                    // Null 文本 coalesces to "" (see above).
+                    needEmptyText=true;
+                    Stmt ifs(Stmt::If);
+                    E cond(new Expr(Expr::Eq));
+                    E var(new Expr(Expr::Var));var->name=g.name;
+                    cond->a=std::move(var);
+                    cond->b=E(new Expr(Expr::Num,0));
+                    ifs.expr=std::move(cond);
+                    Stmt st(Stmt::Assign);st.name=g.name;
+                    E empty(new Expr(Expr::String));
+                    empty->name="__aster_cn_empty_text";
+                    empty->isStringValue=true;
+                    st.expr=std::move(empty);
+                    ifs.thenBody.push_back(std::move(st));
+                    fn.body.push_back(std::move(ifs));
+                }
                 g.runtimeInit=false;
             }
             Stmt r(Stmt::Return);
             fn.body.push_back(std::move(r));
             result.functions.push_back(std::move(fn));
             gcWeak.push_back(initFn);
+        };
+        std::map<size_t,Global> dispatchAt;
+        size_t groupedOwners=0;
+        for(const std::string& owner:ownerOrder){
+            bool deferred=false;
+            for(size_t gi:ownerFields[owner])
+                if(globalJni(result.globals[gi]))
+                    deferred=true;
+            if(noGcSections&&!deferred)continue;
+            ++groupedOwners;
+            std::string initFn="__aster_cn_init_static_"+owner;
+            staticInitByOwner[owner]=initFn;
+            buildInitFn(initFn,ownerFields[owner]);
+            if(deferred){
+                deferredInits.push_back(initFn);
+                continue;  // no load-time dispatcher
+            }
             // Dispatcher global at the owner's first field.
             Global dispatch;
             dispatch.name="__aster_cn_static_dispatch_"+owner;
@@ -44310,6 +44500,79 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             dispatchAt.emplace(ownerFirst[owner],
                                std::move(dispatch));
         }
+        for(size_t gi:strayFields){
+            std::string initFn="__aster_cn_init_deferred_"+
+                std::to_string(deferredInits.size());
+            buildInitFn(initFn,std::vector<size_t>{gi});
+            deferredInits.push_back(initFn);
+            strayDeferredInits.push_back(initFn);
+        }
+        if(needEmptyText){
+            Global empty;
+            empty.name="__aster_cn_empty_text";
+            empty.isString=true;
+            empty.align=1;
+            empty.rawData.push_back(0);
+            result.globals.push_back(std::move(empty));
+        }
+        // Deferred runner: always defined (the bootstrap
+        // wrapper calls it unconditionally), once-only, weak
+        // per-init calls so dead owners prune. The done flag
+        // is set before the calls: a leaf that reenters a
+        // forwarding entry flushes into the guard, not into a
+        // second run.
+        {
+            Global done;
+            done.name="__aster_cn_deferred_static_done";
+            done.ty=Ty::I32;done.align=4;
+            result.globals.push_back(std::move(done));
+            Function runner;
+            runner.name="__aster_cn_run_deferred_static_inits";
+            runner.external=false;
+            runner.retType=Ty::Void;
+            Stmt ifs(Stmt::If);
+            E cond(new Expr(Expr::Ne));
+            E var(new Expr(Expr::Var));
+            var->name="__aster_cn_deferred_static_done";
+            cond->a=std::move(var);
+            cond->b=E(new Expr(Expr::Num,0));
+            ifs.expr=std::move(cond);
+            ifs.thenBody.push_back(Stmt(Stmt::Return));
+            runner.body.push_back(std::move(ifs));
+            Stmt mark(Stmt::Assign);
+            mark.name="__aster_cn_deferred_static_done";
+            mark.expr=E(new Expr(Expr::Num,1));
+            runner.body.push_back(std::move(mark));
+            for(size_t i=0;i<deferredInits.size();++i){
+                std::string local="f_"+std::to_string(i);
+                Stmt let(Stmt::Let);let.name=local;let.ty=Ty::Ptr;
+                let.isPtr=true;let.isFunc=true;
+                let.funcSig.ret=Ty::Void;
+                E addr(new Expr(Expr::Var));
+                addr->name=deferredInits[i];
+                let.expr=std::move(addr);
+                runner.body.push_back(std::move(let));
+                Stmt zlet(Stmt::Let);
+                zlet.name="z_"+std::to_string(i);zlet.ty=Ty::Ptr;
+                zlet.isPtr=true;
+                zlet.expr=E(new Expr(Expr::Num,0));
+                runner.body.push_back(std::move(zlet));
+                Stmt callIf(Stmt::If);
+                E ne(new Expr(Expr::Ne));
+                E fv(new Expr(Expr::Var));fv->name=local;
+                E zv(new Expr(Expr::Var));
+                zv->name="z_"+std::to_string(i);
+                ne->a=std::move(fv);ne->b=std::move(zv);
+                callIf.expr=std::move(ne);
+                Stmt call(Stmt::Expr);
+                E ce(new Expr(Expr::Call));ce->name=local;
+                call.expr=std::move(ce);
+                callIf.thenBody.push_back(std::move(call));
+                runner.body.push_back(std::move(callIf));
+            }
+            runner.body.push_back(Stmt(Stmt::Return));
+            result.functions.push_back(std::move(runner));
+        }
         if(!dispatchAt.empty()){
             std::vector<Global> rebuilt;
             rebuilt.reserve(result.globals.size()+
@@ -44322,10 +44585,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             }
             result.globals=std::move(rebuilt);
         }
-        if(!ownerOrder.empty())
+        if(groupedOwners>0||!deferredInits.empty())
             std::cerr<<"aster build-t-apk: static-init grouped "
-                        "by owner ("<<ownerOrder.size()
-                     <<" owner(s), weak-called)\n";
+                        "by owner ("<<groupedOwners
+                     <<" owner(s), "<<deferredInits.size()
+                     <<" deferred JNI init(s), weak-called)\n";
     }
     tapkTimer.mark("static-init-group");
     if(fnHashes.size()==bootstrapFnEnd)
@@ -44828,6 +45092,11 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         for(const auto& global:result.globals)
             if(global.name.rfind("__aster_cn_style_id_",0)==0)
                 gcKeepBase.push_back(global.name);
+        // Stray deferred JNI initializers (no owner for the
+        // static-init fixpoint scan): root outright, the
+        // runner weak-calls them.
+        for(const auto& init:strayDeferredInits)
+            gcKeepBase.push_back(init);
         // Deep-gc fixpoint (2026-12-13): peer registration is
         // lazy, so which peers exist is decided by reachability
         // from both sides at once. Native gc-sections keeps
