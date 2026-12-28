@@ -1627,6 +1627,7 @@
 	public static boolean huiGlassFrozenNativeLogged = false;
 	public static boolean huiFrameRoute2Logged = false;
 	public static int huiNativeRouteDiagCount = 0;
+	public static int huiFrameDecompDiagCount = 0;
 	public static boolean huiLensLogged = false;
 	public static boolean huiLensSnapLogged = false;
 	// IME inset (device81): targetSdk 35 edge-to-edge 下

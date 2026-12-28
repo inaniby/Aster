@@ -925,6 +925,10 @@ grep -q "td_hui_native_row_copy" src/ir/t_lowering.cpp || {
     echo "FAIL frame9 row copy primitive not lowered (device148)"; exit 1; }
 grep -q "hui frame decomp" stdlib-t-hui/平台桥.t || {
     echo "FAIL frame9 frame decomp log missing (device148)"; exit 1; }
+# device149 首判 decomp 零行: @code 计数器未声明被
+# 静默丢弃, 声明+使用须两处都在。
+[ "$(grep -c huiFrameDecompDiagCount stdlib-t-hui/平台桥.t)" -ge 3 ] || {
+    echo "FAIL frame9 decomp counter undeclared (device149)"; exit 1; }
 echo "PASS frame9 clip-skip + row-copy pasteback + frame decomp (device148)"
 
 # 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
