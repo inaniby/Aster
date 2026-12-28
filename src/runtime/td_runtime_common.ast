@@ -16,6 +16,7 @@
 // with single-batch functions.
 
 extern fn td_log(is_warn: i32, msg: ptr) : void;
+extern fn td_rt_log_print_fn() : ptr;
 extern fn td_jni_env() : ptr;
 extern fn td_activity_jobject() : ptr;
 extern fn td_jni_is_same_object(env: ptr, a: ptr, b: ptr) : i32;
