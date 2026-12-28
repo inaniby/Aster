@@ -18197,10 +18197,15 @@ static void tNativePluginInject(aster::TProgram& merged,
 // ---- 构建任务扩展点（op build_task，宿主任务图锚点）-----------
 // 清单声明任务 id/标题/锚点/depends_on/inputs/outputs/
 // on_failure（宿主排图与批准，编译器不解析清单）；执行时宿主
-// 以 build_task 调用，参数结构化如下。锚点 v1 两真实边界：
-// before_compile（aster 调用前）/ after_package（产物生成后、
-// 安装前），作者以 任务.锚点 分发。写文件限声明 outputs 由
-// 宿主越界具名拒绝，插件侧经 插件工具 写工作区文本。
+// 以 build_task 调用，参数结构化如下。锚点：before_compile
+// （aster 调用前）/ after_lower（解析+降低+绑定消费后）/
+// after_resources（清单与资源编译后）/ after_dex（最终 DEX
+// 发射后）/ before_package（DEX+.so+资源定版、打包签名前，
+// 写 build/stage-assets/ 下声明 outputs 的文件进 APK assets/）
+// / after_package（产物生成后、安装前），作者以 任务.锚点
+// 分发，阶段计数见 任务.源文件数量 等字段（非该锚点为 0）。
+// 写文件限声明 outputs 由宿主越界具名拒绝，插件侧经
+// 插件工具 写工作区文本。
 
 类 原生插件路径列表
     变量 列表 : 文本
@@ -18274,6 +18279,17 @@ static void tNativePluginInject(aster::TProgram& merged,
     变量 输入数量 : 整数
     变量 输出列表 : 文本
     变量 输出数量 : 整数
+    // 阶段上下文（细锚点，宿主 stage 对象）：对应锚点才有值，
+    // 其余锚点为 0。before_package 的 原生库字节数/Dex字节数
+    // 是打包前最终值，可作体积门禁（返回 失败 停链）。
+    变量 源文件数量 : 整数
+    变量 类数量 : 整数
+    变量 函数数量 : 整数
+    变量 资源数量 : 整数
+    变量 权限数量 : 整数
+    变量 Dex文件数量 : 整数
+    变量 Dex字节数 : 整数
+    变量 原生库字节数 : 整数
     变量 设置 : 插件设置 = 空
 
     @静态
@@ -18314,6 +18330,25 @@ static void tNativePluginInject(aster::TProgram& merged,
         变量 输出 : 原生插件路径列表 = 原生插件路径列表.解析(对象.取原文([[outputs]]), [[outputs]])
         结果.输出列表 = 输出.列表
         结果.输出数量 = 输出.数量
+        变量 阶段原文 : 文本 = 对象.取原文([[stage]])
+        如果 阶段原文 != [[]] 则
+            变量 阶段 : 原生插件JSON对象 = 原生插件JSON对象.解析(阶段原文, [[参数 JSON 无效：stage ]])
+            如果 阶段.错误 != [[]] 则
+                原生插件抛出(阶段.错误)
+                返回 结果
+            结束 如果
+            结果.源文件数量 = 阶段.取整数([[source_files]], 0)
+            结果.类数量 = 阶段.取整数([[classes]], 0)
+            如果 结果.类数量 == 0 则
+                结果.类数量 = 阶段.取整数([[dex_classes]], 0)
+            结束 如果
+            结果.函数数量 = 阶段.取整数([[functions]], 0)
+            结果.资源数量 = 阶段.取整数([[resources]], 0)
+            结果.权限数量 = 阶段.取整数([[permissions]], 0)
+            结果.Dex文件数量 = 阶段.取整数([[dex_files]], 0)
+            结果.Dex字节数 = 阶段.取整数([[dex_bytes]], 0)
+            结果.原生库字节数 = 阶段.取整数([[so_bytes]], 0)
+        结束 如果
         结果.设置 = 插件设置.从原文(对象.取原文([[settings]]))
         返回 结果
     结束 方法
@@ -20012,6 +20047,141 @@ struct TApkTimer {
         std::fprintf(stderr,"aster timing-lap: %-20s %9.1f ms (since stage start)\n",stage,ms);
     }
 };
+// Build stage hooks (--stage-hooks, 2026-12-27, TieHuxer build-task
+// fine anchors): the host declares which pipeline anchors pause the
+// build; at each declared anchor aster prints one event line to
+// stderr and blocks reading one ack line from stdin:
+//   aster stage-hook: {"anchor":"after_dex","context":{...}}
+//   <- "continue" | "continue {\"assets_dir\":\"<abs dir>\"}"
+//      (before_package only) | "fail <message>"
+// EOF or a malformed ack aborts by name (fail closed, never a
+// silent continue). Undeclared anchors cost one set lookup; with
+// no --stage-hooks the pipeline is byte-identical. Anchor order
+// is pipeline order: after_lower (parse+lower+binding consumed)
+// -> after_resources (manifest decl + app resources compiled)
+// -> after_dex (final DEX emitted) -> before_package (DEX + .so
+// + resources final, before package+sign; the ack may name an
+// assets_dir whose files enter the APK under assets/).
+struct StageHooks {
+    std::set<std::string> anchors;
+    bool wanted(const char* anchor) const {
+        return anchors.count(anchor)!=0;
+    }
+    // Returns the ack's assets_dir ("" when none). Throws Error
+    // naming the anchor on fail/EOF/malformed ack.
+    std::string fire(const char* anchor,
+                     const std::string& contextJson) const {
+        if(!wanted(anchor))return "";
+        std::fprintf(stderr,
+            "aster stage-hook: {\"anchor\":\"%s\",\"context\":%s}\n",
+            anchor,contextJson.c_str());
+        std::fflush(stderr);
+        std::string line;
+        if(!std::getline(std::cin,line))
+            throw Error(std::string("build-t-apk: stage hook ")+
+                anchor+" ack missing (stdin EOF); aborting "+
+                "instead of continuing unacknowledged");
+        if(!line.empty()&&line.back()=='\r')line.pop_back();
+        if(line.rfind("fail",0)==0){
+            std::string msg=line.size()>5?line.substr(5):"";
+            throw Error(std::string("build-t-apk: stage hook ")+
+                anchor+" refused by host"+
+                (msg.empty()?"":": "+msg));
+        }
+        if(line!="continue"&&line.rfind("continue ",0)!=0)
+            throw Error(std::string("build-t-apk: stage hook ")+
+                anchor+" malformed ack '"+line+
+                "' (want continue/fail)");
+        std::string assetsDir;
+        const std::string key="\"assets_dir\"";
+        size_t at=line.find(key);
+        if(at!=std::string::npos){
+            size_t colon=line.find(':',at+key.size());
+            size_t quote=colon==std::string::npos
+                ?std::string::npos:line.find('"',colon);
+            if(quote==std::string::npos)
+                throw Error(std::string("build-t-apk: stage hook ")+
+                    anchor+" malformed assets_dir in ack");
+            for(size_t i=quote+1;i<line.size();++i){
+                char c=line[i];
+                if(c=='\\'&&i+1<line.size()){
+                    char n=line[++i];
+                    if(n=='n')assetsDir+='\n';
+                    else if(n=='t')assetsDir+='\t';
+                    else assetsDir+=n;
+                }else if(c=='"'){
+                    break;
+                }else assetsDir+=c;
+            }
+            if(std::string(anchor)!="before_package")
+                throw Error(std::string("build-t-apk: stage hook ")+
+                    anchor+" ack carries assets_dir; only "+
+                    "before_package may inject assets");
+        }
+        std::fprintf(stderr,"aster stage-hook: %s acknowledged\n",
+                     anchor);
+        return assetsDir;
+    }
+};
+// before_package assets injection: every regular file under dir
+// (recursive, sorted) enters the APK as assets/<relative path>.
+// Caps and collisions refuse by name; a missing dir is a named
+// error too (the host acked a dir it did not create).
+inline void stageHookCollectAssets(
+        const std::string& dir,
+        std::vector<ApkExtras::ExtraEntry>* extras) {
+    namespace fs=std::filesystem;
+    std::error_code ec;
+    if(!fs::is_directory(dir,ec))
+        throw Error("build-t-apk: stage hook before_package assets_dir is not a directory: "+dir);
+    std::vector<std::pair<std::string,std::string>> files;
+    for(auto it=fs::recursive_directory_iterator(dir,ec);
+        !ec&&it!=fs::recursive_directory_iterator();
+        it.increment(ec)){
+        if(!it->is_regular_file(ec))continue;
+        std::string rel=fs::relative(it->path(),dir,ec).string();
+        if(ec)break;
+        files.push_back({rel,it->path().string()});
+    }
+    if(ec)
+        throw Error("build-t-apk: stage hook before_package cannot scan assets_dir "+dir+": "+
+                    ec.message());
+    std::sort(files.begin(),files.end());
+    if(files.size()>256)
+        throw Error("build-t-apk: stage hook before_package assets_dir has "+std::to_string(files.size())+
+                    " files (cap 256)");
+    std::set<std::string> taken;
+    for(const auto& extra:*extras)taken.insert(extra.path);
+    uint64_t total=0;
+    for(const auto& file:files){
+        const std::string& rel=file.first;
+        if(rel.empty()||rel[0]=='/'||
+           rel.find("..")!=std::string::npos||
+           rel.find('\\')!=std::string::npos)
+            throw Error("build-t-apk: stage hook before_package asset path refused: "+rel);
+        std::string entry="assets/"+rel;
+        if(taken.count(entry))
+            throw Error("build-t-apk: stage hook before_package asset collides with a packaged entry: "+
+                        entry);
+        std::ifstream in(file.second,std::ios::binary);
+        if(!in)
+            throw Error("build-t-apk: stage hook before_package cannot read asset "+file.second);
+        std::vector<uint8_t> bytes(
+            (std::istreambuf_iterator<char>(in)),
+            std::istreambuf_iterator<char>());
+        total+=bytes.size();
+        if(total>16ull*1024*1024)
+            throw Error("build-t-apk: stage hook before_package assets exceed 16 MiB cap");
+        ApkExtras::ExtraEntry extra;
+        extra.path=entry;
+        extra.bytes=std::move(bytes);
+        extras->push_back(std::move(extra));
+        taken.insert(entry);
+        std::fprintf(stderr,
+            "aster stage-hook: before_package asset %s (%zu bytes)\n",
+            entry.c_str(),extras->back().bytes.size());
+    }
+}
 struct P7DegradeResult {
     std::map<std::string, aster::dex::TjClassModel> peers;
     std::map<std::string, std::string> tClassBinary;
@@ -35631,7 +35801,8 @@ static int runBuildTApk(int argc,char**argv){
     std::string iconPath;
     bool peerAuto=true;
     bool huiStdlib=false; // stage G rope distribution
-    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--anti-tamper|--no-anti-tamper] [--mapping <path>|--no-mapping] [--icon <png>] [--define NAME[=VALUE]]... [--debug-bridge] [--no-cache] [--cache-dir <dir>] [--hui] <file.t>... -o <output.apk>\n";return 2;};
+    StageHooks stageHooks; // --stage-hooks fine anchors (host tasks)
+    auto usage=[&](){std::cerr<<"aster build-t-apk: usage: aster build-t-apk [--carrier activity|native] --package <dotted.package> [--label <label>] [--so-name <name>] [--min-sdk N] [--target-sdk N] [--android-jar <path>] [--dependency <jar|aar|dir>]... [--dependency-compile-only <path>]... [--d8|--no-d8] [--debuggable] [--runtime-dir <dir>] [--no-runtime] [--placeholder-externals] [--peer-class <类名>]... [--no-peer-auto] [--no-gc-sections] [--no-strip] [--no-dex-gc] [--export-all] [--keep-dex-debug] [--no-member-gc] [--no-reach-front] [--compress|--no-compress] [--sign-schemes 1,2,3] [--debug-log] [--no-ondemand-pack] [--size-report <path>] [--dev-hotpatch] [--patch-so-only] [--anti-tamper|--no-anti-tamper] [--mapping <path>|--no-mapping] [--icon <png>] [--define NAME[=VALUE]]... [--debug-bridge] [--no-cache] [--cache-dir <dir>] [--hui] [--stage-hooks <anchor,...>] <file.t>... -o <output.apk>\n";return 2;};
     for(int i=2;i<argc;++i){std::string a=argv[i];
         auto need=[&](std::string& dst)->bool{if(i+1>=argc)return false;dst=argv[++i];return true;};
         if(a=="-h"||a=="--help"){std::cout<<"aster build-t-apk: build a .t (Tiecode) program into a signed APK on the 安卓窗口 (activity) or 安卓原生窗口 (native) carrier.\n";return usage()==2?0:0;}
@@ -35685,6 +35856,26 @@ static int runBuildTApk(int argc,char**argv){
             else v=a.substr(9);
             if(!tDefineAdd(v,err)){std::cerr<<"aster build-t-apk: "<<err<<"\n";return 2;}}
         else if(a=="--hui")huiStdlib=true;
+        else if(a=="--stage-hooks"||a.rfind("--stage-hooks=",0)==0){
+            std::string v;
+            if(a=="--stage-hooks"){if(!need(v))return usage();}
+            else v=a.substr(14);
+            size_t at=0;
+            while(at<=v.size()){
+                size_t comma=v.find(',',at);
+                std::string name=v.substr(at,comma==std::string::npos
+                    ?std::string::npos:comma-at);
+                if(name!="after_lower"&&name!="after_resources"&&
+                   name!="after_dex"&&name!="before_package"){
+                    std::cerr<<"aster build-t-apk: --stage-hooks anchor '"
+                        <<name<<"' is invalid (after_lower / "
+                        "after_resources / after_dex / "
+                        "before_package)\n";return 2;}
+                stageHooks.anchors.insert(name);
+                if(comma==std::string::npos)break;
+                at=comma+1;
+            }
+            if(stageHooks.anchors.empty())return usage();}
         else if(a=="--debug-bridge")g_debugBridge=true;
         else if(a=="--no-cache")noCache=true;
         else if(a=="--cache-dir"){if(!need(cacheDir))return usage();}
@@ -35715,6 +35906,9 @@ static int runBuildTApk(int argc,char**argv){
         std::cerr<<"aster build-t-apk: --dev-hotpatch needs --carrier activity （安卓窗口）: the native carrier's library is loaded by the framework from the manifest lib_name meta-data before our code runs, so a patch load would double-copy the runtime\n";return 2;}
     if(patchSoOnly&&!sizeReportPath.empty()){
         std::cerr<<"aster build-t-apk: --patch-so-only writes no APK, so --size-report (which reconciles APK bytes) does not apply\n";return 2;}
+    if(patchSoOnly&&(stageHooks.wanted("after_dex")||
+                     stageHooks.wanted("before_package"))){
+        std::cerr<<"aster build-t-apk: --patch-so-only skips DEX emit and packaging, so stage hooks after_dex/before_package never fire; refusing instead of silently skipping declared anchors\n";return 2;}
     if(devHotpatch&&!debuggable){
         // The patch push writes through run-as, which needs a
         // debuggable install; a dev hot-patch package is a
@@ -37018,6 +37212,13 @@ static int runBuildTApk(int argc,char**argv){
         }
     }
     tapkTimer.mark("binding-consume");
+    stageHooks.fire("after_lower",
+        "{\"package_name\":\""+apkSidecarJsonEscape(packageName)+
+        "\",\"carrier\":\""+carrier+
+        "\",\"source_files\":"+std::to_string(files.size())+
+        ",\"classes\":"+std::to_string(merged.classes.size())+
+        ",\"functions\":"+std::to_string(result.functions.size())+
+        "}");
     // Extra-java prefetch: the unit key is a pure function of
     // the archive keys, the platform key and the extra-java
     // file hashes, and an archive key is a pure function of
@@ -38077,6 +38278,13 @@ static int runBuildTApk(int argc,char**argv){
     std::vector<aster::dex::DexClass> dexClasses=
         aster::dex::buildCarrierClasses(carrierOptions);
     tapkTimer.mark("manifest-resources");
+    stageHooks.fire("after_resources",
+        "{\"package_name\":\""+apkSidecarJsonEscape(packageName)+
+        "\",\"carrier\":\""+carrier+
+        "\",\"resources\":"+std::to_string(apkResources.size())+
+        ",\"permissions\":"+std::to_string(decl.permissions.size())+
+        ",\"components\":"+std::to_string(decl.components.size())+
+        "}");
     std::string tableFingerprint;
     if(tapkCache.enabled){
         std::string material;
@@ -47666,6 +47874,18 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
             }
         }
         tapkTimer.mark("dex-emit");
+        {
+            size_t dexTotal=0;
+            for(const auto& dex:dexBytes)dexTotal+=dex.size();
+            stageHooks.fire("after_dex",
+                "{\"package_name\":\""+
+                apkSidecarJsonEscape(packageName)+
+                "\",\"carrier\":\""+carrier+
+                "\",\"dex_files\":"+std::to_string(dexBytes.size())+
+                ",\"dex_bytes\":"+std::to_string(dexTotal)+
+                ",\"dex_classes\":"+
+                std::to_string(dexClasses.size())+"}");
+        }
 
         // R0 keep-alive / size report (2026-12-14, --size-report):
         // why every retained DEX class and native symbol survived
@@ -47899,6 +48119,22 @@ fn ANativeActivity_onCreate(activity: ptr, saved: ptr, saved_size: i64) : void {
         ::_exit(0);
     }
 
+    {
+        size_t dexTotal=0;
+        for(const auto& dex:dexBytes)dexTotal+=dex.size();
+        std::string assetsDir=stageHooks.fire("before_package",
+            "{\"package_name\":\""+apkSidecarJsonEscape(packageName)+
+            "\",\"carrier\":\""+carrier+
+            "\",\"so_bytes\":"+std::to_string(soBytes.size())+
+            ",\"so_sha256\":\""+sha256Hex(soBytes)+
+            "\",\"dex_files\":"+std::to_string(dexBytes.size())+
+            ",\"dex_bytes\":"+std::to_string(dexTotal)+
+            ",\"resources\":"+std::to_string(apkResources.size())+
+            ",\"extra_entries\":"+
+            std::to_string(aarExtraEntries.size())+"}");
+        if(!assetsDir.empty())
+            stageHookCollectAssets(assetsDir,&aarExtraEntries);
+    }
     ApkExtras extras;
     extras.manifestOverride=manifestBytes;
     extras.compress=compress;
