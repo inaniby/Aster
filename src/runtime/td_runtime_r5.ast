@@ -1913,6 +1913,51 @@ fn td_hui_native_blit(pixels: ptr, width: i32, left: i32,
 }
 
 
+// Row-block copy between two .t pixel arrays (glass cache
+// pasteback): the .t 8-unrolled loop pays bounds-checked
+// accesses over the whole capsule/topbar area (~400k px)
+// on every full frame; memmove per row is the same copy at
+// memory bandwidth. Overlap-safe row order when src==dst.
+// False on shape mismatch -- caller falls back to .t loop.
+fn td_hui_native_row_copy(dst: ptr, dst_w: i32, dst_x: i32,
+                          dst_y: i32, src: ptr, src_w: i32,
+                          src_x: i32, src_y: i32, w: i32,
+                          h: i32) : bool {
+    if (dst == ptr(0) || src == ptr(0) || dst_w <= 0 ||
+        src_w <= 0 || w <= 0 || h <= 0) {
+        return false;
+    }
+    if (load_i64(ptr(i64(dst) - 16)) != 4707198747792265777 ||
+        load_i64(ptr(i64(src) - 16)) != 4707198747792265777) {
+        return false;
+    }
+    if (dst_x < 0 || dst_y < 0 || src_x < 0 || src_y < 0 ||
+        dst_x + w > dst_w || src_x + w > src_w) {
+        return false;
+    }
+    if (load_i64(ptr(i64(dst) - 8)) <
+            i64(dst_w) * i64(dst_y + h) ||
+        load_i64(ptr(i64(src) - 8)) <
+            i64(src_w) * i64(src_y + h)) {
+        return false;
+    }
+    let row_bytes: i64 = i64(w) * 4;
+    let i: i32 = 0;
+    while (i < h) {
+        let r: i32 = i;
+        if (dst == src && dst_y > src_y) { r = h - 1 - i; }
+        let ignored: ptr = memmove(
+            ptr(i64(dst) +
+                (i64(dst_y + r) * i64(dst_w) + i64(dst_x)) * 4),
+            ptr(i64(src) +
+                (i64(src_y + r) * i64(src_w) + i64(src_x)) * 4),
+            row_bytes);
+        i = i + 1;
+    }
+    return true;
+}
+
+
 // Opaque rectangle fill for the retained raster (full-screen
 // background fill, bars, card/span fills): the .t 8-unrolled
 // scalar loop pays bounds-checked array stores per pixel

@@ -904,6 +904,29 @@ for needle in g_td_hui_stat_lines g_td_hui_stat_long_frames \
 done
 echo "PASS frame8 exposed-band asymmetric + stats exempt/cap (device146)"
 
+# frame9 (2026-12-28 device148): 原生 scroll 中位 24
+# p95 32, draw_avg 17.9ms 无分解, route 日志 32 行
+# 上限 kb 段耗尽 scroll 段路由无从判。修复: 图元
+# 裁剪外早退 (带/条带重绘整树绘制, 带外阴影层/
+# 渐变/圆角逐层逐行被裁剪丢弃) + 阴影条与裁剪
+# 求交跳过 + 玻璃缓存贴回行拷贝原语 (全量帧胶囊/
+# 顶栏整面 .t 逐像素贴回改 memmove/行) + 原生帧
+# 分解日志 (layout/draw/present/a11y 均值+route2
+# 命中+未命中原因计数, 60 帧一行限 128)。旧树
+# 无针必 FAIL; 像素等价靠 blit 探针差异阈值+
+# 裁剪外跳过计数>0 (跳过真发生且差异不增)。
+for needle in 裁剪外矩形 裁剪外跳过数 原生行拷贝; do
+    grep -q "$needle" stdlib-t-hui/光栅.t || {
+        echo "FAIL frame9 clip-skip/row-copy missing $needle (device148)"; exit 1; }
+done
+grep -q "td_hui_native_row_copy" src/runtime/td_runtime_r5.ast || {
+    echo "FAIL frame9 row copy runtime missing (device148)"; exit 1; }
+grep -q "td_hui_native_row_copy" src/ir/t_lowering.cpp || {
+    echo "FAIL frame9 row copy primitive not lowered (device148)"; exit 1; }
+grep -q "hui frame decomp" stdlib-t-hui/平台桥.t || {
+    echo "FAIL frame9 frame decomp log missing (device148)"; exit 1; }
+echo "PASS frame9 clip-skip + row-copy pasteback + frame decomp (device148)"
+
 # 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
 # 帧成本大头是逐行 .t 调用——圆角矩形逐行跨度、alpha
 # 状态层逐行跨度、弧固定 72 步盖圆。修复: 圆角内区/
@@ -1307,6 +1330,7 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 		结束 如果
 		控制台.输出行([[缘带重绘=]] + 组件基类.缘带重绘数.到文本() + [[ 缘带跳过=]] + 组件基类.缘带跳过数.到文本())
 	控制台.输出行([[露出带扩带总dp=]] + (组件基类.露出带扩带总dp : 整数).到文本())
+	控制台.输出行([[裁剪外跳过数=]] + 画布.裁剪外跳过数.到文本())
 		控制台.输出行([[保留帧禁用探针=通过]])
 		返回 0
 	结束 方法
@@ -1332,6 +1356,11 @@ grep -q "保留帧禁用探针=通过" "$TMP/hui-blit.out" || {
 BAND_TOTAL=$(sed -n 's/.*露出带扩带总dp=\([0-9]*\).*/\1/p' "$TMP/hui-blit.out")
 if [ -z "$BAND_TOTAL" ] || [ "$BAND_TOTAL" -gt 28 ]; then
     echo "FAIL frame8 exposed-band expansion total $扩带总 > 28 (old 64)"
+    cat "$TMP/hui-blit.out"; exit 1
+fi
+CLIP_SKIP=$(sed -n 's/.*裁剪外跳过数=\([0-9]*\).*/\1/p' "$TMP/hui-blit.out")
+if [ -z "$CLIP_SKIP" ] || [ "$CLIP_SKIP" -le 0 ]; then
+    echo "FAIL frame9 clip-skip never fired in blit probe"
     cat "$TMP/hui-blit.out"; exit 1
 fi
 echo "PASS scroll-frame compositing + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 滚动帧差异 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 全量差异 "$TMP/hui-blit.out") 露出带扩带总dp=$BAND_TOTAL"
@@ -4322,9 +4351,17 @@ build_verify perfprobe examples/hui-perf/main.t
 # 合并实测见 merge147 报告, 超线才再具名上调);
 # p2probe-native 取 frame8 189100。kb6 原行
 # "settings-activity 179800" 已被并集行取代。
-for spec in "counter-activity 106300" "counter-native 134000" \
-    "settings-activity 181100" "settings-native 208100" \
-    "perfprobe-activity 130000" "perfprobe-native 151400"; do
+# frame9 改线 (2026-12-28, counter-native/perfprobe-
+# native): 裁剪外早退+阴影条求交+玻璃贴回行拷贝
+# 原语+帧分解日志进原生包, 实测 counter-native
+# 134056 超 56、perfprobe-native 152138 超 738,
+# 为 device148 scroll 中位修复/分解代码非回归
+# 膨胀, 按约 2% 头寸具名上调至 136700/155200;
+# settings-native 实测 209031 超 931 同因上调至
+# 212300。其余三条待本轮全跑复核, 超线再具名。
+for spec in "counter-activity 106300" "counter-native 136700" \
+    "settings-activity 181100" "settings-native 212300" \
+    "perfprobe-activity 130000" "perfprobe-native 155200"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4868,7 +4905,11 @@ build_verify animprobe examples/hui-animation/main.t
 # kb5 caller 标记 + frame7 缘带条件代码叠加实测
 # 135534 超 334, 诊断/功能代码非回归膨胀, 具名
 # 上调至 136800; native 162160 在线内不改。
-for spec in "animprobe-activity 136800" "animprobe-native 163900"; do
+# frame9 改线 (2026-12-28, 仅 animprobe-native):
+# 裁剪外早退+行拷贝原语+帧分解进原生包实测
+# 164943 超 1043, 同 D 段 frame9 具名上调至
+# 167300; activity 136721 在线内不改。
+for spec in "animprobe-activity 136800" "animprobe-native 167300"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then

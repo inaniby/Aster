@@ -4224,7 +4224,8 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
             if ((callee == "原生表面是否启用" ||
                  callee == "原生表面提交" || callee == "原生表面深色" ||
                  callee == "原生像素平移" || callee == "原生alpha跨度" || callee == "原生alpha矩形" ||
-                 callee == "原生像素拷贝" || callee == "原生填充矩形" ||
+                 callee == "原生像素拷贝" || callee == "原生行拷贝" ||
+                 callee == "原生填充矩形" ||
                  callee == "原生表面提交区域" ||
                  callee == "原生字形混合") &&
                 e->args.size() == (callee == "原生表面提交" ||
@@ -4235,6 +4236,7 @@ std::string typeOfExpr(TLoweringContext& ctx, const TExprPtr& e) {
                                                  callee == "原生表面提交区域" ||
                                                  callee == "原生alpha矩形"
                                              ? 7u
+                                       : callee == "原生行拷贝" ? 10u
                                        : callee == "原生alpha跨度" ? 6u
                                        : callee == "原生字形混合" ? 11u
                                                                     : 0u) &&
@@ -6110,6 +6112,33 @@ E lowerCallExpr(TLoweringContext& ctx, const TExprPtr& e,
                     lowerExpr(ctx, e->args[0].expr, "整数[]"), Ty::Ptr,
                     e->pos));
                 for (size_t i = 1; i < 7; ++i)
+                    call->args.push_back(
+                        lowerExpr(ctx, e->args[i].expr, "整数"));
+                return call;
+            }
+            if (nativePrim("原生行拷贝", 10)) {
+                if (!ctx.options.nativeSurface)
+                    return mkBoolLit(false, e->pos);
+                // Glass cache pasteback row-block copy
+                // (memmove per row); .t per-pixel loop is
+                // the host-probe fallback when false.
+                ensureExternal(ctx, "td_hui_native_row_copy",
+                               {Ty::Ptr, Ty::I32, Ty::I32, Ty::I32,
+                                Ty::Ptr, Ty::I32, Ty::I32, Ty::I32,
+                                Ty::I32, Ty::I32},
+                               Ty::Bool, name);
+                E call = mkCall("td_hui_native_row_copy", e->pos);
+                call->sourceName = name;
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[0].expr, "整数[]"), Ty::Ptr,
+                    e->pos));
+                for (size_t i = 1; i < 4; ++i)
+                    call->args.push_back(
+                        lowerExpr(ctx, e->args[i].expr, "整数"));
+                call->args.push_back(mkCast(
+                    lowerExpr(ctx, e->args[4].expr, "整数[]"), Ty::Ptr,
+                    e->pos));
+                for (size_t i = 5; i < 10; ++i)
                     call->args.push_back(
                         lowerExpr(ctx, e->args[i].expr, "整数"));
                 return call;
