@@ -943,11 +943,15 @@ for needle in 全绘来源动画数 滚动条刷新数 记录全绘来源; do
     grep -q "$needle" stdlib-t-hui/核心.t || {
         echo "FAIL frame10 fullgen source counter missing $needle (device149)"; exit 1; }
 done
-for needle in src_anim= ref_scrollbar= full_noscroll= anim_run_sum=; do
+for needle in src_anim= ref_scrollbar= full_noscroll= anim_run_sum= ref_deferred=; do
     grep -q "$needle" stdlib-t-hui/平台桥.t || {
         echo "FAIL frame10 decomp source field missing $needle (device149)"; exit 1; }
 done
-echo "PASS frame10 fullgen source counters + decomp classification (device149)"
+grep -q "延后刷新数" stdlib-t-hui/滚动.t || {
+    echo "FAIL frame10 scrollbar refresh deferral missing (device150diag)"; exit 1; }
+grep -q "最近滚动毫秒" stdlib-t-hui/平台桥.t || {
+    echo "FAIL frame10 timer refresh deferral missing (device150diag)"; exit 1; }
+echo "PASS frame10 fullgen source counters + refresh deferral (device149/150diag)"
 
 # 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
 # 帧成本大头是逐行 .t 调用——圆角矩形逐行跨度、alpha
