@@ -4935,7 +4935,11 @@ build_verify animprobe examples/hui-animation/main.t
 # 裁剪外早退+行拷贝原语+帧分解进原生包实测
 # 164943 超 1043, 同 D 段 frame9 具名上调至
 # 167300; activity 136721 在线内不改。
-for spec in "animprobe-activity 136800" "animprobe-native 167300"; do
+# frame10 改线 (2026-12-29, 仅 animprobe-activity):
+# 全绘来源计数+刷新延后+decomp 双行实测 activity
+# 137300 超 500 (native 166675 在 167300 内不改),
+# 定因/修复代码非回归膨胀, 具名上调至 139800。
+for spec in "animprobe-activity 139800" "animprobe-native 167300"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
