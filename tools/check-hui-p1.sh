@@ -931,6 +931,24 @@ grep -q "hui frame decomp" stdlib-t-hui/平台桥.t || {
     echo "FAIL frame9 decomp counter undeclared (device149)"; exit 1; }
 echo "PASS frame9 clip-skip + row-copy pasteback + frame decomp (device148)"
 
+# frame10 (2026-12-29 device149): 原生 scroll 中位
+# 25 未过, decomp 证多数全量帧在滚动代次未变帧上
+# (route2 26-49/60, miss_* 近 0, 全量帧约 50ms)。
+# 每个增全绘代次入口按种类计数 (布局/绘制/动画/
+# 主题/环境/设根/内容高) + 不增代次只请求刷新来源
+# (滚动条/计时/闪烁/动画循环), decomp 每 60 帧报
+# 窗口增量+全量帧滚动变/未变分类+动画运行数。
+# 旧树无针必 FAIL。
+for needle in 全绘来源动画数 滚动条刷新数 记录全绘来源; do
+    grep -q "$needle" stdlib-t-hui/核心.t || {
+        echo "FAIL frame10 fullgen source counter missing $needle (device149)"; exit 1; }
+done
+for needle in src_anim= ref_scrollbar= full_noscroll= anim_run_sum=; do
+    grep -q "$needle" stdlib-t-hui/平台桥.t || {
+        echo "FAIL frame10 decomp source field missing $needle (device149)"; exit 1; }
+done
+echo "PASS frame10 fullgen source counters + decomp classification (device149)"
+
 # 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
 # 帧成本大头是逐行 .t 调用——圆角矩形逐行跨度、alpha
 # 状态层逐行跨度、弧固定 72 步盖圆。修复: 圆角内区/
