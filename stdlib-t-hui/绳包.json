@@ -65,18 +65,18 @@
     },
     {
       "path": "源代码/平台桥.t",
-      "bytes": 216145,
-      "sha256": "b0e26fc11116aee03dbebcd12fddfe2a77007f72a1f4d66081a9b0a935099786"
+      "bytes": 219870,
+      "sha256": "9d3993f328d0328906f1acac1b6a877958576508cc66ae5346d8be0bfdd02c7a"
     },
     {
       "path": "源代码/扩展.t",
-      "bytes": 146941,
-      "sha256": "764d56875540a6fea92ba213fc91e1d9996c81b2418923372337f58ddbbc298f"
+      "bytes": 147607,
+      "sha256": "75676c4540987aff3c7222368a53a71953498bf43bd4105e5e7a70b0458a4253"
     },
     {
       "path": "源代码/按钮.t",
-      "bytes": 22238,
-      "sha256": "31ae6b247617f4706da0fc8dcae807dec01642b3bc14f18fbfdc76ca05dcfcce"
+      "bytes": 22312,
+      "sha256": "622784870a9d5a5910587cfdcec55b5caff8c161dc024339c095bdfbc300b081"
     },
     {
       "path": "源代码/文本.t",
@@ -90,8 +90,8 @@
     },
     {
       "path": "源代码/核心.t",
-      "bytes": 137301,
-      "sha256": "ebea8e58bb7bbe63ba527ab935efd58f681fc869bd13b4fe31e30cb47e889293"
+      "bytes": 138933,
+      "sha256": "5f6947baa9555af7f2306283422fc583e7d3ec192d2acf72425330e5a1f94e61"
     },
     {
       "path": "源代码/桥传输.t",
@@ -110,18 +110,18 @@
     },
     {
       "path": "源代码/输入.t",
-      "bytes": 93257,
-      "sha256": "77febc11a2da474d0876bf54282cdf43512a41835e81968be82596120d3bc448"
+      "bytes": 93705,
+      "sha256": "72e7eb0512d515a8461a7d19fb0ea9c4b3328db94b7034aec32e6e06ef14f87f"
     },
     {
       "path": "源代码/选择.t",
-      "bytes": 59829,
-      "sha256": "e5d97f2d557d15592eabaace6a3c63c117670fef5609233ed7ebe00dcc5d2af5"
+      "bytes": 60199,
+      "sha256": "82e0d01c211f55d8a0ca1254fa2ae61283f819458a4bed7d318e84e44d55e075"
     },
     {
       "path": "组件元数据.json",
       "bytes": 887710,
-      "sha256": "adc8a7f4d1a411af9d154dc1c4f98bf29a01de9c786cb59eb6f438337771da02"
+      "sha256": "c98d6699915b0b4ac137d58421316e6524bff16d2be762d49cc9a6626b61bee4"
     },
     {
       "path": "组件目录.md",

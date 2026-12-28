@@ -4224,9 +4224,16 @@ build_verify perfprobe examples/hui-perf/main.t
 # 取 frame6 208100 (高于 kb4 207500), perfprobe-
 # native 取 frame6 151400; 两线功能代码叠加实测
 # 复核见 merge145 报告, 超线才再具名上调。
-for spec in "counter-activity 103900" "counter-native 131300" \
+# kb5 改线 (2026-12-28, 仅 counter-activity): 焦点
+# 来源标记+键盘触摸日志进包, 实测 104210 超 310
+# (merge145 103398), 为定因诊断代码非回归膨胀,
+# 按约 2% 头寸具名上调至 106300; counter-native
+# 实测 131349 超 49 同因上调至 134000;
+# perfprobe-activity 实测 127489 超 789 同因上调
+# 至 130000。settings 双载体/perfprobe-native 在线内。
+for spec in "counter-activity 106300" "counter-native 134000" \
     "settings-activity 176200" "settings-native 208100" \
-    "perfprobe-activity 126700" "perfprobe-native 151400"; do
+    "perfprobe-activity 130000" "perfprobe-native 151400"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4466,7 +4473,10 @@ build_verify p2probe examples/hui-p2/main.t
 # kb3 改线 (2026-12-27, 仅 p2probe-activity): 收键盘
 # 物理快照+判定日志+二次强制实测 152957 超 157,
 # 具名上调至 153800; native 180549 在线内不改。
-for spec in "p2probe-activity 153800" "p2probe-native 183400"; do
+# kb5 改线 (2026-12-28, 仅 p2probe-activity): 焦点
+# 来源标记+键盘触摸日志实测 154453 超 653, 具名
+# 上调至 157600; native 183170 在线内不改。
+for spec in "p2probe-activity 157600" "p2probe-native 183400"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -7401,6 +7411,11 @@ cat >"$TMP/hui-kbpanel.t" <<'TEOF'
 	打印逻辑([[边距见非零已证实]], HUI平台.键盘边距已证实 且 HUI平台.键盘高 == 300.0)
 	HUI平台.设置边距(HUI平台.边距_键盘, 0.0, 0.0, 0.0, 0.0)
 	打印逻辑([[边距回零证实保留]], HUI平台.键盘边距已证实 且 HUI平台.键盘高 == 0.0)
+	// kb5/device145 reshown 自收定因: 焦点来源标记
+	// 消费后清零 (未标记=外部 0), 具名来源互不重号。
+	组件基类.标记焦点来源(组件基类.焦点来源守卫收键盘)
+	打印逻辑([[来源标记消费]], 组件基类.取焦点来源() == 2 且 组件基类.取焦点来源() == 0)
+	打印逻辑([[来源具名不重号]], 组件基类.焦点来源触摸按下 == 1 且 组件基类.焦点来源无障碍清焦 == 7 且 组件基类.焦点来源输入触摸 == 9 且 组件基类.焦点来源语义动作 == 10)
 		// 面板纵向药丸拖动 (展开 HUI): 跟手/液态/吸附。
 		变量 面板 : 导航面板 = 创建 导航面板
 		面板.选项 = [[首页|文件|设置|关于]]
@@ -7499,7 +7514,8 @@ for k in ['点空收键盘','点空后焦点空','点自身不收','点他输入
           '键盘本关重点不收','点输入内命中他组件不收',
           '边距未证实初始','镜像残留物理关不收','刚请求显示照镜像',
           '边距未证实照镜像','镜像假恒关','键盘真开照收',
-          '边距见非零已证实','边距回零证实保留']:
+          '边距见非零已证实','边距回零证实保留',
+          '来源标记消费','来源具名不重号']:
     if kv.get(k) != '1':
         fails.append(f'{k}={kv.get(k)} want 1')
 for k, w in [('面板拖后选中','1'),('面板取消后选中','1'),
@@ -7548,6 +7564,39 @@ sys.exit(0 if snap < snapkb < up < gate < premirror < dismiss
 PYEOF
     echo "FAIL kb-dismiss dispatch order/gate needle"; exit 1; }
 echo "PASS kb-dismiss dispatch needle (tap-only, after click)"
+# kb5/device145 reshown 自收定因针: 全部设置焦点/
+# 请求焦点内部调用点带具名来源标记, 双载体 wanted
+# 日志带 caller/role, 键盘触摸日志限频; 旧树无标记
+# 机制与 caller 串即 FAIL (探针旧树编译未定义符号)。
+python3 - <<'PYEOF' || {
+import pathlib, re, sys
+bridge = pathlib.Path('stdlib-t-hui/平台桥.t').read_text()
+core = pathlib.Path('stdlib-t-hui/核心.t').read_text()
+fails = []
+if bridge.count('caller=" + huiImeCaller') != 1: fails.append('activity wanted caller')
+if bridge.count('caller=" + huiNativeImeCaller') != 1: fails.append('native wanted caller')
+if bridge.count('方法 设置输入法来源') != 2: fails.append('source leaves')
+if '变量 焦点来源 : 整数 = 组件基类.取焦点来源()' not in bridge: fails.append('consume')
+for name in ['焦点来源触摸按下','焦点来源浮层显示','焦点来源浮层关闭初始',
+             '焦点来源浮层关闭恢复','焦点来源浮层关闭清焦',
+             '焦点来源无障碍清焦','焦点来源循环焦点']:
+    if f'标记焦点来源(组件基类.{name})' not in bridge: fails.append(name)
+if '标记焦点来源(组件基类.焦点来源守卫收键盘)' not in core: fails.append('guard tag')
+for fn in pathlib.Path('stdlib-t-hui').glob('*.t'):
+    lines = fn.read_text().splitlines()
+    for i, l in enumerate(lines):
+        t = l.strip()
+        if t == '请求焦点()' or re.fullmatch(r'设置焦点\((初始|保存焦点|空|顶|表\[下一\]|触摸捕获)\)', t) or t == '窗口.设置焦点(空)':
+            if i == 0 or '标记焦点来源' not in lines[i-1]:
+                fails.append(f'{fn}:{i+1} untagged {t}')
+if 'hui kb touch act=' not in bridge: fails.append('touch log')
+if '键盘触摸日志数 >= 200' not in bridge: fails.append('touch log cap')
+if bridge.count('记录键盘触摸(动作,') != 2: fails.append('touch log sites')
+print('kb5 caller needle fails:', fails) if fails else None
+sys.exit(1 if fails else 0)
+PYEOF
+    echo "FAIL kb5 focus caller tagging needle"; exit 1; }
+echo "PASS kb5 focus caller tagging needle (all sites tagged, wanted caller both carriers)"
 # 帧时/重弹源码针: 原生玻璃内区内联 (旧树逐像素调用
 # 玻璃合成像素 即 FAIL)、滚动捕获节流守卫、原生 IME
 # 延迟强制无 restartInput (旧树有即 FAIL, device132-135
