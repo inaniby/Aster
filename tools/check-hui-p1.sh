@@ -4803,7 +4803,11 @@ build_verify animprobe examples/hui-animation/main.t
 # merge145 预算取并集 (2026-12-28): animprobe-native
 # 取 frame6 163900 (高于 kb4 163300), 两线叠加实测
 # 复核见 merge145 报告, 超线才再具名上调。
-for spec in "animprobe-activity 135200" "animprobe-native 163900"; do
+# merge146 改线 (2026-12-28, 仅 animprobe-activity):
+# kb5 caller 标记 + frame7 缘带条件代码叠加实测
+# 135534 超 334, 诊断/功能代码非回归膨胀, 具名
+# 上调至 136800; native 162160 在线内不改。
+for spec in "animprobe-activity 136800" "animprobe-native 163900"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
