@@ -1420,6 +1420,14 @@ let g_td_hui_stat_present_ns: i64 = 0;
 let g_td_hui_stat_present_max_ns: i64 = 0;
 let g_td_hui_stat_presents: i32 = 0;
 let g_td_hui_stat_paced_skips: i32 = 0;
+// frame8: stats lines self-cap per process (exempt from
+// the release log strip, see aster.cpp p7LogStripExempt;
+// device146 emitted 26 empty HUI lines instead of the
+// decomposition). 128 lines x 60 frames covers a judge
+// round; long_frames counts draw>25ms in the window so
+// p95 spikes are distinguishable from avg cost.
+let g_td_hui_stat_lines: i32 = 0;
+let g_td_hui_stat_long_frames: i32 = 0;
 let g_td_hui_density_logged_dpi: i32 = -1;
 fn td_hui_now_ns() : i64 {
     let sec: i64 = 0;
@@ -1463,6 +1471,18 @@ fn td_hui_post_frame_cb() : bool {
 }
 fn td_hui_frame_stats_log() : void {
     if (g_td_hui_stat_frames < 60) { return; }
+    if (g_td_hui_stat_lines >= 128) {
+        g_td_hui_stat_frames = 0;
+        g_td_hui_stat_draw_ns = 0;
+        g_td_hui_stat_draw_max_ns = 0;
+        g_td_hui_stat_present_ns = 0;
+        g_td_hui_stat_present_max_ns = 0;
+        g_td_hui_stat_presents = 0;
+        g_td_hui_stat_paced_skips = 0;
+        g_td_hui_stat_long_frames = 0;
+        return;
+    }
+    g_td_hui_stat_lines = g_td_hui_stat_lines + 1;
     let buf: u8[512] = 0;
     let pos: i32 = 0;
     pos = td_log_buf_str(ptr(&buf[0]), pos,
@@ -1498,6 +1518,12 @@ fn td_hui_frame_stats_log() : void {
     pos = td_log_buf_str(ptr(&buf[0]), pos, " period_us=");
     pos = td_log_buf_int(ptr(&buf[0]), pos,
         i32(g_td_hui_period_ns / 1000));
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " long_frames=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos,
+        g_td_hui_stat_long_frames);
+    pos = td_log_buf_str(ptr(&buf[0]), pos, " stat_lines=");
+    pos = td_log_buf_int(ptr(&buf[0]), pos,
+        g_td_hui_stat_lines);
     // Tag HUI (frame7): td_log's fixed TieDirect tag
     // kept this line out of the judge HUI stream capture
     // (device145 frame_stats_lines empty), so draw/
@@ -1515,6 +1541,7 @@ fn td_hui_frame_stats_log() : void {
     g_td_hui_stat_present_max_ns = 0;
     g_td_hui_stat_presents = 0;
     g_td_hui_stat_paced_skips = 0;
+    g_td_hui_stat_long_frames = 0;
 }
 fn td_hui_frame_cb(frame_time: i64, data: ptr) : void {
     // Vsync period estimate: consecutive callback deltas
@@ -1614,6 +1641,10 @@ fn td_hui_frame_cb(frame_time: i64, data: ptr) : void {
             g_td_hui_stat_draw_ns + draw_ns;
         if (draw_ns > g_td_hui_stat_draw_max_ns) {
             g_td_hui_stat_draw_max_ns = draw_ns;
+        }
+        if (draw_ns > 25000000) {
+            g_td_hui_stat_long_frames =
+                g_td_hui_stat_long_frames + 1;
         }
         td_hui_frame_stats_log();
     }

@@ -353,16 +353,21 @@ if command -v strings >/dev/null 2>&1; then
         done
         echo "PASS native dex free of Java draw/host channel"
     fi
-    # A1 FRAMELOG (device75): td_hui_frame_stats_log 是诊断日志,
-    # release 包按 R10 日志剥离整段删调用 (旧判定包 0 行根因),
-    # --debug-log 判定包才发射。旧 FAIL: release 判定包抓不到;
-    # 新 PASS: release 无统计串、debug-log 有。
+    # A1 FRAMELOG (device75/146): td_hui_frame_stats_log
+    # 曾被 release 日志剥离掏空 (formatter 赋值删、
+    # log_fn 调用留, device146 stream 26 条空 HUI 行、
+    # 无 draw_avg 分解)。frame8 豁免这一个自限频
+    # (128 行/进程) 诊断, release 判定包直接发射;
+    # 其余诊断照旧剥离。旧 FAIL: release 无统计串;
+    # 新 PASS: release 有统计串+draw_avg, debug-log 亦有。
     unzip -p "$TMP/settings-native.apk" "lib/arm64-v8a/libp1.so" \
         >"$TMP/native.so" 2>/dev/null || true
-    if [ -s "$TMP/native.so" ] && grep -aq "hui frame stats" "$TMP/native.so"; then
-        echo "FAIL release native contains frame stats log (strip regressed)"
-        exit 1
-    fi
+    grep -aq "hui frame stats" "$TMP/native.so" || {
+        echo "FAIL release native missing frame stats log (frame8 strip hollowed)"
+        exit 1; }
+    grep -aq "draw_avg_us=" "$TMP/native.so" || {
+        echo "FAIL release native missing draw_avg_us (frame8)"
+        exit 1; }
     "$BIN" build-t-apk --carrier native --debug-log \
         --placeholder-externals --runtime-dir src/runtime \
         --package com.example.hui_p1 --label p1 --so-name p1 \
@@ -376,7 +381,7 @@ if command -v strings >/dev/null 2>&1; then
     grep -aq "hui frame stats" "$TMP/native-debuglog.so" || {
         echo "FAIL debug-log native missing frame stats log (A1)"
         exit 1; }
-    echo "PASS frame stats log stripped in release, present with --debug-log"
+    echo "PASS frame stats log present in release (capped exempt) and debug-log"
 fi
 # 回归 (device23, 2026-12-21): linker pair-fusion 把
 # __aster_init 第 33 个闭包槽 sp+512 的相邻 str 融成
@@ -875,6 +880,30 @@ grep -q 'log_fn(4, "HUI"' src/runtime/td_runtime_r5.ast || {
     echo "FAIL frame7 frame stats HUI tag missing (device145)"; exit 1; }
 echo "PASS frame7 edge-band conditional + vsync learn + stats tag (device145)"
 
+# frame8 (2026-12-28 device146): 原生 scroll 17/34
+# p95 差 0.6ms, 安卓 vlist 17/38。定因: 拖动窗含
+# fast_drag 按压 0.15s 空闲, 首 gap (安卓 105/101、
+# 原生 33/32) 是输入空闲非帧成本 (判定脚本修标记,
+# 不在本套件); 产品侧露出带恒扩 8dp, 进入按钮上溢
+# 仅 3dp。修复: 非对称溢出声明 (按钮上3/下7) +
+# 露出带只向平移区扩压界最大值 (无压界扩 0);
+# frame stats 豁免 release 剥离+128 行自限频+
+# long_frames。旧树无针必 FAIL; 像素等价靠 blit
+# 探针差异阈值+扩带总量断言。
+for needle in 绘制溢出上dp 绘制溢出下dp 子树最大溢出上压界 \
+    子树最大溢出下压界 露出带扩带总dp; do
+    grep -rq "$needle" stdlib-t-hui/ || {
+        echo "FAIL frame8 exposed-band conditional missing $needle (device146)"; exit 1; }
+done
+grep -q "p7LogStripExempt" src/aster.cpp || {
+    echo "FAIL frame8 stats strip exemption missing (device146)"; exit 1; }
+for needle in g_td_hui_stat_lines g_td_hui_stat_long_frames \
+    "long_frames="; do
+    grep -q "$needle" src/runtime/td_runtime_r5.ast || {
+        echo "FAIL frame8 stats cap/long missing $needle (device146)"; exit 1; }
+done
+echo "PASS frame8 exposed-band asymmetric + stats exempt/cap (device146)"
+
 # 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
 # 帧成本大头是逐行 .t 调用——圆角矩形逐行跨度、alpha
 # 状态层逐行跨度、弧固定 72 步盖圆。修复: 圆角内区/
@@ -1277,6 +1306,7 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 			返回 1
 		结束 如果
 		控制台.输出行([[缘带重绘=]] + 组件基类.缘带重绘数.到文本() + [[ 缘带跳过=]] + 组件基类.缘带跳过数.到文本())
+	控制台.输出行([[露出带扩带总dp=]] + (组件基类.露出带扩带总dp : 整数).到文本())
 		控制台.输出行([[保留帧禁用探针=通过]])
 		返回 0
 	结束 方法
@@ -1296,7 +1326,15 @@ grep -q "全量差异=" "$TMP/hui-blit.out" || {
     echo "FAIL dirty-rect rollback probe"; cat "$TMP/hui-blit.out"; exit 1; }
 grep -q "保留帧禁用探针=通过" "$TMP/hui-blit.out" || {
     echo "FAIL retained-frame disabled/dirty routing probe"; cat "$TMP/hui-blit.out"; exit 1; }
-echo "PASS scroll-frame compositing + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 滚动帧差异 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 全量差异 "$TMP/hui-blit.out")"
+# frame8: 扩带总量须小于旧恒扩 8dp/帧 (探针平移帧
+# 3 轮+滚动 5 帧=8 帧, 旧总量 64; 非对称上3/下7
+# 上限 3+7+3+5*3=28)。像素差异阈值不变 (上)。
+BAND_TOTAL=$(sed -n 's/.*露出带扩带总dp=\([0-9]*\).*/\1/p' "$TMP/hui-blit.out")
+if [ -z "$BAND_TOTAL" ] || [ "$BAND_TOTAL" -gt 28 ]; then
+    echo "FAIL frame8 exposed-band expansion total $扩带总 > 28 (old 64)"
+    cat "$TMP/hui-blit.out"; exit 1
+fi
+echo "PASS scroll-frame compositing + caches regression $(grep 平移差异最大值 "$TMP/hui-blit.out") $(grep 滚动帧差异 "$TMP/hui-blit.out") $(grep 遮罩角 "$TMP/hui-blit.out") $(grep 全量差异 "$TMP/hui-blit.out") 露出带扩带总dp=$BAND_TOTAL"
 
 # 语义桥 S0/S1 (2026-12-22): schema/角色动作表扩、组件
 # 基类语义标识+值/状态/动作虚拟、编译器字段路径注入+
@@ -4265,8 +4303,15 @@ build_verify perfprobe examples/hui-perf/main.t
 # 取 kb5 106300/134000, perfprobe-activity 取 kb5
 # 130000 (高于 frame7 127300); 两线叠加实测复核见
 # merge146 报告, 超线才再具名上调。
+# frame8 改线 (2026-12-28, 仅 settings-activity):
+# 非对称溢出声明+子树压界查询+露出带扩带计数进
+# 双载体包 (安卓平移恒假不执行但代码在包内),
+# 实测 177509 超线 1309 (merge146 176194 距线
+# 仅 6B), 为功能代码非回归膨胀, 按约 2% 头寸
+# 具名上调至 181100。其余预算实测在线内不改
+# (counter 104916/132422)。
 for spec in "counter-activity 106300" "counter-native 134000" \
-    "settings-activity 176200" "settings-native 208100" \
+    "settings-activity 181100" "settings-native 208100" \
     "perfprobe-activity 130000" "perfprobe-native 151400"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
@@ -4520,7 +4565,11 @@ build_verify p2probe examples/hui-p2/main.t
 # 470 (kb5 183170 + frame7 增量, 非回归膨胀), 具名
 # 上调至 185000。settings-activity 叠加实测 176194
 # 距线 176200 仅 6 B, 在线内不改, 下轮增码先看它。
-for spec in "p2probe-activity 157600" "p2probe-native 185000"; do
+# frame8 改线 (2026-12-28, 仅 p2probe-native):
+# 非对称溢出+压界查询+stats 豁免保留串进包实测
+# 185399 超线 399 (merge146 183870), 功能/诊断
+# 代码非回归膨胀, 按约 2% 头寸具名上调至 189100。
+for spec in "p2probe-activity 157600" "p2probe-native 189100"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then

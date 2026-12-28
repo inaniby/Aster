@@ -35727,12 +35727,24 @@ static size_t p7StripLogStmts(std::vector<Stmt>& body){
     body=std::move(kept);
     return stripped;
 }
+// frame8/device146: td_hui_frame_stats_log is the one
+// capped perf diagnostic exempt from the release strip.
+// The strip dropped its td_log_buf_* formatter assigns
+// but kept the log_fn call (not a known sink), so the
+// judge package emitted 26 empty HUI lines and no
+// draw/present decomposition -- frame7's HUI tag never
+// had a line to carry. The function self-caps at 128
+// lines per process (r5), like the route diag's 32;
+// every other diagnostic still strips whole.
+static bool p7LogStripExempt(const Function& fn){
+    return fn.name=="td_hui_frame_stats_log";
+}
 static size_t p7StripLogFunctions(std::vector<Function>& fns){
     // Phase 4: per-function strip is independent; parallel
     // over the whole program TU (13k bodies on the template).
     std::atomic<size_t> stripped{0};
     tapkParallelFor(fns.size(),256,[&](size_t i){
-        if(!fns[i].external)
+        if(!fns[i].external&&!p7LogStripExempt(fns[i]))
             stripped.fetch_add(p7StripLogStmts(fns[i].body),
                                std::memory_order_relaxed);
     });
@@ -35745,7 +35757,7 @@ static size_t p7StripLogRange(std::vector<Function>& fns,
     std::atomic<size_t> stripped{0};
     tapkParallelFor(end-begin,256,[&](size_t i){
         Function& fn=fns[begin+i];
-        if(!fn.external)
+        if(!fn.external&&!p7LogStripExempt(fn))
             stripped.fetch_add(p7StripLogStmts(fn.body),
                                std::memory_order_relaxed);
     });
