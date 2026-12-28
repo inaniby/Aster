@@ -1371,9 +1371,11 @@
 				info.setEnabled((state & 2) != 0);
 				info.setFocusable((actions & 512) != 0);
 				info.setFocused((state & 4) != 0);
-				// 无障碍焦点与输入焦点同步 (B8): 焦点组件
-				// 节点报 accessibilityFocused, 变化时发布
-				// TYPE_VIEW_ACCESSIBILITY_FOCUSED 事件。
+				// 无障碍焦点独立字段 (kb6/device146 解耦):
+				// huiSemFocused 由窗口无障碍焦点组件同步,
+				// 与输入焦点分开; 清无障碍焦点不连带清
+				// 输入焦点/收键盘 (Android 语义: CLEAR_
+				// ACCESSIBILITY_FOCUS 只清无障碍焦点)。
 				info.setAccessibilityFocused(
 					virtualViewId == huiSemFocused);
 				info.setCheckable(role == 4 || role == 5 || role == 6);
@@ -1553,6 +1555,14 @@
 		if (host == null) { huiSemFocused = #焦点索引; return; }
 		host.sendAccessibilityEvent(
 			android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+		if (#焦点索引 < 0 && huiSemFocused >= 0) {
+			android.view.accessibility.AccessibilityEvent cleared =
+				android.view.accessibility.AccessibilityEvent.obtain(
+					android.view.accessibility.AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
+			cleared.setSource(host, huiSemFocused);
+			cleared.setPackageName(host.getContext().getPackageName());
+			host.getParent().requestSendAccessibilityEvent(host, cleared);
+		}
 		if (#焦点索引 != huiSemFocused && #焦点索引 >= 0) {
 			android.view.accessibility.AccessibilityEvent event =
 				android.view.accessibility.AccessibilityEvent.obtain(
@@ -1562,6 +1572,17 @@
 			host.getParent().requestSendAccessibilityEvent(host, event);
 		}
 		huiSemFocused = #焦点索引;
+		@end
+	结束 方法
+
+	// kb6 清焦诊断: 清无障碍焦点到达时打一行,
+	// kept_input=true 直证输入焦点未被连带清掉
+	// (device146 同点 wanted=false caller=7 收键盘)。
+	@静态
+	方法 记录清焦(角色 : 整数, 保留输入焦点 : 逻辑型)
+		@code
+		android.util.Log.i("HUI", "hui a11y clear role=" + #角色
+			+ " kept_input=" + #保留输入焦点);
 		@end
 	结束 方法
 
@@ -2770,6 +2791,16 @@
 	变量 根组件 : 组件基类?
 	变量 触摸捕获 : 组件基类?
 	变量 焦点组件 : 组件基类?
+	// 无障碍焦点 (kb6/device146 与输入焦点解耦):
+	// 输入焦点变化时跟随 (设置焦点同写), 但
+	// ACTION_CLEAR_ACCESSIBILITY_FOCUS 只清此字段,
+	// 不清焦点组件/不收键盘——触摸点输入框后系统/
+	// 无障碍服务清无障碍焦点 (device146 双载体
+	// 12/12 caller=7, 抬起前 41-90ms) 曾连带
+	// 设置焦点(空) 把刚弹起的键盘收掉。清后同步
+	// 发布 focused=-1 不再重申, 直到下一次输入
+	// 焦点变化才跟随, 不与服务来回抢焦点。
+	变量 无障碍焦点组件 : 组件基类?
 	// 本次获焦来自触摸点选：抑制焦点环（focus-visible
 	// 语义，键盘获焦才画环）。
 	变量 触摸获焦待定 : 逻辑型 = 假
@@ -2891,6 +2922,7 @@
 	变量 无障碍键偏移左 : 整数 = -1
 	变量 无障碍键偏移上 : 整数 = -1
 	变量 无障碍键焦点 : 组件基类?
+	变量 无障碍键无障碍焦点 : 组件基类?
 	变量 无障碍键提示数 : 整数 = -1
 	变量 无障碍键动画中 : 逻辑型 = 假
 	变量 上次无障碍同步毫秒 : 整数 = 0
@@ -2956,6 +2988,10 @@
 		结束 如果
 		变量 触摸获焦 : 逻辑型 = 触摸获焦待定
 		触摸获焦待定 = 假
+		// kb6: 输入焦点变化无障碍焦点跟随 (含同组件
+		// 再点重申); 反向不清——清无障碍焦点走
+		// 无障碍动作 clear 分支, 不经此处。
+		无障碍焦点组件 = 组件
 		如果 焦点组件 == 组件 则
 			如果 组件 != 空 则
 				组件.设置焦点环可见(触摸获焦 == 假)
@@ -3330,7 +3366,7 @@
 		已变化 = 已变化 或 无障碍键浮层 != 组件基类.浮层代次 或 无障碍键布局 != 组件基类.布局代次
 		已变化 = 已变化 或 无障碍键宽 != 宽dp 或 无障碍键高 != 高dp 或 无障碍键密度 != 密度
 		已变化 = 已变化 或 无障碍键偏移左 != 偏移左px 或 无障碍键偏移上 != 偏移上px
-		已变化 = 已变化 或 无障碍键焦点 != 焦点组件 或 无障碍键提示数 != HUI提示.取数量()
+		已变化 = 已变化 或 无障碍键焦点 != 焦点组件 或 无障碍键无障碍焦点 != 无障碍焦点组件 或 无障碍键提示数 != HUI提示.取数量()
 		已变化 = 已变化 或 无障碍键动画中 != 动画中
 		变量 现在毫秒 : 整数 = 取当前毫秒()
 		变量 判定 : 整数 = HUI无障碍门控.判定(已变化, 滚动变化 或 动画中, 上次无障碍同步毫秒, 现在毫秒)
@@ -3357,6 +3393,7 @@
 		无障碍键偏移左 = 偏移左px
 		无障碍键偏移上 = 偏移上px
 		无障碍键焦点 = 焦点组件
+		无障碍键无障碍焦点 = 无障碍焦点组件
 		无障碍键提示数 = HUI提示.取数量()
 		无障碍键动画中 = 动画中
 		上次无障碍同步毫秒 = 现在毫秒
@@ -3417,7 +3454,7 @@
 		循环(j < 无障碍数量)
 			变量 节点 : HUI语义节点 = 节点表[j]
 			HUI无障碍表.设置节点(j, 节点.标签, 节点.值, 节点.角色, 节点.状态, 节点.动作掩码, 偏移左px + ((节点.左 * 密度) : 整数), 偏移上px + ((节点.上 * 密度) : 整数), 偏移左px + (((节点.左 + 节点.宽) * 密度) : 整数), 偏移上px + (((节点.上 + 节点.高) * 密度) : 整数), 节点.提示, 节点.选区起, 节点.选区止, 偏移左px + ((节点.可见左 * 密度) : 整数), 偏移上px + ((节点.可见上 * 密度) : 整数), 偏移左px + ((节点.可见右 * 密度) : 整数), 偏移上px + ((节点.可见下 * 密度) : 整数))
-			如果 焦点索引 < 0 且 节点.子项索引 < 0 且 表[j] == 焦点组件 则
+			如果 焦点索引 < 0 且 节点.子项索引 < 0 且 表[j] == 无障碍焦点组件 则
 				焦点索引 = j
 			结束 如果
 			j = j + 1
@@ -3449,8 +3486,12 @@
 	结束 方法
 
 	// 无障碍动作直发组件 (合成子项带条目索引参数);
-	// 清除无障碍焦点只清同组件输入焦点; 组件未处理
-	// 且为激活时回退 bounds 中心合成触摸。
+	// 清除无障碍焦点只清无障碍焦点字段 (kb6/
+	// device146: 旧实现连带设置焦点(空) 收键盘,
+	// reshown 双载体 12/12 自收); 请求焦点动作
+	// (caller=10) 仍经组件处理语义动作请求输入
+	// 焦点, 输入组件照常弹键盘。组件未处理且为
+	// 激活时回退 bounds 中心合成触摸。
 	方法 无障碍动作(索引 : 整数, 动作 : 整数, 参数 : 文本)
 		如果 索引 < 0 或 索引 >= 无障碍数量 则
 			返回()
@@ -3460,9 +3501,10 @@
 		变量 组件 : 组件基类 = 表[索引]
 		变量 节点 : HUI语义节点 = 节点表[索引]
 		如果 动作 == HUI语义动作.焦点 且 HUI绘制工具.文本相同(参数, [[clear]]) 则
-			如果 焦点组件 == 组件 则
-				组件基类.标记焦点来源(组件基类.焦点来源无障碍清焦)
-				设置焦点(空)
+			如果 无障碍焦点组件 == 组件 则
+				无障碍焦点组件 = 空
+				HUI无障碍表.记录清焦(组件.语义角色, 焦点组件 != 空)
+				请求刷新显示()
 			结束 如果
 			返回()
 		结束 如果

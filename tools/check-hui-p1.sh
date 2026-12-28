@@ -78,7 +78,7 @@ if command -v strings >/dev/null 2>&1; then
         # 转交静态方法一层匿名形。
         for needle in ClipboardManager setPrimaryClip getPrimaryClip \
             SOFT_INPUT_ADJUST_RESIZE SOFT_INPUT_STATE_HIDDEN \
-            "hui kb avoid" "hui ime wanted" \
+            "hui kb avoid" "hui ime wanted" "hui a11y clear" \
             setOnApplyWindowInsetsListener "hui ime inset"; do
             grep -aq "$needle" "$TMP/input-$carrier.dex" || {
                 echo "FAIL B2 $carrier dex missing $needle"; exit 1; }
@@ -4265,8 +4265,15 @@ build_verify perfprobe examples/hui-perf/main.t
 # 取 kb5 106300/134000, perfprobe-activity 取 kb5
 # 130000 (高于 frame7 127300); 两线叠加实测复核见
 # merge146 报告, 超线才再具名上调。
+# kb6 改线 (2026-12-28, 仅 settings-activity): 无障碍
+# 焦点独立字段+清焦解耦+kept_input 诊断日志进包,
+# 实测 176489 超 289 (merge146 176194 距线仅 6 B),
+# 为 device146 定因修复代码非回归膨胀, 按约 2%
+# 头寸具名上调至 179800。其余五条实测在线内不改
+# (counter 104758/131958 先行复核, settings-native/
+# perfprobe 待本轮全跑复核)。
 for spec in "counter-activity 106300" "counter-native 134000" \
-    "settings-activity 176200" "settings-native 208100" \
+    "settings-activity 179800" "settings-native 208100" \
     "perfprobe-activity 130000" "perfprobe-native 151400"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
@@ -7627,7 +7634,7 @@ if bridge.count('方法 设置输入法来源') != 2: fails.append('source leave
 if '变量 焦点来源 : 整数 = 组件基类.取焦点来源()' not in bridge: fails.append('consume')
 for name in ['焦点来源触摸按下','焦点来源浮层显示','焦点来源浮层关闭初始',
              '焦点来源浮层关闭恢复','焦点来源浮层关闭清焦',
-             '焦点来源无障碍清焦','焦点来源循环焦点']:
+             '焦点来源循环焦点']:
     if f'标记焦点来源(组件基类.{name})' not in bridge: fails.append(name)
 if '标记焦点来源(组件基类.焦点来源守卫收键盘)' not in core: fails.append('guard tag')
 for fn in pathlib.Path('stdlib-t-hui').glob('*.t'):
@@ -7645,6 +7652,46 @@ sys.exit(1 if fails else 0)
 PYEOF
     echo "FAIL kb5 focus caller tagging needle"; exit 1; }
 echo "PASS kb5 focus caller tagging needle (all sites tagged, wanted caller both carriers)"
+# kb6/device146 无障碍焦点与输入焦点解耦针: 依据
+# Android AccessibilityNodeInfo 动作语义——ACTION_
+# CLEAR_ACCESSIBILITY_FOCUS 只清无障碍焦点, 不得
+# 清输入焦点/收键盘; ACTION_ACCESSIBILITY_FOCUS
+# (语义动作焦点, caller=10) 仍请求输入焦点弹键盘。
+# 旧树 clear 分支调设置焦点(空) 且无独立无障碍焦点
+# 字段、同步焦点索引直读输入焦点组件, 本针 FAIL;
+# 新树 clear 只清无障碍焦点组件+打 kept_input 日志、
+# 同步读无障碍焦点组件、设置焦点跟随写, PASS。
+python3 - <<'KB6EOF' || {
+import pathlib, sys
+bridge = pathlib.Path('stdlib-t-hui/平台桥.t').read_text()
+core = pathlib.Path('stdlib-t-hui/核心.t').read_text()
+inp = pathlib.Path('stdlib-t-hui/输入.t').read_text()
+fails = []
+act = bridge[bridge.index('方法 无障碍动作(索引'):]
+act = act[:act.index('方法 取可聚焦顺序标签')]
+clear = act[act.index('[[clear]]'):act.index('变量 实际参数')]
+if '设置焦点' in clear or '显示输入法' in clear: fails.append('clear touches input focus/ime')
+if '无障碍焦点组件 = 空' not in clear: fails.append('clear does not clear a11y field')
+if '记录清焦' not in clear: fails.append('clear log missing')
+if '标记焦点来源(组件基类.焦点来源无障碍清焦)' in bridge: fails.append('caller7 tag still wired to set-focus')
+if bridge.count('变量 无障碍焦点组件 : 组件基类?') != 1: fails.append('a11y focus field')
+setf = bridge[bridge.index('方法 设置焦点(组件'):]
+setf = setf[:setf.index('方法 排闪烁')]
+if '无障碍焦点组件 = 组件' not in setf: fails.append('set-focus does not follow a11y')
+sync = bridge[bridge.index('方法 同步无障碍('):]
+sync = sync[:sync.index('方法 取无障碍节点数')]
+if '表[j] == 无障碍焦点组件' not in sync: fails.append('sync focused index not from a11y field')
+if '表[j] == 焦点组件' in sync: fails.append('sync still reads input focus')
+if '无障碍键无障碍焦点 != 无障碍焦点组件' not in sync: fails.append('sync gate key missing a11y focus')
+if 'TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED' not in bridge: fails.append('focus-cleared event missing')
+if 'hui a11y clear' not in bridge or 'kept_input=' not in bridge: fails.append('clear log string')
+if core.count('标记焦点来源(组件基类.焦点来源语义动作)') < 1: fails.append('core semantic focus tag')
+if '动作 == HUI语义动作.激活 或 动作 == HUI语义动作.焦点' not in inp: fails.append('input semantic focus action')
+print('kb6 a11y-decouple needle fails:', fails) if fails else None
+sys.exit(1 if fails else 0)
+KB6EOF
+    echo "FAIL kb6 a11y/input focus decouple needle"; exit 1; }
+echo "PASS kb6 a11y/input focus decouple needle (clear a11y only, semantic focus kept)"
 # 帧时/重弹源码针: 原生玻璃内区内联 (旧树逐像素调用
 # 玻璃合成像素 即 FAIL)、滚动捕获节流守卫、原生 IME
 # 延迟强制无 restartInput (旧树有即 FAIL, device132-135
