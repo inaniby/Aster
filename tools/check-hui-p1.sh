@@ -853,6 +853,28 @@ for needle in g_td_hui_last_present_ns pace_ns \
 done
 echo "PASS frame6 pacing floor + late-cb + present-excluded + triple buffer (device144)"
 
+# frame7 (2026-12-28 device145): 原生 scroll 28/65
+# 未达。主机消融分解 (qemu 同判定页场景): 缘带重绘
+# 约 45% (89/199ms, 批量像素 223k/帧), 露出带 19%,
+# 平移 30% (主机 .t 回退, 真机 memmove 约 1-2ms),
+# 条带约 0, 布局约 0, 玻璃/透镜 route2 下 0。修复:
+# 缘带 20->8dp 且仅子树溢出压带才重绘 (绘制溢出dp
+# 声明, 默认保守 8, 布局/间隔/文本审计为 0; 安卓
+# 平移恒假不进此路)。另 vsync 学习窗 4..20ms+未知
+# 初值 (旧 8.33 默认+min 跟踪永学不到 60Hz 虚拟屏),
+# frame stats 改 HUI 标签 (旧 TieDirect 标签被判定
+# HUI 流捕获滤掉, device145 统计行空)。旧树无针必
+# FAIL; 行为靠下 blit 探针像素差+缘带计数。
+for needle in 绘制溢出dp 子树溢出压带 缘带跳过数; do
+    grep -rq "$needle" stdlib-t-hui/ || {
+        echo "FAIL frame7 edge-band conditional missing $needle (device145)"; exit 1; }
+done
+grep -q "cb_delta < 20000000" src/runtime/td_runtime_r5.ast || {
+    echo "FAIL frame7 vsync learn window missing (device145)"; exit 1; }
+grep -q 'log_fn(4, "HUI"' src/runtime/td_runtime_r5.ast || {
+    echo "FAIL frame7 frame stats HUI tag missing (device145)"; exit 1; }
+echo "PASS frame7 edge-band conditional + vsync learn + stats tag (device145)"
+
 # 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
 # 帧成本大头是逐行 .t 调用——圆角矩形逐行跨度、alpha
 # 状态层逐行跨度、弧固定 72 步盖圆。修复: 圆角内区/
@@ -1254,6 +1276,7 @@ cat >"$TMP/hui-blit.t" <<'TEOF'
 			控制台.输出行([[矩形填充像素失败]])
 			返回 1
 		结束 如果
+		控制台.输出行([[缘带重绘=]] + 组件基类.缘带重绘数.到文本() + [[ 缘带跳过=]] + 组件基类.缘带跳过数.到文本())
 		控制台.输出行([[保留帧禁用探针=通过]])
 		返回 0
 	结束 方法
@@ -4231,6 +4254,17 @@ build_verify perfprobe examples/hui-perf/main.t
 # 实测 131349 超 49 同因上调至 134000;
 # perfprobe-activity 实测 127489 超 789 同因上调
 # 至 130000。settings 双载体/perfprobe-native 在线内。
+# frame7 改线 (2026-12-28, 仅 perfprobe-activity):
+# 绘制溢出声明+子树压带查询+缘带计数进双载体包
+# (安卓平移恒假不执行但代码在包内), 实测 126972
+# 超 272, 为功能代码非回归膨胀, 具名上调至
+# 127300。其余五条实测在线内不改 (counter
+# 103645/130791、settings 175079/204942、
+# perfprobe-native 148712)。
+# merge146 预算取并集 (2026-12-28): counter 双载体
+# 取 kb5 106300/134000, perfprobe-activity 取 kb5
+# 130000 (高于 frame7 127300); 两线叠加实测复核见
+# merge146 报告, 超线才再具名上调。
 for spec in "counter-activity 106300" "counter-native 134000" \
     "settings-activity 176200" "settings-native 208100" \
     "perfprobe-activity 130000" "perfprobe-native 151400"; do
@@ -4476,6 +4510,13 @@ build_verify p2probe examples/hui-p2/main.t
 # kb5 改线 (2026-12-28, 仅 p2probe-activity): 焦点
 # 来源标记+键盘触摸日志实测 154453 超 653, 具名
 # 上调至 157600; native 183170 在线内不改。
+# frame7 改线 (2026-12-28, 仅 p2probe-activity):
+# 绘制溢出声明+压带查询进包实测 154184 超 384,
+# 功能代码非回归膨胀, 具名上调至 154600;
+# native 182895 在线内不改。
+# merge146 预算取并集 (2026-12-28): p2probe-activity
+# 取 kb5 157600 (高于 frame7 154600), native 两线
+# 同 183400; 叠加实测复核见 merge146 报告。
 for spec in "p2probe-activity 157600" "p2probe-native 183400"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
