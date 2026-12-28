@@ -953,6 +953,31 @@ grep -q "最近滚动毫秒" stdlib-t-hui/平台桥.t || {
     echo "FAIL frame10 timer refresh deferral missing (device150diag)"; exit 1; }
 echo "PASS frame10 fullgen source counters + refresh deferral (device149/150diag)"
 
+# frame11 (2026-12-29 device150): 原生 scroll 中位
+# 24 未过, decomp scroll 窗 route2 47-53/60,
+# full_noscroll 仍 7-13/60 (滚动条/计时刷新帧
+# 滚动未变回全量约 50-75ms), gaps 均匀约 24
+# 无尖峰 route2 本身亦贵。修复: (1) 刷新-only
+# 帧 route5 只重绘滚动条带/拇指矩形+滚动条,
+# 代次全未变+无浮层/提示/输入焦点守卫, 停滚
+# 淡出逐帧照常完成不靠延后掩盖; (2) 滚动容器
+# 平移含条带, 只重绘旧/新拇指并集矩形, 不再
+# 8dp 条带全高子组件重绘; (3) decomp 分
+# route2/全量/route5 draw+present 均值拆行
+# (旧行超 240 字符截断丢 draw_avg)。旧树无针
+# 必 FAIL; 像素等价靠 blit 探针+真机旧项。
+for needle in 绘制滚动条带 计算拇指 当前拇指透; do
+    grep -q "$needle" stdlib-t-hui/滚动.t || {
+        echo "FAIL frame11 strip/thumb missing $needle (device150)"; exit 1; }
+done
+grep -q "绘制滚动条带" stdlib-t-hui/核心.t || {
+    echo "FAIL frame11 strip virtual missing (device150)"; exit 1; }
+for needle in "帧路由 = 5" route_cost r2_draw_avg_us= full_draw_avg_us= r5_draw_avg_us=; do
+    grep -q "$needle" stdlib-t-hui/平台桥.t || {
+        echo "FAIL frame11 route5/decomp missing $needle (device150)"; exit 1; }
+done
+echo "PASS frame11 route5 strip frame + thumb-rect translate + route cost decomp (device150)"
+
 # 冲 60fps (2026-12-22 device65 亲测差不多后): 全量重绘
 # 帧成本大头是逐行 .t 调用——圆角矩形逐行跨度、alpha
 # 状态层逐行跨度、弧固定 72 步盖圆。修复: 圆角内区/
@@ -4385,8 +4410,12 @@ build_verify perfprobe examples/hui-perf/main.t
 # 膨胀, 按约 2% 头寸具名上调至 136700/155200;
 # settings-native 实测 209031 超 931 同因上调至
 # 212300。其余三条待本轮全跑复核, 超线再具名。
+# frame11 改线 (2026-12-29, 仅 settings-native):
+# route5 条带帧+拇指并集重绘+route 成本 decomp
+# 进原生包实测 212651 超 351, 修复/定因代码非
+# 回归膨胀, 按约 2% 头寸具名上调至 216900。
 for spec in "counter-activity 106300" "counter-native 136700" \
-    "settings-activity 181100" "settings-native 212300" \
+    "settings-activity 181100" "settings-native 216900" \
     "perfprobe-activity 130000" "perfprobe-native 155200"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
@@ -4644,7 +4673,11 @@ build_verify p2probe examples/hui-p2/main.t
 # 非对称溢出+压界查询+stats 豁免保留串进包实测
 # 185399 超线 399 (merge146 183870), 功能/诊断
 # 代码非回归膨胀, 按约 2% 头寸具名上调至 189100。
-for spec in "p2probe-activity 157600" "p2probe-native 189100"; do
+# frame11 改线 (2026-12-29, 仅 p2probe-native):
+# route5 条带帧+拇指并集重绘+route 成本 decomp
+# 进原生包实测 190392 超 1292, 同 settings-native
+# 具名上调至 194200; activity 157424 在线内。
+for spec in "p2probe-activity 157600" "p2probe-native 194200"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
@@ -4939,7 +4972,11 @@ build_verify animprobe examples/hui-animation/main.t
 # 全绘来源计数+刷新延后+decomp 双行实测 activity
 # 137300 超 500 (native 166675 在 167300 内不改),
 # 定因/修复代码非回归膨胀, 具名上调至 139800。
-for spec in "animprobe-activity 139800" "animprobe-native 167300"; do
+# frame11 改线 (2026-12-29, 仅 animprobe-native):
+# route5+拇指并集+route 成本 decomp 进原生包
+# 实测 168047 超 747, 具名上调至 171400;
+# activity 137605 在 139800 内不改。
+for spec in "animprobe-activity 139800" "animprobe-native 171400"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
