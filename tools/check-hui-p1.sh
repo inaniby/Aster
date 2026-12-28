@@ -4516,8 +4516,11 @@ build_verify p2probe examples/hui-p2/main.t
 # native 182895 在线内不改。
 # merge146 预算取并集 (2026-12-28): p2probe-activity
 # 取 kb5 157600 (高于 frame7 154600), native 两线
-# 同 183400; 叠加实测复核见 merge146 报告。
-for spec in "p2probe-activity 157600" "p2probe-native 183400"; do
+# 同 183400; 但两线代码叠加实测 native 183870 超
+# 470 (kb5 183170 + frame7 增量, 非回归膨胀), 具名
+# 上调至 185000。settings-activity 叠加实测 176194
+# 距线 176200 仅 6 B, 在线内不改, 下轮增码先看它。
+for spec in "p2probe-activity 157600" "p2probe-native 185000"; do
     set -- $spec
     size=$(wc -c <"$TMP/$1.apk")
     if [ "$size" -gt "$2" ]; then
